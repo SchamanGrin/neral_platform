@@ -52,7 +52,7 @@ WEB_FILE_RE = re.compile(r"^(theme\.json|overrides\.css|assets/[A-Za-z0-9._/-]+)
 DATA_FILE_RE = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$")
 # Лимиты функций сценария (/api/<slug>/fn/<name>): тайм-аут запроса к базе и предохранитель размера ответа —
 # защита общего web от ошибки сценария («функция вернула всю таблицу»), а не бюджет пользователя
-FN_TIMEOUT_MS = int(os.environ.get("NERAL_FN_TIMEOUT_MS", "5000"))
+FN_TIMEOUT_MS = int(os.environ.get("NERAL_FN_TIMEOUT_MS", "15000"))
 FN_MAX_BYTES = int(os.environ.get("NERAL_FN_MAX_MB", "20")) * 2 ** 20
 PARAM_TYPES = {"string": (str,), "integer": (int,), "number": (int, float), "boolean": (bool,), "object": (dict,),
                "array": (list,)}
@@ -214,7 +214,7 @@ class Scenario:
         """Вызов <mart>.<name>(p jsonb) → jsonb с тайм-аутом; ответ кэшируется до пересборки, если объявлено."""
         spec = self.api[name]
         body = orjson.dumps(params, option=orjson.OPT_SORT_KEYS)
-        key = ("fn", name, body)
+        key = ("fn", name, hashlib.sha1(body).digest())  # параметры бывают большими (дерево кластеров)
         if spec["cache"]:
             hit = self.cache.get(key)
             if hit is not None:

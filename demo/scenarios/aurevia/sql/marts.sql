@@ -221,3 +221,7 @@ ANALYZE {mart}.geo_node;
 ANALYZE {mart}.geo_node_territory;
 ANALYZE {mart}.dim_outlet;
 ANALYZE {mart}.fact_outlet;
+
+-- Геометрия узлов для экрана (функция screen в api.sql): полигон узла и координаты подписи. Заполняет
+-- hooks.export из nodes.geojson после его выгрузки.
+CREATE TABLE {mart}.node_feature (node_id text PRIMARY KEY, feature jsonb NOT NULL);

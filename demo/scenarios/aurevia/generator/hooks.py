@@ -3,6 +3,7 @@ cfg, conn, raw, mart (имена схем: staging при сборке, рабо
 from __future__ import annotations
 
 import copy
+import json
 import time
 from datetime import datetime, timezone
 
@@ -34,7 +35,12 @@ def build_marts(ctx):
 
 
 def export(ctx):
+    """nodes.geojson и background.geojson в ctx.geo_dir; полигоны узлов — ещё и в node_feature для функции screen."""
     geo_export.build(_cfg(ctx), ctx.geo_dir, log=ctx.log)
+    feats = json.loads((ctx.geo_dir / "nodes.geojson").read_text())["features"]
+    with ctx.conn.cursor() as cur:
+        cur.executemany(f"INSERT INTO {ctx.mart}.node_feature VALUES (%s, %s::jsonb)",
+                        [(f["properties"]["node_id"], json.dumps(f, ensure_ascii=False)) for f in feats])
 
 
 def checks(ctx) -> list[CheckResult]:

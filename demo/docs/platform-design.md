@@ -122,7 +122,7 @@ SQL сценария исполняет `core` по спискам в `scenario.
 API сценария — `scenario.yaml → api`: функции витрины `<имя>(p jsonb) RETURNS jsonb` с объявлением параметров
 (`type`, `required`, `enum`) и `cache`. `core` проверяет объявление до генерации и сигнатуры на staging, кладёт
 объявление в `cfg_dashboard` (ключ `api`); `web` вызывает функцию ручкой `GET|POST /api/<slug>/fn/<имя>`:
-параметры — по объявлению (иначе 422), `statement_timeout` (`NERAL_FN_TIMEOUT_MS`, 5 с; превышение — 504),
+параметры — по объявлению (иначе 422), `statement_timeout` (`NERAL_FN_TIMEOUT_MS`, 15 с — предохранитель, как и размер; превышение — 504),
 предохранитель размера ответа (`NERAL_FN_MAX_MB`, 20 МБ), кэш до пересборки. Вложенные `object`/`array`
 проверяет функция: `RAISE … USING ERRCODE = 'invalid_parameter_value'` → 422. Файлы `export` — `/api/<slug>/files/<путь>`,
 конфиг страницы — `/api/<slug>/config`. Образец — `summary` в `_template`.

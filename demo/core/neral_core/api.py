@@ -5,7 +5,8 @@
       screen:
         params: {view: {type: string, required: true}, filters: {type: object}}
         cache: true                       # по умолчанию true: ответ кэшируется до пересборки сценария
-Функция в витрине — ровно одна <mart>.<имя>(p jsonb) RETURNS jsonb. Ядро проверяет объявление до генерации,
+Функция в витрине — ровно одна <mart>.<имя>(p jsonb) RETURNS jsonb или json (json быстрее собирается для
+больших ответов). Ядро проверяет объявление до генерации,
 сигнатуры функций — на staging, и кладёт объявление в cfg_dashboard (ключ api) той же подменой, что и данные;
 web вызывает функцию ручкой /api/<slug>/fn/<имя>, проверив параметры по объявлению. Вложенные object/array
 проверяет сама функция (неверный параметр — RAISE ... USING ERRCODE = 'invalid_parameter_value' → 422).
@@ -53,7 +54,7 @@ def spec(manifest: dict) -> tuple[dict, list[str]]:
 
 
 def check_functions(conn, mart: str, api: dict) -> list[CheckResult]:
-    """Каждая объявленная функция есть в витрине, одна и с сигнатурой (jsonb) → jsonb."""
+    """Каждая объявленная функция есть в витрине, одна и с сигнатурой (jsonb) → jsonb | json."""
     out = []
     for name in api:
         with conn.cursor() as cur:
@@ -62,9 +63,9 @@ def check_functions(conn, mart: str, api: dict) -> list[CheckResult]:
                         "WHERE n.nspname = %s AND p.proname = %s", (mart, name))
             rows = cur.fetchall()
         got = [{"args": a, "returns": ("setof " if s else "") + r} for a, r, s in rows]
-        ok = got == [{"args": ["jsonb"], "returns": "jsonb"}]
-        out.append(CheckResult(f"API_{name}", f"API: функция {name}(p jsonb) RETURNS jsonb", "platform", ok,
-                               {"args": ["jsonb"], "returns": "jsonb"}, got or "нет функции"))
+        ok = len(got) == 1 and got[0]["args"] == ["jsonb"] and got[0]["returns"] in ("jsonb", "json")
+        out.append(CheckResult(f"API_{name}", f"API: функция {name}(p jsonb) RETURNS jsonb | json", "platform", ok,
+                               {"args": ["jsonb"], "returns": "jsonb | json"}, got or "нет функции"))
     return out
 
 
