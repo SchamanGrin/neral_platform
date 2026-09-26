@@ -14,7 +14,7 @@ test("список сценариев на / совпадает с реестр�
 
 test("ручка удаления: без верного токена не удаляет, в интерфейсе кнопки нет", async ({ page }) => {
   const admin = (await (await page.request.get("/api/admin")).json()) as { delete_enabled: boolean };
-  const r = await page.request.delete("/api/admin/scenarios/aurevia", { headers: { "X-Admin-Token": "заведомо-неверный" } });
+  const r = await page.request.delete("/api/admin/scenarios/aurevia", { headers: { "X-Admin-Token": "wrong-token-for-test" } });
   expect(r.status(), "неверный токен — отказ").toBe(admin.delete_enabled ? 403 : 404);
   await page.goto("/");
   await expect(page.getByRole("button", { name: /удалить/i })).toHaveCount(0);
