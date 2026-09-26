@@ -1,7 +1,8 @@
 """Конвейер сборки сценария: всё собирается и проверяется на staging, затем одна атомарная подмена raw + mart.
 
-build: dashboard.yaml → generate → build_marts → cfg_dashboard → install_functions → export (staging) →
-       проверки платформы, виджетов и сценария → подмена (или отказ; рабочая версия не тронута) → реестр.
+build: dashboard.yaml → generate (или --reuse-raw: рабочий raw без перегенерации) → build_marts →
+       cfg_dashboard → install_functions → export (staging) → проверки платформы, виджетов и сценария →
+       подмена (или отказ; рабочая версия не тронута) → реестр.
 verify: те же проверки (кроме проверок модели из generate) по рабочим схемам.
 """
 from __future__ import annotations
@@ -16,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import checks as chk, dashboard, db, interfaces, widgets
+from . import admin, checks as chk, dashboard, db, interfaces, widgets
 from .checks import CheckResult
 from .scenario import REPO, Scenario
 
@@ -160,7 +161,9 @@ def lock(conn, s: Scenario):
 
 # ---------------------------------------------------------------- build / verify
 
-def build(s: Scenario, seed: int | None = None) -> int:
+def build(s: Scenario, seed: int | None = None, reuse_raw: bool = False) -> int:
+    """reuse_raw — витрины, файлы виджетов и проверки поверх рабочего raw (правки витрин, конфига, проверок):
+    генерации нет, подменяется только mart."""
     t0 = time.time()
     sch = s.schemas
     geo_live, geo_stage = geo_dirs(s)
@@ -174,14 +177,24 @@ def build(s: Scenario, seed: int | None = None) -> int:
     register(conn, s, "building", seed=seed)
     h = hooks(s)
     with conn.cursor() as cur:
-        cur.execute(f"DROP SCHEMA IF EXISTS {sch['staging_schema']} CASCADE")
+        if reuse_raw:
+            cur.execute("SELECT to_regnamespace(%s) IS NOT NULL", (sch["schema"],))
+            if not cur.fetchone()[0]:
+                log(f"ОШИБКА: --reuse-raw: нет рабочей схемы {sch['schema']}, нужна полная сборка")
+                return 1
+        else:
+            cur.execute(f"DROP SCHEMA IF EXISTS {sch['staging_schema']} CASCADE")
         cur.execute(f"DROP SCHEMA IF EXISTS {sch['mart_staging_schema']} CASCADE")
     shutil.rmtree(geo_stage, ignore_errors=True)
-    ctx = Ctx(s, s.config(), conn, sch["staging_schema"], sch["mart_staging_schema"], geo_stage, dash, seed)
+    raw = sch["schema"] if reuse_raw else sch["staging_schema"]
+    ctx = Ctx(s, s.config(), conn, raw, sch["mart_staging_schema"], geo_stage, dash, seed)
     results = [dres]
     try:
-        log(f"{s.id}: генерация в {ctx.raw}")
-        results += h.generate(ctx)
+        if reuse_raw:
+            log(f"{s.id}: --reuse-raw — сырые данные из рабочей {raw}, генерации нет")
+        else:
+            log(f"{s.id}: генерация в {ctx.raw}")
+            results += h.generate(ctx)
         if all(r.passed for r in results):
             log(f"{s.id}: витрины в {ctx.mart}")
             h.build_marts(ctx)
@@ -206,7 +219,8 @@ def build(s: Scenario, seed: int | None = None) -> int:
         return 1
     live = Ctx(s, s.config(), conn, sch["schema"], sch["mart_schema"], geo_live, dash, seed)
     with conn.transaction():
-        db.swap(conn, sch["staging_schema"], sch["schema"])
+        if not reuse_raw:
+            db.swap(conn, sch["staging_schema"], sch["schema"])
         db.swap(conn, sch["mart_staging_schema"], sch["mart_schema"])
         h.install_functions(live)
     if geo_stage.exists():
@@ -217,7 +231,9 @@ def build(s: Scenario, seed: int | None = None) -> int:
         geo_stage.rename(geo_live)
         shutil.rmtree(old, ignore_errors=True)
     register(conn, s, "ready", results, seed, built=True)
-    log(f"Готово: {s.id} подменён ({sch['schema']}, {sch['mart_schema']}, {geo_live}), "
+    admin.grant(conn, s, log=log)
+    files = f", {geo_live}" if geo_live.exists() else ""
+    log(f"Готово: {s.id} подменён ({sch['schema']}, {sch['mart_schema']}{files}), "
         f"все {len(results)} проверок пройдены, {time.time() - t0:.0f} с")
     return 0
 

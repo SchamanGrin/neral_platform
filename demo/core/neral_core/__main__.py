@@ -1,9 +1,14 @@
 """CLI платформы: python -m neral_core <команда> <сценарий> [аргументы].
 
   list                          сценарии в scenarios/
-  build <id> [--seed N]         сборка на staging → проверки → атомарная подмена raw + mart → реестр
+  build <id> [--seed N] [--reuse-raw]
+                                сборка на staging → проверки → атомарная подмена raw + mart → реестр;
+                                --reuse-raw — без генерации: витрины и проверки поверх рабочего raw
   verify <id>                   проверки платформы, виджетов и сценария по рабочим схемам
   run <id> <шаг> [аргументы]    один модуль генератора: run aurevia marts --check-only
+  grant <id>|--all              права роли web (только чтение) на реестр и витрины; neral build делает сам
+  drop <id>                     удалить данные сценария: схемы, файлы виджетов, запись реестра (код остаётся)
+  new <id> [название]           scenarios/<id>/ из scenarios/_template
   checksum <id> [--save|--compare [файл]]
                                 контрольные суммы raw и mart; эталон по умолчанию — scenarios/<id>/tests/baseline.json
 """
@@ -15,7 +20,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import checksum, pipeline, scenario as sc
+from . import admin, checksum, db, pipeline, scenario as sc
 
 
 def run_step(s: sc.Scenario, step: str, args: list[str]) -> int:
@@ -40,6 +45,15 @@ def main(argv=None) -> int:
             s = sc.load(i)
             print(f"{s.id}\t/{s.slug}/\t{s.version}\t{s.title}")
         return 0
+    if cmd == "new" and rest:
+        return admin.new(rest[0], " ".join(rest[1:]) or None)
+    if cmd == "grant" and rest:
+        conn = db.connect()
+        for i in (sc.available() if rest[0] == "--all" else [rest[0]]):
+            admin.grant(conn, sc.load(i))
+        return 0
+    if cmd == "drop" and rest:
+        return admin.drop(sc.load(rest[0]), pipeline.GEO_ROOT)
     if cmd == "checksum" and rest:
         s = sc.load(rest[0])
         path = Path(rest[2]) if len(rest) > 2 else s.dir / "tests" / "baseline.json"
@@ -60,7 +74,7 @@ def main(argv=None) -> int:
         s = sc.load(rest[0])
         if cmd == "build":
             seed = int(rest[rest.index("--seed") + 1]) if "--seed" in rest else None
-            return pipeline.build(s, seed)
+            return pipeline.build(s, seed, reuse_raw="--reuse-raw" in rest)
         if cmd == "verify":
             return pipeline.verify(s)
         if len(rest) < 2:

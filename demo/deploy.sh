@@ -1,32 +1,49 @@
 #!/usr/bin/env bash
-# Развёртывание Neral demo с нуля: .env (пароль генерируется) → сборка образов → Postgres и web →
-# данные, витрины, сверка и геометрия карты (если их ещё нет). Повторный запуск безопасен: .env и готовые
-# данные не трогаются. ./deploy.sh --regen — принудительная перегенерация датасета (~8 мин).
-# До шага 3 миграции платформы разворачивается один сценарий — aurevia.
+# Развёртывание Neral demo platform с нуля: .env (пароли генерируются) → сборка образов → Postgres и web →
+# сборка сценариев, у которых ещё нет данных → права роли web. Повторный запуск безопасен: .env и готовые
+# данные не трогаются.
+#   ./deploy.sh                  все сценарии из scenarios/ (кроме _template)
+#   ./deploy.sh aurevia          один сценарий
+#   ./deploy.sh [id] --regen     принудительная пересборка данных (Ауревия ~12 мин)
 set -euo pipefail
 cd "$(dirname "$0")"
 
+pw() { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24 || true; }
 if [ ! -f .env ]; then
-  pw=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24 || true)
-  sed "s/^PGPASSWORD=.*/PGPASSWORD=$pw/" .env.example > .env
+  sed "s/^PGPASSWORD=.*/PGPASSWORD=$(pw)/" .env.example > .env
   chmod 600 .env
   echo "Создан .env, пароль базы сгенерирован"
 fi
+if ! grep -q '^WEB_PGPASSWORD=.' .env; then
+  sed -i '/^WEB_PGPASSWORD=/d' .env
+  printf '\n# Роль сервиса web (только чтение витрин)\nWEB_PGUSER=neral_web\nWEB_PGPASSWORD=%s\n' "$(pw)" >> .env
+  echo "В .env добавлен пароль роли web"
+fi
+
+regen=false; only=""
+for a in "$@"; do
+  case "$a" in
+    --regen) regen=true ;;
+    *) only="$a" ;;
+  esac
+done
 
 dc() { docker compose --profile tools "$@"; }
-
 dc build
-dc up -d --wait postgres web
+dc up -d --wait postgres
 
+ids=$(if [ -n "$only" ]; then echo "$only"; else dc run --rm --no-deps gen neral list | cut -f1; fi)
 has_data() {
   dc exec -T postgres sh -c \
-    'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT to_regclass('"'"'aurevia_mart.geo_node'"'"') IS NOT NULL"' | grep -q t &&
-  dc run --rm --no-deps gen test -s web/data/geo/aurevia/nodes.geojson
+    "psql -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\" -tAc \"SELECT 1 FROM platform.scenario WHERE id = '$1' AND built_at IS NOT NULL\"" 2>/dev/null | grep -q 1
 }
-
-if [ "${1:-}" = "--regen" ] || ! has_data; then
-  echo "Генерация данных, витрин и карты (~8 мин)"
-  dc run --rm gen neral build aurevia
-  dc restart web
-fi
-echo "Готово: http://localhost:${WEB_PORT:-$(grep -oP '^WEB_PORT=\K.*' .env || echo 8080)}"
+for id in $ids; do
+  if $regen || ! has_data "$id"; then
+    echo "Сборка сценария $id"
+    dc run --rm gen neral build "$id"
+  fi
+done
+dc run --rm gen neral grant --all
+dc up -d --wait web
+port=${WEB_PORT:-$(grep -oP '^WEB_PORT=\K.*' .env || echo 8080)}
+echo "Готово: http://localhost:$port/ — список сценариев"

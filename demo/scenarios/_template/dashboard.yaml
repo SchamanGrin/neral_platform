@@ -1,0 +1,28 @@
+# Дашборд сценария: метрики, фильтры, views и виджеты. Схема — core/neral_core/schema/dashboard.schema.json,
+# виджеты и их настройки — core/neral_core/widgets.py (CATALOG, SETTINGS). Образец с картой — scenarios/aurevia.
+title: "__TITLE__"
+note: демо-данные синтетические
+
+metrics:
+  revenue: {name: Выручка, value_unit: rub, yoy_kind: growth, yoy_unit: pct}
+  checks: {name: Чеки, value_unit: units, yoy_kind: growth, yoy_unit: pct}
+  avg_check: {name: Средний чек, short: Ср. чек, value_unit: rub_per_check, unit_label: ₽, digits: 0,
+              yoy_kind: growth, yoy_unit: pct}
+
+filters:
+  category: {label: Категория, all: Все категории, source: dim_category, value: category_id, text: category_name,
+             order: [category_id]}
+
+periods: [month, quarter, ytd, mat]
+
+views:
+  main:
+    label: Сеть
+    hierarchy: main
+    metrics: [revenue, checks, avg_check]
+    filters: [category]
+    widgets:
+      - {type: period}
+      - {type: filters}
+      - {type: kpi_cards}
+      - {type: table, filter_path: [category], filter_path_all: Все категории}

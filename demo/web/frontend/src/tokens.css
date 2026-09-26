@@ -1,6 +1,12 @@
 /* Design tokens — единственный источник цветов, шрифтов и размеров.
    Цвета статусов читает и карта (MapLibre) через getComputedStyle: одинаковая семантика
    у карточки, подписи, полигона, маркера и tooltip (п. 31 ТЗ). Pixel-perfect правки — здесь. */
+/* Порядок каскадных слоёв: сторонние библиотеки, стили платформы, стили сценария (scenarios/<id>/web/overrides.css) —
+   сценарий побеждает без !important. Токены темы сценария (theme.json) ставятся inline на <html>. */
+@layer vendor, platform, scenario;
+@import "maplibre-gl/dist/maplibre-gl.css" layer(vendor);
+
+@layer platform {
 :root {
   /* статус YoY */
   --status-positive: #1f9d6b;
@@ -55,4 +61,5 @@
   /* маркеры карты, px */
   --donut-size: 18;
   --donut-width: 5;
+}
 }

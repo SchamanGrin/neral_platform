@@ -87,9 +87,13 @@ def check_geometry(_conn, _mart: str, _dash: dict, geo: Path) -> CheckResult:
 def check_filter_options(conn, mart: str, dash: dict, _geo: Path) -> CheckResult:
     problems = []
     with conn.cursor() as cur:
-        for key, f in (dash.get("filters") or {}).items():
+        filters = dash.get("filters") or {}
+        for key, f in filters.items():
             cols = _columns(cur, mart, f["source"])
-            need = {f["value"], f.get("text", f["value"])}
+            # колонки значения, подписи, уточнения, сортировки и родителей (значение родителя — в той же таблице)
+            need = {f["value"], f.get("text", f["value"]), *f.get("order", []),
+                    *([f["context"]] if f.get("context") else []),
+                    *(filters[d]["value"] for d in f.get("depends_on", []) if d in filters)}
             if not cols:
                 problems.append(f"{key}: нет таблицы {f['source']}")
             elif not need <= cols:

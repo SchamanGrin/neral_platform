@@ -1,34 +1,43 @@
-"""API дашборда Neral demo: тонкий слой над интерфейсами данных витрины сценария (metric_values, hierarchy)
-и GeoJSON карты. До шага 3 миграции платформы показывает один сценарий — NERAL_SCENARIO.
+"""API платформы Neral demo: один сервис на все сценарии из реестра platform.scenario.
 
-Один экран карты = один запрос /api/screen: headline KPI узла, breadcrumb, дочерние узлы с метриками
-и их геометрия. Статусы, стрелки и пороги считает база — фронтенд только рисует.
+Схема сценария берётся из реестра, не из запроса. Данные — только через интерфейсы витрины <id>_mart
+(metric_values, hierarchy, meta, cfg_dashboard, источники фильтров) и файлы geo/<id>/. Один экран = один запрос
+/api/<slug>/screen: узел, breadcrumb, дочерние узлы с метриками и их геометрия. Статусы, стрелки и пороги считает
+сценарий — фронтенд только рисует. Кэши живут до пересборки сценария (ключ — built_at из реестра): после
+neral build перезапуск web не нужен.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
+import threading
+import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import date
-from functools import lru_cache
+from functools import cached_property
 from pathlib import Path
-from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Query, Request
+import orjson
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import ORJSONResponse, Response
+from fastapi.responses import FileResponse, ORJSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from psycopg import errors as pg_errors
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
-DATA = Path(os.environ.get("NERAL_DATA_DIR", Path(__file__).resolve().parent.parent / "data"))
-STATIC = Path(os.environ.get("NERAL_STATIC_DIR", Path(__file__).resolve().parent.parent / "frontend" / "dist"))
-SCENARIO = os.environ.get("NERAL_SCENARIO", "aurevia")
-MART = f"{SCENARIO}_mart"
-GEO = DATA / "geo" / SCENARIO
-ROOTS = {"cd": "cd", "ce": "ce"}
+APP_DIR = Path(__file__).resolve().parent.parent
+DATA = Path(os.environ.get("NERAL_DATA_DIR", APP_DIR / "data"))
+STATIC = Path(os.environ.get("NERAL_STATIC_DIR", APP_DIR / "frontend" / "dist"))
+SCENARIOS = Path(os.environ.get("NERAL_SCENARIOS_DIR", APP_DIR.parent / "scenarios"))
+CACHE_MB = int(os.environ.get("NERAL_CACHE_MB", "128"))  # на воркер: ответ уровня точек — до 9 МБ
+REGISTRY_TTL = 3.0
+RESERVED = {"api", "assets", "health", "scenarios", "platform", "public"}  # = neral_core.scenario.RESERVED
+PERIODS = ("month", "quarter", "ytd", "mat")
+WEB_FILE_RE = re.compile(r"^(theme\.json|overrides\.css|assets/[A-Za-z0-9._/-]+)$")
 
 pool = ConnectionPool(
     conninfo=f"host={os.environ['PGHOST']} port={os.environ.get('PGPORT', '5432')} dbname={os.environ['PGDATABASE']} "
@@ -43,10 +52,9 @@ async def lifespan(_app):
     pool.close()
 
 
-app = FastAPI(title="Neral demo API", default_response_class=ORJSONResponse, lifespan=lifespan)
+app = FastAPI(title="Neral demo platform API", default_response_class=ORJSONResponse, lifespan=lifespan)
 app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=5)  # точки: 9 МБ JSON → ~1 МБ
 executor = ThreadPoolExecutor(max_workers=4)
-NO_DATA = f"Данные не сгенерированы: docker compose run --rm gen neral build {SCENARIO}, затем docker compose restart web"
 
 
 @app.exception_handler(FileNotFoundError)
@@ -54,8 +62,9 @@ NO_DATA = f"Данные не сгенерированы: docker compose run --r
 @app.exception_handler(pg_errors.UndefinedFunction)
 @app.exception_handler(pg_errors.InvalidSchemaName)
 async def no_data(_request: Request, _exc: Exception):
-    # До первого прогона генератора нет схемы mart и GeoJSON — понятный 503 вместо 500
-    return ORJSONResponse({"detail": NO_DATA}, status_code=503)
+    # Сценарий в реестре, но его объектов нет (сборка в процессе подмены, ручное удаление) — 503, а не 500
+    return ORJSONResponse({"detail": "Данные сценария недоступны: пересоберите его (neral build <id>)"},
+                          status_code=503)
 
 
 def q(sql: str, params: dict | tuple | None = None) -> list[dict]:
@@ -63,143 +72,185 @@ def q(sql: str, params: dict | tuple | None = None) -> list[dict]:
         return conn.execute(sql, params).fetchall()
 
 
-# ---------------------------------------------------------------- справочники (данные статичны до пересборки)
+class SizedLRU:
+    """LRU с лимитом по объёму (оценка — размер JSON), а не по числу записей."""
 
-@lru_cache(maxsize=1)
-def nodes() -> dict[str, dict]:
-    return {r["node_id"]: r for r in q(f"SELECT node_id, view, level, level_name, parent_id, node_name, "
-                                       f"manager_name, manager_position, is_leaf FROM {MART}.hierarchy")}
+    def __init__(self, max_bytes: int):
+        self.max, self.used, self.data, self.lock = max_bytes, 0, OrderedDict(), threading.Lock()
 
+    def get(self, key):
+        with self.lock:
+            if key in self.data:
+                self.data.move_to_end(key)
+                return self.data[key][0]
+        return None
 
-@lru_cache(maxsize=1)
-def geo_features() -> dict[str, dict]:
-    fc = json.loads((GEO / "nodes.geojson").read_text())
-    return {f["properties"]["node_id"]: f for f in fc["features"]}
-
-
-@lru_cache(maxsize=1)
-def background() -> bytes:
-    return (GEO / "background.geojson").read_bytes()
-
-
-@lru_cache(maxsize=1)
-def meta() -> dict:
-    m = {r["key"]: r["value"] for r in q(f"SELECT key, value FROM {MART}.meta")}
-    metrics = q(f"SELECT metric, metric_name, yoy_kind, value_unit, yoy_unit, higher_is_better, "
-                f"status_threshold::float, trend_threshold::float FROM {MART}.cfg_metric ORDER BY sort")
-    views = {}
-    for r in q(f"SELECT view, metric FROM {MART}.cfg_view_metric ORDER BY view, sort"):
-        views.setdefault(r["view"], {"root": ROOTS[r["view"]], "metrics": []})["metrics"].append(r["metric"])
-    return {"brand": m["default_brand"], "period": m["period"], "metrics": metrics, "views": views}
+    def put(self, key, value):
+        size = len(orjson.dumps(value))
+        if size > self.max // 4:  # один ответ не вытесняет весь кэш
+            return
+        with self.lock:
+            if key in self.data:
+                self.used -= self.data.pop(key)[1]
+            self.data[key] = (value, size)
+            self.used += size
+            while self.used > self.max and self.data:
+                self.used -= self.data.popitem(last=False)[1][1]
 
 
-@app.get("/api/meta")
-def get_meta():
-    return meta()
+# ---------------------------------------------------------------- реестр и сценарии
+
+class Scenario:
+    """Развёрнутый сценарий: справочники и кэши живут, пока не сменится built_at в реестре."""
+
+    def __init__(self, row: dict):
+        self.id, self.slug, self.built_at = row["id"], row["slug"], row["built_at"]
+        self.mart = f"{self.id}_mart"
+        self.geo = DATA / "geo" / self.id
+        self.cache = SizedLRU(CACHE_MB * 2 ** 20 // max(1, len(_registry.get("rows") or [1])))
+
+    @cached_property
+    def dashboard(self) -> dict:
+        return json.loads(q(f"SELECT value::text AS v FROM {self.mart}.cfg_dashboard WHERE key = 'dashboard'")[0]["v"])
+
+    @cached_property
+    def nodes(self) -> dict[str, dict]:
+        # обязательные колонки интерфейса hierarchy + необязательные атрибуты узла сценария (ответственный и т. п.)
+        return {r["node_id"]: r for r in q(f"SELECT * FROM {self.mart}.hierarchy")}
+
+    @cached_property
+    def parents(self) -> set[str]:
+        return {n["parent_id"] for n in self.nodes.values() if n["parent_id"]}
+
+    def drillable(self, node_id: str) -> bool:
+        """В узел можно провалиться: у него есть дочерние узлы или он лист с точками (is_leaf)."""
+        n = self.nodes.get(node_id)
+        return bool(n) and (n["is_leaf"] or node_id in self.parents)
+
+    @cached_property
+    def roots(self) -> dict[str, str]:
+        return {n["view"]: i for i, n in self.nodes.items() if n["parent_id"] is None}
+
+    @cached_property
+    def features(self) -> dict[str, dict]:
+        f = self.geo / "nodes.geojson"
+        if not f.exists():
+            return {}
+        return {x["properties"]["node_id"]: x for x in json.loads(f.read_text())["features"]}
+
+    @cached_property
+    def background(self) -> bytes:
+        return (self.geo / "background.geojson").read_bytes()
+
+    @cached_property
+    def meta(self) -> dict:
+        d = self.dashboard
+        m = {r["key"]: r["value"] for r in q(f"SELECT key, value FROM {self.mart}.meta")}
+        cfg = {r["metric"]: r for r in q(f"SELECT metric, status_threshold::float, trend_threshold::float "
+                                         f"FROM {self.mart}.cfg_metric")} if self._has("cfg_metric") else {}
+        metrics = [{"metric": k, "metric_name": v["name"], "short": v.get("short", v["name"]),
+                    "yoy_kind": v["yoy_kind"], "value_unit": v["value_unit"], "yoy_unit": v["yoy_unit"],
+                    "unit_label": v.get("unit_label"), "digits": v.get("digits"),
+                    "higher_is_better": v.get("higher_is_better", True),
+                    "status_threshold": cfg.get(k, {}).get("status_threshold"),
+                    "trend_threshold": cfg.get(k, {}).get("trend_threshold")} for k, v in d["metrics"].items()]
+        views = {k: {"label": v["label"], "root": self.roots.get(v["hierarchy"]), "metrics": v["metrics"],
+                     "filters": v.get("filters", []), "widgets": v["widgets"]} for k, v in d["views"].items()}
+        return {"id": self.id, "slug": self.slug, "title": d["title"], "note": d.get("note"),
+                "period": m.get("period"), "periods": d.get("periods", list(PERIODS)), "metrics": metrics,
+                "filters": d.get("filters") or {}, "views": views, "built_at": self.built_at}
+
+    @cached_property
+    def filter_options(self) -> dict[str, list[dict]]:
+        """Варианты фильтров из их таблиц-источников; parents — значения фильтров, от которых зависит этот."""
+        filters = self.dashboard.get("filters") or {}
+        out = {}
+        for key, f in filters.items():
+            deps = {d: filters[d]["value"] for d in f.get("depends_on", [])}
+            text = f.get("text", f["value"])
+            cols = [f["value"], text, *deps.values(), *(f.get("context") and [f["context"]] or [])]
+            order = f.get("order") or [text]
+            sel = ", ".join(dict.fromkeys(_ident(c) for c in cols + order))
+            rows = q(f"SELECT DISTINCT {sel} FROM {self.mart}.{_ident(f['source'])} "
+                     f"ORDER BY {', '.join(_ident(c) for c in order)}")
+            seen, opts = set(), []
+            for r in rows:
+                k = (r[f["value"]], *(r[c] for c in deps.values()))
+                if k in seen:
+                    continue
+                seen.add(k)
+                o = {"value": r[f["value"]], "text": r[text], "parents": {d: r[c] for d, c in deps.items()}}
+                if f.get("context"):
+                    o["context"] = r[f["context"]]
+                opts.append(o)
+            out[key] = opts
+        return out
+
+    def _has(self, table: str) -> bool:
+        return bool(q("SELECT 1 FROM information_schema.tables WHERE table_schema = %s AND table_name = %s",
+                      (self.mart, table)))
+
+    def kpi(self, node: str, scope: str, period: str, month: date, flt: tuple) -> tuple:
+        key = (node, scope, period, month, flt)
+        hit = self.cache.get(key)
+        if hit is not None:
+            return hit
+        rows = q(f"SELECT * FROM {self.mart}.metric_values(%s, %s, %s, %s, %s::jsonb)",
+                 (node, scope, period, month, json.dumps(dict(flt), ensure_ascii=False)))
+        out: dict[str, dict] = {}
+        for r in rows:
+            n = out.setdefault(r["node_id"], {
+                "id": r["node_id"], "name": r["node_name"], "type": r["node_type"], "level": r["level"],
+                "level_name": r["level_name"], "manager_name": r.get("manager_name"),
+                "manager_position": r.get("manager_position"),
+                "lat": _f(r.get("latitude")), "lon": _f(r.get("longitude")), "metrics": {}})
+            n["metrics"][r["metric"]] = {
+                "value": _f(r["value"]), "yoy": _f(r["yoy"]), "short_term": _f(r["short_term"]),
+                "trend_value": _f(r["trend_value"]), "status": r["status"], "trend": r["trend"]}
+        res = tuple(out.values())
+        self.cache.put(key, res)
+        return res
 
 
-@app.get("/api/filters")
-def get_filters():
-    return {
-        "products": q(f"SELECT sku_id, sku_name, brand, category, subcategory, subcategory_key "
-                      f"FROM {MART}.dim_product ORDER BY category, subcategory, sku_name"),
-        "retailers": q(f"SELECT retailer_id, retailer_name, channel_id, channel_name FROM {MART}.dim_retailer "
-                       f"ORDER BY channel_id, retailer_id"),
-    }
+_registry: dict = {"at": 0.0, "rows": None}
+_scenarios: dict[str, Scenario] = {}
+_reg_lock = threading.Lock()
 
 
-@app.get("/api/geo/background")
-def get_background():
-    return Response(background(), media_type="application/geo+json",
-                    headers={"Cache-Control": "public, max-age=86400"})
+def registry() -> dict[str, dict]:
+    """slug → строка реестра для собранных сценариев (built_at не пуст). Перечитывается раз в REGISTRY_TTL с."""
+    with _reg_lock:
+        if _registry["rows"] is None or time.monotonic() - _registry["at"] > REGISTRY_TTL:
+            try:
+                rows = q("SELECT id, slug, title, version, status, built_at, attempt_at, checks_total, checks_failed "
+                         "FROM platform.scenario WHERE built_at IS NOT NULL ORDER BY title")
+            except (pg_errors.UndefinedTable, pg_errors.InvalidSchemaName):
+                rows = []
+            _registry.update(at=time.monotonic(), rows=rows)
+        return {r["slug"]: r for r in _registry["rows"]}
 
 
-# ---------------------------------------------------------------- KPI
+def scenario(slug: str) -> Scenario:
+    row = registry().get(slug)
+    if row is None:
+        raise HTTPException(404, f"Нет развёрнутого сценария {slug!r}")
+    s = _scenarios.get(slug)
+    if s is None or s.built_at != row["built_at"] or s.id != row["id"]:
+        s = _scenarios[slug] = Scenario(row)
+    return s
 
-@lru_cache(maxsize=512)
-def kpi(node: str, scope: str, period: str, month: date, brand: str | None, category: str | None,
-        subcategory_key: str | None, sku: str | None, channel: int | None, retailer: int | None) -> tuple:
-    flt = {k: v for k, v in (("brand", brand), ("category", category), ("subcategory_key", subcategory_key),
-                             ("sku", sku), ("channel", channel), ("retailer", retailer)) if v is not None}
-    rows = q(f"SELECT * FROM {MART}.metric_values(%s, %s, %s, %s, %s::jsonb)",
-             (node, scope, period, month, json.dumps(flt, ensure_ascii=False)))
-    out: dict[str, dict] = {}
-    for r in rows:
-        n = out.setdefault(r["node_id"], {
-            "id": r["node_id"], "name": r["node_name"], "type": r["node_type"], "level": r["level"],
-            "level_name": r["level_name"], "manager_name": r["manager_name"],
-            "manager_position": r["manager_position"],
-            "lat": float(r["latitude"]) if r["latitude"] is not None else None,
-            "lon": float(r["longitude"]) if r["longitude"] is not None else None,
-            "metrics": {}})
-        n["metrics"][r["metric"]] = {
-            "value": _f(r["value"]), "yoy": _f(r["yoy"]), "short_term": _f(r["short_term"]),
-            "trend_value": _f(r["trend_value"]), "status": r["status"], "trend": r["trend"]}
-    return tuple(out.values())
+
+def _ident(name: str) -> str:
+    if not re.fullmatch(r"[a-z_][a-z0-9_]*", name):
+        raise HTTPException(500, f"Недопустимое имя в dashboard.yaml: {name!r}")
+    return name
 
 
 def _f(x):
     return None if x is None else float(x)
 
 
-def _no_data(n: dict) -> bool:
-    return all(m["status"] == "no_data" for m in n["metrics"].values())
-
-
-def _path(node_id: str) -> list[dict]:
-    path, cur = [], node_id
-    while cur:
-        n = nodes()[cur]
-        path.append({"id": cur, "name": n["node_name"], "level_name": n["level_name"]})
-        cur = n["parent_id"]
-    return path[::-1]
-
-
-@app.get("/api/screen")
-def get_screen(
-        view: Literal["cd", "ce"],
-        node: str,
-        period: Literal["month", "quarter", "ytd", "mat"],
-        month: date,
-        brand: str | None = None,
-        category: str | None = None,
-        subcategory_key: str | None = None,
-        sku: str | None = None,
-        channel: int | None = Query(None, ge=1, le=32767),
-        retailer: int | None = Query(None, ge=1, le=32767)):
-    """Экран карты: узел + breadcrumb + дочерние узлы. Если в узле после фильтров нет данных —
-    поднимаемся к ближайшему родителю с данными (п. 29 ТЗ), в ответе adjusted = true."""
-    if node not in nodes() or nodes()[node]["view"] != view:
-        raise HTTPException(404, f"Нет узла {node} в view {view}")
-    if month.day != 1:
-        raise HTTPException(422, "month — первое число месяца")
-    flt = (period, month, brand, category, subcategory_key, sku, channel, retailer)
-    requested = node
-    while True:
-        self_f = executor.submit(kpi, node, "self", *flt)
-        kids_f = executor.submit(kpi, node, "children", *flt)
-        me = self_f.result()[0]
-        if not _no_data(me) or nodes()[node]["parent_id"] is None:
-            break
-        node = nodes()[node]["parent_id"]
-    kids = kids_f.result()
-    n = nodes()[node]
-    child_type = "outlet" if n["is_leaf"] else "geo"
-    view_metrics = set(meta()["views"][view]["metrics"])
-    children = []
-    for k in kids:
-        if child_type == "outlet":  # тысячи точек: только метрики view — ответ в 5/3 раза меньше
-            k = {**k, "metrics": {m: v for m, v in k["metrics"].items() if m in view_metrics}}
-        children.append({**k, "has_children": child_type == "geo", "no_data": _no_data(k)})
-    feats = geo_features()
-    geometry = {"type": "FeatureCollection",
-                "features": [feats[k["id"]] for k in children if k["id"] in feats]} if child_type == "geo" else None
-    return {
-        "view": view, "node": {**me, "has_children": True}, "requested_node": requested,
-        "adjusted": node != requested, "path": _path(node), "child_type": child_type,
-        "children": children, "geometry": geometry, "outline": feats.get(node),
-    }
-
+# ---------------------------------------------------------------- платформа
 
 @app.get("/api/health")
 def health():
@@ -207,5 +258,123 @@ def health():
     return {"ok": True}
 
 
+@app.get("/api/scenarios")
+def get_scenarios():
+    out = []
+    for r in registry().values():
+        item = {k: r[k] for k in ("id", "slug", "title", "version", "status", "built_at", "attempt_at",
+                                  "checks_total", "checks_failed")}
+        try:
+            d = scenario(r["slug"]).dashboard
+            item.update(dashboard_title=d["title"], note=d.get("note"), views=[v["label"] for v in d["views"].values()])
+        except Exception:  # noqa: BLE001 — сломанный сценарий не должен ронять витрину списка
+            item["unavailable"] = True
+        out.append(item)
+    return out
+
+
+# ---------------------------------------------------------------- сценарий
+
+@app.get("/api/{slug}/meta")
+def get_meta(slug: str):
+    return scenario(slug).meta
+
+
+@app.get("/api/{slug}/filters")
+def get_filters(slug: str):
+    return scenario(slug).filter_options
+
+
+@app.get("/api/{slug}/geo/background")
+def get_background(slug: str):
+    return Response(scenario(slug).background, media_type="application/geo+json",
+                    headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.get("/api/{slug}/web/{path:path}")
+def get_web_file(slug: str, path: str):
+    """Кастомизация сценария без пересборки web: theme.json, overrides.css, assets/* из scenarios/<id>/web/."""
+    s = scenario(slug)
+    if not WEB_FILE_RE.match(path) or ".." in path:
+        raise HTTPException(404, "Нет файла")
+    f = SCENARIOS / s.id / "web" / path
+    if not f.is_file():
+        raise HTTPException(404, "Нет файла")
+    return FileResponse(f, headers={"Cache-Control": "no-cache"})
+
+
+def _path(s: Scenario, node_id: str) -> list[dict]:
+    path, cur = [], node_id
+    while cur:
+        n = s.nodes[cur]
+        path.append({"id": cur, "name": n["node_name"], "level_name": n["level_name"]})
+        cur = n["parent_id"]
+    return path[::-1]
+
+
+def _no_data(n: dict) -> bool:
+    return all(m["status"] == "no_data" for m in n["metrics"].values())
+
+
+@app.get("/api/{slug}/screen")
+def get_screen(slug: str, request: Request, view: str, node: str, period: str, month: date):
+    """Экран: узел + breadcrumb + дочерние узлы. Фильтры — параметры с ключами из dashboard.yaml (только фильтры
+    view). Если в узле после фильтров нет данных — поднимаемся к ближайшему родителю с данными, adjusted = true."""
+    s = scenario(slug)
+    meta = s.meta
+    if view not in meta["views"]:
+        raise HTTPException(404, f"Нет view {view!r}")
+    if node not in s.nodes or s.nodes[node]["view"] != s.dashboard["views"][view]["hierarchy"]:
+        raise HTTPException(404, f"Нет узла {node} в view {view}")
+    if period not in meta["periods"]:
+        raise HTTPException(422, f"period — одно из {meta['periods']}")
+    if month.day != 1:
+        raise HTTPException(422, "month — первое число месяца")
+    allowed = set(meta["views"][view]["filters"])
+    params = {k: v for k, v in request.query_params.items() if k not in ("view", "node", "period", "month")}
+    bad = sorted(set(params) - allowed)
+    if bad:
+        raise HTTPException(422, f"Фильтры {bad} недоступны во view {view} (доступны: {sorted(allowed)})")
+    flt = tuple(sorted((k, v) for k, v in params.items() if v != ""))
+    requested = node
+    while True:
+        self_f = executor.submit(s.kpi, node, "self", period, month, flt)
+        kids_f = executor.submit(s.kpi, node, "children", period, month, flt)
+        me = self_f.result()[0]
+        if not _no_data(me) or s.nodes[node]["parent_id"] is None:
+            break
+        node = s.nodes[node]["parent_id"]
+    kids = kids_f.result()
+    n = s.nodes[node]
+    child_type = "outlet" if n["is_leaf"] else "geo"
+    view_metrics = set(meta["views"][view]["metrics"])
+    children = []
+    for k in kids:
+        if child_type == "outlet":  # тысячи точек: только метрики view — ответ в 5/3 раза меньше
+            k = {**k, "metrics": {m: v for m, v in k["metrics"].items() if m in view_metrics}}
+        children.append({**k, "has_children": child_type == "geo" and s.drillable(k["id"]), "no_data": _no_data(k)})
+    feats = s.features
+    geometry = {"type": "FeatureCollection",
+                "features": [feats[k["id"]] for k in children if k["id"] in feats]} if child_type == "geo" else None
+    return {
+        "view": view, "node": {**me, "has_children": True}, "requested_node": requested,
+        "adjusted": node != requested, "path": _path(s, node), "child_type": child_type,
+        "children": children, "geometry": geometry, "outline": feats.get(node),
+    }
+
+
+# ---------------------------------------------------------------- фронтенд: / — список сценариев, /<slug>/ — дашборд
+
 if STATIC.exists():
-    app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")
+    app.mount("/assets", StaticFiles(directory=STATIC / "assets"), name="assets")
+
+    @app.get("/{slug}")
+    def slug_redirect(slug: str):
+        if slug in RESERVED or "." in slug:
+            raise HTTPException(404)
+        return Response(status_code=307, headers={"Location": f"/{slug}/"})
+
+    @app.get("/")
+    @app.get("/{slug}/")
+    def spa(slug: str | None = None):
+        return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})

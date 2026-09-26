@@ -67,13 +67,39 @@ def _none(*_a) -> list[CheckResult]:
     return []
 
 
+# Настройки виджетов (уровень 1 кастомизации) — JSON Schema свойств записи виджета в dashboard.yaml
+FILTER_KEYS = {"type": "array", "items": {"type": "string"}}
+SETTINGS = {
+    "period": {},
+    "filters": {},
+    "kpi_cards": {},
+    "map": {
+        "tooltip_manager": {"type": "boolean", "description": "Ответственный узла в подсказке"},
+        "tooltip_values": {"type": "boolean", "description": "Значения метрик в подсказке, не только YoY"},
+        "filter_path": {**FILTER_KEYS, "description": "Фильтры, выбранные значения которых показываются над картой"},
+        "filter_path_all": {"type": "string", "description": "Подпись, если ни один из filter_path не выбран"},
+        "cluster_from": {"type": "integer", "description": "Кластеризовать точки, если их больше"},
+    },
+    "table": {
+        "filter_path": FILTER_KEYS,
+        "filter_path_all": {"type": "string"},
+    },
+}
+
 # type → (интерфейсы данных, проверка контракта)
 CATALOG = {
     "period": (["meta"], _none),
     "filters": (["filter_options"], _none),
     "kpi_cards": (["meta", "metric_values", "hierarchy"], check_kpi_cards),
     "map": (["metric_values", "hierarchy", "geometry"], check_map),
+    "table": (["metric_values", "hierarchy"], _none),
 }
+
+
+def settings_schema(widget_type: str) -> dict:
+    """JSON Schema записи виджета: type, id и его настройки; лишнее поле — ошибка."""
+    return {"type": "object", "additionalProperties": False,
+            "properties": {"type": {"type": "string"}, "id": {"type": "string"}, **SETTINGS.get(widget_type, {})}}
 
 
 def used(dash: dict) -> dict[str, list[str]]:

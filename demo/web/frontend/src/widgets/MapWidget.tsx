@@ -4,28 +4,18 @@ import maplibregl, {
   type MapLayerMouseEvent,
   type Map as MLMap,
 } from "maplibre-gl";
-import "maplibre-gl/dist/maplibre-gl.css";
 import { useEffect, useRef, useState } from "react";
-import type { MetricDef, NodeData, Screen, Status, ViewId } from "../api";
+import type { MetricDef, NodeData, Status } from "../api";
 import { ARROW, formatDelta } from "../format";
+import { useMapWidget } from "../platform/hooks";
 import { donutArcs, readTheme, type Theme } from "../theme";
-import { donutSvg } from "./Donut";
-import { Tooltip } from "./Tooltip";
-
-interface Props {
-  screen: Screen | null;
-  background: GeoJSON.FeatureCollection | null;
-  view: ViewId;
-  defs: MetricDef[];
-  selected: string | null;
-  loading: boolean;
-  notice: string | null;
-  onDrill: (id: string) => void;
-}
+import { Breadcrumb } from "../components/Breadcrumb";
+import { donutSvg } from "../components/Donut";
+import { Tooltip } from "../components/Tooltip";
+import type { WidgetProps } from "./types";
 
 const EMPTY: GeoJSON.FeatureCollection = { type: "FeatureCollection", features: [] };
-const SHORT: Record<string, string> = { market_share: "Share", wd: "WD" };
-const CLUSTER_FROM = 300; // кластеризуем, если точек больше (п. 33 ТЗ)
+const CLUSTER_FROM = 300; // кластеризуем, если точек больше (п. 33 ТЗ); настройка cluster_from
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 
@@ -98,12 +88,17 @@ function labelHtml(n: NodeData, defs: MetricDef[], selected: string | null, t: T
     const d = defs.find((x) => x.metric === selected)!;
     return `${head}<div class="label__single">${val(d)}</div>`;
   }
-  return head + defs.map((d) => `<div class="label__row"><span class="label__metric">${SHORT[d.metric] ?? d.metric_name}</span>${val(d)}</div>`).join("");
+  return head + defs.map((d) => `<div class="label__row"><span class="label__metric">${esc(d.short)}</span>${val(d)}</div>`).join("");
 }
 
 interface LabelRec { marker: maplibregl.Marker; el: HTMLDivElement; bbox: [number, number, number, number]; area: number }
 
-export function MapView({ screen, background, view, defs, selected, loading, notice, onDrill }: Props) {
+/** Карта с drill-down по иерархии (hierarchy + geometry + metric_values): полигоны узлов, на листе — точки.
+ *  Логика и данные — useMapWidget; настройки — map в dashboard.yaml (neral_core.widgets.SETTINGS). */
+export function MapWidget({ config }: WidgetProps) {
+  const { screen, background, defs, selected, loading, notice, error, settings, hierarchy, filterPath } = useMapWidget(config);
+  const onDrill = hierarchy.go;
+  const clusterFrom = settings.cluster_from ?? CLUSTER_FROM;
   const box = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MLMap | null>(null);
@@ -242,7 +237,7 @@ export function MapView({ screen, background, view, defs, selected, loading, not
       const pts = screen.children.filter((c) => c.lat !== null && c.lon !== null);
       map.addSource("points", {
         type: "geojson",
-        cluster: pts.length > CLUSTER_FROM,
+        cluster: pts.length > clusterFrom,
         clusterRadius: 36,
         clusterMaxZoom: 14,
         data: {
@@ -311,7 +306,7 @@ export function MapView({ screen, background, view, defs, selected, loading, not
       if (!b.isEmpty()) map.fitBounds(b, { padding: 48, maxZoom: 13, duration: 600 });
     }
     requestAnimationFrame(() => declutter(map));
-  }, [ready, screen, selected, defs]);
+  }, [ready, screen, selected, defs, clusterFrom]);
 
   // ---------------------------------------------------------------- hover и клик по точкам
   useEffect(() => {
@@ -379,7 +374,18 @@ export function MapView({ screen, background, view, defs, selected, loading, not
 
   const statusLegend: [Status, string][] = [["positive", "лучше прошлого года"], ["neutral", "на уровне"], ["negative", "хуже прошлого года"], ["no_data", "нет данных"]];
   const t = theme.current;
+  const allLabel = settings.filter_path_all ?? "";
   return (
+    <section className="mapblock" data-widget="map">
+      <div className="mapbar">
+        {screen ? <Breadcrumb path={screen.path} onGo={onDrill} /> : <span />}
+        <div className="product-path" title={filterPath.join(" › ")}>
+          {filterPath.length > 0
+            ? filterPath.map((p, i) => <span key={i}>{i > 0 && " › "}{i === filterPath.length - 1 ? <b>{p}</b> : p}</span>)
+            : allLabel}
+        </div>
+      </div>
+      {error && <div className="error">{error}</div>}
     <div className="map" ref={box}>
       <div className="map__canvas" ref={canvas} />
       {loading && <div className="map__overlay"><div className="spinner" /></div>}
@@ -398,7 +404,7 @@ export function MapView({ screen, background, view, defs, selected, loading, not
               <b>Три KPI: цвет — YoY, стрелка — тренд</b>
               <div className="legend__row">
                 <span dangerouslySetInnerHTML={{ __html: donutSvg(["positive", "neutral", "negative"], t.status, 16, 4) }} />
-                {defs.map((d) => SHORT[d.metric] ?? d.metric_name).join(" · ")}
+                {defs.map((d) => d.short).join(" · ")}
               </div>
             </>
           )}
@@ -406,9 +412,11 @@ export function MapView({ screen, background, view, defs, selected, loading, not
         </div>
       )}
       {tip && box.current && (
-        <Tooltip node={tip.node} view={view} defs={defs} x={tip.x} y={tip.y}
+        <Tooltip node={tip.node} defs={defs} x={tip.x} y={tip.y} showManager={!!settings.tooltip_manager}
+                 showValues={!!settings.tooltip_values}
                  bounds={{ width: box.current.clientWidth, height: box.current.clientHeight }} />
       )}
     </div>
+    </section>
   );
 }

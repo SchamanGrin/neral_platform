@@ -71,6 +71,10 @@ def references(dash: dict, scenario_id: str) -> list[str]:
                     errs.append(f"views.{v}.widgets: {t!r} — виджет чужого сценария")
             elif t not in widgets.CATALOG:
                 errs.append(f"views.{v}.widgets: нет виджета {t!r} в каталоге платформы ({sorted(widgets.CATALOG)})")
+            else:
+                errs += validate(w, widgets.settings_schema(t), path=f"views.{v}.widgets[{t}]")
+                errs += [f"views.{v}.widgets[{t}].filter_path: нет фильтра {k!r}"
+                         for k in w.get("filter_path", []) if k not in filters]
     return errs
 
 

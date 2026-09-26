@@ -1,0 +1,19 @@
+# Манифест демосценария (скелет из scenarios/_template: neral new <id> [название]).
+# Схемы в базе выводятся из id: __ID___raw, __ID___mart (+ _staging). Адрес дашборда — /__SLUG__/.
+id: __ID__
+slug: __SLUG__
+title: "__TITLE__"
+version: 0.1.0
+
+# Декларативные проверки смысла (типы — core/neral_core/checks.py), выполняются на staging до подмены.
+# Каждый сюжет брифа — expect_kpi через metric_values: то, что видит зритель. Единицы YoY — %.
+checks:
+  - {type: expect_kpi, id: story_south, name: "Юг: выручка падает к прошлому году", node: "r:3", period: ytd,
+     month: 2025-12-01, expect: {revenue: {yoy: [-15, -3], status: negative}}}
+  - {type: expect_kpi, id: story_total, name: "Сеть в целом растёт", node: co, period: ytd, month: 2025-12-01,
+     expect: {revenue: {yoy: [2, 20], status: positive}}}
+  - {type: rollup, id: revenue, name: "Выручка и чеки магазинов в сумме = региону и сети", nodes: [co, "r:1"],
+     metrics: [revenue, checks], period: month, month: 2025-12-01}
+  - {type: row_count, table: fact_sales_monthly, layer: raw, range: [100, 100000]}
+  - {type: unique, table: fact_sales_monthly, layer: raw, columns: [month_start, store_id, category_id]}
+  - {type: relationships, table: fact_sales_monthly, layer: raw, column: store_id, to: dim_store.store_id}

@@ -1,3 +1,6 @@
+/* Стили платформы — в слое platform; стили сценария (слой scenario) их переопределяют. Публичные части для CSS
+   сценария — атрибуты data-widget, data-part, data-status (контракт виджета), классы — внутренние. */
+@layer platform {
 * { box-sizing: border-box; }
 html, body, #root { height: 100%; margin: 0; }
 body {
@@ -85,7 +88,7 @@ button, select { font: inherit; color: inherit; }
 .compare { font-size: var(--fs-xs); color: var(--ink-3); white-space: nowrap; }
 
 /* ---------------------------------------------------------------- KPI cards */
-.kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--gap-md); flex: none; }
+.kpis { display: grid; grid-template-columns: repeat(var(--kpi-count, 3), 1fr); gap: var(--gap-md); flex: none; }
 .kpi {
   text-align: left;
   background: var(--bg-surface);
@@ -210,3 +213,43 @@ button, select { font: inherit; color: inherit; }
 .label__icon { display: none; }
 .label.is-small .label__icon { display: inline-flex; }
 .donut { display: inline-flex; }
+
+/* ---------------------------------------------------------------- шапка: переход к списку сценариев */
+.brand__home { color: var(--ink-3); text-decoration: none; font-size: var(--fs-lg); padding-right: 2px; }
+.brand__home:hover { color: var(--accent); }
+
+/* ---------------------------------------------------------------- таблица (сценарии без карты) */
+.tableblock {
+  flex: 1 1 auto; min-height: 320px; display: flex; flex-direction: column;
+  background: var(--bg-surface); border: 1px solid var(--line); border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card); overflow: hidden;
+}
+.table__scroll { overflow: auto; flex: 1 1 auto; }
+.table__scroll.is-loading { opacity: 0.55; }
+.table { width: 100%; border-collapse: collapse; font-size: var(--fs-md); font-variant-numeric: tabular-nums; }
+.table th { position: sticky; top: 0; background: var(--bg-surface); text-align: left; font-size: var(--fs-xs);
+  color: var(--ink-3); text-transform: uppercase; letter-spacing: 0.04em; font-weight: var(--fw-medium);
+  padding: 8px var(--gap-lg); border-bottom: 1px solid var(--line); }
+.table td { padding: 8px var(--gap-lg); border-bottom: 1px solid var(--line); }
+.table .num { text-align: right; white-space: nowrap; }
+.table tr.is-drill { cursor: pointer; }
+.table tr.is-drill:hover td { background: var(--accent-soft); }
+.table__name { font-weight: var(--fw-medium); }
+.table__more, .table__notice { padding: 8px var(--gap-lg); font-size: var(--fs-sm); color: var(--ink-3); }
+
+/* ---------------------------------------------------------------- список сценариев */
+.landing { max-width: 1100px; margin: 0 auto; padding: var(--gap-xl); }
+.landing__title { font-size: 24px; margin: var(--gap-lg) 0 var(--gap-xs); }
+.landing__note, .landing__empty { color: var(--ink-3); font-size: var(--fs-sm); margin: 0 0 var(--gap-xl); }
+.landing__grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: var(--gap-md); }
+.landing__card {
+  display: block; padding: var(--gap-lg); text-decoration: none; color: inherit;
+  background: var(--bg-surface); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow-card);
+}
+.landing__card:hover { border-color: var(--accent); }
+.landing__name { font-size: var(--fs-lg); font-weight: var(--fw-bold); }
+.landing__desc { color: var(--ink-2); margin-top: 4px; }
+.landing__views { color: var(--ink-2); font-size: var(--fs-sm); margin-top: var(--gap-sm); }
+.landing__meta { color: var(--ink-3); font-size: var(--fs-xs); margin-top: var(--gap-sm); }
+.landing__warn { color: var(--status-negative); }
+}

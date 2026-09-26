@@ -24,6 +24,7 @@ function scaled(v: number, unit: string): string {
   return `${num(v, 0)}${NBSP}${unit}`;
 }
 
+/** Единицы платформы: rub, units, pct. Своя единица сценария — число с digits знаками и unit_label. */
 export function formatValue(def: MetricDef, v: number | null | undefined): string {
   if (v === null || v === undefined) return NO_DATA;
   switch (def.value_unit) {
@@ -33,8 +34,8 @@ export function formatValue(def: MetricDef, v: number | null | undefined): strin
       return scaled(v, "шт.");
     case "pct":
       return `${num(v, 1)}%`;
-    case "units_per_sku_outlet_month":
-      return `${num(v, 1)}${NBSP}шт.`;
+    default:
+      return `${num(v, def.digits ?? 1)}${def.unit_label ? NBSP + def.unit_label : ""}`;
   }
 }
 

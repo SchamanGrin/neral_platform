@@ -32,10 +32,14 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
-  # Сервис визуализации (web/): API + фронтенд. Сборка: docker compose build web; запуск: docker compose up -d web.
-  # Postgres при этом не пересобирается и не перезапускается. Геометрия карты — из тома geodata (его пишет gen).
+  # Сервис визуализации (web/): API + фронтенд для всех сценариев из реестра platform.scenario: / — список,
+  # /<slug>/ — дашборд. Сборка: docker compose build web (нужна при изменении web/ или виджетов сценариев);
+  # тема, overrides.css сценария и геометрия карты подхватываются без пересборки. Postgres не перезапускается.
   web:
-    build: ./web
+    build:
+      context: ./web
+      additional_contexts:
+        scenarios: ./scenarios
     image: ${COMPOSE_PROJECT_NAME:-neral-demo}-web
     container_name: ${COMPOSE_PROJECT_NAME:-neral-demo}-web
     restart: unless-stopped
@@ -44,13 +48,15 @@ services:
         condition: service_healthy
     environment:
       <<: *pg-env
-      NERAL_SCENARIO: aurevia   # до шага 3 миграции web показывает один сценарий
+      PGUSER: ${WEB_PGUSER:-neral_web}          # роль только на чтение витрин (создаёт neral build)
+      PGPASSWORD: ${WEB_PGPASSWORD:?не задан WEB_PGPASSWORD — запустите ./deploy.sh или добавьте его в .env}
     ports:
       - "${WEB_PORT:-8080}:8080"
     volumes:
       - geodata:/app/data/geo:ro
+      - ./scenarios:/app/scenarios:ro
   # Генератор платформы. Не стартует с up, только по требованию:
-  # docker compose run --rm gen neral build aurevia (полный прогон ~8 мин), neral list, neral run aurevia marts --check-only
+  # docker compose run --rm gen neral build <id> (Ауревия ~12 мин), neral list, neral verify <id>, neral --help
   gen:
     build:
       context: .
@@ -61,10 +67,14 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    environment: *pg-env
+    environment:
+      <<: *pg-env
+      WEB_PGUSER: ${WEB_PGUSER:-neral_web}      # роль web: neral build выдаёт ей права на чтение витрин
+      WEB_PGPASSWORD: ${WEB_PGPASSWORD:-}
     volumes:
       - ./core:/app/core               # платформа и сценарии — из репозитория: правки без пересборки образа
       - ./scenarios:/app/scenarios
+      - ./pytest.ini:/app/pytest.ini:ro
       - geodata:/app/web/data/geo
 volumes:
   pgdata:

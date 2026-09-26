@@ -4,6 +4,8 @@ id: aurevia
 slug: aurevia
 title: "Ауревия — косметический бренд, Commercial Director и Commercial Excellence"
 version: 1.1.0
+# Долг: metric_values на уровне точек для подкатегории и SKU читает aurevia_raw — роли web нужен доступ к raw.
+web_reads_raw: true
 
 # Декларативные проверки (типы — core/neral_core/checks.py) выполняются на staging до подмены.
 # Сюжеты ТЗ через metric_values — то, что видит зритель. Единицы: YoY темпов в %, Δ доли и WD в п.п.

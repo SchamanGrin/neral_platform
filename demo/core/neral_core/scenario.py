@@ -11,6 +11,8 @@ import yaml
 REPO = Path(os.environ.get("NERAL_REPO", Path(__file__).resolve().parents[2]))
 SCENARIOS = REPO / "scenarios"
 ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,30}$")
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
+RESERVED = {"api", "assets", "health", "scenarios", "platform", "public"}  # заняты маршрутами web и схемами
 
 
 @dataclass(frozen=True)
@@ -40,16 +42,18 @@ class Scenario:
 
 
 def load(scenario_id: str) -> Scenario:
-    if not ID_RE.match(scenario_id):
-        raise ValueError(f"Недопустимый id сценария: {scenario_id!r} (a-z, 0-9, _; начинается с буквы)")
+    if not ID_RE.match(scenario_id) or scenario_id in RESERVED:
+        raise ValueError(f"Недопустимый id сценария: {scenario_id!r} (a-z, 0-9, _; начинается с буквы; не из {sorted(RESERVED)})")
     d = SCENARIOS / scenario_id
     if not (d / "scenario.yaml").exists():
         raise FileNotFoundError(f"Нет сценария {scenario_id}: ожидается {d / 'scenario.yaml'}")
     m = yaml.safe_load((d / "scenario.yaml").read_text())
     if m.get("id") != scenario_id:
         raise ValueError(f"{d / 'scenario.yaml'}: id {m.get('id')!r} не совпадает с каталогом {scenario_id!r}")
-    return Scenario(id=scenario_id, slug=m.get("slug", scenario_id.replace("_", "-")), title=m["title"],
-                    version=str(m.get("version", "0.0.0")), dir=d, manifest=m)
+    slug = m.get("slug", scenario_id.replace("_", "-"))
+    if not SLUG_RE.match(slug) or slug in RESERVED:
+        raise ValueError(f"{d / 'scenario.yaml'}: недопустимый slug {slug!r} (a-z, 0-9, -; не из {sorted(RESERVED)})")
+    return Scenario(id=scenario_id, slug=slug, title=m["title"], version=str(m.get("version", "0.0.0")), dir=d, manifest=m)
 
 
 def of_file(path: str | Path) -> Scenario:
