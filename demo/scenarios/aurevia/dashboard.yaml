@@ -36,7 +36,7 @@ views:
       - {type: period}
       - {type: filters}
       - {type: kpi_cards}
-      - {type: map, tooltip_manager: true, filter_path: [category, subcategory_key, sku], filter_path_all: Все категории}
+      - {type: map, tooltip_manager: true, cluster_values: true, filter_path: [category, subcategory_key, sku], filter_path_all: Все категории}
   ce:
     label: Commercial Excellence
     hierarchy: ce
@@ -46,4 +46,4 @@ views:
       - {type: period}
       - {type: filters}
       - {type: kpi_cards}
-      - {type: map, tooltip_values: true, filter_path: [category, subcategory_key, sku], filter_path_all: Все категории}
+      - {type: map, tooltip_values: true, cluster_values: true, filter_path: [category, subcategory_key, sku], filter_path_all: Все категории}

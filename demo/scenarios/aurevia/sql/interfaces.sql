@@ -47,3 +47,38 @@ BEGIN
         (p_filters ->> 'channel')::smallint, (p_filters ->> 'retailer')::smallint);
 END
 $fn$;
+
+-- group_values: группы точек листа (кластеры карты) × метрика. p_groups — {"<точка или группа>": "<группа>"};
+-- метрики группы — те же формулы по суммам её точек, ответственный — общий руководитель их территорий.
+CREATE OR REPLACE FUNCTION {schema}.group_values(
+    p_node    text,
+    p_period  text,
+    p_month   date,
+    p_filters jsonb,
+    p_groups  jsonb)
+RETURNS TABLE (
+    node_id          text,
+    manager_name     text,
+    manager_position text,
+    metric           text,
+    value            numeric,
+    yoy              numeric,
+    short_term       numeric,
+    trend_value      numeric,
+    status           text,
+    trend            text)
+LANGUAGE plpgsql STABLE AS $fn$
+BEGIN
+    PERFORM 1 FROM jsonb_object_keys(coalesce(p_filters, '{}')) k
+    WHERE k NOT IN ('brand', 'category', 'subcategory_key', 'sku', 'channel', 'retailer');
+    IF FOUND THEN
+        RAISE EXCEPTION 'group_values: неизвестные фильтры' USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+    RETURN QUERY SELECT k.node_id, k.manager_name, k.manager_position, k.metric, k.value, k.yoy, k.short_term,
+                        k.trend_value, k.status, k.trend
+    FROM {schema}.kpi(
+        p_node, 'children', p_period, p_month,
+        p_filters ->> 'brand', p_filters ->> 'category', p_filters ->> 'subcategory_key', p_filters ->> 'sku',
+        (p_filters ->> 'channel')::smallint, (p_filters ->> 'retailer')::smallint, p_groups) k;
+END
+$fn$;

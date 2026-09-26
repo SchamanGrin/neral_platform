@@ -5,6 +5,7 @@ python -m neral_core run aurevia marts [--check-only]
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
@@ -125,6 +126,40 @@ def check(conn, cfg: dict, src: str, s: str, log=print) -> bool:
                    for m in ("sell_out", "volume"))
         ok_all &= good
         log(f"  {'OK  ' if good else 'FAIL'} Волгоград, {label}: {len(pts)} точек, Σ точек = территория (MAT)")
+
+    # кластеры карты (group_values): группа из всех точек территории = территория по всем метрикам;
+    # ответственный группы из точек разных территорий — их общий руководитель
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT o.outlet_id::text FROM {s}.dim_outlet o JOIN {s}.geo_node_territory t USING (territory_id) "
+                    f"WHERE t.node_id = %s", (terr,))
+        tree = {o: "g" for (o,) in cur.fetchall()}
+        cur.execute(f"SELECT metric, value, yoy, manager_position FROM {s}.group_values(%s, 'mat', '2026-08-01', '{{}}', %s)",
+                    (terr, json.dumps(tree)))
+        grp = {m: (v, y, pos) for m, v, y, pos in cur.fetchall()}
+    own = kpi(conn, s, terr, "self", "mat", "2026-08-01")[terr]
+    good = set(grp) == set(own) and all(grp[m][0] == own[m]["value"] and grp[m][1] == own[m]["yoy"] for m in own)
+    ok_all &= good
+    log(f"  {'OK  ' if good else 'FAIL'} Волгоград: кластер из всех {len(tree)} точек = узел (MAT, все метрики)")
+    with conn.cursor() as cur:
+        cur.execute(f"""SELECT n.node_id, array_agg(DISTINCT o.territory_id), min(u.node_id)
+                        FROM {s}.geo_node n JOIN {s}.geo_node_territory t USING (node_id)
+                        JOIN {s}.dim_outlet o ON o.territory_id = t.territory_id
+                        JOIN {s}.geo_node u ON u.node_id = 'cd:' || o.territory_id
+                        WHERE n.view = 'ce' AND n.is_leaf GROUP BY 1 HAVING count(DISTINCT u.parent_id) = 1
+                           AND count(DISTINCT o.territory_id) > 1 ORDER BY 1 LIMIT 1""")
+        city, terrs, one = cur.fetchone()
+        cur.execute(f"SELECT g.manager_name FROM {s}.geo_node g JOIN {s}.geo_node t ON t.parent_id = g.node_id "
+                    f"WHERE t.node_id = %s", (one,))
+        boss = cur.fetchone()[0]
+        cur.execute(f"SELECT outlet_id::text FROM {s}.dim_outlet WHERE territory_id = ANY (%s)", (terrs,))
+        tree = {o: "g" for (o,) in cur.fetchall()}
+        cur.execute(f"SELECT DISTINCT manager_name FROM {s}.group_values(%s, 'mat', '2026-08-01', '{{}}', %s)",
+                    (city, json.dumps(tree)))
+        got = [r[0] for r in cur.fetchall()]
+    good = got == [boss]
+    ok_all &= good
+    log(f"  {'OK  ' if good else 'FAIL'} {city}: {len(terrs)} территорий в кластере → общий руководитель {boss}"
+        + ("" if good else f" (получено {got})"))
 
     # дети узла в сумме дают родителя
     kids = kpi(conn, s, "cd", "children", "quarter", "2026-08-01")
