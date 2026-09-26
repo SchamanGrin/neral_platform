@@ -18,7 +18,9 @@
       "@platform": ["src/platform/index.ts"],
       "react": ["node_modules/@types/react"],
       "react/jsx-runtime": ["node_modules/@types/react/jsx-runtime"],
-      "react-dom": ["node_modules/@types/react-dom"]
+      "react-dom": ["node_modules/@types/react-dom"],
+      "maplibre-gl": ["node_modules/maplibre-gl"],
+      "supercluster": ["node_modules/supercluster"]
     }
   },
   "include": ["src", "../../scenarios/*/web/**/*.ts", "../../scenarios/*/web/**/*.tsx"]

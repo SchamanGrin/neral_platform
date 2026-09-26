@@ -15,7 +15,7 @@ functions: [sql/interfaces.sql]
 api:
   summary:
     params:
-      month: {type: string, required: true}
+      month: {type: string}
       period: {type: string, enum: [month, quarter, ytd, mat]}
 
 # Декларативные проверки смысла (типы — core/neral_core/checks.py), выполняются на staging до подмены.

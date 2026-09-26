@@ -1,10 +1,9 @@
-/* Design tokens — единственный источник цветов, шрифтов и размеров.
-   Цвета статусов читает и карта (MapLibre) через getComputedStyle: одинаковая семантика
-   у карточки, подписи, полигона, маркера и tooltip (п. 31 ТЗ). Pixel-perfect правки — здесь. */
-/* Порядок каскадных слоёв: сторонние библиотеки, стили платформы, стили сценария (scenarios/<id>/web/overrides.css) —
-   сценарий побеждает без !important. Токены темы сценария (theme.json) ставятся inline на <html>. */
-@layer vendor, platform, scenario;
-@import "maplibre-gl/dist/maplibre-gl.css" layer(vendor);
+/* Токены темы платформы: цвета, шрифты, размеры по умолчанию. Сценарий переопределяет их в theme.json (inline на
+   <html>) и добавляет свои (у Ауревии — токены карты в её стилях). */
+/* Порядок каскадных слоёв: сторонние библиотеки, стили платформы, стили страницы сценария (scenarios/<id>/web/src),
+   overrides.css сценария — каждый следующий побеждает без !important. Токены темы сценария (theme.json) ставятся
+   inline на <html>. */
+@layer vendor, platform, page, scenario;
 
 @layer platform {
 :root {
@@ -21,13 +20,6 @@
   /* поверхность и текст */
   --bg-page: #f4f5f7;
   --bg-surface: #ffffff;
-  --bg-map: #eef1f5;
-  --map-land: #e7eaef;
-  --map-land-line: #ffffff;
-  --map-node: #cbd3de;
-  --map-node-hover: #b7c2d1;
-  --map-node-line: #ffffff;
-  --map-outline: #5b6778;
   --ink: #1b2330;
   --ink-2: #4a5568;
   --ink-3: #7b8594;
@@ -57,9 +49,5 @@
   --gap-xl: 24px;
   --shadow-card: 0 1px 2px rgba(20, 30, 50, 0.06), 0 1px 1px rgba(20, 30, 50, 0.04);
   --shadow-pop: 0 8px 24px rgba(20, 30, 50, 0.16);
-
-  /* маркеры карты, px */
-  --donut-size: 18;
-  --donut-width: 5;
 }
 }

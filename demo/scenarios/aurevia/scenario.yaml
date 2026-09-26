@@ -15,13 +15,14 @@ functions: [sql/marts_kpi.sql, sql/interfaces.sql, sql/api.sql]
 # Функции страницы Ауревии (sql/api.sql) для её фронтенда: /api/aurevia/fn/<имя>.
 api:
   page: {}
-  screen:
+  node_self:
     params: &screen
       view: {type: string, required: true}
       node: {type: string, required: true}
       period: {type: string, required: true}
       month: {type: string, required: true}
       filters: {type: object}
+  node_children: {params: *screen}
   groups:
     params:
       <<: *screen

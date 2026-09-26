@@ -1,14 +1,31 @@
-import { Suspense, useEffect, useMemo, useState } from "react";
-import { fetchScenarios, scenarioApi, type FilterOptions, type Meta, type ScenarioCard, type WidgetConfig } from "./api";
+import { lazy, Suspense, useEffect, useState, type ComponentType } from "react";
+import { scenarioClient, type ScenarioClient, type ScenarioProps } from "./platform/client";
 import { applyCustomization } from "./platform/customize";
-import { DashboardProvider, useDashboard } from "./platform/context";
-import { resolveWidget } from "./widgets/registry";
-import type { WidgetEntry } from "./widgets/types";
 
-/** Маршрут: / — список сценариев платформы, /<slug>/ — дашборд сценария. */
+/** Карточка сценария из реестра платформы (/api/scenarios). */
+interface ScenarioCard {
+  id: string;
+  slug: string;
+  title: string;
+  version: string;
+  status: "building" | "ready" | "failed";
+  built_at: string;
+  dashboard_title?: string;
+  note?: string | null;
+  views?: string[];
+  unavailable?: boolean;
+}
+
+const fetchScenarios = (): Promise<ScenarioCard[]> =>
+  fetch("/api/scenarios").then(async (r) => {
+    if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+    return r.json();
+  });
+
+/** Маршрут: / — список сценариев платформы, /<slug>/ — страница сценария. */
 export function App() {
   const slug = decodeURIComponent(window.location.pathname.split("/").filter(Boolean)[0] ?? "");
-  return slug ? <ScenarioApp slug={slug} /> : <Landing />;
+  return slug ? <ScenarioHost slug={slug} /> : <Landing />;
 }
 
 // ---------------------------------------------------------------- список сценариев
@@ -45,73 +62,39 @@ function Landing() {
   );
 }
 
-// ---------------------------------------------------------------- дашборд сценария
+// ---------------------------------------------------------------- страница сценария
 
-function ScenarioApp({ slug }: { slug: string }) {
-  const api = useMemo(() => scenarioApi(slug), [slug]);
-  const [meta, setMeta] = useState<Meta | null>(null);
-  const [options, setOptions] = useState<FilterOptions | null>(null);
-  const [background, setBackground] = useState<GeoJSON.FeatureCollection | null>(null);
+// Страница сценария — default-экспорт scenarios/<id>/web/index.tsx; собирается вместе с фронтендом отдельным
+// ленивым чанком: в бандл другого сценария его код не попадает.
+type PageModule = { default: ComponentType<ScenarioProps> };
+const PAGES = import.meta.glob("@scenarios/*/web/index.tsx") as Record<string, () => Promise<PageModule>>;
+const pageLoader = (id: string) => Object.entries(PAGES).find(([k]) => k.endsWith(`/${id}/web/index.tsx`))?.[1];
+
+function ScenarioHost({ slug }: { slug: string }) {
+  const [ready, setReady] = useState<{ client: ScenarioClient; Page: ComponentType<ScenarioProps> } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    // тема применяется до первой отрисовки: карта читает CSS-переменные один раз при создании
-    Promise.all([api.meta(), api.filters()])
-      .then(async ([m, o]) => {
-        await applyCustomization(m.id, api);
-        document.title = `${m.title} — демо`;
-        setOptions(o);
-        setMeta(m);
-        // подложка нужна только странице с картой и не критична
-        if (Object.values(m.views).some((v) => v.widgets.some((w) => w.type === "map"))) {
-          api.background().then(setBackground).catch(() => undefined);
-        }
+    fetchScenarios()
+      .then(async (list) => {
+        const card = list.find((s) => s.slug === slug);
+        if (!card) throw new Error(`Нет развёрнутого сценария «${slug}»`);
+        const load = pageLoader(card.id);
+        if (!load) throw new Error(`У сценария ${card.id} нет страницы: scenarios/${card.id}/web/index.tsx`);
+        // тема применяется до первой отрисовки страницы: карта читает CSS-переменные один раз при создании
+        await applyCustomization(card.id, slug);
+        document.title = `${card.dashboard_title ?? card.title} — демо`;
+        setReady({ client: scenarioClient(card.id, slug), Page: lazy(load) });
       })
       .catch((e) => setError(String(e)));
-  }, [api]);
+  }, [slug]);
 
   if (error) return <div className="app"><div className="error" style={{ marginTop: 24 }}>Ошибка загрузки: {error}</div></div>;
-  if (!meta || !options) return <div className="app"><div className="spinner" style={{ margin: "40vh auto" }} /></div>;
+  if (!ready) return <div className="app"><div className="spinner" style={{ margin: "40vh auto" }} /></div>;
+  const { client, Page } = ready;
   return (
-    <DashboardProvider api={api} meta={meta} options={options} background={background}>
-      <Page />
-    </DashboardProvider>
+    <Suspense fallback={<div className="app"><div className="spinner" style={{ margin: "40vh auto" }} /></div>}>
+      <Page client={client} />
+    </Suspense>
   );
-}
-
-/** Страница view: шапка (название, виджеты шапки, переключатель views) и виджеты из dashboard.yaml по порядку. */
-function Page() {
-  const { meta, view, viewDef, setView, screen, error } = useDashboard();
-  const widgets = viewDef.widgets.map((w, i) => ({ w, i, entry: resolveWidget(meta.id, w.type) }));
-  const header = widgets.filter((x) => x.entry?.placement === "header");
-  const main = widgets.filter((x) => x.entry?.placement !== "header");
-  const views = Object.entries(meta.views);
-  return (
-    <div className="app" data-view={view}>
-      <header className="header">
-        <div className="brand">
-          <a className="brand__home" href="/" title="Все демосценарии">‹</a>
-          <span className="brand__name">{meta.title}</span>
-          {meta.note && <span className="brand__note">{meta.note}</span>}
-        </div>
-        {header.map(({ w, i, entry }) => <WidgetSlot key={`${i}-${w.type}`} config={w} entry={entry} />)}
-        {views.length > 1 ? (
-          <div className="segmented" role="group" aria-label="Роль">
-            {views.map(([v, d]) => (
-              <button key={v} aria-pressed={view === v} onClick={() => setView(v)}>{d.label}</button>
-            ))}
-          </div>
-        ) : <span />}
-      </header>
-      {error && !screen && <div className="error">Ошибка загрузки: {error}</div>}
-      {/* ключ по позиции и типу: такой же виджет в соседнем view не пересоздаётся (карта сохраняет экземпляр) */}
-      {main.map(({ w, i, entry }) => <WidgetSlot key={`${i}-${w.type}`} config={w} entry={entry} />)}
-    </div>
-  );
-}
-
-function WidgetSlot({ config, entry }: { config: WidgetConfig; entry: WidgetEntry | null }) {
-  if (!entry) return <div className="error">Нет виджета «{config.type}»</div>;
-  const C = entry.component;
-  return <Suspense fallback={<div className="spinner" />}><C config={config} /></Suspense>;
 }

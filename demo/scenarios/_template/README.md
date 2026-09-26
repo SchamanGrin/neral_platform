@@ -20,30 +20,13 @@ docker compose run --rm gen python -m pytest -q scenarios/__ID__
 | `dashboard.yaml` | метрики, фильтры, views, виджеты (без карты: `table`) |
 | `generator/` | `model.py` — модель; `hooks.py` — интерфейс для платформы |
 | `sql/` | `raw.sql` — сырой слой; `marts.sql` — витрины; `interfaces.sql` — `metric_values` |
-| `web/` | `theme.json` — токены темы; `overrides.css` — стили; `widgets/<type>/index.tsx` — своя отрисовка виджета |
+| `web/` | `index.tsx` — страница сценария; `styles.css` — её стили; `theme.json` — токены темы; `overrides.css` — правки без пересборки |
 | `tests/` | unit-тесты модели; `e2e/*.spec.ts` — браузерные тесты сюжетов; `visual/` — скриншоты-эталоны (пишет `docker compose run --rm e2e`) |
 
-## Своя отрисовка виджета (уровень 4 кастомизации)
+## Страница сценария
 
-`web/widgets/<type>/index.tsx` с тем же `type`, что у виджета платформы, заменяет его только в этом сценарии;
-новый тип — `type: __ID__:<имя>` в `dashboard.yaml`. Данные и поведение — из headless-хука платформы, чтобы
-виджет остался связан с фильтрами, периодом и выбором метрики. Код попадает в дашборд после
+`web/index.tsx` — default-экспорт получает `client` из `@platform`: `client.config()` — `dashboard.yaml` собранной
+версии, `client.fn(имя, параметры)` — функция витрины из `scenario.yaml → api`, `client.file(путь)` — файл выгрузки
+`hooks.export`. Образец здесь — карточки по функции `summary`; дашборд с картой, фильтрами и drill-down —
+`scenarios/aurevia/web` (копировать и адаптировать можно, импортировать — нет). Страница попадает на сайт после
 `docker compose up -d --build web`.
-
-```tsx
-// web/widgets/kpi_cards/index.tsx
-import { formatDelta, formatValue, useKpiCards, type WidgetProps } from "@platform";
-
-export default function KpiTiles(_: WidgetProps) {
-  const { cards, toggle } = useKpiCards();
-  return (
-    <section data-widget="kpi_cards" style={{ display: "flex", gap: 8 }}>
-      {cards.map(({ def, value, selected }) => (
-        <button key={def.metric} data-part="kpi-card" aria-pressed={selected} onClick={() => toggle(def.metric)}>
-          <b>{def.short}</b>: {formatValue(def, value?.value)} ({formatDelta(def, value?.yoy)})
-        </button>
-      ))}
-    </section>
-  );
-}
-```

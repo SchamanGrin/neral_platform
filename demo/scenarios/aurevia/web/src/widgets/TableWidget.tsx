@@ -1,5 +1,5 @@
 import type { WidgetProps } from "./types";
-import { useTable } from "../platform/hooks";
+import { useTable } from "../page/hooks";
 import { ARROW, formatDelta, formatValue } from "../format";
 import { Breadcrumb } from "../components/Breadcrumb";
 

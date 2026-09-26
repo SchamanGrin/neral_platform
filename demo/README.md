@@ -91,18 +91,18 @@ docker compose run --rm e2e --update-snapshots    # принять измене�
 
 ## Сервис визуализации (`web/`)
 
-Один контейнер на все сценарии: FastAPI (`web/api`) и фронтенд (`web/frontend`: React, TypeScript, MapLibre GL).
-Страница сценария строится по его `dashboard.yaml`: views, метрики, фильтры и виджеты (`period`, `filters`,
-`kpi_cards`, `map`, `table`). Кастомизация сценария — `scenarios/<id>/web/`:
+Один контейнер на все сценарии: FastAPI (`web/api`) и фронтенд (`web/frontend`: React, TypeScript). Платформа
+отдаёт список сценариев, конфиг, функции витрины сценария (`/api/<slug>/fn/<имя>`) и файлы его выгрузки; страницу
+рисует сам сценарий — `scenarios/<id>/web/`:
 
 | Что | Файл | Пересборка `web` |
 | --- | --- | --- |
+| Страница сценария (у Ауревии — карта, фильтры, KPI) | `index.tsx` (+ свои модули и стили в слое `page`) | да |
 | Тема: цвета, шрифты, скругления | `theme.json` (токены W3C DTCG → CSS-переменные) | нет |
-| Стили по публичным частям виджетов (`data-widget`, `data-part`, `data-status`) | `overrides.css` (слой `scenario`) | нет |
-| Своя отрисовка виджета поверх headless-хука платформы или новый виджет | `widgets/<type>/index.tsx` | да |
+| Точечные правки стилей | `overrides.css` (слой `scenario`) | нет |
 
 ```bash
-docker compose build web          # нужна при изменении web/ или виджетов сценариев (widgets/*.tsx)
+docker compose build web          # нужна при изменении web/ или страницы сценария (scenarios/<id>/web/*.tsx)
 docker compose up -d web          # http://localhost:8080 (порт — WEB_PORT); Postgres не перезапускается
 ```
 
@@ -118,7 +118,7 @@ docker compose up -d web          # http://localhost:8080 (порт — WEB_PORT
   (`checks`), дымовая проверка (`smoke`), контрольные суммы (`checksum`), администрирование (`admin`), CLI `neral`.
 - `scenarios/<id>/` — демосценарий: `scenario.yaml`, `dashboard.yaml`, `config.yaml`, `generator/` (`hooks.py` —
   интерфейс для платформы), `sql/`, `web/`, `tests/`, `README.md`.
-- `web/` — API, фронтенд (`src/platform` — контекст и headless-хуки, `src/widgets` — виджеты), Dockerfile.
+- `web/` — API, фронтенд (список сценариев, хост страницы, `src/platform` — SDK страниц сценариев), Dockerfile.
 - `docker-compose.yml` — PostgreSQL, `web`, `gen`; `Dockerfile` — образ генератора; `deploy.sh` — развёртывание
   с нуля; `.env.example` — шаблон настроек (`.env` в git не хранится).
 - `AGENTS.md`, `CLAUDE.md`, `.claude/skills/` — инструкции и скиллы для AI-агентов.

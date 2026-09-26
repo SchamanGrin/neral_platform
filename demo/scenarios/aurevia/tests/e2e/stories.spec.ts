@@ -1,5 +1,6 @@
 // Сюжеты Ауревии в браузере: то, что увидит зритель на карте CD (дополняет expect_kpi в scenario.yaml).
-import { expect, openScenario, openView, scenarios, test } from "../../../../core/e2e/lib/fixtures";
+import { expect, scenarios, test } from "../../../../core/e2e/lib/fixtures";
+import { openScenario, openView } from "./page";
 
 const s = scenarios().find((x) => x.id === "aurevia")!;
 

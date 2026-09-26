@@ -1,6 +1,6 @@
 -- API страницы Ауревии (scenario.yaml → api): функции (p jsonb) RETURNS json|jsonb, которые web отдаёт ручкой
 -- /api/aurevia/fn/<имя>. Логика перенесена из прежних ручек платформы /meta, /filters, /screen, /groups:
--- ответы совпадают с ними по данным. Неверный параметр — invalid_parameter_value (web отвечает 422).
+-- ответы (экран — node_self + node_children) совпадают с ними по данным. Неверный параметр — invalid_parameter_value (web отвечает 422).
 -- Ставится после interfaces.sql: опирается на metric_values, group_values, cfg_dashboard и node_feature (marts.sql, заполняет hooks.export).
 
 CREATE OR REPLACE FUNCTION {mart}.api_error(p_msg text) RETURNS void
@@ -158,32 +158,16 @@ LANGUAGE sql STABLE AS $$
     FROM n LEFT JOIN {mart}.geo_node g ON g.node_id = n.node_id
 $$;
 
--- screen: узел + breadcrumb + дочерние узлы с метриками и их геометрия. Если в узле после фильтров нет данных —
--- поднимаемся к ближайшему родителю с данными (adjusted = true). У листа дети — точки: только метрики view.
-CREATE OR REPLACE FUNCTION {mart}.screen(p jsonb) RETURNS json
+-- Экран страницы — два вызова, которые фронтенд делает параллельно (как прежняя ручка /screen): node_self — узел
+-- с метриками, breadcrumb и контур; node_children — дочерние узлы с метриками и их геометрия. Если в узле после
+-- фильтров нет данных, фронтенд поднимается к родителю (parent_id) и повторяет оба вызова.
+CREATE OR REPLACE FUNCTION {mart}.node_self(p jsonb) RETURNS json
 LANGUAGE plpgsql STABLE AS $fn$
 DECLARE
-    v_flt     jsonb := {mart}.screen_filters(p);
-    v_view    jsonb := {mart}.dashboard() -> 'views' -> (p ->> 'view');
-    v_period  text := p ->> 'period';
-    v_month   date := (p ->> 'month')::date;
-    v_node    text := p ->> 'node';
-    v_me      jsonb;
-    v_parent  text;
-    v_leaf    boolean;
-    v_kids    json;
-    v_path    json;
+    v_flt  jsonb := {mart}.screen_filters(p);
+    v_node text := p ->> 'node';
+    v_path json;
 BEGIN
-    LOOP
-        v_me := ({mart}.node_rows(v_node, 'self', v_period, v_month, v_flt) -> 0)::jsonb;
-        SELECT parent_id INTO v_parent FROM {mart}.geo_node WHERE node_id = v_node;
-        EXIT WHEN v_parent IS NULL OR EXISTS (
-            SELECT 1 FROM jsonb_each(v_me -> 'metrics') x WHERE x.value ->> 'status' <> 'no_data');
-        v_node := v_parent;
-    END LOOP;
-    SELECT is_leaf INTO v_leaf FROM {mart}.geo_node WHERE node_id = v_node;
-    v_kids := {mart}.node_rows(v_node, 'children', v_period, v_month, v_flt,
-                               CASE WHEN v_leaf THEN v_view -> 'metrics' END, true);
     WITH RECURSIVE up AS (
         SELECT node_id, parent_id, node_name, level_name, 0 AS d FROM {mart}.geo_node WHERE node_id = v_node
         UNION ALL
@@ -192,19 +176,34 @@ BEGIN
     SELECT json_agg(json_build_object('id', node_id, 'name', node_name, 'level_name', level_name) ORDER BY d DESC)
       INTO v_path FROM up;
     RETURN json_build_object(
-        'view', p ->> 'view',
-        'node', v_me || '{"has_children": true}',
-        'requested_node', p ->> 'node',
-        'adjusted', v_node <> p ->> 'node',
+        'node', ({mart}.node_rows(v_node, 'self', p ->> 'period', (p ->> 'month')::date, v_flt) -> 0)::jsonb
+                || '{"has_children": true}',
+        'parent_id', (SELECT parent_id FROM {mart}.geo_node WHERE node_id = v_node),
         'path', v_path,
+        'outline', (SELECT feature FROM {mart}.node_feature WHERE node_id = v_node));
+END
+$fn$;
+
+CREATE OR REPLACE FUNCTION {mart}.node_children(p jsonb) RETURNS json
+LANGUAGE plpgsql STABLE AS $fn$
+DECLARE
+    v_flt  jsonb := {mart}.screen_filters(p);
+    v_node text := p ->> 'node';
+    v_leaf boolean := (SELECT is_leaf FROM {mart}.geo_node WHERE node_id = v_node);
+    v_kids json;
+BEGIN
+    -- у листа дети — точки: тысячи узлов, только метрики view
+    v_kids := {mart}.node_rows(v_node, 'children', p ->> 'period', (p ->> 'month')::date, v_flt,
+                               CASE WHEN v_leaf THEN {mart}.dashboard() -> 'views' -> (p ->> 'view') -> 'metrics' END,
+                               true);
+    RETURN json_build_object(
         'child_type', CASE WHEN v_leaf THEN 'outlet' ELSE 'geo' END,
         'children', v_kids,
         'geometry', CASE WHEN v_leaf THEN NULL ELSE json_build_object(
             'type', 'FeatureCollection',
             'features', (SELECT coalesce(json_agg(f.feature ORDER BY o), '[]')
                          FROM json_array_elements(v_kids) WITH ORDINALITY e(k, o)
-                         JOIN {mart}.node_feature f ON f.node_id = k ->> 'id')) END,
-        'outline', (SELECT feature FROM {mart}.node_feature WHERE node_id = v_node));
+                         JOIN {mart}.node_feature f ON f.node_id = k ->> 'id')) END);
 END
 $fn$;
 
