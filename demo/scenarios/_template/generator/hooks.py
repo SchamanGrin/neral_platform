@@ -26,16 +26,12 @@ def generate(ctx) -> list[CheckResult]:
 
 
 def build_marts(ctx):
-    db.run_sql(ctx.conn, SQL / "marts.sql", schema=ctx.mart, src=ctx.raw)
+    """Витрины (sql/marts.sql) уже собраны платформой; здесь — пороги метрик из config.yaml."""
     thr = ctx.cfg["metrics"]
     with ctx.conn.cursor() as cur:
         for m, d in ctx.dashboard["metrics"].items():
             cur.execute(f"INSERT INTO {ctx.mart}.cfg_metric VALUES (%s, %s, %s, %s)",
                         (m, d.get("higher_is_better", True), thr["status_threshold_pp"][m], thr["trend_threshold_pp"][m]))
-
-
-def install_functions(ctx):
-    db.run_sql(ctx.conn, SQL / "interfaces.sql", schema=ctx.mart)
 
 
 def checks(ctx) -> list[CheckResult]:

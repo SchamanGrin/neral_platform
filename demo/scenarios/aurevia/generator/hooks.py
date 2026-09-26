@@ -29,11 +29,8 @@ def generate(ctx) -> list[CheckResult]:
 
 
 def build_marts(ctx):
+    """Витрины (sql/marts.sql) уже собраны платформой; здесь — конфиг метрик и views из dashboard.yaml."""
     marts.build(ctx.conn, ctx.cfg, ctx.dashboard, ctx.raw, ctx.mart, log=ctx.log)
-
-
-def install_functions(ctx):
-    marts.install_functions(ctx.conn, ctx.mart, ctx.raw)
 
 
 def export(ctx):

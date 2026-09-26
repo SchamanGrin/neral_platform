@@ -1,15 +1,15 @@
--- Витрины сценария в {schema} (staging витрин) из сырого слоя {src}. Функции — отдельно, в interfaces.sql.
+-- Витрины сценария в {mart} (staging витрин) из сырого слоя {raw}. Функции — отдельно, в interfaces.sql.
 
-CREATE SCHEMA {schema};
+CREATE SCHEMA {mart};
 
 -- meta: период данных (интерфейс meta)
-CREATE TABLE {schema}.meta (key text PRIMARY KEY, value jsonb NOT NULL);
-INSERT INTO {schema}.meta
+CREATE TABLE {mart}.meta (key text PRIMARY KEY, value jsonb NOT NULL);
+INSERT INTO {mart}.meta
 SELECT 'period', jsonb_build_object('min_month', min(month_start), 'max_month', max(month_start))
-FROM {src}.fact_sales_monthly;
+FROM {raw}.fact_sales_monthly;
 
 -- пороги статуса и стрелки по метрикам (заполняет hooks.build_marts из config.yaml)
-CREATE TABLE {schema}.cfg_metric (
+CREATE TABLE {mart}.cfg_metric (
     metric            text PRIMARY KEY,
     higher_is_better  boolean NOT NULL,
     status_threshold  numeric NOT NULL,
@@ -17,7 +17,7 @@ CREATE TABLE {schema}.cfg_metric (
 );
 
 -- hierarchy: сеть → регион → магазин. is_leaf = у узла дети-точки; у магазинов их нет — узел конечный.
-CREATE TABLE {schema}.hierarchy (
+CREATE TABLE {mart}.hierarchy (
     node_id    text PRIMARY KEY,
     parent_id  text,
     view       text NOT NULL,
@@ -26,24 +26,24 @@ CREATE TABLE {schema}.hierarchy (
     node_name  text NOT NULL,
     is_leaf    boolean NOT NULL
 );
-INSERT INTO {schema}.hierarchy VALUES ('co', NULL, 'main', 1, 'Сеть', 'Вся сеть', false);
-INSERT INTO {schema}.hierarchy
-SELECT 'r:' || region_id, 'co', 'main', 2, 'Регион', region_name, false FROM {src}.dim_region;
-INSERT INTO {schema}.hierarchy
-SELECT 's:' || store_id, 'r:' || region_id, 'main', 3, 'Магазин', store_name, false FROM {src}.dim_store;
+INSERT INTO {mart}.hierarchy VALUES ('co', NULL, 'main', 1, 'Сеть', 'Вся сеть', false);
+INSERT INTO {mart}.hierarchy
+SELECT 'r:' || region_id, 'co', 'main', 2, 'Регион', region_name, false FROM {raw}.dim_region;
+INSERT INTO {mart}.hierarchy
+SELECT 's:' || store_id, 'r:' || region_id, 'main', 3, 'Магазин', store_name, false FROM {raw}.dim_store;
 
 -- узел → магазины под ним (включая сам магазин): агрегация любого узла одним соединением
-CREATE TABLE {schema}.node_store (node_id text NOT NULL, store_id smallint NOT NULL, PRIMARY KEY (node_id, store_id));
-INSERT INTO {schema}.node_store
-SELECT 'co', store_id FROM {src}.dim_store
-UNION ALL SELECT 'r:' || region_id, store_id FROM {src}.dim_store
-UNION ALL SELECT 's:' || store_id, store_id FROM {src}.dim_store;
+CREATE TABLE {mart}.node_store (node_id text NOT NULL, store_id smallint NOT NULL, PRIMARY KEY (node_id, store_id));
+INSERT INTO {mart}.node_store
+SELECT 'co', store_id FROM {raw}.dim_store
+UNION ALL SELECT 'r:' || region_id, store_id FROM {raw}.dim_store
+UNION ALL SELECT 's:' || store_id, store_id FROM {raw}.dim_store;
 
 -- источник фильтра category (интерфейс filter_options)
-CREATE TABLE {schema}.dim_category AS SELECT category_id, category_name FROM {src}.dim_category;
+CREATE TABLE {mart}.dim_category AS SELECT category_id, category_name FROM {raw}.dim_category;
 
 -- факт витрины: месяц × магазин × категория
-CREATE TABLE {schema}.fact_sales AS
-SELECT month_start, store_id, category_id, revenue, checks FROM {src}.fact_sales_monthly;
-CREATE INDEX ON {schema}.fact_sales (month_start, store_id);
-ANALYZE {schema}.fact_sales;
+CREATE TABLE {mart}.fact_sales AS
+SELECT month_start, store_id, category_id, revenue, checks FROM {raw}.fact_sales_monthly;
+CREATE INDEX ON {mart}.fact_sales (month_start, store_id);
+ANALYZE {mart}.fact_sales;

@@ -1,4 +1,4 @@
--- Интерфейс metric_values (docs/platform-design.md, раздел 4) в {schema}; сырой слой не читает.
+-- Интерфейс metric_values (docs/platform-design.md, раздел 4) в {mart}; сырой слой не читает.
 -- Упрощение скелета: чеки складываются по категориям (чек = одна категория). В реальной рознице чек бывает с
 -- несколькими категориями — тогда чеки хранятся на грейне «месяц × магазин» отдельно, а под фильтром категории
 -- «чеки» значат «чеки с этой категорией» (договорённость брифа).
@@ -14,7 +14,7 @@
 -- Периоды: month; quarter — с начала квартала по M; ytd; mat — 12 месяцев по M. Предыдущий период: M−1,
 -- прошлый полный квартал, YTD(M−1), MAT(M−1).
 
-CREATE OR REPLACE FUNCTION {schema}.period_months(p_period text, p_month date) RETURNS date[]
+CREATE OR REPLACE FUNCTION {mart}.period_months(p_period text, p_month date) RETURNS date[]
 LANGUAGE sql IMMUTABLE AS $$
     SELECT array_agg(m::date ORDER BY m) FROM generate_series(
         CASE p_period WHEN 'month' THEN p_month
@@ -24,14 +24,14 @@ LANGUAGE sql IMMUTABLE AS $$
         p_month, interval '1 month') m
 $$;
 
-CREATE OR REPLACE FUNCTION {schema}.prev_months(p_period text, p_month date) RETURNS date[]
+CREATE OR REPLACE FUNCTION {mart}.prev_months(p_period text, p_month date) RETURNS date[]
 LANGUAGE sql IMMUTABLE AS $$
     SELECT CASE p_period
-        WHEN 'quarter' THEN {schema}.period_months('quarter', (date_trunc('quarter', p_month) - interval '1 month')::date)
-        ELSE {schema}.period_months(p_period, (p_month - interval '1 month')::date) END
+        WHEN 'quarter' THEN {mart}.period_months('quarter', (date_trunc('quarter', p_month) - interval '1 month')::date)
+        ELSE {mart}.period_months(p_period, (p_month - interval '1 month')::date) END
 $$;
 
-CREATE OR REPLACE FUNCTION {schema}.metric_values(
+CREATE OR REPLACE FUNCTION {mart}.metric_values(
     p_node    text,
     p_scope   text,
     p_period  text,
@@ -62,12 +62,12 @@ BEGIN
     END IF;
     RETURN QUERY
     WITH targets AS (
-        SELECT h.node_id, h.node_name, h.level, h.level_name FROM {schema}.hierarchy h
+        SELECT h.node_id, h.node_name, h.level, h.level_name FROM {mart}.hierarchy h
         WHERE (p_scope = 'self' AND h.node_id = p_node) OR (p_scope = 'children' AND h.parent_id = p_node)),
     win AS (   -- окна: cur/ly — период и год назад; prev — предыдущий период; m0/m1 (+ly) — месяцы M и M−1 для T
-        SELECT 'cur' AS k, m FROM unnest({schema}.period_months(p_period, p_month)) m
-        UNION ALL SELECT 'ly', (m - interval '1 year')::date FROM unnest({schema}.period_months(p_period, p_month)) m
-        UNION ALL SELECT 'prev', m FROM unnest({schema}.prev_months(p_period, p_month)) m
+        SELECT 'cur' AS k, m FROM unnest({mart}.period_months(p_period, p_month)) m
+        UNION ALL SELECT 'ly', (m - interval '1 year')::date FROM unnest({mart}.period_months(p_period, p_month)) m
+        UNION ALL SELECT 'prev', m FROM unnest({mart}.prev_months(p_period, p_month)) m
         UNION ALL SELECT 'm0', p_month
         UNION ALL SELECT 'm0ly', (p_month - interval '1 year')::date
         UNION ALL SELECT 'm1', (p_month - interval '1 month')::date
@@ -76,8 +76,8 @@ BEGIN
     agg AS (
         SELECT t.node_id, w.k, sum(f.revenue) AS rev, sum(f.checks)::numeric AS chk, count(DISTINCT f.month_start) AS nm
         FROM targets t
-        JOIN {schema}.node_store ns ON ns.node_id = t.node_id
-        JOIN {schema}.fact_sales f ON f.store_id = ns.store_id
+        JOIN {mart}.node_store ns ON ns.node_id = t.node_id
+        JOIN {mart}.fact_sales f ON f.store_id = ns.store_id
         JOIN win w ON w.m = f.month_start
         WHERE p_filters ->> 'category' IS NULL OR f.category_id::text = p_filters ->> 'category'
         GROUP BY t.node_id, w.k),
@@ -113,7 +113,7 @@ BEGIN
            CASE WHEN c.t IS NULL THEN 'no_data'
                 WHEN abs(c.t) <= m.trend_threshold THEN 'flat'
                 WHEN (c.t > 0) = m.higher_is_better THEN 'up' ELSE 'down' END
-    FROM calc c JOIN {schema}.cfg_metric m ON m.metric = c.metric
+    FROM calc c JOIN {mart}.cfg_metric m ON m.metric = c.metric
     ORDER BY c.node_id, c.metric;
 END
 $fn$;

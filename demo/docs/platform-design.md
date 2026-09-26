@@ -115,13 +115,17 @@ scenarios/
 web/                        один API + один фронтенд + библиотека виджетов для всех сценариев
 ```
 
-Интерфейс сценария для платформы — модуль `scenarios/<id>/generator/hooks.py`:
+SQL сценария исполняет `core` по спискам в `scenario.yaml`, подставляя `{mart}` и `{raw}` — имена схем сборки:
+`marts: [sql/…]` — витрины на staging после generate; `functions: [sql/…]` — функции на staging и заново после
+подмены (тело plpgsql хранит имена схем текстом). Нет файла из списка — сборка отказывает до генерации.
+
+Код сценария для платформы — модуль `scenarios/<id>/generator/hooks.py`:
 
 | Функция | Когда вызывает `core` | Что делает |
 | --- | --- | --- |
 | `generate(ctx) -> [CheckResult]` | первой, в staging | сырые данные в `ctx.raw`; возвращает проверки модели |
-| `build_marts(ctx)` | после generate | витрины `ctx.mart` из `ctx.raw` |
-| `install_functions(ctx)` | на staging и повторно после подмены | функции интерфейсов (тело plpgsql хранит имена схем текстом) |
+| `build_marts(ctx)` — необязательна | после SQL `marts` | наполнение витрин из Python (конфиг метрик, пороги) |
+| `install_functions(ctx)` — необязательна | после SQL `functions`, на staging и после подмены | то, что нельзя выразить SQL-файлом |
 | `export(ctx)` | до подмены, в `ctx.geo_dir` staging | файлы для виджетов (геометрия карты) |
 | `checks(ctx) -> [CheckResult]` | до подмены | нетиповые проверки смысла (независимый пересчёт) |
 
@@ -356,8 +360,8 @@ docker compose run --rm gen neral new pharma   # скелет из scenarios/_te
 
 | Шаг | Содержание | Критерий готовности |
 | --- | --- | --- |
-| 0. Документы | этот раздел, раздел 1 «Ядро как среда исполнения», `AGENTS.md` | утверждено владельцем |
-| 1. SQL исполняет ядро | `marts`/`functions` в манифесте, `pipeline.build` выполняет их и переставляет функции после подмены; `hooks.build_marts`/`install_functions` — необязательны | `checksum aurevia --compare` = эталон |
+| 0. Документы ✓ | этот раздел, раздел 1 «Ядро как среда исполнения», `AGENTS.md` | утверждено владельцем |
+| 1. SQL исполняет ядро ✓ | `marts`/`functions` в манифесте, `pipeline.build` выполняет их и переставляет функции после подмены; `hooks.build_marts`/`install_functions` — необязательны | `checksum aurevia --compare` = эталон |
 | 2. Общая ручка функций | `/api/<slug>/fn/<name>`: белый список из манифеста, JSON Schema параметров, `statement_timeout`, кэш, предохранитель размера; `/config`, `/files/<path>`; проверка сигнатур на staging | вызов функции шаблона и Ауревии; старые ручки живут |
 | 3. Фронт Ауревии — в сценарий | ядро фронта: список, маршрут, тема, загрузка `scenarios/<id>/web/index.tsx`, SDK `useFunction`; контекст, виджеты, карта — в `scenarios/aurevia/web/`; логика `/screen` — SQL-функция Ауревии | e2e-скриншоты совпадают без `--update-snapshots`, сюжеты зелёные, время ответа не хуже |
 | 4. Чистка ядра | удалить `interfaces.py`, `widgets.py`, `/screen`, `/meta`, `/filters`, `/geo/*`, `web_reads_raw`; проверки карты и KPI — в Ауревию | `git grep -i "outlet\|manager_\|Точка" core web` пуст |

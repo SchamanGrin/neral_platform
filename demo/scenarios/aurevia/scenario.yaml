@@ -7,6 +7,11 @@ version: 1.1.0
 # Долг: metric_values на уровне точек для подкатегории и SKU читает aurevia_raw — роли web нужен доступ к raw.
 web_reads_raw: true
 
+# SQL сценария исполняет платформа по порядку, подставляя {mart} и {raw} — имена схем сборки.
+# Функции ставятся на staging и заново после подмены (тело plpgsql хранит имена схем текстом).
+marts: [sql/marts.sql]
+functions: [sql/marts_kpi.sql, sql/interfaces.sql]
+
 # Декларативные проверки (типы — core/neral_core/checks.py) выполняются на staging до подмены.
 # Сюжеты ТЗ через metric_values — то, что видит зритель. Единицы: YoY темпов в %, Δ доли и WD в п.п.
 # Сюжет F (3 SKU вместе) фильтром одного SKU не выражается — его проверяет hooks.checks (VERIFY).

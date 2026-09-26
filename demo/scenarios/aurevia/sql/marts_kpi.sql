@@ -1,7 +1,7 @@
--- Функция KPI дашборда. Создаётся в рабочей схеме витрин {schema} после подмены; {src} — схема датасета
+-- Функция KPI дашборда. Создаётся в рабочей схеме витрин {mart} после подмены; {raw} — схема датасета
 -- (нужна только для уровня точек: там агрегация идёт по сырым фактам точек одной территории / города).
 --
--- {schema}.kpi(node, scope, period, month, фильтры) → строка на узел × метрику:
+-- {mart}.kpi(node, scope, period, month, фильтры) → строка на узел × метрику:
 --   value       текущее значение: ₽, шт., % (market_share, wd), шт./SKU-точку/мес. (velocity);
 --   yoy         Growth YoY, % (sell_out, volume, velocity) или Δ YoY, п.п. (market_share, wd) → status;
 --   short_term  к предыдущему периоду: Growth, % или Δ, п.п. (для ₽ и шт. — по среднемесячным значениям);
@@ -20,8 +20,8 @@
 -- дольше самого запроса. work_mem = 256MB: на уровне точек агрегируется до ~3 млн строк, с 4MB по
 -- умолчанию сортировки уходят на диск (×10 по времени).
 
-DROP FUNCTION IF EXISTS {schema}.kpi(text, text, text, date, text, text, text, text, smallint, smallint);
-CREATE OR REPLACE FUNCTION {schema}.kpi(
+DROP FUNCTION IF EXISTS {mart}.kpi(text, text, text, date, text, text, text, text, smallint, smallint);
+CREATE OR REPLACE FUNCTION {mart}.kpi(
     p_node            text,
     p_scope           text,
     p_period          text,
@@ -78,7 +78,7 @@ BEGIN
     IF p_scope NOT IN ('self', 'children') OR p_period NOT IN ('month', 'quarter', 'ytd', 'mat') THEN
         RAISE EXCEPTION 'kpi: scope % / period % не поддерживается', p_scope, p_period;
     END IF;
-    SELECT g.is_leaf INTO v_leaf FROM {schema}.geo_node g WHERE g.node_id = p_node;
+    SELECT g.is_leaf INTO v_leaf FROM {mart}.geo_node g WHERE g.node_id = p_node;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'kpi: нет узла %', p_node;
     END IF;
@@ -86,11 +86,11 @@ BEGIN
         RAISE EXCEPTION 'kpi: группы точек — только для children листа (узел %)', p_node;
     END IF;
 
-    v_brand := coalesce(p_brand, (SELECT m.value #>> '{}' FROM {schema}.meta m WHERE m.key = 'default_brand'));
+    v_brand := coalesce(p_brand, (SELECT m.value #>> '{}' FROM {mart}.meta m WHERE m.key = 'default_brand'));
     v_lvl := CASE WHEN p_sku IS NOT NULL THEN 'sku' WHEN p_subcategory_key IS NOT NULL THEN 'subcategory' ELSE 'category' END;
     v_pkey := coalesce(p_sku, p_subcategory_key, p_category);
     SELECT (m.value ->> 'min_month')::date, (m.value ->> 'max_month')::date INTO v_dmin, v_dmax
-    FROM {schema}.meta m WHERE m.key = 'period';
+    FROM {mart}.meta m WHERE m.key = 'period';
 
     v_cs := CASE p_period WHEN 'month' THEN p_month
                           WHEN 'quarter' THEN date_trunc('quarter', p_month)::date
@@ -122,7 +122,7 @@ BEGIN
     v_months := coalesce(v_months, '{}');
     v_wins := coalesce(v_wins, $$(NULL, NULL::date, NULL::date, 1)$$);
 
-    SELECT array_agg(DISTINCT d.category), array_agg(d.sku_id) INTO v_cats, v_skus FROM {schema}.dim_product d
+    SELECT array_agg(DISTINCT d.category), array_agg(d.sku_id) INTO v_cats, v_skus FROM {mart}.dim_product d
     WHERE d.brand = v_brand
       AND (p_category IS NULL OR d.category = p_category)
       AND (p_subcategory_key IS NULL OR d.subcategory_key = p_subcategory_key)
@@ -133,9 +133,9 @@ BEGIN
         || CASE WHEN p_retailer IS NULL THEN '' ELSE format(' AND f.retailer_id = %s', p_retailer) END;
 
     IF p_scope = 'children' AND v_leaf THEN
-        SELECT array_agg(t.territory_id) INTO v_terrs FROM {schema}.geo_node_territory t WHERE t.node_id = p_node;
+        SELECT array_agg(t.territory_id) INTO v_terrs FROM {mart}.geo_node_territory t WHERE t.node_id = p_node;
         SELECT array_agg(o.outlet_id ORDER BY o.outlet_id) INTO v_outlets
-        FROM {schema}.dim_outlet o
+        FROM {mart}.dim_outlet o
         WHERE o.territory_id = ANY (v_terrs)
           AND (p_channel IS NULL OR o.channel_id = p_channel)
           AND (p_retailer IS NULL OR o.retailer_id = p_retailer);
@@ -146,14 +146,14 @@ BEGIN
                    (g.level + 1)::smallint AS level, 'Точка'::text AS level_name, t.manager_name,
                    t.manager_position, o.city_id, o.latitude::numeric AS latitude,
                    o.longitude::numeric AS longitude
-            FROM {schema}.dim_outlet o JOIN {schema}.geo_node g ON g.node_id = %L
-            JOIN {schema}.geo_node t ON t.node_id = 'cd:' || o.territory_id
+            FROM {mart}.dim_outlet o JOIN {mart}.geo_node g ON g.node_id = %L
+            JOIN {mart}.geo_node t ON t.node_id = 'cd:' || o.territory_id
             WHERE o.outlet_id = ANY (%L::integer[])$q$, p_node, v_outlets);
         IF p_groups IS NOT NULL THEN
             -- $1 — p_groups (EXECUTE … USING): рёбра «потомок → группа», замыкание от точек вверх
             v_cl := format($q$RECURSIVE e AS (SELECT j.key AS child, j.value AS parent FROM jsonb_each_text($1) j),
             cl AS (SELECT o.outlet_id, e.parent AS grp
-                   FROM e JOIN {schema}.dim_outlet o ON o.outlet_id::text = e.child
+                   FROM e JOIN {mart}.dim_outlet o ON o.outlet_id::text = e.child
                    WHERE o.outlet_id = ANY (%L::integer[])
                    UNION ALL
                    SELECT cl.outlet_id, e.parent FROM cl JOIN e ON e.child = cl.grp),$q$, v_outlets);
@@ -163,25 +163,25 @@ BEGIN
                    (n.level + 1)::smallint AS level, 'Кластер'::text AS level_name, m.manager_name,
                    m.manager_position, NULL::smallint AS city_id, NULL::numeric AS latitude, NULL::numeric AS longitude
             FROM (SELECT cl.grp, array_agg(DISTINCT o.territory_id) AS terrs
-                  FROM cl JOIN {schema}.dim_outlet o USING (outlet_id) GROUP BY 1) g
-            JOIN {schema}.geo_node n ON n.node_id = %L
+                  FROM cl JOIN {mart}.dim_outlet o USING (outlet_id) GROUP BY 1) g
+            JOIN {mart}.geo_node n ON n.node_id = %L
             LEFT JOIN LATERAL (
                 SELECT a.manager_name, a.manager_position
-                FROM {schema}.geo_node_territory gt JOIN {schema}.geo_node a USING (node_id)
+                FROM {mart}.geo_node_territory gt JOIN {mart}.geo_node a USING (node_id)
                 WHERE a.view = 'cd' AND gt.territory_id = ANY (g.terrs)
                 GROUP BY a.node_id, a.level, a.manager_name, a.manager_position
                 HAVING count(*) = cardinality(g.terrs)
                 ORDER BY a.level DESC LIMIT 1) m ON true$q$, p_node);
         END IF;
         IF p_subcategory_key IS NULL AND p_sku IS NULL
-           AND v_brand = (SELECT m.value #>> '{}' FROM {schema}.meta m WHERE m.key = 'default_brand') THEN
+           AND v_brand = (SELECT m.value #>> '{}' FROM {mart}.meta m WHERE m.key = 'default_brand') THEN
         -- бренд / категория: витрина точек, строки территории лежат подряд
         v_base := format($q$
             SELECT f.outlet_id::text AS node_id, f.month_start, sum(f.sales_rub) AS s, sum(f.units)::numeric AS u,
                    sum(f.pairs)::numeric AS pr, sum(f.market_rub) AS mk, sum(f.wd_num_rub) AS wd
-            FROM {schema}.fact_outlet f
+            FROM {mart}.fact_outlet f
             WHERE f.territory_id = ANY (%1$L::integer[]) AND f.month_start = ANY (%2$L::date[])
-              AND f.category_id IN (SELECT c.category_id FROM {schema}.dim_category c WHERE c.category = ANY (%3$L::text[]))
+              AND f.category_id IN (SELECT c.category_id FROM {mart}.dim_category c WHERE c.category = ANY (%3$L::text[]))
               %4$s
             GROUP BY f.outlet_id, f.month_start$q$, v_terrs, v_months, v_cats,
             CASE WHEN v_filtered THEN format('AND f.outlet_id = ANY (%L::integer[])', v_outlets) ELSE '' END);
@@ -191,13 +191,13 @@ BEGIN
             WITH b AS (
                 SELECT f.outlet_id, f.month_start, d.category,
                        sum(f.brand_sales_rub) AS s, sum(f.brand_units) AS u, count(*) AS pr
-                FROM {src}.fact_brand_sales_monthly f JOIN {schema}.dim_product d USING (sku_id)
+                FROM {raw}.fact_brand_sales_monthly f JOIN {mart}.dim_product d USING (sku_id)
                 WHERE f.month_start = ANY (%1$L::date[]) AND f.outlet_id = ANY (%2$L::integer[])
                   AND f.sku_id = ANY (%3$L::text[])
                 GROUP BY 1, 2, 3),
             m AS (
                 SELECT f.outlet_id, f.month_start, f.category, f.market_sales_rub AS mk
-                FROM {src}.fact_market_monthly f
+                FROM {raw}.fact_market_monthly f
                 WHERE f.month_start = ANY (%1$L::date[]) AND f.outlet_id = ANY (%2$L::integer[])
                   AND f.category = ANY (%4$L::text[]))
             SELECT outlet_id::text AS node_id, month_start, sum(b.s) AS s, sum(b.u) AS u, sum(b.pr) AS pr,
@@ -209,25 +209,25 @@ BEGIN
         v_nodes := format($q$
             SELECT g.node_id, g.node_name, 'geo'::text AS node_type, g.level, g.level_name, g.manager_name,
                    g.manager_position, g.city_id, NULL::numeric AS latitude, NULL::numeric AS longitude
-            FROM {schema}.geo_node g WHERE %s$q$,
+            FROM {mart}.geo_node g WHERE %s$q$,
             CASE WHEN p_scope = 'self' THEN format('g.node_id = %L', p_node) ELSE format('g.parent_id = %L', p_node) END);
         v_base := format($q$
-            WITH nt AS (SELECT t.node_id, t.territory_id FROM {schema}.geo_node_territory t
+            WITH nt AS (SELECT t.node_id, t.territory_id FROM {mart}.geo_node_territory t
                         WHERE t.node_id IN (SELECT n.node_id FROM nodes n)),
             u AS (
                 SELECT nt.node_id, f.month_start, sum(f.sales_rub) AS s, sum(f.units) AS u, sum(f.pairs) AS pr,
                        0::numeric AS mk, 0::numeric AS wd
-                FROM {schema}.fact_brand f JOIN nt USING (territory_id)
+                FROM {mart}.fact_brand f JOIN nt USING (territory_id)
                 WHERE f.month_start = ANY (%1$L::date[]) AND f.sku_id = ANY (%2$L::text[]) %3$s
                 GROUP BY 1, 2
                 UNION ALL
                 SELECT nt.node_id, f.month_start, 0, 0, 0, sum(f.market_rub), 0
-                FROM {schema}.fact_market f JOIN nt USING (territory_id)
+                FROM {mart}.fact_market f JOIN nt USING (territory_id)
                 WHERE f.month_start = ANY (%1$L::date[]) AND f.category = ANY (%4$L::text[]) %3$s
                 GROUP BY 1, 2
                 UNION ALL
                 SELECT nt.node_id, f.month_start, 0, 0, 0, 0, sum(f.wd_num_rub)
-                FROM {schema}.fact_wd f JOIN nt USING (territory_id)
+                FROM {mart}.fact_wd f JOIN nt USING (territory_id)
                 WHERE f.month_start = ANY (%1$L::date[]) AND f.brand = %5$L AND f.product_level = %6$L
                   AND f.category = ANY (%4$L::text[]) %7$s %3$s
                 GROUP BY 1, 2)
@@ -290,7 +290,7 @@ BEGIN
                         ELSE (pv.ca / nullif(pv.pa, 0) - 1) * 100 END AS short_term,
                    CASE WHEN cm.yoy_kind = 'delta' THEN ((pv.m0 - pv.m12) - (pv.m1 - pv.m13)) * 100
                         ELSE (pv.m0 / nullif(pv.m12, 0) - pv.m1 / nullif(pv.m13, 0)) * 100 END AS trend_value
-            FROM nodes n CROSS JOIN {schema}.cfg_metric cm
+            FROM nodes n CROSS JOIN {mart}.cfg_metric cm
             LEFT JOIN pv ON pv.node_id = n.node_id AND pv.metric = cm.metric)
         SELECT c.node_id, c.node_name, c.node_type, c.level, c.level_name, c.manager_name, c.manager_position,
                c.city_id, c.latitude, c.longitude, c.metric,

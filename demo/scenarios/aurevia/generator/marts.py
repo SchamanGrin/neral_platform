@@ -8,28 +8,21 @@ import argparse
 import json
 import sys
 import time
-from pathlib import Path
 
 from neral_core import scenario as platform
 
 from . import db, verify
-
-ROOT = Path(__file__).resolve().parent.parent
 
 # Ключ порога в config.yaml → metrics.*_threshold_pp для метрики; метрики и views — из dashboard.yaml
 THRESHOLD_KEY = {"sell_out": "growth", "volume": "growth", "velocity": "growth",
                  "market_share": "market_share", "wd": "wd"}
 
 
-def run_sql(conn, name: str, schema: str, src: str):
-    db.run_sql(conn, ROOT / "sql" / name, schema=schema, src=src)
-
-
 def build(conn, cfg: dict, dash: dict, src: str, target: str, log=print):
-    """Витрины в target (staging) из src; cfg_metric и cfg_view_metric — из dashboard.yaml и порогов модели."""
+    """Витрины в target (staging) уже собраны платформой из sql/marts.sql; здесь cfg_metric и cfg_view_metric —
+    из dashboard.yaml и порогов модели."""
     thr = cfg["metrics"]
     t0 = time.time()
-    run_sql(conn, "marts.sql", target, src)
     with conn.cursor() as cur:
         for i, (m, d) in enumerate(dash["metrics"].items(), 1):
             key = THRESHOLD_KEY[m]
@@ -39,18 +32,11 @@ def build(conn, cfg: dict, dash: dict, src: str, target: str, log=print):
         for view, v in dash["views"].items():
             for i, m in enumerate(v["metrics"], 1):
                 cur.execute(f"INSERT INTO {target}.cfg_view_metric VALUES (%s,%s,%s)", (view, m, i))
-    log(f"  витрины собраны в {target}: {time.time() - t0:.0f} с")
+    log(f"  конфиг метрик в {target}: {time.time() - t0:.0f} с")
     with conn.cursor() as cur:
         for t in ("fact_brand", "fact_market", "fact_wd", "geo_node"):
             cur.execute(f"SELECT count(*) FROM {target}.{t}")
             log(f"  {target}.{t}: {cur.fetchone()[0]:,} строк".replace(",", " "))
-
-
-def install_functions(conn, mart: str, src: str):
-    """KPI и интерфейсы (metric_values, hierarchy). Тело plpgsql хранит имена схем текстом — после подмены
-    схем функции создаются заново в рабочей схеме."""
-    run_sql(conn, "marts_kpi.sql", mart, src)
-    run_sql(conn, "interfaces.sql", mart, src)
 
 
 def kpi(conn, s, node, scope, period, month, **flt):
@@ -178,30 +164,16 @@ def check(conn, cfg: dict, src: str, s: str, log=print) -> bool:
 
 
 def main(argv=None):
-    """Пересборка только витрин из рабочей aurevia_raw: staging → сверка → подмена (без генерации данных)."""
+    """Пересборка только витрин из рабочей aurevia_raw (= neral build aurevia --reuse-raw) или сверка рабочих."""
     ap = argparse.ArgumentParser(prog="scenarios.aurevia.generator.marts", description="Витрины дашборда Ауревии")
     ap.add_argument("--check-only", action="store_true", help="только сверка рабочих витрин")
     a = ap.parse_args(argv)
     sc = platform.of_file(__file__)
+    if not a.check_only:
+        from neral_core import pipeline
+        return pipeline.build(sc, reuse_raw=True)
     cfg, sch = sc.config(), sc.schemas
-    src, stage, target = sch["schema"], sch["mart_staging_schema"], sch["mart_schema"]
-    conn = db.connect()
-    if a.check_only:
-        ok = check(conn, cfg, src, target)
-    else:
-        from neral_core import dashboard
-        dash, r = dashboard.load(sc.dir, sc.id)
-        if dash is None:
-            print(r.details)
-            return 1
-        build(conn, cfg, dash, src, stage)
-        dashboard.write(conn, stage, dash)
-        install_functions(conn, stage, src)
-        ok = check(conn, cfg, src, stage)
-        if ok:
-            with conn.transaction():
-                db.swap(conn, stage, target)
-                install_functions(conn, target, src)
+    ok = check(db.connect(), cfg, sch["schema"], sch["mart_schema"])
     print("ИТОГ:", "витрины сходятся с независимым пересчётом" if ok else "есть расхождения")
     return 0 if ok else 1
 

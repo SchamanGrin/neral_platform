@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from neral_core import dashboard, scenario, widgets
+from neral_core import dashboard, pipeline, scenario, widgets
 
 SCHEMA = json.loads(dashboard.SCHEMA.read_text())
 DASH = {
@@ -67,6 +67,21 @@ def test_scenario_schemas_come_from_id_and_id_is_validated(tmp_path, monkeypatch
     assert s.slug == "demo"
     with pytest.raises(ValueError):
         scenario.load("Demo; DROP")
+
+
+def test_sql_parts_come_from_manifest_in_order_and_missing_file_fails(tmp_path, monkeypatch):
+    d = tmp_path / "demo"
+    (d / "sql").mkdir(parents=True)
+    for f in ("b.sql", "a.sql"):
+        (d / "sql" / f).write_text("SELECT 1;")
+    (d / "scenario.yaml").write_text("id: demo\ntitle: Демо\nmarts: [sql/b.sql, sql/a.sql]\nfunctions: [sql/nope.sql]\n")
+    monkeypatch.setattr(scenario, "SCENARIOS", tmp_path)
+    s = scenario.load("demo")
+    assert [f.name for f in s.sql_files("marts")] == ["b.sql", "a.sql"]
+    assert s.sql_files("checks_sql") == []
+    with pytest.raises(FileNotFoundError, match="nope.sql"):
+        s.sql_files("functions")
+    assert not pipeline.manifest_check(s).passed
 
 
 def test_aurevia_dashboard_is_valid():
