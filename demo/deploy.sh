@@ -29,7 +29,7 @@ for a in "$@"; do
 done
 
 dc() { docker compose --profile tools "$@"; }
-dc build
+dc build gen web   # образ браузерных тестов e2e (~1,5 ГБ) — отдельно: docker compose --profile tools build e2e
 dc up -d --wait postgres
 
 ids=$(if [ -n "$only" ]; then echo "$only"; else dc run --rm --no-deps gen neral list | cut -f1; fi)

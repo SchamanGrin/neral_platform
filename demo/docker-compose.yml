@@ -50,10 +50,11 @@ services:
       <<: *pg-env
       PGUSER: ${WEB_PGUSER:-neral_web}          # роль только на чтение витрин (создаёт neral build)
       PGPASSWORD: ${WEB_PGPASSWORD:?не задан WEB_PGPASSWORD — запустите ./deploy.sh или добавьте его в .env}
+      NERAL_ADMIN_TOKEN: ${NERAL_ADMIN_TOKEN:-}  # пусто — удаление сценариев со страницы списка выключено
     ports:
       - "${WEB_PORT:-8080}:8080"
     volumes:
-      - geodata:/app/data/geo:ro
+      - geodata:/app/data/geo                  # запись — только удаление файлов снятого сценария
       - ./scenarios:/app/scenarios:ro
   # Генератор платформы. Не стартует с up, только по требованию:
   # docker compose run --rm gen neral build <id> (Ауревия ~12 мин), neral list, neral verify <id>, neral --help
@@ -77,6 +78,26 @@ services:
       - ./scenarios:/app/scenarios
       - ./pytest.ini:/app/pytest.ini:ro
       - geodata:/app/web/data/geo
+  # Браузерные тесты платформы (Playwright, core/e2e): все развёрнутые сценарии, скриншоты-эталоны в
+  # scenarios/<id>/tests/visual/. Не стартует с up: docker compose run --rm e2e [--update-snapshots | -g <текст>].
+  # Тесты, конфиг и сценарии монтируются — правки без пересборки; отчёт — core/e2e/results/report/index.html.
+  e2e:
+    build: ./core/e2e
+    image: ${COMPOSE_PROJECT_NAME:-neral-demo}-e2e
+    profiles: [tools]
+    depends_on:
+      web:
+        condition: service_healthy
+    user: "${UID:-1000}:${GID:-1000}"          # эталоны и отчёты в репозитории — от владельца, не от root
+    ipc: host                                 # Chromium в контейнере: общая память, иначе падает на больших страницах
+    environment:
+      BASE_URL: http://web:8080
+    volumes:
+      - ./scenarios:/repo/scenarios
+      - ./core/e2e/specs:/repo/core/e2e/specs:ro
+      - ./core/e2e/lib:/repo/core/e2e/lib:ro
+      - ./core/e2e/playwright.config.ts:/repo/core/e2e/playwright.config.ts:ro
+      - ./core/e2e/results:/repo/core/e2e/results
 volumes:
   pgdata:
   geodata:

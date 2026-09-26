@@ -1,0 +1,13 @@
+{
+  "name": "neral-e2e",
+  "private": true,
+  "description": "Браузерные тесты платформы Neral demo (Playwright): все развёрнутые сценарии, скриншоты-эталоны в scenarios/<id>/tests/visual/",
+  "scripts": {
+    "test": "playwright test",
+    "update": "playwright test --update-snapshots"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0",
+    "yaml": "2.9.1"
+  }
+}

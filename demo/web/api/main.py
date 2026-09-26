@@ -8,9 +8,12 @@ neral build перезапуск web не нужен.
 """
 from __future__ import annotations
 
+import hmac
 import json
+import logging
 import os
 import re
+import shutil
 import threading
 import time
 from collections import OrderedDict
@@ -35,6 +38,9 @@ STATIC = Path(os.environ.get("NERAL_STATIC_DIR", APP_DIR / "frontend" / "dist"))
 SCENARIOS = Path(os.environ.get("NERAL_SCENARIOS_DIR", APP_DIR.parent / "scenarios"))
 CACHE_MB = int(os.environ.get("NERAL_CACHE_MB", "128"))  # на воркер: ответ уровня точек — до 9 МБ
 REGISTRY_TTL = 3.0
+# Удаление сценария со страницы списка — только если задан токен администратора (иначе выключено)
+ADMIN_TOKEN = os.environ.get("NERAL_ADMIN_TOKEN", "")
+log = logging.getLogger("uvicorn.error")
 RESERVED = {"api", "assets", "health", "scenarios", "platform", "public"}  # = neral_core.scenario.RESERVED
 PERIODS = ("month", "quarter", "ytd", "mat")
 WEB_FILE_RE = re.compile(r"^(theme\.json|overrides\.css|assets/[A-Za-z0-9._/-]+)$")
@@ -273,6 +279,32 @@ def get_scenarios():
     return out
 
 
+@app.get("/api/admin")
+def get_admin():
+    return {"delete_enabled": bool(ADMIN_TOKEN)}
+
+
+@app.delete("/api/admin/scenarios/{scenario_id}")
+def delete_scenario(scenario_id: str, request: Request):
+    """Снять сценарий с платформы: данные и запись реестра (platform.drop_scenario — единственное, что роль web
+    может изменить), файлы виджетов. Код сценария в репозитории остаётся: полное удаление — neral remove."""
+    if not ADMIN_TOKEN:
+        raise HTTPException(404, "Удаление через web выключено: задайте NERAL_ADMIN_TOKEN в .env")
+    if not hmac.compare_digest(request.headers.get("X-Admin-Token", ""), ADMIN_TOKEN):
+        raise HTTPException(403, "Неверный токен администратора")
+    row = next((r for r in registry().values() if r["id"] == scenario_id), None)
+    if row is None:
+        raise HTTPException(404, f"Нет развёрнутого сценария {scenario_id!r}")
+    q("SELECT platform.drop_scenario(%s)", (scenario_id,))
+    for d in (DATA / "geo" / scenario_id, DATA / "geo" / f".{scenario_id}.staging", DATA / "geo" / f".{scenario_id}.old"):
+        shutil.rmtree(d, ignore_errors=True)
+    with _reg_lock:
+        _registry.update(rows=None)
+    _scenarios.pop(row["slug"], None)
+    log.warning("Сценарий %s снят с платформы через web (%s)", scenario_id, request.client.host if request.client else "?")
+    return {"deleted": scenario_id}
+
+
 # ---------------------------------------------------------------- сценарий
 
 @app.get("/api/{slug}/meta")
@@ -299,6 +331,11 @@ def get_web_file(slug: str, path: str):
         raise HTTPException(404, "Нет файла")
     f = SCENARIOS / s.id / "web" / path
     if not f.is_file():
+        # тема и стили необязательны: пустой ответ вместо 404, чтобы в консоли браузера не было ложных ошибок
+        if path == "theme.json":
+            return ORJSONResponse({}, headers={"Cache-Control": "no-cache"})
+        if path == "overrides.css":
+            return Response("/* у сценария нет overrides.css */", media_type="text/css", headers={"Cache-Control": "no-cache"})
         raise HTTPException(404, "Нет файла")
     return FileResponse(f, headers={"Cache-Control": "no-cache"})
 

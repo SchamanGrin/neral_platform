@@ -42,7 +42,8 @@ docker compose run --rm gen neral build <id> --reuse-raw      # без гене�
 docker compose run --rm gen neral verify <id>                 # проверки платформы, виджетов, сценария по рабочим схемам
 docker compose run --rm gen neral smoke <id>|--all            # страницы через работающий web: 200 в бюджет времени
 docker compose run --rm gen neral checksum <id> --compare     # данные = эталон scenarios/<id>/tests/baseline.json
-docker compose run --rm gen neral drop <id>                   # удалить данные сценария (код остаётся)
+docker compose run --rm gen neral drop <id>                   # снять сценарий с показа: данные, реестр (код остаётся)
+docker compose run --rm gen neral remove <id> [--yes]         # удалить сценарий целиком, с каталогом кода
 docker compose run --rm gen neral grant --all                 # права роли web (build выдаёт сам)
 docker compose run --rm gen python -m pytest -q               # тесты платформы и сценариев
 ```
@@ -54,6 +55,36 @@ docker compose run --rm gen python -m pytest -q               # тесты пл�
 Версии библиотек зафиксированы в `requirements.txt`: от numpy, SciPy и scikit-learn зависит, что seed даёт тот же
 датасет. Без сети к PyPI образ собирается из локальных колёс: положить их в `docker/wheels` (или указать папку
 в `GEN_WHEELS_DIR`).
+
+## Удаление сценария
+
+| Как | Что удаляется | Команда |
+| --- | --- | --- |
+| Со страницы списка `http://localhost:8080/` | данные, запись реестра, файлы виджетов; код остаётся — `neral build <id>` вернёт | кнопка «Удалить…» на карточке: токен администратора и id сценария |
+| Снять с показа из консоли | то же | `docker compose run --rm gen neral drop <id>` |
+| Удалить целиком | то же + каталог `scenarios/<id>/` (без `--yes` — только показывает, что удалит) | `docker compose run --rm gen neral remove <id> --yes` |
+
+Кнопка появляется, только если в `.env` задан `NERAL_ADMIN_TOKEN` (после изменения — `docker compose up -d web`).
+Удаление делает функция `platform.drop_scenario` в базе — роль `web` может вызвать только её, других прав на
+запись у неё нет. Каждое удаление через web пишется в его лог.
+
+## Браузерные тесты (Playwright)
+
+`core/e2e/` — тесты платформы для всех развёрнутых сценариев: страница, тема сценария, виджеты из
+`dashboard.yaml`, KPI без `NaN`, drill-down, фильтр, отсутствие ошибок в консоли, удаление (неразрушающе) и
+скриншот каждого view против эталона `scenarios/<id>/tests/visual/<view>.png` (холст карты и её подписи
+маскируются). Свои тесты сценария — `scenarios/<id>/tests/e2e/*.spec.ts` (импорт из `core/e2e/lib/fixtures`).
+
+```bash
+docker compose --profile tools build e2e          # один раз: образ mcr.microsoft.com/playwright:v1.63.0 (~1,5 ГБ)
+docker compose run --rm e2e                       # все тесты; отчёт — core/e2e/results/report/index.html
+docker compose run --rm e2e -g aurevia            # только тесты с «aurevia» в названии
+docker compose run --rm e2e --update-snapshots    # принять изменения внешнего вида как новые эталоны
+```
+
+Нет эталона — первый прогон записывает его и проходит; эталон, изменившийся не по задаче, — регрессия.
+Эталоны коммитятся вместе с изменением, которое их меняет. Тесты и сценарии монтируются в контейнер —
+правки без пересборки образа.
 
 ## Сервис визуализации (`web/`)
 
@@ -78,6 +109,7 @@ docker compose up -d web          # http://localhost:8080 (порт — WEB_PORT
 
 ## Состав
 
+- `core/e2e/` — браузерные тесты платформы (Playwright): `specs/` — общие, `lib/` — фикстуры для тестов сценариев.
 - `core/neral_core/` — платформа: сценарий и схемы (`scenario`), база (`db`), конвейер сборки (`pipeline`),
   `dashboard.yaml` (`dashboard`, `schema/`), интерфейсы данных (`interfaces`), каталог виджетов (`widgets`), проверки
   (`checks`), дымовая проверка (`smoke`), контрольные суммы (`checksum`), администрирование (`admin`), CLI `neral`.

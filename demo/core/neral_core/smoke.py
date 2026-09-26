@@ -51,7 +51,7 @@ def run(s: Scenario, base: str = BASE) -> list[CheckResult]:
                            f"{code} за {dt:.2f} с"))
     # кастомизация без пересборки: файлы сценария отдаются, theme.json — валидный JSON
     for name, as_json in (("theme.json", True), ("overrides.css", False)):
-        if (s.dir / "web" / name).exists():
+        if (s.dir / "web" / name).exists():  # файла нет — web отдаёт пустой, проверять нечего
             code, dt, _ = _get(f"{api}/web/{name}", as_json=as_json)
             out.append(CheckResult(f"SMOKE_{name}", f"/{s.slug}/: web/{name} отдаётся" + (" и разбирается" if as_json else ""),
                                    "platform", code == 200, 200, code))

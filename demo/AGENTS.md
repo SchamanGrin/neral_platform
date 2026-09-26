@@ -35,7 +35,8 @@ docs/platform-design.md       проект платформы
 core/neral_core/              платформа: scenario, db, pipeline, dashboard, interfaces, widgets, checks, smoke,
                               checksum, admin, CLI neral
 core/neral_core/schema/       JSON Schema для dashboard.yaml
-core/tests/                   тесты платформы
+core/tests/                   тесты платформы (pytest)
+core/e2e/                     браузерные тесты платформы (Playwright): specs/, lib/fixtures.ts
 scenarios/<id>/               демосценарий: scenario.yaml (манифест + декларативные проверки), dashboard.yaml,
                               config.yaml, generator/ (hooks.py — интерфейс для платформы), sql/, web/, tests/
 scenarios/_template/          скелет нового сценария (neral new <id>), без карты
@@ -60,7 +61,10 @@ docker compose run --rm gen neral build <id>         # сборка на staging
 docker compose run --rm gen neral build <id> --reuse-raw   # без генерации: витрины, файлы, проверки
 docker compose run --rm gen neral verify <id>        # проверки платформы, виджетов, сценария по рабочим схемам
 docker compose run --rm gen neral smoke <id>|--all   # страницы через работающий web
-docker compose run --rm gen neral drop <id>          # удалить данные сценария (код остаётся)
+docker compose run --rm gen neral drop <id>          # снять с показа: данные и реестр (код остаётся)
+docker compose run --rm gen neral remove <id> --yes  # удалить сценарий вместе с каталогом кода
+docker compose run --rm e2e [-g <текст>]             # браузерные тесты (образ собирает владелец: --profile tools build e2e)
+docker compose run --rm e2e --update-snapshots       # принять новый внешний вид — только если изменение намеренное
 docker compose run --rm gen neral run <id> <шаг>     # один модуль генератора
 docker compose run --rm gen neral checksum <id> --compare   # данные = эталон scenarios/<id>/tests/baseline.json
 docker compose run --rm gen python -m pytest -q      # тесты платформы и сценариев
@@ -71,6 +75,11 @@ docker compose up -d --build web                     # после правок w
 `core/`, `scenarios/` и `pytest.ini` монтируются в `gen` из репозитория: правки не требуют
 `docker compose build gen`; пересборка нужна только при смене `requirements.txt`. Файлы, созданные в контейнере
 (`neral new`), отдаются владельцу `scenarios/`.
+
+Скриншоты-эталоны `scenarios/<id>/tests/visual/*.png` обновляются (`--update-snapshots`) только при намеренном
+изменении внешнего вида; расхождение без такой задачи — регрессия, её чинят, а не принимают. Тесты сценария
+(`scenarios/<id>/tests/e2e/*.spec.ts`) импортируют `test`/`expect` из `core/e2e/lib/fixtures`, не из
+`@playwright/test`: так они проверяют и консоль браузера.
 
 Эталон `baseline.json` обновляется (`neral checksum <id> --save`) только при намеренном изменении данных
 сценария и с объяснением в коммите. Рефакторинг, не меняющий данных, обязан проходить `--compare`.

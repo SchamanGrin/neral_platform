@@ -7,7 +7,8 @@
   verify <id>                   проверки платформы, виджетов и сценария по рабочим схемам
   run <id> <шаг> [аргументы]    один модуль генератора: run aurevia marts --check-only
   grant <id>|--all              права роли web (только чтение) на реестр и витрины; neral build делает сам
-  drop <id>                     удалить данные сценария: схемы, файлы виджетов, запись реестра (код остаётся)
+  drop <id>                     снять сценарий с показа: данные, файлы виджетов, запись реестра (код остаётся)
+  remove <id> [--yes]           удалить сценарий целиком: drop + каталог scenarios/<id>/ (без --yes — что удалит)
   new <id> [название]           scenarios/<id>/ из scenarios/_template
   smoke <id>|--all [--base URL]  через работающий web: мета, фильтры, экраны views — 200 в бюджет времени
   checksum <id> [--save|--compare [файл]]
@@ -60,8 +61,10 @@ def main(argv=None) -> int:
         failed = [r for r in results if not r.passed]
         pipeline.log(f"smoke: {len(results) - len(failed)}/{len(results)} пройдено")
         return 1 if failed else 0
-    if cmd == "drop" and rest:
-        return admin.drop(sc.load(rest[0]), pipeline.GEO_ROOT)
+    if cmd == "drop" and rest:  # и для сценария, чей каталог уже удалён: id проверяет функция в базе
+        return admin.drop(rest[0], pipeline.GEO_ROOT)
+    if cmd == "remove" and rest:
+        return admin.remove(rest[0], pipeline.GEO_ROOT, yes="--yes" in rest)
     if cmd == "checksum" and rest:
         s = sc.load(rest[0])
         path = Path(rest[2]) if len(rest) > 2 else s.dir / "tests" / "baseline.json"

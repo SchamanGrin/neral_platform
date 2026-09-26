@@ -5,3 +5,5 @@
 !scenarios/
 **/__pycache__
 **/cache/
+core/e2e/node_modules
+core/e2e/results

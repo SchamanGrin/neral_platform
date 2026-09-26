@@ -21,7 +21,7 @@ docker compose run --rm gen python -m pytest -q scenarios/__ID__
 | `generator/` | `model.py` — модель; `hooks.py` — интерфейс для платформы |
 | `sql/` | `raw.sql` — сырой слой; `marts.sql` — витрины; `interfaces.sql` — `metric_values` |
 | `web/` | `theme.json` — токены темы; `overrides.css` — стили; `widgets/<type>/index.tsx` — своя отрисовка виджета |
-| `tests/` | unit-тесты модели |
+| `tests/` | unit-тесты модели; `e2e/*.spec.ts` — браузерные тесты сюжетов; `visual/` — скриншоты-эталоны (пишет `docker compose run --rm e2e`) |
 
 ## Своя отрисовка виджета (уровень 4 кастомизации)
 

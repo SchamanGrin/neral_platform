@@ -23,24 +23,6 @@ from .scenario import REPO, Scenario
 
 GEO_ROOT = Path(os.environ.get("NERAL_GEO_DIR", REPO / "web" / "data" / "geo"))
 
-REGISTRY_DDL = """
-CREATE SCHEMA IF NOT EXISTS platform;
-CREATE TABLE IF NOT EXISTS platform.scenario (
-    id              text PRIMARY KEY,
-    slug            text NOT NULL UNIQUE,
-    title           text NOT NULL,
-    version         text NOT NULL,
-    status          text NOT NULL CHECK (status IN ('building', 'ready', 'failed')),
-    built_at        timestamptz,          -- последняя успешная подмена: эту версию видят зрители
-    attempt_at      timestamptz NOT NULL, -- последняя попытка сборки
-    seed            integer,
-    checks_total    integer,
-    checks_failed   integer,
-    failed          jsonb,
-    raw_bytes       bigint,
-    mart_bytes      bigint
-);
-"""
 REPORT_DDL = """
 CREATE TABLE {mart}.validation_report (
     check_id   text PRIMARY KEY,
@@ -125,9 +107,9 @@ def write_report(conn, mart: str, results: list[CheckResult]):
 # ---------------------------------------------------------------- реестр
 
 def register(conn, s: Scenario, status: str, results: list[CheckResult] | None = None, seed=None, built=False):
+    admin.ensure_platform(conn)
     failed = [r.check_id for r in results or [] if not r.passed]
     with conn.cursor() as cur:
-        cur.execute(REGISTRY_DDL)
         cur.execute(
             """INSERT INTO platform.scenario (id, slug, title, version, status, attempt_at, seed, checks_total,
                                               checks_failed, failed)
