@@ -37,6 +37,40 @@ for (const s of scenarios()) {
     });
 
     for (const [v, view] of Object.entries(s.dashboard.views)) {
+      if (view.widgets.some((w) => w.type === "map" && w.cluster_values)) {
+        test(`view ${v}: кластер из всех точек листа = лист (group_values)`, async ({ page }) => {
+          type Node = { id: string; has_children: boolean; metrics: Record<string, { value: number | null; status: string }> };
+          type Scr = { node: Node; child_type: string; children: (Node & { lat: number | null })[] };
+          const meta = (await (await page.request.get(`/api/${s.slug}/meta`)).json()) as
+            { period: { max_month: string }; views: Record<string, { root: string }> };
+          const screen = async (node: string) => (await (await page.request.get(
+            `/api/${s.slug}/screen?view=${v}&node=${encodeURIComponent(node)}&period=month&month=${meta.period.max_month}`)).json()) as Scr;
+          // спуск по первым детям до листа с точками
+          let scr = await screen(meta.views[v].root);
+          while (scr.child_type !== "outlet") {
+            const next = scr.children.find((c) => c.has_children);
+            expect(next, "есть узел, в который можно провалиться").toBeTruthy();
+            scr = await screen(next!.id);
+          }
+          const pts = scr.children.map((c) => c.id);
+          const half = Math.ceil(pts.length / 2);
+          const groups = Object.fromEntries([...pts.map((id, i) => [id, i < half ? "g:a" : "g:b"]), ["g:a", "g:all"], ["g:b", "g:all"]]);
+          const r = await page.request.post(`/api/${s.slug}/groups`, {
+            data: { view: v, node: scr.node.id, period: "month", month: meta.period.max_month, filters: {}, groups },
+          });
+          expect(r.status()).toBe(200);
+          const got = (await r.json()) as Record<string, { metrics: Node["metrics"] }>;
+          expect(Object.keys(got).sort()).toEqual(["g:a", "g:all", "g:b"]);
+          for (const m of view.metrics) {
+            const want = scr.node.metrics[m];
+            const all = got["g:all"].metrics[m];
+            expect(all.status, `${m}: статус группы = статус листа`).toBe(want.status);
+            if (want.value === null) expect(all.value).toBeNull();
+            else expect(Math.abs(all.value! - want.value) / Math.max(1, Math.abs(want.value)), `${m}: значение`).toBeLessThan(1e-6);
+          }
+        });
+      }
+
       test(`view ${v}: виджеты, KPI и скриншот`, async ({ page }) => {
         await openScenario(page, s);
         await openView(page, s, v);

@@ -13,6 +13,9 @@ from .checks import CheckResult
 METRIC_VALUES_ARGS = ["text", "text", "text", "date", "jsonb"]
 METRIC_VALUES_COLS = {"node_id", "node_name", "node_type", "level", "level_name", "metric", "value", "yoy",
                       "short_term", "trend_value", "status", "trend"}
+GROUP_VALUES_ARGS = ["text", "text", "date", "jsonb", "jsonb"]
+GROUP_VALUES_COLS = {"node_id", "manager_name", "manager_position", "metric", "value", "yoy", "short_term",
+                     "trend_value", "status", "trend"}
 HIERARCHY_COLS = {"node_id", "parent_id", "view", "level", "level_name", "node_name", "is_leaf"}
 GEOMETRY_FILES = ["nodes.geojson", "background.geojson"]
 
@@ -35,23 +38,32 @@ def check_meta(conn, mart: str, _dash: dict, _geo: Path) -> CheckResult:
                        {"key", "value"} <= cols and need <= keys, sorted(need), sorted(keys))
 
 
-def check_metric_values(conn, mart: str, _dash: dict, _geo: Path) -> CheckResult:
+def _function(conn, mart: str, name: str, want_args: list[str], want_cols: set[str], title: str) -> CheckResult:
+    code = f"IF_{name}"
     with conn.cursor() as cur:
         cur.execute("SELECT p.proargtypes::regtype[]::text[], p.proallargtypes IS NOT NULL, "
                     "array(SELECT unnest(p.proargnames[pronargs + 1:])) "
                     "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
-                    "WHERE n.nspname = %s AND p.proname = 'metric_values'", (mart,))
+                    "WHERE n.nspname = %s AND p.proname = %s", (mart, name))
         rows = cur.fetchall()
     if not rows:
-        return CheckResult("IF_metric_values", "Интерфейс metric_values: функция есть", "platform", False,
-                           METRIC_VALUES_ARGS, "нет функции")
+        return CheckResult(code, f"Интерфейс {name}: функция есть", "platform", False, want_args, "нет функции")
     args, _, outs = rows[0]
     args = [a.replace("character varying", "text") for a in args]
-    missing = sorted(METRIC_VALUES_COLS - set(outs or []))
-    ok = args == METRIC_VALUES_ARGS and not missing and len(rows) == 1
-    return CheckResult("IF_metric_values", "Интерфейс metric_values(node, scope, period, month, filters jsonb)",
-                       "platform", ok, {"args": METRIC_VALUES_ARGS, "columns": sorted(METRIC_VALUES_COLS)},
+    missing = sorted(want_cols - set(outs or []))
+    ok = args == want_args and not missing and len(rows) == 1
+    return CheckResult(code, title, "platform", ok, {"args": want_args, "columns": sorted(want_cols)},
                        {"args": args, "missing_columns": missing, "overloads": len(rows)})
+
+
+def check_metric_values(conn, mart: str, _dash: dict, _geo: Path) -> CheckResult:
+    return _function(conn, mart, "metric_values", METRIC_VALUES_ARGS, METRIC_VALUES_COLS,
+                     "Интерфейс metric_values(node, scope, period, month, filters jsonb)")
+
+
+def check_group_values(conn, mart: str, _dash: dict, _geo: Path) -> CheckResult:
+    return _function(conn, mart, "group_values", GROUP_VALUES_ARGS, GROUP_VALUES_COLS,
+                     "Интерфейс group_values(node, period, month, filters jsonb, groups jsonb)")
 
 
 def check_hierarchy(conn, mart: str, dash: dict, _geo: Path) -> CheckResult:
@@ -105,6 +117,7 @@ def check_filter_options(conn, mart: str, dash: dict, _geo: Path) -> CheckResult
 CATALOG = {
     "meta": check_meta,
     "metric_values": check_metric_values,
+    "group_values": check_group_values,
     "hierarchy": check_hierarchy,
     "geometry": check_geometry,
     "filter_options": check_filter_options,

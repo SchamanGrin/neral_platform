@@ -7,6 +7,10 @@
 --   short_term  к предыдущему периоду: Growth, % или Δ, п.п. (для ₽ и шт. — по среднемесячным значениям);
 --   trend_value T = YoY(M) − YoY(M−1), п.п., по последнему месяцу периода (контракт метрик) → trend.
 -- scope = 'self' — сам узел (headline KPI), 'children' — дочерние узлы; дети листа — точки (outlet).
+-- Ответственный точки — менеджер её территории продаж.
+-- p_groups (только children листа) — группы точек вместо самих точек (кластеры карты всех масштабов):
+--   {"<точка или группа>": "<родительская группа>", …}. Группа = все точки её поддерева; метрики — те же
+--   формулы по суммам точек группы; ответственный — ближайший общий руководитель территорий её точек (cd).
 -- Периоды: month; quarter — с начала квартала по месяц M; ytd; mat — 12 месяцев по M.
 -- Предыдущий период — та же конструкция на шаг назад: M−1, прошлый полный квартал, YTD(M−1), MAT(M−1).
 -- Нет наблюдения (окно вне данных, пустой знаменатель) → NULL и status/trend = 'no_data', не 0.
@@ -16,6 +20,7 @@
 -- дольше самого запроса. work_mem = 256MB: на уровне точек агрегируется до ~3 млн строк, с 4MB по
 -- умолчанию сортировки уходят на диск (×10 по времени).
 
+DROP FUNCTION IF EXISTS {schema}.kpi(text, text, text, date, text, text, text, text, smallint, smallint);
 CREATE OR REPLACE FUNCTION {schema}.kpi(
     p_node            text,
     p_scope           text,
@@ -26,7 +31,8 @@ CREATE OR REPLACE FUNCTION {schema}.kpi(
     p_subcategory_key text DEFAULT NULL,
     p_sku             text DEFAULT NULL,
     p_channel         smallint DEFAULT NULL,
-    p_retailer        smallint DEFAULT NULL)
+    p_retailer        smallint DEFAULT NULL,
+    p_groups          jsonb DEFAULT NULL)
 RETURNS TABLE (
     node_id          text,
     node_name        text,
@@ -66,6 +72,8 @@ DECLARE
     v_base    text;
     v_skus    text[];  -- SKU среза: списком, а не join со справочником — иначе планировщик ошибается в оценке
     v_chan    text;  -- фильтр канала / сети по алиасу f (витрины)
+    v_cl      text := '';  -- CTE замыкания «точка → все её группы» (p_groups)
+    v_win     text;  -- суммы по окнам на узел; для групп — сумма сумм точек
 BEGIN
     IF p_scope NOT IN ('self', 'children') OR p_period NOT IN ('month', 'quarter', 'ytd', 'mat') THEN
         RAISE EXCEPTION 'kpi: scope % / period % не поддерживается', p_scope, p_period;
@@ -73,6 +81,9 @@ BEGIN
     SELECT g.is_leaf INTO v_leaf FROM {schema}.geo_node g WHERE g.node_id = p_node;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'kpi: нет узла %', p_node;
+    END IF;
+    IF p_groups IS NOT NULL AND NOT (p_scope = 'children' AND v_leaf) THEN
+        RAISE EXCEPTION 'kpi: группы точек — только для children листа (узел %)', p_node;
     END IF;
 
     v_brand := coalesce(p_brand, (SELECT m.value #>> '{}' FROM {schema}.meta m WHERE m.key = 'default_brand'));
@@ -132,11 +143,36 @@ BEGIN
         v_filtered := p_channel IS NOT NULL OR p_retailer IS NOT NULL;
         v_nodes := format($q$
             SELECT o.outlet_id::text AS node_id, o.outlet_name AS node_name, 'outlet'::text AS node_type,
-                   (g.level + 1)::smallint AS level, 'Точка'::text AS level_name, NULL::text AS manager_name,
-                   NULL::text AS manager_position, o.city_id, o.latitude::numeric AS latitude,
+                   (g.level + 1)::smallint AS level, 'Точка'::text AS level_name, t.manager_name,
+                   t.manager_position, o.city_id, o.latitude::numeric AS latitude,
                    o.longitude::numeric AS longitude
             FROM {schema}.dim_outlet o JOIN {schema}.geo_node g ON g.node_id = %L
+            JOIN {schema}.geo_node t ON t.node_id = 'cd:' || o.territory_id
             WHERE o.outlet_id = ANY (%L::integer[])$q$, p_node, v_outlets);
+        IF p_groups IS NOT NULL THEN
+            -- $1 — p_groups (EXECUTE … USING): рёбра «потомок → группа», замыкание от точек вверх
+            v_cl := format($q$RECURSIVE e AS (SELECT j.key AS child, j.value AS parent FROM jsonb_each_text($1) j),
+            cl AS (SELECT o.outlet_id, e.parent AS grp
+                   FROM e JOIN {schema}.dim_outlet o ON o.outlet_id::text = e.child
+                   WHERE o.outlet_id = ANY (%L::integer[])
+                   UNION ALL
+                   SELECT cl.outlet_id, e.parent FROM cl JOIN e ON e.child = cl.grp),$q$, v_outlets);
+            -- общий руководитель — самый глубокий узел cd, в который входят все территории точек группы
+            v_nodes := format($q$
+            SELECT g.grp AS node_id, NULL::text AS node_name, 'cluster'::text AS node_type,
+                   (n.level + 1)::smallint AS level, 'Кластер'::text AS level_name, m.manager_name,
+                   m.manager_position, NULL::smallint AS city_id, NULL::numeric AS latitude, NULL::numeric AS longitude
+            FROM (SELECT cl.grp, array_agg(DISTINCT o.territory_id) AS terrs
+                  FROM cl JOIN {schema}.dim_outlet o USING (outlet_id) GROUP BY 1) g
+            JOIN {schema}.geo_node n ON n.node_id = %L
+            LEFT JOIN LATERAL (
+                SELECT a.manager_name, a.manager_position
+                FROM {schema}.geo_node_territory gt JOIN {schema}.geo_node a USING (node_id)
+                WHERE a.view = 'cd' AND gt.territory_id = ANY (g.terrs)
+                GROUP BY a.node_id, a.level, a.manager_name, a.manager_position
+                HAVING count(*) = cardinality(g.terrs)
+                ORDER BY a.level DESC LIMIT 1) m ON true$q$, p_node);
+        END IF;
         IF p_subcategory_key IS NULL AND p_sku IS NULL
            AND v_brand = (SELECT m.value #>> '{}' FROM {schema}.meta m WHERE m.key = 'default_brand') THEN
         -- бренд / категория: витрина точек, строки территории лежат подряд
@@ -201,8 +237,20 @@ BEGIN
             CASE WHEN v_pkey IS NULL THEN '' ELSE format('AND f.product_key = %L', v_pkey) END);
     END IF;
 
+    v_win := $q$SELECT a.node_id, w.win, w.n, sum(a.s) AS s, sum(a.u)::numeric AS u, sum(a.pr)::numeric AS pr,
+                         sum(a.mk) AS mk, sum(a.wd) AS wd
+                  FROM base a JOIN wins w ON a.month_start BETWEEN w.ws AND w.we
+                  GROUP BY 1, 2, 3$q$;
+    IF p_groups IS NOT NULL THEN
+        -- суммы точки по окну складываются в каждую её группу: так же, как точки складываются в территорию
+        v_win := format($q$SELECT cl.grp AS node_id, x.win, x.n, sum(x.s) AS s, sum(x.u) AS u, sum(x.pr) AS pr,
+                         sum(x.mk) AS mk, sum(x.wd) AS wd
+                  FROM (%s) x JOIN cl ON cl.outlet_id::text = x.node_id
+                  GROUP BY 1, 2, 3$q$, v_win);
+    END IF;
+
     RETURN QUERY EXECUTE format($q$
-        WITH nodes AS (SELECT z.node_id COLLATE "C" AS node_id, z.node_name, z.node_type, z.level, z.level_name,
+        WITH %4$s nodes AS (SELECT z.node_id COLLATE "C" AS node_id, z.node_name, z.node_type, z.level, z.level_name,
                               z.manager_name, z.manager_position, z.city_id, z.latitude, z.longitude
                        FROM (%1$s) z),
         -- COLLATE "C": тысячи точек группируются по текстовому id, правила локали тут не нужны
@@ -216,10 +264,7 @@ BEGIN
                          coalesce(g.wd, 0) / nullif(g.mk, 0), g.u / nullif(g.pr, 0)] AS v,
                    ARRAY[coalesce(g.s, 0) / g.n, coalesce(g.u, 0) / g.n, coalesce(g.s, 0) / nullif(g.mk, 0),
                          coalesce(g.wd, 0) / nullif(g.mk, 0), g.u / nullif(g.pr, 0)] AS av
-            FROM (SELECT a.node_id, w.win, w.n, sum(a.s) AS s, sum(a.u)::numeric AS u, sum(a.pr)::numeric AS pr,
-                         sum(a.mk) AS mk, sum(a.wd) AS wd
-                  FROM base a JOIN wins w ON a.month_start BETWEEN w.ws AND w.we
-                  GROUP BY 1, 2, 3) g),
+            FROM (%5$s) g),
         pn AS (
             SELECT wa.node_id,
                    (array_agg(wa.v) FILTER (WHERE wa.win = 'c'))[1:1] AS c,
@@ -257,6 +302,7 @@ BEGIN
                     WHEN abs(c.trend_value) <= c.tthr THEN 'flat'
                     WHEN (c.trend_value > 0) = c.hib THEN 'up' ELSE 'down' END
         FROM calc c
-        ORDER BY c.node_name COLLATE "C", c.msort$q$, v_nodes, v_base, v_wins);
+        ORDER BY c.node_name COLLATE "C", c.node_id, c.msort$q$, v_nodes, v_base, v_wins, v_cl, v_win)
+        USING p_groups;
 END
 $fn$;

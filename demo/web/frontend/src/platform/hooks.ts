@@ -1,8 +1,9 @@
 // Headless-хуки виджетов: вся логика виджета (данные, контекст, действия) без разметки. Стандартные виджеты
 // платформы — одна из отрисовок поверх них; сценарий может заменить отрисовку (scenarios/<id>/web/widgets/<type>/),
 // взяв тот же хук, и виджет останется связан с общим контекстом страницы.
-import { useMemo } from "react";
-import type { FilterDef, MetricDef, MetricValue, NodeData, PeriodType, Screen, WidgetConfig } from "../api";
+import { useEffect, useMemo, useState } from "react";
+import Supercluster, { type AnyProps } from "supercluster";
+import type { FilterDef, GroupData, MetricDef, MetricValue, NodeData, PeriodType, Screen, WidgetConfig } from "../api";
 import { addMonths, comparisonLabel, parseMonth, periodLabel } from "../format";
 import { useDashboard } from "./context";
 
@@ -154,6 +155,7 @@ export interface MapSettings {
   filter_path?: string[];
   filter_path_all?: string;
   cluster_from?: number;
+  cluster_values?: boolean;
 }
 
 export function useMapWidget(config: WidgetConfig) {
@@ -171,6 +173,96 @@ export function useMapWidget(config: WidgetConfig) {
     settings,
     hierarchy: useHierarchy(),
     filterPath: useFilterPath(settings.filter_path),
+    clusters: usePointClusters(d.screen as Screen | null, settings),
+  };
+}
+
+// ---------------------------------------------------------------- кластеры точек
+
+const CLUSTER_FROM = 300; // кластеризуем, если точек больше (п. 33 ТЗ); настройка cluster_from
+export const CLUSTER_RADIUS = 36; // px при тайле 512, как у GeoJSON-источника MapLibre
+export const CLUSTER_MAX_ZOOM = 14;
+const WORLD: [number, number, number, number] = [-180, -85, 180, 85];
+
+export type PointProps = { node_id: string; cluster?: false };
+export type ClusterIndex = Supercluster<PointProps, AnyProps>;
+export type ClusterFeature = ReturnType<ClusterIndex["getClusters"]>[number];
+
+/** Ключ группы в интерфейсе group_values: не пересекается с id точек сценария. */
+export const clusterKey = (id: number) => `cluster:${id}`;
+
+function plural(n: number, one: string, few: string, many: string): string {
+  const m10 = n % 10;
+  const m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return one;
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+  return many;
+}
+
+/** Дерево кластеров всех масштабов: «точка или кластер → кластер, который его поглотил на масштабе ниже». */
+function clusterTree(index: ClusterIndex): Record<string, string> {
+  const tree: Record<string, string> = {};
+  for (let z = 0; z <= CLUSTER_MAX_ZOOM; z++) {
+    for (const f of index.getClusters(WORLD, z)) {
+      const id = f.properties.cluster ? (f.properties.cluster_id as number) : null;
+      if (id === null) continue;
+      for (const c of index.getChildren(id)) {
+        tree[c.properties.cluster ? clusterKey(c.properties.cluster_id as number) : (c.properties as PointProps).node_id] = clusterKey(id);
+      }
+    }
+  }
+  return tree;
+}
+
+/** Кластеры точек листа: индекс (supercluster) и, при cluster_values, метрики и ответственный каждого кластера
+ *  всех масштабов — одним запросом на экран, зум карты данных не запрашивает. */
+export function usePointClusters(screen: Screen | null, settings: MapSettings) {
+  const d = useDashboard();
+  const clusterFrom = settings.cluster_from ?? CLUSTER_FROM;
+  const index = useMemo(() => {
+    if (!screen || screen.child_type !== "outlet") return null;
+    const pts = screen.children.filter((c) => c.lat !== null && c.lon !== null);
+    if (pts.length <= clusterFrom) return null;
+    const sc: ClusterIndex = new Supercluster({ radius: CLUSTER_RADIUS, maxZoom: CLUSTER_MAX_ZOOM });
+    sc.load(pts.map((c) => ({ type: "Feature", geometry: { type: "Point", coordinates: [c.lon!, c.lat!] }, properties: { node_id: c.id } })));
+    return sc;
+  }, [screen, clusterFrom]);
+  const [groups, setGroups] = useState<{ index: ClusterIndex; data: Record<string, GroupData> } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!index || !screen || !settings.cluster_values) return;
+    const ctl = new AbortController();
+    setError(null);
+    d.api.groups(d.view, screen.node.id, d.period, d.filters, clusterTree(index), ctl.signal)
+      .then((data) => setGroups({ index, data }))
+      .catch((e) => { if (!ctl.signal.aborted) setError(String(e)); });
+    return () => ctl.abort();
+    // контекст запроса — тот, по которому получен screen: новый контекст приходит вместе с новым screen
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [index, settings.cluster_values]);
+
+  const values = groups && groups.index === index ? groups.data : null;
+  return {
+    index,
+    enabled: !!settings.cluster_values,
+    /** Метрики кластеров ещё считаются. */
+    pending: !!index && !!settings.cluster_values && !values && !error,
+    error,
+    /** Кластеры и одиночные точки на целом масштабе z. */
+    at: (z: number): ClusterFeature[] => (index ? index.getClusters(WORLD, Math.max(0, Math.min(Math.floor(z), CLUSTER_MAX_ZOOM + 1))) : []),
+    /** Кластер как узел для подсказки: метрики группы и её ответственный (общий руководитель). */
+    node(id: number, count: number): NodeData {
+      const g = values?.[clusterKey(id)];
+      return {
+        id: clusterKey(id), name: `Кластер · ${count.toLocaleString("ru-RU")} ${plural(count, "точка", "точки", "точек")}`,
+        type: "cluster", level: (screen?.node.level ?? 0) + 1, level_name: "Кластер",
+        manager_name: g?.manager_name ?? null, manager_position: g?.manager_position ?? null,
+        lat: null, lon: null, metrics: g?.metrics ?? {}, has_children: false,
+      };
+    },
+    loaded: (id: number) => !!values?.[clusterKey(id)],
+    expansionZoom: (id: number) => index?.getClusterExpansionZoom(id) ?? CLUSTER_MAX_ZOOM,
   };
 }
 
