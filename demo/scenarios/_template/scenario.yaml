@@ -10,6 +10,14 @@ version: 0.1.0
 marts: [sql/marts.sql]
 functions: [sql/interfaces.sql]
 
+# API: функции витрины (p jsonb) RETURNS jsonb, открытые фронтенду ручкой /api/<slug>/fn/<имя>. Платформа
+# проверяет параметры по объявлению (type, required, enum), держит тайм-аут и кэширует ответ до пересборки.
+api:
+  summary:
+    params:
+      month: {type: string, required: true}
+      period: {type: string, enum: [month, quarter, ytd, mat]}
+
 # Декларативные проверки смысла (типы — core/neral_core/checks.py), выполняются на staging до подмены.
 # Каждый сюжет брифа — expect_kpi через metric_values: то, что видит зритель. Единицы YoY — %.
 checks:

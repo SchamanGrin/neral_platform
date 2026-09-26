@@ -119,6 +119,14 @@ SQL сценария исполняет `core` по спискам в `scenario.
 `marts: [sql/…]` — витрины на staging после generate; `functions: [sql/…]` — функции на staging и заново после
 подмены (тело plpgsql хранит имена схем текстом). Нет файла из списка — сборка отказывает до генерации.
 
+API сценария — `scenario.yaml → api`: функции витрины `<имя>(p jsonb) RETURNS jsonb` с объявлением параметров
+(`type`, `required`, `enum`) и `cache`. `core` проверяет объявление до генерации и сигнатуры на staging, кладёт
+объявление в `cfg_dashboard` (ключ `api`); `web` вызывает функцию ручкой `GET|POST /api/<slug>/fn/<имя>`:
+параметры — по объявлению (иначе 422), `statement_timeout` (`NERAL_FN_TIMEOUT_MS`, 5 с; превышение — 504),
+предохранитель размера ответа (`NERAL_FN_MAX_MB`, 20 МБ), кэш до пересборки. Вложенные `object`/`array`
+проверяет функция: `RAISE … USING ERRCODE = 'invalid_parameter_value'` → 422. Файлы `export` — `/api/<slug>/files/<путь>`,
+конфиг страницы — `/api/<slug>/config`. Образец — `summary` в `_template`.
+
 Код сценария для платформы — модуль `scenarios/<id>/generator/hooks.py`:
 
 | Функция | Когда вызывает `core` | Что делает |
@@ -362,7 +370,7 @@ docker compose run --rm gen neral new pharma   # скелет из scenarios/_te
 | --- | --- | --- |
 | 0. Документы ✓ | этот раздел, раздел 1 «Ядро как среда исполнения», `AGENTS.md` | утверждено владельцем |
 | 1. SQL исполняет ядро ✓ | `marts`/`functions` в манифесте, `pipeline.build` выполняет их и переставляет функции после подмены; `hooks.build_marts`/`install_functions` — необязательны | `checksum aurevia --compare` = эталон |
-| 2. Общая ручка функций | `/api/<slug>/fn/<name>`: белый список из манифеста, JSON Schema параметров, `statement_timeout`, кэш, предохранитель размера; `/config`, `/files/<path>`; проверка сигнатур на staging | вызов функции шаблона и Ауревии; старые ручки живут |
+| 2. Общая ручка функций ✓ | `/api/<slug>/fn/<name>`: белый список из манифеста, JSON Schema параметров, `statement_timeout`, кэш, предохранитель размера; `/config`, `/files/<path>`; проверка сигнатур на staging | вызов функции шаблона и Ауревии; старые ручки живут |
 | 3. Фронт Ауревии — в сценарий | ядро фронта: список, маршрут, тема, загрузка `scenarios/<id>/web/index.tsx`, SDK `useFunction`; контекст, виджеты, карта — в `scenarios/aurevia/web/`; логика `/screen` — SQL-функция Ауревии | e2e-скриншоты совпадают без `--update-snapshots`, сюжеты зелёные, время ответа не хуже |
 | 4. Чистка ядра | удалить `interfaces.py`, `widgets.py`, `/screen`, `/meta`, `/filters`, `/geo/*`, `web_reads_raw`; проверки карты и KPI — в Ауревию | `git grep -i "outlet\|manager_\|Точка" core web` пуст |
 | 5. Лимиты | замеры `smoke:`-образцов в `verify`/`smoke`; тайм-аут и предохранитель размера блокируют `ready` | замер Ауревии, пороги времени — владельцу |

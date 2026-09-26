@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import admin, checks as chk, dashboard, db, interfaces, widgets
+from . import admin, api, checks as chk, dashboard, db, interfaces, widgets
 from .checks import CheckResult
 from .scenario import REPO, Scenario
 
@@ -78,12 +78,15 @@ def install_functions(ctx: Ctx, h):
 
 
 def manifest_check(s: Scenario) -> CheckResult:
-    try:
-        for part in ("marts", "functions"):
+    name = "scenario.yaml: SQL-части на месте, объявление api без ошибок"
+    errs = api.spec(s.manifest)[1]
+    for part in ("marts", "functions"):
+        try:
             s.sql_files(part)
-    except FileNotFoundError as e:
-        return CheckResult("P_manifest", "SQL-части scenario.yaml на месте", "platform", False, "", "нет файлов", str(e))
-    return CheckResult("P_manifest", "SQL-части scenario.yaml на месте", "platform", True, "", "ок")
+        except FileNotFoundError as e:
+            errs.append(str(e))
+    return CheckResult("P_manifest", name, "platform", not errs, "без ошибок", f"{len(errs)} ошибок" if errs else "ок",
+                       "; ".join(errs) or None)
 
 
 def geo_dirs(s: Scenario) -> tuple[Path, Path]:
@@ -93,13 +96,14 @@ def geo_dirs(s: Scenario) -> tuple[Path, Path]:
 # ---------------------------------------------------------------- проверки
 
 def platform_checks(ctx: Ctx) -> list[CheckResult]:
-    """Интерфейсы, нужные виджетам сценария, реализованы; контракты используемых виджетов выполнены."""
+    """Функции api сценария на месте; интерфейсы, нужные виджетам сценария, реализованы; контракты используемых
+    виджетов выполнены."""
     used = widgets.used(ctx.dashboard)
     out = [interfaces.CATALOG[i](ctx.conn, ctx.mart, ctx.dashboard, ctx.geo_dir) for i in widgets.interfaces(ctx.dashboard)]
     if all(r.passed for r in out):  # контракт виджета имеет смысл, только если интерфейсы на месте
         for t, views in used.items():
             out += widgets.CATALOG[t][1](ctx.conn, ctx.mart, ctx.dashboard, ctx.geo_dir, views)
-    return out
+    return api.check_functions(ctx.conn, ctx.mart, api.spec(ctx.scenario.manifest)[0]) + out
 
 
 def all_checks(ctx: Ctx, h) -> list[CheckResult]:
@@ -212,6 +216,7 @@ def build(s: Scenario, seed: int | None = None, reuse_raw: bool = False) -> int:
             log(f"{s.id}: витрины в {ctx.mart}")
             build_marts(ctx, h)
             dashboard.write(conn, ctx.mart, dash)
+            api.write(conn, ctx.mart, api.spec(s.manifest)[0])
             install_functions(ctx, h)
             if hasattr(h, "export"):
                 log(f"{s.id}: файлы виджетов в {geo_stage}")

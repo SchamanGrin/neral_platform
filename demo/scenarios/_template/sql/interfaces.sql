@@ -117,3 +117,22 @@ BEGIN
     ORDER BY c.node_id, c.metric;
 END
 $fn$;
+
+-- summary — образец функции API сценария (scenario.yaml → api): фронтенд вызывает её ручкой
+-- /api/<slug>/fn/summary?month=2025-12-01&period=ytd. Сигнатура для API — одна: (p jsonb) RETURNS jsonb.
+-- Неверный параметр — invalid_parameter_value: web отвечает 422 с этим текстом.
+CREATE OR REPLACE FUNCTION {mart}.summary(p jsonb) RETURNS jsonb
+LANGUAGE plpgsql STABLE AS $fn$
+DECLARE
+    v_period text := coalesce(p ->> 'period', 'month');
+    v_month  date;
+BEGIN
+    IF coalesce(p ->> 'month', '') !~ '^\d{4}-\d{2}-01$' THEN
+        RAISE EXCEPTION 'summary: month — первое число месяца, YYYY-MM-01' USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+    v_month := (p ->> 'month')::date;
+    RETURN jsonb_build_object('period', v_period, 'month', v_month, 'metrics', (
+        SELECT jsonb_object_agg(m.metric, jsonb_build_object('value', m.value, 'yoy', m.yoy, 'status', m.status))
+        FROM {mart}.metric_values('co', 'self', v_period, v_month) m));
+END
+$fn$;

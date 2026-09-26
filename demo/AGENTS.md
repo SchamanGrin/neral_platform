@@ -51,7 +51,8 @@ web/frontend/src/widgets/     виджеты платформы и реестр 
 ```
 
 SQL витрин и функций сценария исполняет платформа по спискам `marts` и `functions` в `scenario.yaml`
-(подстановка `{mart}`, `{raw}`). Код сценария — `scenarios/<id>/generator/hooks.py`: `generate`, `export`, `checks`
+(подстановка `{mart}`, `{raw}`). Данные фронтенду — функции витрины `(p jsonb) → jsonb`, объявленные в
+`scenario.yaml → api`: ручка `/api/<slug>/fn/<имя>` (раздел 3 проекта, образец — `summary` в `_template`). Код сценария — `scenarios/<id>/generator/hooks.py`: `generate`, `export`, `checks`
 и необязательные `build_marts`/`install_functions` для наполнения из Python (раздел 3 проекта). Схемы базы сценарий не выбирает: `neral_core` передаёт их в `ctx` (staging при
 сборке, рабочие при `verify`). Виджеты читают данные только через интерфейсы витрины (раздел 4 проекта).
 Каталог виджетов и их настройки — `core/neral_core/widgets.py` (проверки) и `web/frontend/src/widgets/registry.tsx`

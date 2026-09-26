@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from neral_core import dashboard, pipeline, scenario, widgets
+from neral_core import api, dashboard, pipeline, scenario, widgets
 
 SCHEMA = json.loads(dashboard.SCHEMA.read_text())
 DASH = {
@@ -89,3 +89,15 @@ def test_aurevia_dashboard_is_valid():
     dash, res = dashboard.load(s.dir, s.id)
     assert res.passed, res.details
     assert list(dash["metrics"])[:2] == ["sell_out", "volume"]
+
+
+def test_api_spec_normalizes_and_reports_errors():
+    ok, errs = api.spec({"api": {"summary": {"params": {"month": {"type": "string", "required": True}}},
+                                 "plain": None}})
+    assert not errs
+    assert ok == {"summary": {"params": {"month": {"type": "string", "required": True}}, "cache": True},
+                  "plain": {"params": {}, "cache": True}}
+    _, errs = api.spec({"api": {"Bad-Name": {}, "f": {"params": {"x": {"type": "date"}}}, "g": {"sql": "x"},
+                                "h": {"params": {"y": {"type": "string", "enum": "a"}}}}})
+    assert len(errs) == 4
+    assert api.spec({})[0] == {}

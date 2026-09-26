@@ -1,7 +1,8 @@
 """API платформы Neral demo: один сервис на все сценарии из реестра platform.scenario.
 
-Схема сценария берётся из реестра, не из запроса. Данные — только через интерфейсы витрины <id>_mart
-(metric_values, hierarchy, meta, cfg_dashboard, источники фильтров) и файлы geo/<id>/. Один экран = один запрос
+Схема сценария берётся из реестра, не из запроса. Данные — только через витрину <id>_mart и файлы geo/<id>/:
+функции сценария, объявленные в scenario.yaml → api (/api/<slug>/fn/<name>, с тайм-аутом и предохранителем
+размера), и — пока фронтенд Ауревии не переехал в сценарий — интерфейсы metric_values, hierarchy, meta. Один экран = один запрос
 /api/<slug>/screen: узел, breadcrumb, дочерние узлы с метриками и их геометрия. Статусы, стрелки и пороги считает
 сценарий — фронтенд только рисует. Кэши живут до пересборки сценария (ключ — built_at из реестра): после
 neral build перезапуск web не нужен.
@@ -28,6 +29,7 @@ import orjson
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, ORJSONResponse, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 from psycopg import errors as pg_errors
 from pydantic import BaseModel
@@ -47,6 +49,13 @@ log = logging.getLogger("uvicorn.error")
 RESERVED = {"api", "assets", "health", "scenarios", "platform", "public"}  # = neral_core.scenario.RESERVED
 PERIODS = ("month", "quarter", "ytd", "mat")
 WEB_FILE_RE = re.compile(r"^(theme\.json|overrides\.css|assets/[A-Za-z0-9._/-]+)$")
+DATA_FILE_RE = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$")
+# Лимиты функций сценария (/api/<slug>/fn/<name>): тайм-аут запроса к базе и предохранитель размера ответа —
+# защита общего web от ошибки сценария («функция вернула всю таблицу»), а не бюджет пользователя
+FN_TIMEOUT_MS = int(os.environ.get("NERAL_FN_TIMEOUT_MS", "5000"))
+FN_MAX_BYTES = int(os.environ.get("NERAL_FN_MAX_MB", "20")) * 2 ** 20
+PARAM_TYPES = {"string": (str,), "integer": (int,), "number": (int, float), "boolean": (bool,), "object": (dict,),
+               "array": (list,)}
 
 pool = ConnectionPool(
     conninfo=f"host={os.environ['PGHOST']} port={os.environ.get('PGPORT', '5432')} dbname={os.environ['PGDATABASE']} "
@@ -195,6 +204,37 @@ class Scenario:
             out[key] = opts
         return out
 
+    @cached_property
+    def api(self) -> dict:
+        """Функции витрины, открытые фронтенду: объявление из scenario.yaml → api (кладёт neral build)."""
+        rows = q(f"SELECT value::text AS v FROM {self.mart}.cfg_dashboard WHERE key = 'api'")
+        return json.loads(rows[0]["v"]) if rows else {}
+
+    def fn(self, name: str, params: dict):
+        """Вызов <mart>.<name>(p jsonb) → jsonb с тайм-аутом; ответ кэшируется до пересборки, если объявлено."""
+        spec = self.api[name]
+        body = orjson.dumps(params, option=orjson.OPT_SORT_KEYS)
+        key = ("fn", name, body)
+        if spec["cache"]:
+            hit = self.cache.get(key)
+            if hit is not None:
+                return hit
+        try:
+            with pool.connection() as conn, conn.transaction():
+                conn.execute(f"SET LOCAL statement_timeout = {FN_TIMEOUT_MS}")
+                res = conn.execute(f"SELECT {self.mart}.{name}(%s::jsonb) AS r", (body.decode(),)).fetchone()["r"]
+        except pg_errors.QueryCanceled:
+            raise HTTPException(504, f"Функция {name} не уложилась в {FN_TIMEOUT_MS} мс") from None
+        except pg_errors.InvalidParameterValue as e:
+            raise HTTPException(422, e.diag.message_primary or str(e)) from None
+        size = len(orjson.dumps(res))
+        if size > FN_MAX_BYTES:
+            log.error("%s: функция %s вернула %d байт — больше предохранителя", self.id, name, size)
+            raise HTTPException(500, f"Ответ функции {name} больше предохранителя {FN_MAX_BYTES // 2 ** 20} МБ")
+        if spec["cache"]:
+            self.cache.put(key, res)
+        return res
+
     def _has(self, table: str) -> bool:
         return bool(q("SELECT 1 FROM information_schema.tables WHERE table_schema = %s AND table_name = %s",
                       (self.mart, table)))
@@ -309,6 +349,74 @@ def delete_scenario(scenario_id: str, request: Request):
 
 
 # ---------------------------------------------------------------- сценарий
+
+def _params(declared: dict, given: dict, from_query: bool) -> dict:
+    """Параметры функции по объявлению: неизвестный, недостающий или неверного типа — 422. Из query-строки значения
+    приводятся к объявленному типу (object и array — JSON)."""
+    unknown = sorted(set(given) - set(declared))
+    if unknown:
+        raise HTTPException(422, f"Неизвестные параметры {unknown} (объявлены: {sorted(declared)})")
+    out = {}
+    for k, d in declared.items():
+        if k not in given:
+            if d.get("required"):
+                raise HTTPException(422, f"Нет обязательного параметра {k}")
+            continue
+        v, t = given[k], d["type"]
+        if from_query and t != "string":
+            try:
+                v = {"integer": int, "number": float, "boolean": lambda x: {"true": True, "false": False}[x],
+                     "object": orjson.loads, "array": orjson.loads}[t](v)
+            except (ValueError, KeyError, orjson.JSONDecodeError):
+                raise HTTPException(422, f"Параметр {k}: ожидается {t}") from None
+        if not isinstance(v, PARAM_TYPES[t]) or (isinstance(v, bool) and t in ("integer", "number")):
+            raise HTTPException(422, f"Параметр {k}: ожидается {t}")
+        if "enum" in d and v not in d["enum"]:
+            raise HTTPException(422, f"Параметр {k}: одно из {d['enum']}")
+        out[k] = v
+    return out
+
+
+def _fn(slug: str, name: str, given: dict, from_query: bool):
+    s = scenario(slug)
+    if name not in s.api:
+        raise HTTPException(404, f"У сценария {slug!r} нет функции {name!r} (объявлены: {sorted(s.api)})")
+    return s.fn(name, _params(s.api[name]["params"], given, from_query))
+
+
+@app.get("/api/{slug}/fn/{name}")
+def get_fn(slug: str, name: str, request: Request):
+    """Функция сценария из scenario.yaml → api; параметры — query-строкой."""
+    return _fn(slug, name, dict(request.query_params), True)
+
+
+@app.post("/api/{slug}/fn/{name}")
+async def post_fn(slug: str, name: str, request: Request):
+    """Функция сценария; параметры — JSON-объектом в теле (вложенные object/array, большие наборы)."""
+    try:
+        body = orjson.loads(await request.body() or b"{}")
+    except orjson.JSONDecodeError:
+        raise HTTPException(422, "Тело — JSON-объект параметров") from None
+    if not isinstance(body, dict):
+        raise HTTPException(422, "Тело — JSON-объект параметров")
+    return await run_in_threadpool(_fn, slug, name, body, False)
+
+
+@app.get("/api/{slug}/config")
+def get_config(slug: str):
+    """Конфиг страницы сценария — dashboard.yaml в версии собранных данных."""
+    return scenario(slug).dashboard
+
+
+@app.get("/api/{slug}/files/{path:path}")
+def get_data_file(slug: str, path: str):
+    """Файлы, выгруженные hooks.export при сборке (геометрия и т. п.), в версии собранных данных."""
+    s = scenario(slug)
+    f = s.geo / path
+    if not DATA_FILE_RE.match(path) or ".." in path or not f.is_file():
+        raise HTTPException(404, "Нет файла")
+    return FileResponse(f, headers={"Cache-Control": "no-cache"})
+
 
 @app.get("/api/{slug}/meta")
 def get_meta(slug: str):
