@@ -9,7 +9,9 @@ from datetime import datetime, timezone
 
 from neral_core.checks import CheckResult, from_legacy
 
-from . import __main__ as model_run, geo_export, marts, verify
+from . import __main__ as model_run, geo_export, marts, page_checks, verify
+
+validate_config = page_checks.validate_config  # ссылки и настройки виджетов dashboard.yaml — до генерации
 
 
 def _cfg(ctx) -> dict:
@@ -51,4 +53,4 @@ def checks(ctx) -> list[CheckResult]:
     ok = marts.check(ctx.conn, _cfg(ctx), ctx.raw, ctx.mart, log=ctx.log)
     out.append(CheckResult("MARTS", "Витрины = независимый пересчёт на срезах сценариев и уровне точек", "scenario",
                            ok, "сходятся", "ок" if ok else "есть расхождения (см. лог)"))
-    return out
+    return out + page_checks.run(ctx.conn, ctx.mart, ctx.dashboard, ctx.geo_dir)

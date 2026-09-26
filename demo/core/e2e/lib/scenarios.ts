@@ -7,6 +7,7 @@ import { parse } from "yaml";
 export const REPO = path.resolve(__dirname, "../../..");
 
 export interface WidgetDef { type: string; [k: string]: unknown }
+/** Раздел страницы из dashboard.yaml — как его описывает сценарий (у Ауревии: метрики, фильтры, виджеты). */
 export interface ViewDef { label: string; hierarchy: string; metrics: string[]; filters?: string[]; widgets: WidgetDef[] }
 export interface ScenarioDef {
   id: string;

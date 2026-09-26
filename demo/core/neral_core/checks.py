@@ -1,7 +1,11 @@
 """Проверки: результат, типовые проверки из scenario.yaml → checks (как generic tests в dbt).
 
 Платформа даёт типы, сценарий решает, где их применять. Уровень проверки (level) — кто за неё отвечает:
-platform — сборка и подключение; widget — данные позволяют виджету отрисоваться; scenario — смысл данных.
+platform — сборка и подключение; scenario — данные и смысл.
+
+Контракт типов expect_kpi и rollup: сценарий, который их использует, реализует в витрине функцию
+metric_values(node text, scope text, period text, month date, filters jsonb) → строки node_id, metric, value, yoy,
+short_term, trend_value, status, trend (scope: self | children). Остальным типам функция не нужна.
 """
 from __future__ import annotations
 
@@ -39,7 +43,7 @@ def from_legacy(rows: list[dict], level: str = "scenario") -> list[CheckResult]:
 # ---------------------------------------------------------------- metric_values
 
 def metric_values(conn, mart: str, node: str, scope: str, period: str, month, filters: dict | None = None) -> dict:
-    """{node_id: {metric: {value, yoy, short_term, trend_value, status, trend}}} из интерфейса metric_values."""
+    """{node_id: {metric: {value, yoy, short_term, trend_value, status, trend}}} из функции сценария metric_values."""
     with conn.cursor() as cur:
         cur.execute(f"SELECT node_id, metric, value, yoy, short_term, trend_value, status, trend "
                     f"FROM {mart}.metric_values(%s, %s, %s, %s::date, %s::jsonb)",

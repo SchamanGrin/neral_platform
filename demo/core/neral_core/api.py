@@ -73,3 +73,18 @@ def write(conn, mart: str, api: dict):
     """Объявление — в cfg_dashboard рядом с конфигом дашборда (таблицу создаёт dashboard.write)."""
     with conn.cursor() as cur:
         cur.execute(f"INSERT INTO {mart}.cfg_dashboard VALUES ('api', %s::json)", (json.dumps(api, ensure_ascii=False),))
+
+
+def smoke_samples(manifest: dict) -> tuple[list[dict], list[str]]:
+    """Образцы вызовов для neral smoke (scenario.yaml → smoke): [{fn, params, name?}] по объявленным функциям."""
+    raw, declared = manifest.get("smoke") or [], spec(manifest)[0]
+    if not isinstance(raw, list):
+        return [], ["smoke — список образцов {fn, params, name}"]
+    errs = []
+    for i, x in enumerate(raw):
+        if not isinstance(x, dict) or set(x) - {"fn", "params", "name"} or x.get("fn") not in declared:
+            errs.append(f"smoke[{i}]: {{fn — функция из api, params, name}}")
+        elif not isinstance(x.get("params") or {}, dict):
+            errs.append(f"smoke[{i}].params — объект параметров")
+    return (raw if not errs else []), errs
+

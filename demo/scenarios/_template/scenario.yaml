@@ -18,6 +18,10 @@ api:
       month: {type: string}
       period: {type: string, enum: [month, quarter, ytd, mat]}
 
+# Образцы вызовов для neral smoke: ответ 200, время и размер — в отчёт.
+smoke:
+  - {fn: summary, name: "сводка YTD", params: {period: ytd}}
+
 # Декларативные проверки смысла (типы — core/neral_core/checks.py), выполняются на staging до подмены.
 # Каждый сюжет брифа — expect_kpi через metric_values: то, что видит зритель. Единицы YoY — %.
 checks:

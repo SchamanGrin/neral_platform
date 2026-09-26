@@ -58,7 +58,9 @@ SQL витрин и функций сценария исполняет плат�
 и необязательные `build_marts`/`install_functions` для наполнения из Python (раздел 3 проекта). Схемы базы сценарий не выбирает: `neral_core` передаёт их в `ctx` (staging при
 сборке, рабочие при `verify`). Страница сценария — `scenarios/<id>/web/index.tsx`, данные берёт только через клиент
 `@platform` (конфиг, функции `api`, файлы выгрузки); попадает на сайт после `docker compose up -d --build web`.
-`core/neral_core/widgets.py` и `interfaces.py` — проверки прежних виджетов платформы, до шага 4 перехода (проект, раздел 9).
+Конфиг страницы (`dashboard.yaml`): платформе нужны `title` и дисклеймер `note`; остальное проверяет сценарий —
+своя схема `dashboard.schema.json` и `hooks.validate_config(dash)` (до генерации). Образцы вызовов для `neral smoke` —
+`scenario.yaml → smoke`.
 
 ## Команды
 

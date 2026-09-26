@@ -5,12 +5,12 @@
                                 сборка на staging → проверки → атомарная подмена raw + mart → реестр;
                                 --reuse-raw — без генерации: витрины и проверки поверх рабочего raw
   verify <id>                   проверки платформы, виджетов и сценария по рабочим схемам
-  run <id> <шаг> [аргументы]    один модуль генератора: run aurevia marts --check-only
+  run <id> <шаг> [аргументы]    один модуль генератора сценария (scenarios.<id>.generator.<шаг>)
   grant <id>|--all              права роли web (только чтение) на реестр и витрины; neral build делает сам
   drop <id>                     снять сценарий с показа: данные, файлы виджетов, запись реестра (код остаётся)
   remove <id> [--yes]           удалить сценарий целиком: drop + каталог scenarios/<id>/ (без --yes — что удалит)
   new <id> [название]           scenarios/<id>/ из scenarios/_template
-  smoke <id>|--all [--base URL]  через работающий web: мета, фильтры, экраны views — 200 в бюджет времени
+  smoke <id>|--all [--base URL]  через работающий web: страница, тема, конфиг, образцы вызовов функций (время — в отчёт)
   checksum <id> [--save|--compare [файл]]
                                 контрольные суммы raw и mart; эталон по умолчанию — scenarios/<id>/tests/baseline.json
 """
@@ -58,6 +58,9 @@ def main(argv=None) -> int:
         base = rest[rest.index("--base") + 1] if "--base" in rest else smoke.BASE
         results = [r for i in (sc.available() if rest[0] == "--all" else [rest[0]]) for r in smoke.run(sc.load(i), base)]
         pipeline.report(results)
+        for r in results:  # замеры функций — в отчёт: время и размер ответа
+            if r.check_id.startswith("SMOKE_fn") and r.passed:
+                pipeline.log(f"    {r.check_name}: {r.actual}")
         failed = [r for r in results if not r.passed]
         pipeline.log(f"smoke: {len(results) - len(failed)}/{len(results)} пройдено")
         return 1 if failed else 0

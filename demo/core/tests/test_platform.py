@@ -1,60 +1,39 @@
-"""Unit-тесты платформы без базы: dashboard.yaml (схема и ссылки), каталог виджетов, манифест сценария."""
-import copy
+"""Unit-тесты платформы без базы: валидатор JSON Schema, dashboard.yaml (поля платформы, схема и проверка сценария),
+манифест сценария (SQL-части, api, smoke)."""
 import json
 
 import pytest
 
-from neral_core import api, dashboard, pipeline, scenario, widgets
+from neral_core import api, dashboard, pipeline, scenario
 
-SCHEMA = json.loads(dashboard.SCHEMA.read_text())
-DASH = {
-    "title": "Тест",
-    "metrics": {"sales": {"name": "Продажи", "value_unit": "rub", "yoy_kind": "growth", "yoy_unit": "pct"}},
-    "filters": {"region": {"label": "Регион", "source": "dim_region", "value": "region_id", "text": "name"},
-                "city": {"label": "Город", "source": "dim_city", "value": "city_id", "depends_on": ["region"]}},
-    "views": {"main": {"label": "Главная", "hierarchy": "geo", "metrics": ["sales"], "filters": ["region", "city"],
-                       "widgets": [{"type": "kpi_cards"}, {"type": "filters"}, {"type": "demo:funnel"}]}},
+SCHEMA = {
+    "type": "object", "required": ["metrics"], "additionalProperties": False,
+    "properties": {"metrics": {"type": "object", "additionalProperties": {"$ref": "#/$defs/metric"}},
+                   "type": {"type": "string", "pattern": "^[a-z_]+$"}},
+    "$defs": {"metric": {"type": "object", "required": ["name"],
+                         "properties": {"name": {"type": "string"}, "kind": {"enum": ["growth", "delta"]}}}},
 }
 
 
-def test_valid_dashboard_has_no_errors():
-    assert dashboard.validate(DASH, SCHEMA) == []
-    assert dashboard.references(DASH, "demo") == []
-
-
-def test_schema_reports_missing_field_wrong_enum_and_extra_field():
-    d = copy.deepcopy(DASH)
-    del d["metrics"]["sales"]["name"]
-    d["metrics"]["sales"]["yoy_kind"] = "ratio"
-    d["views"]["main"]["colour"] = "red"
-    errs = " | ".join(dashboard.validate(d, SCHEMA))
-    assert "нет обязательного поля 'name'" in errs
-    assert "'ratio' не из" in errs
-    assert "лишнее поле 'colour'" in errs
-
-
-def test_schema_rejects_bad_widget_type_pattern():
-    d = copy.deepcopy(DASH)
-    d["views"]["main"]["widgets"] = [{"type": "Map View"}]
-    assert any("не соответствует" in e for e in dashboard.validate(d, SCHEMA))
-
-
-def test_references_catch_unknown_metric_filter_dependency_and_widgets():
-    d = copy.deepcopy(DASH)
-    d["views"]["main"]["metrics"].append("margin")
-    d["views"]["main"]["filters"].append("sku")
-    d["filters"]["city"]["depends_on"] = ["country"]
-    d["views"]["main"]["widgets"] += [{"type": "sankey"}, {"type": "other:funnel"}]
-    errs = " | ".join(dashboard.references(d, "demo"))
-    for part in ("нет метрики 'margin'", "нет фильтра 'sku'", "нет фильтра 'country'", "нет виджета 'sankey'",
-                 "виджет чужого сценария"):
+def test_validator_reports_missing_field_wrong_enum_extra_field_and_pattern():
+    assert dashboard.validate({"metrics": {"s": {"name": "Продажи", "kind": "growth"}}}, SCHEMA) == []
+    errs = " | ".join(dashboard.validate({"metrics": {"s": {"kind": "ratio"}}, "colour": "red", "type": "Map View"},
+                                         SCHEMA))
+    for part in ("нет обязательного поля 'name'", "'ratio' не из", "лишнее поле 'colour'", "не соответствует"):
         assert part in errs
 
 
-def test_widgets_used_skips_scenario_widgets_and_collects_views():
-    d = copy.deepcopy(DASH)
-    d["views"]["second"] = copy.deepcopy(d["views"]["main"])
-    assert widgets.used(d) == {"kpi_cards": ["main", "second"], "filters": ["main", "second"]}
+def test_dashboard_needs_title_and_note_then_scenario_schema_and_check(tmp_path):
+    (tmp_path / "dashboard.yaml").write_text("title: Демо\n")
+    dash, res = dashboard.load(tmp_path)
+    assert dash is None and "note" in res.details
+    (tmp_path / "dashboard.yaml").write_text("title: Демо\nnote: демо-данные синтетические\nviews: {}\n")
+    assert dashboard.load(tmp_path)[1].passed  # остальное платформе не нужно
+    (tmp_path / "dashboard.schema.json").write_text(json.dumps({"type": "object", "required": ["metrics"]}))
+    assert "metrics" in dashboard.load(tmp_path)[1].details
+    (tmp_path / "dashboard.schema.json").unlink()
+    dash, res = dashboard.load(tmp_path, lambda d: ["views: пусто"] if not d["views"] else [])
+    assert dash is None and res.details == "views: пусто"
 
 
 def test_scenario_schemas_come_from_id_and_id_is_validated(tmp_path, monkeypatch):
@@ -84,13 +63,6 @@ def test_sql_parts_come_from_manifest_in_order_and_missing_file_fails(tmp_path, 
     assert not pipeline.manifest_check(s).passed
 
 
-def test_aurevia_dashboard_is_valid():
-    s = scenario.load("aurevia")
-    dash, res = dashboard.load(s.dir, s.id)
-    assert res.passed, res.details
-    assert list(dash["metrics"])[:2] == ["sell_out", "volume"]
-
-
 def test_api_spec_normalizes_and_reports_errors():
     ok, errs = api.spec({"api": {"summary": {"params": {"month": {"type": "string", "required": True}}},
                                  "plain": None}})
@@ -101,3 +73,11 @@ def test_api_spec_normalizes_and_reports_errors():
                                 "h": {"params": {"y": {"type": "string", "enum": "a"}}}}})
     assert len(errs) == 4
     assert api.spec({})[0] == {}
+
+
+def test_smoke_samples_must_call_declared_functions():
+    m = {"api": {"summary": {}}, "smoke": [{"fn": "summary", "params": {"period": "ytd"}, "name": "сводка"}]}
+    assert api.smoke_samples(m) == (m["smoke"], [])
+    assert api.smoke_samples({"api": {}, "smoke": [{"fn": "summary"}]})[1]
+    assert api.smoke_samples({"api": {"f": {}}, "smoke": [{"fn": "f", "params": [1]}]})[1]
+

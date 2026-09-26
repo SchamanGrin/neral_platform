@@ -2,7 +2,7 @@
 
 build: dashboard.yaml → generate (или --reuse-raw: рабочий raw без перегенерации) → витрины (scenario.yaml → marts,
        затем hooks.build_marts) → cfg_dashboard → функции (scenario.yaml → functions, затем hooks.install_functions)
-       → export (staging) → проверки платформы, виджетов и сценария → подмена (или отказ; рабочая версия не тронута)
+       → export (staging) → проверки платформы и сценария → подмена (или отказ; рабочая версия не тронута)
        → функции заново в рабочей схеме → реестр.
 SQL-файлы сценария исполняет ядро с подстановкой {mart} и {raw} — именами схем из ctx.
 verify: те же проверки (кроме проверок модели из generate) по рабочим схемам.
@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import admin, api, checks as chk, dashboard, db, interfaces, widgets
+from . import admin, api, checks as chk, dashboard, db
 from .checks import CheckResult
 from .scenario import REPO, Scenario
 
@@ -78,8 +78,8 @@ def install_functions(ctx: Ctx, h):
 
 
 def manifest_check(s: Scenario) -> CheckResult:
-    name = "scenario.yaml: SQL-части на месте, объявление api без ошибок"
-    errs = api.spec(s.manifest)[1]
+    name = "scenario.yaml: SQL-части на месте, объявления api и smoke без ошибок"
+    errs = api.spec(s.manifest)[1] + api.smoke_samples(s.manifest)[1]
     for part in ("marts", "functions"):
         try:
             s.sql_files(part)
@@ -96,14 +96,8 @@ def geo_dirs(s: Scenario) -> tuple[Path, Path]:
 # ---------------------------------------------------------------- проверки
 
 def platform_checks(ctx: Ctx) -> list[CheckResult]:
-    """Функции api сценария на месте; интерфейсы, нужные виджетам сценария, реализованы; контракты используемых
-    виджетов выполнены."""
-    used = widgets.used(ctx.dashboard)
-    out = [interfaces.CATALOG[i](ctx.conn, ctx.mart, ctx.dashboard, ctx.geo_dir) for i in widgets.interfaces(ctx.dashboard)]
-    if all(r.passed for r in out):  # контракт виджета имеет смысл, только если интерфейсы на месте
-        for t, views in used.items():
-            out += widgets.CATALOG[t][1](ctx.conn, ctx.mart, ctx.dashboard, ctx.geo_dir, views)
-    return api.check_functions(ctx.conn, ctx.mart, api.spec(ctx.scenario.manifest)[0]) + out
+    """Функции api сценария на месте и с сигнатурой (jsonb) → jsonb | json."""
+    return api.check_functions(ctx.conn, ctx.mart, api.spec(ctx.scenario.manifest)[0])
 
 
 def all_checks(ctx: Ctx, h) -> list[CheckResult]:
@@ -181,7 +175,8 @@ def build(s: Scenario, seed: int | None = None, reuse_raw: bool = False) -> int:
     t0 = time.time()
     sch = s.schemas
     geo_live, geo_stage = geo_dirs(s)
-    dash, dres = dashboard.load(s.dir, s.id)
+    h = hooks(s)
+    dash, dres = dashboard.load(s.dir, getattr(h, "validate_config", None))
     mres = manifest_check(s)
     conn = db.connect()
     lock(conn, s)
@@ -192,7 +187,6 @@ def build(s: Scenario, seed: int | None = None, reuse_raw: bool = False) -> int:
         register(conn, s, "failed", bad, seed)
         return 1
     register(conn, s, "building", seed=seed)
-    h = hooks(s)
     with conn.cursor() as cur:
         if reuse_raw:
             cur.execute("SELECT to_regnamespace(%s) IS NOT NULL", (sch["schema"],))
@@ -258,13 +252,14 @@ def build(s: Scenario, seed: int | None = None, reuse_raw: bool = False) -> int:
 
 def verify(s: Scenario) -> int:
     """Проверки по рабочим схемам. Ничего не пишет."""
-    dash, dres = dashboard.load(s.dir, s.id)
+    h = hooks(s)
+    dash, dres = dashboard.load(s.dir, getattr(h, "validate_config", None))
     results = [dres]
     if dash is not None:
         conn = db.connect()
         sch = s.schemas
         ctx = Ctx(s, s.config(), conn, sch["schema"], sch["mart_schema"], geo_dirs(s)[0], dash)
-        results += all_checks(ctx, hooks(s))
+        results += all_checks(ctx, h)
     report(results)
     failed = [r for r in results if not r.passed]
     log(f"{s.id}: {len(results) - len(failed)}/{len(results)} проверок пройдено")

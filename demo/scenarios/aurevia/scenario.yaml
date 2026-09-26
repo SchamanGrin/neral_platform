@@ -28,6 +28,15 @@ api:
       <<: *screen
       groups: {type: object, required: true}
 
+# Образцы вызовов для neral smoke: корни обоих views, уровень ниже и крупнейший лист (15 тыс. точек).
+smoke:
+  - {fn: page, params: {}}
+  - {fn: node_self, name: "CD: корень", params: {view: cd, node: cd, period: month, month: "2026-08-01"}}
+  - {fn: node_children, name: "CD: зоны", params: {view: cd, node: cd, period: month, month: "2026-08-01"}}
+  - {fn: node_children, name: "CD: регионы зоны Юг", params: {view: cd, node: "cd:6", period: month, month: "2026-08-01"}}
+  - {fn: node_children, name: "CE: округа", params: {view: ce, node: ce, period: month, month: "2026-08-01"}}
+  - {fn: node_children, name: "CE: точки крупнейшего города, MAT", params: {view: ce, node: "ce:ct1", period: mat, month: "2026-08-01"}}
+
 # Декларативные проверки (типы — core/neral_core/checks.py) выполняются на staging до подмены.
 # Сюжеты ТЗ через metric_values — то, что видит зритель. Единицы: YoY темпов в %, Δ доли и WD в п.п.
 # Сюжет F (3 SKU вместе) фильтром одного SKU не выражается — его проверяет hooks.checks (VERIFY).
@@ -75,6 +84,6 @@ checks:
      filters: {category: Уход за лицом}, expect: {sell_out: {yoy: [null, 0]}}}
   # ---- аддитивность ₽ и шт. по обеим иерархиям (правило модели: метрики аддитивны по узлам)
   - {type: rollup, id: cd, name: "CD: Sell-out и Volume дочерних узлов в сумме = узлу", nodes: [cd, "cd:6"],
-     metrics: [sell_out, volume], period: month, month: 2026-08-01}
+     metrics: [sell_out, volume], period: month, month: "2026-08-01"}
   - {type: rollup, id: ce, name: "CE: Sell-out и Volume дочерних узлов в сумме = узлу", nodes: [ce, "ce:fd4"],
-     metrics: [sell_out, volume], period: ytd, month: 2026-08-01}
+     metrics: [sell_out, volume], period: ytd, month: "2026-08-01"}
