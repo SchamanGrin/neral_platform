@@ -1,0 +1,67 @@
+# Neral demo: PostgreSQL, сервис визуализации web и генератор данных gen (запуск по требованию).
+# Развёртывание с нуля — ./deploy.sh. Настройки — .env (шаблон .env.example); без .env обязателен только PGPASSWORD.
+name: neral-demo
+
+x-pg-env: &pg-env
+  PGHOST: postgres
+  PGPORT: 5432
+  PGDATABASE: ${PGDATABASE:-neral}
+  PGUSER: ${PGUSER:-neral}
+  PGPASSWORD: ${PGPASSWORD:?не задан PGPASSWORD — запустите ./deploy.sh или создайте .env из .env.example}
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:16}
+    container_name: ${COMPOSE_PROJECT_NAME:-neral-demo}-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${PGDATABASE:-neral}
+      POSTGRES_USER: ${PGUSER:-neral}
+      POSTGRES_PASSWORD: ${PGPASSWORD}
+    ports:
+      - "${PGPORT:-5433}:5432"
+    command: >
+      postgres -c shared_buffers=512MB -c maintenance_work_mem=512MB
+               -c max_wal_size=4GB -c checkpoint_timeout=15min
+               -c synchronous_commit=off
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  # Сервис визуализации (web/): API + фронтенд. Сборка: docker compose build web; запуск: docker compose up -d web.
+  # Postgres при этом не пересобирается и не перезапускается. Геометрия карты — из тома geodata (его пишет gen).
+  web:
+    build: ./web
+    image: ${COMPOSE_PROJECT_NAME:-neral-demo}-web
+    container_name: ${COMPOSE_PROJECT_NAME:-neral-demo}-web
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: *pg-env
+    ports:
+      - "${WEB_PORT:-8080}:8080"
+    volumes:
+      - geodata:/app/data/geo:ro
+  # Генератор: данные → витрины → сверка → геометрия карты. Не стартует с up, только
+  # docker compose run --rm gen (полный прогон ~7 мин) или отдельная команда, напр. ... gen python -m aurevia_gen.marts
+  gen:
+    build:
+      context: .
+      additional_contexts:
+        wheels: ${GEN_WHEELS_DIR:-docker/wheels}
+    image: ${COMPOSE_PROJECT_NAME:-neral-demo}-gen
+    profiles: [tools]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: *pg-env
+    volumes:
+      - ./cache/osm:/app/cache/osm
+      - geodata:/app/web/data/geo
+volumes:
+  pgdata:
+  geodata:

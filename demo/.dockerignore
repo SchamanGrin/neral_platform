@@ -1,0 +1,8 @@
+*
+!requirements.txt
+!config.yaml
+!sql/
+!tests/
+!docker/pipeline.sh
+!aurevia_gen/
+**/__pycache__

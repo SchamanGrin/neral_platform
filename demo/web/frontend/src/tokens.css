@@ -1,0 +1,58 @@
+/* Design tokens — единственный источник цветов, шрифтов и размеров.
+   Цвета статусов читает и карта (MapLibre) через getComputedStyle: одинаковая семантика
+   у карточки, подписи, полигона, маркера и tooltip (п. 31 ТЗ). Pixel-perfect правки — здесь. */
+:root {
+  /* статус YoY */
+  --status-positive: #1f9d6b;
+  --status-positive-soft: #cdeee0;
+  --status-neutral: #8a94a6;
+  --status-neutral-soft: #e4e8ee;
+  --status-negative: #d6453d;
+  --status-negative-soft: #f8d5d2;
+  --status-no-data: #c3c9d3;
+  --status-no-data-soft: #f1f3f6;
+
+  /* поверхность и текст */
+  --bg-page: #f4f5f7;
+  --bg-surface: #ffffff;
+  --bg-map: #eef1f5;
+  --map-land: #e7eaef;
+  --map-land-line: #ffffff;
+  --map-node: #cbd3de;
+  --map-node-hover: #b7c2d1;
+  --map-node-line: #ffffff;
+  --map-outline: #5b6778;
+  --ink: #1b2330;
+  --ink-2: #4a5568;
+  --ink-3: #7b8594;
+  --line: #e2e6ec;
+  --accent: #2f5bea;
+  --accent-soft: #e7edfd;
+
+  /* типографика */
+  --font: "Inter", "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif;
+  --fs-xs: 11px;
+  --fs-sm: 12px;
+  --fs-md: 14px;
+  --fs-lg: 16px;
+  --fs-kpi: 30px;
+  --fw-regular: 400;
+  --fw-medium: 500;
+  --fw-bold: 650;
+
+  /* геометрия */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --gap-xs: 4px;
+  --gap-sm: 8px;
+  --gap-md: 12px;
+  --gap-lg: 16px;
+  --gap-xl: 24px;
+  --shadow-card: 0 1px 2px rgba(20, 30, 50, 0.06), 0 1px 1px rgba(20, 30, 50, 0.04);
+  --shadow-pop: 0 8px 24px rgba(20, 30, 50, 0.16);
+
+  /* маркеры карты, px */
+  --donut-size: 18;
+  --donut-width: 5;
+}
