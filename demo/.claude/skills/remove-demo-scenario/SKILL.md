@@ -51,7 +51,7 @@ curl -s -X DELETE -H "X-Admin-Token: $NERAL_ADMIN_TOKEN" http://<host>:8080/api/
 ```bash
 docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc \
   "SELECT count(*) FROM pg_namespace WHERE nspname LIKE '"'"'<id>\_%'"'"'"'   # 0
-curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/api/<slug>/meta   # 404
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/api/<slug>/config   # 404
 docker compose run --rm gen neral smoke --all          # остальные сценарии живы
 ```
 

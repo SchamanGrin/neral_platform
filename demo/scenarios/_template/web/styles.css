@@ -4,7 +4,11 @@
 .tpl { max-width: 1100px; margin: 0 auto; padding: var(--gap-xl); }
 .tpl__header { font-size: var(--fs-lg); display: flex; gap: var(--gap-sm); align-items: baseline; }
 .tpl__header a { color: var(--ink-3); text-decoration: none; }
-.tpl__note, .tpl__period { color: var(--ink-3); font-size: var(--fs-sm); }
+.tpl__note { color: var(--ink-3); font-size: var(--fs-sm); }
+.tpl__periods { display: flex; gap: var(--gap-xs); align-items: center; margin: var(--gap-lg) 0; }
+.tpl__periods button { border: 1px solid var(--line); background: var(--bg-surface); border-radius: var(--radius-sm);
+  padding: 4px 10px; cursor: pointer; }
+.tpl__periods button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .tpl__cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: var(--gap-md); }
 .tpl__card { padding: var(--gap-lg); background: var(--bg-surface); border: 1px solid var(--line);
   border-radius: var(--radius-lg); box-shadow: var(--shadow-card); }
