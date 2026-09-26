@@ -66,8 +66,7 @@ def geo_dirs(s: Scenario) -> tuple[Path, Path]:
 def platform_checks(ctx: Ctx) -> list[CheckResult]:
     """Интерфейсы, нужные виджетам сценария, реализованы; контракты используемых виджетов выполнены."""
     used = widgets.used(ctx.dashboard)
-    need = sorted({i for t in used for i in widgets.CATALOG[t][0]})
-    out = [interfaces.CATALOG[i](ctx.conn, ctx.mart, ctx.dashboard, ctx.geo_dir) for i in need]
+    out = [interfaces.CATALOG[i](ctx.conn, ctx.mart, ctx.dashboard, ctx.geo_dir) for i in widgets.interfaces(ctx.dashboard)]
     if all(r.passed for r in out):  # контракт виджета имеет смысл, только если интерфейсы на месте
         for t, views in used.items():
             out += widgets.CATALOG[t][1](ctx.conn, ctx.mart, ctx.dashboard, ctx.geo_dir, views)

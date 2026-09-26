@@ -6,6 +6,8 @@ interface Props {
   defs: MetricDef[];
   showManager: boolean;
   showValues: boolean;
+  /** Метрики узла ещё считаются (кластер карты). */
+  pending?: boolean;
   x: number;
   y: number;
   bounds: { width: number; height: number };
@@ -13,7 +15,7 @@ interface Props {
 
 /** Hover-карточка: все KPI view независимо от режима карты (п. 15, 25 ТЗ). Ответственный и значения —
  *  по настройкам виджета (tooltip_manager, tooltip_values). */
-export function Tooltip({ node, defs, showManager, showValues, x, y, bounds }: Props) {
+export function Tooltip({ node, defs, showManager, showValues, pending, x, y, bounds }: Props) {
   const w = 300;
   const left = x + 16 + w > bounds.width ? x - w - 16 : x + 16;
   const top = Math.min(Math.max(8, y - 20), Math.max(8, bounds.height - 300));
@@ -27,7 +29,8 @@ export function Tooltip({ node, defs, showManager, showValues, x, y, bounds }: P
         </div>
       )}
       {node.type === "outlet" && <div className="tooltip__person"><span>Точка продаж</span></div>}
-      {defs.map((d) => {
+      {pending && <div className="tooltip__person"><span>Метрики кластера считаются…</span></div>}
+      {!pending && defs.map((d) => {
         const m = node.metrics[d.metric];
         return (
           <div className="tooltip__metric" key={d.metric}>

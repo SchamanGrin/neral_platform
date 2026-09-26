@@ -7,7 +7,7 @@ import maplibregl, {
 import { useEffect, useRef, useState } from "react";
 import type { MetricDef, NodeData, Status } from "../api";
 import { ARROW, formatDelta } from "../format";
-import { useMapWidget } from "../platform/hooks";
+import { useMapWidget, type ClusterFeature } from "../platform/hooks";
 import { donutArcs, readTheme, type Theme } from "../theme";
 import { Breadcrumb } from "../components/Breadcrumb";
 import { donutSvg } from "../components/Donut";
@@ -15,7 +15,6 @@ import { Tooltip } from "../components/Tooltip";
 import type { WidgetProps } from "./types";
 
 const EMPTY: GeoJSON.FeatureCollection = { type: "FeatureCollection", features: [] };
-const CLUSTER_FROM = 300; // кластеризуем, если точек больше (п. 33 ТЗ); настройка cluster_from
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 
@@ -23,23 +22,52 @@ function statusOf(n: NodeData, metric: string): Status {
   return n.metrics[metric]?.status ?? "no_data";
 }
 
-/** Картинки маркеров рисуются по запросу MapLibre (styleimagemissing): бублик, кольцо, число кластера. */
+const clusterSize = (n: number) => (n < 50 ? 28 : n < 250 ? 34 : n < 1000 ? 42 : 50);
+const abbr = (n: number) => (n < 10000 ? String(n) : `${Math.round(n / 1000)}k`);
+
+/** Картинки маркеров рисуются по запросу MapLibre (styleimagemissing): бублик, кольцо, кластер.
+ *  Кластер cl:<число>[:<статусы>|:pending]: без статусов — заливка с числом; pending — метрики считаются;
+ *  со статусами — бублик метрик группы (как у точки) с числом внутри. */
 function drawImage(id: string, t: Theme): { width: number; height: number; data: Uint8ClampedArray } | null {
   const dpr = 2;
   const [kind, ...rest] = id.split(":");
-  if (kind === "cnt") {
-    const text = rest[0];
+  if (kind === "cl") {
+    const n = Number(rest[0]);
+    const statuses = rest.slice(1);
+    const size = clusterSize(n) * dpr;
+    const w = Math.max(t.donutWidth, 5) * dpr;
     const c = document.createElement("canvas");
+    c.width = c.height = size;
     const ctx = c.getContext("2d")!;
+    const r = (size - w) / 2 - dpr * 0.5;
+    ctx.beginPath();
+    ctx.arc(size / 2, size / 2, size / 2 - dpr * 0.5, 0, Math.PI * 2);
+    ctx.fillStyle = statuses.length ? "#fff" : t.outline;
+    ctx.fill();
+    ctx.lineWidth = w;
+    if (statuses[0] === "pending") {
+      ctx.strokeStyle = t.statusSoft.no_data;
+      ctx.beginPath();
+      ctx.arc(size / 2, size / 2, r, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (statuses.length) {
+      donutArcs(statuses.length).forEach(([a0, a1], i) => {
+        ctx.strokeStyle = t.status[statuses[i] as Status] ?? t.status.no_data;
+        ctx.beginPath();
+        ctx.arc(size / 2, size / 2, r, ((a0 - 90) * Math.PI) / 180, ((a1 - 90) * Math.PI) / 180);
+        ctx.stroke();
+      });
+    } else {
+      ctx.lineWidth = 1.5 * dpr;
+      ctx.strokeStyle = "#fff";
+      ctx.stroke();
+    }
     ctx.font = `600 ${11 * dpr}px ${t.font}`;
-    c.width = Math.ceil(ctx.measureText(text).width) + 2 * dpr;
-    c.height = 14 * dpr;
-    ctx.font = `600 ${11 * dpr}px ${t.font}`;
-    ctx.fillStyle = "#fff";
+    ctx.fillStyle = statuses.length ? t.ink : "#fff";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(text, c.width / 2, c.height / 2 + dpr);
-    return { width: c.width, height: c.height, data: ctx.getImageData(0, 0, c.width, c.height).data };
+    ctx.fillText(abbr(n), size / 2, size / 2 + dpr * 0.5);
+    return { width: size, height: size, data: ctx.getImageData(0, 0, size, size).data };
   }
   if (kind !== "donut" && kind !== "ring") return null;
   const size = t.donutSize * dpr;
@@ -96,9 +124,8 @@ interface LabelRec { marker: maplibregl.Marker; el: HTMLDivElement; bbox: [numbe
 /** Карта с drill-down по иерархии (hierarchy + geometry + metric_values): полигоны узлов, на листе — точки.
  *  Логика и данные — useMapWidget; настройки — map в dashboard.yaml (neral_core.widgets.SETTINGS). */
 export function MapWidget({ config }: WidgetProps) {
-  const { screen, background, defs, selected, loading, notice, error, settings, hierarchy, filterPath } = useMapWidget(config);
+  const { screen, background, defs, selected, loading, notice, error, settings, hierarchy, filterPath, clusters } = useMapWidget(config);
   const onDrill = hierarchy.go;
-  const clusterFrom = settings.cluster_from ?? CLUSTER_FROM;
   const box = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MLMap | null>(null);
@@ -109,6 +136,10 @@ export function MapWidget({ config }: WidgetProps) {
   const fitted = useRef<string | null>(null);
   const drill = useRef(onDrill);
   drill.current = onDrill;
+  const cl = useRef(clusters);
+  cl.current = clusters;
+  /** Перерисовка точек и кластеров под текущий масштаб; force — после загрузки метрик кластеров. */
+  const renderPoints = useRef<(force?: boolean) => void>(() => {});
   const [ready, setReady] = useState(false);
   const [tip, setTip] = useState<{ node: NodeData; x: number; y: number } | null>(null);
 
@@ -181,6 +212,7 @@ export function MapWidget({ config }: WidgetProps) {
         if (id && byId.current.get(id)?.has_children) drill.current(id);
       });
       map.on("moveend", () => declutter(map));
+      map.on("zoom", () => renderPoints.current());
       map.on("resize", () => declutter(map)); // высота карты меняется вместе с фильтрами
       setReady(true);
     });
@@ -230,43 +262,59 @@ export function MapWidget({ config }: WidgetProps) {
       map.setPaintProperty("nodes-fill", "fill-opacity", 1);
     }
 
-    // точки: бублик из трёх сегментов или одноцветное кольцо (п. 16–17 ТЗ), кластеры при плотности
-    for (const id of ["points", "clusters", "cluster-count"]) if (map.getLayer(id)) map.removeLayer(id);
+    // точки: бублик из трёх сегментов или одноцветное кольцо (п. 16–17 ТЗ); при плотности — кластеры
+    // (usePointClusters), у кластера — бублик метрик группы, если включён cluster_values
+    if (map.getLayer("points")) map.removeLayer("points");
     if (map.getSource("points")) map.removeSource("points");
+    renderPoints.current = () => {};
     if (!geo) {
       const pts = screen.children.filter((c) => c.lat !== null && c.lon !== null);
-      map.addSource("points", {
-        type: "geojson",
-        cluster: pts.length > clusterFrom,
-        clusterRadius: 36,
-        clusterMaxZoom: 14,
-        data: {
-          type: "FeatureCollection",
-          features: pts.map((c) => ({
-            type: "Feature",
-            geometry: { type: "Point", coordinates: [c.lon!, c.lat!] },
-            properties: {
-              node_id: c.id,
-              icon: selected ? `ring:${statusOf(c, selected)}` : `donut:${defs.map((d) => statusOf(c, d.metric)).join(":")}`,
-            },
-          })),
+      const pointIcon = (c: NodeData) =>
+        selected ? `ring:${statusOf(c, selected)}` : `donut:${defs.map((d) => statusOf(c, d.metric)).join(":")}`;
+      const clusterIcon = (id: number, n: number) => {
+        const k = cl.current;
+        if (!k.enabled) return `cl:${n}`;
+        if (!k.loaded(id)) return `cl:${n}:pending`;
+        const g = k.node(id, n);
+        const st = (m: string) => g.metrics[m]?.status ?? "no_data";
+        return selected ? `cl:${n}:${st(selected)}` : `cl:${n}:${defs.map((d) => st(d.metric)).join(":")}`;
+      };
+      const feature = (f: ClusterFeature): GeoJSON.Feature => {
+        const p = f.properties;
+        if (p.cluster) {
+          const id = p.cluster_id as number;
+          const n = p.point_count as number;
+          return { ...f, properties: { cluster_id: id, point_count: n, icon: clusterIcon(id, n) } };
+        }
+        const c = byId.current.get((p as { node_id: string }).node_id)!;
+        return { ...f, properties: { node_id: c.id, icon: pointIcon(c) } };
+      };
+      const plain: GeoJSON.FeatureCollection = {
+        type: "FeatureCollection",
+        features: pts.map((c) => ({
+          type: "Feature", geometry: { type: "Point", coordinates: [c.lon!, c.lat!] }, properties: { node_id: c.id, icon: pointIcon(c) },
+        })),
+      };
+      // данные — сразу при создании источника: setData сразу после addSource MapLibre может потерять
+      let shown = Math.floor(map.getZoom());
+      const atZoom = (z: number): GeoJSON.FeatureCollection => ({ type: "FeatureCollection", features: cl.current.at(z).map(feature) });
+      map.addSource("points", { type: "geojson", data: clusters.index ? atZoom(shown) : plain });
+      map.addLayer({
+        id: "points", type: "symbol", source: "points",
+        layout: {
+          "icon-image": ["get", "icon"], "icon-allow-overlap": true, "icon-ignore-placement": true,
+          // крупные кластеры — выше мелких и точек
+          "symbol-sort-key": ["coalesce", ["get", "point_count"], 0],
         },
       });
-      map.addLayer({
-        id: "clusters", type: "circle", source: "points", filter: ["has", "point_count"],
-        paint: {
-          "circle-color": t.outline, "circle-opacity": 0.85, "circle-stroke-color": "#fff", "circle-stroke-width": 1.5,
-          "circle-radius": ["step", ["get", "point_count"], 13, 50, 17, 250, 22, 1000, 28],
-        },
-      });
-      map.addLayer({
-        id: "cluster-count", type: "symbol", source: "points", filter: ["has", "point_count"],
-        layout: { "icon-image": ["concat", "cnt:", ["get", "point_count_abbreviated"]], "icon-allow-overlap": true },
-      });
-      map.addLayer({
-        id: "points", type: "symbol", source: "points", filter: ["!", ["has", "point_count"]],
-        layout: { "icon-image": ["get", "icon"], "icon-allow-overlap": true, "icon-ignore-placement": true },
-      });
+      if (clusters.index) {
+        renderPoints.current = (force) => {
+          const z = Math.floor(map.getZoom());
+          if (z === shown && !force) return;
+          shown = z;
+          (map.getSource("points") as GeoJSONSource | undefined)?.setData(atZoom(z));
+        };
+      }
     }
 
     // HTML-подписи территорий: три KPI или один выбранный; перекрывающиеся скрываются (п. 33 ТЗ)
@@ -306,38 +354,46 @@ export function MapWidget({ config }: WidgetProps) {
       if (!b.isEmpty()) map.fitBounds(b, { padding: 48, maxZoom: 13, duration: 600 });
     }
     requestAnimationFrame(() => declutter(map));
-  }, [ready, screen, selected, defs, clusterFrom]);
+  }, [ready, screen, selected, defs, clusters.index]);
 
-  // ---------------------------------------------------------------- hover и клик по точкам
+  // метрики кластеров пришли — кластеры перерисовываются бубликами
+  useEffect(() => {
+    if (ready) renderPoints.current(true);
+  }, [ready, clusters.pending]);
+
+  // ---------------------------------------------------------------- hover и клик по точкам и кластерам
   useEffect(() => {
     const map = mapRef.current;
     if (!ready || !map) return;
     const move = (e: MapLayerMouseEvent) => {
-      const id = e.features?.[0]?.properties?.node_id as string | undefined;
-      const n = id ? byId.current.get(id) : undefined;
+      const p = e.features?.[0]?.properties;
+      if (p?.cluster_id !== undefined) {
+        map.getCanvas().style.cursor = "zoom-in";
+        const k = cl.current;
+        setTip(k.enabled ? { node: k.node(p.cluster_id as number, p.point_count as number), x: e.point.x, y: e.point.y } : null);
+        return;
+      }
+      const n = p?.node_id ? byId.current.get(p.node_id as string) : undefined;
       map.getCanvas().style.cursor = "default";
       setTip(n ? { node: n, x: e.point.x, y: e.point.y } : null);
     };
     const leave = () => { map.getCanvas().style.cursor = ""; setTip(null); };
-    const clusterClick = async (e: MapLayerMouseEvent) => {
+    const click = (e: MapLayerMouseEvent) => {
       const f = e.features?.[0];
-      const src = map.getSource("points") as GeoJSONSource | undefined;
-      if (!f || !src) return;
-      const zoom = await src.getClusterExpansionZoom(f.properties!.cluster_id as number);
-      map.easeTo({ center: (f.geometry as GeoJSON.Point).coordinates as [number, number], zoom });
+      if (f?.properties?.cluster_id === undefined) return;
+      setTip(null);
+      map.easeTo({
+        center: (f.geometry as GeoJSON.Point).coordinates as [number, number],
+        zoom: cl.current.expansionZoom(f.properties.cluster_id as number),
+      });
     };
-    const clusterEnter = () => { map.getCanvas().style.cursor = "zoom-in"; };
     map.on("mousemove", "points", move);
     map.on("mouseleave", "points", leave);
-    map.on("click", "clusters", clusterClick);
-    map.on("mouseenter", "clusters", clusterEnter);
-    map.on("mouseleave", "clusters", leave);
+    map.on("click", "points", click);
     return () => {
       map.off("mousemove", "points", move);
       map.off("mouseleave", "points", leave);
-      map.off("click", "clusters", clusterClick);
-      map.off("mouseenter", "clusters", clusterEnter);
-      map.off("mouseleave", "clusters", leave);
+      map.off("click", "points", click);
     };
   }, [ready]);
 
@@ -409,10 +465,15 @@ export function MapWidget({ config }: WidgetProps) {
             </>
           )}
           {screen?.child_type === "outlet" && <div className="legend__row">Точки: наведите для деталей, кластер — приблизить</div>}
+          {clusters.index && clusters.enabled && (
+            <div className="legend__row">{clusters.pending ? "Кластеры: метрики считаются…" : clusters.error ? "Кластеры: метрики недоступны" : "Кластер: метрики группы и общий ответственный"}</div>
+          )}
         </div>
       )}
       {tip && box.current && (
-        <Tooltip node={tip.node} defs={defs} x={tip.x} y={tip.y} showManager={!!settings.tooltip_manager}
+        <Tooltip node={tip.node} defs={defs} x={tip.x} y={tip.y}
+                 showManager={!!settings.tooltip_manager || tip.node.type === "cluster"}
+                 pending={tip.node.type === "cluster" && clusters.pending}
                  showValues={!!settings.tooltip_values}
                  bounds={{ width: box.current.clientWidth, height: box.current.clientHeight }} />
       )}

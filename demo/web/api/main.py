@@ -8,6 +8,7 @@ neral build перезапуск web не нужен.
 """
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import logging
@@ -29,6 +30,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, ORJSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from psycopg import errors as pg_errors
+from pydantic import BaseModel
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
@@ -38,6 +40,7 @@ STATIC = Path(os.environ.get("NERAL_STATIC_DIR", APP_DIR / "frontend" / "dist"))
 SCENARIOS = Path(os.environ.get("NERAL_SCENARIOS_DIR", APP_DIR.parent / "scenarios"))
 CACHE_MB = int(os.environ.get("NERAL_CACHE_MB", "128"))  # на воркер: ответ уровня точек — до 9 МБ
 REGISTRY_TTL = 3.0
+MAX_GROUP_EDGES = 200_000  # дерево кластеров: ~2 ребра на точку, крупнейший лист Ауревии — 15 тыс. точек
 # Ручка удаления сценария (для агентов и администраторов, в интерфейсе её нет) — только если задан токен
 ADMIN_TOKEN = os.environ.get("NERAL_ADMIN_TOKEN", "")
 log = logging.getLogger("uvicorn.error")
@@ -353,11 +356,8 @@ def _no_data(n: dict) -> bool:
     return all(m["status"] == "no_data" for m in n["metrics"].values())
 
 
-@app.get("/api/{slug}/screen")
-def get_screen(slug: str, request: Request, view: str, node: str, period: str, month: date):
-    """Экран: узел + breadcrumb + дочерние узлы. Фильтры — параметры с ключами из dashboard.yaml (только фильтры
-    view). Если в узле после фильтров нет данных — поднимаемся к ближайшему родителю с данными, adjusted = true."""
-    s = scenario(slug)
+def _context(s: Scenario, view: str, node: str, period: str, month: date, params: dict) -> tuple:
+    """Контекст экрана проверяется по dashboard.yaml; фильтры — кортежем (часть ключа кэша)."""
     meta = s.meta
     if view not in meta["views"]:
         raise HTTPException(404, f"Нет view {view!r}")
@@ -368,15 +368,25 @@ def get_screen(slug: str, request: Request, view: str, node: str, period: str, m
     if month.day != 1:
         raise HTTPException(422, "month — первое число месяца")
     allowed = set(meta["views"][view]["filters"])
-    params = {k: v for k, v in request.query_params.items() if k not in ("view", "node", "period", "month")}
     bad = sorted(set(params) - allowed)
     if bad:
         raise HTTPException(422, f"Фильтры {bad} недоступны во view {view} (доступны: {sorted(allowed)})")
-    flt = tuple(sorted((k, v) for k, v in params.items() if v != ""))
+    flt = tuple(sorted((k, str(v)) for k, v in params.items() if v != ""))
     opts = s.filter_options
     unknown = [f"{k}={v}" for k, v in flt if not any(str(o["value"]) == v for o in opts.get(k, []))]
     if unknown:  # иначе опечатка в значении даёт «нет данных», а не ошибку
         raise HTTPException(422, f"Нет таких значений фильтров: {', '.join(unknown)}")
+    return flt
+
+
+@app.get("/api/{slug}/screen")
+def get_screen(slug: str, request: Request, view: str, node: str, period: str, month: date):
+    """Экран: узел + breadcrumb + дочерние узлы. Фильтры — параметры с ключами из dashboard.yaml (только фильтры
+    view). Если в узле после фильтров нет данных — поднимаемся к ближайшему родителю с данными, adjusted = true."""
+    s = scenario(slug)
+    meta = s.meta
+    params = {k: v for k, v in request.query_params.items() if k not in ("view", "node", "period", "month")}
+    flt = _context(s, view, node, period, month, params)
     requested = node
     while True:
         self_f = executor.submit(s.kpi, node, "self", period, month, flt)
@@ -402,6 +412,45 @@ def get_screen(slug: str, request: Request, view: str, node: str, period: str, m
         "adjusted": node != requested, "path": _path(s, node), "child_type": child_type,
         "children": children, "geometry": geometry, "outline": feats.get(node),
     }
+
+
+class GroupsRequest(BaseModel):
+    view: str
+    node: str
+    period: str
+    month: date
+    filters: dict[str, str | int] = {}
+    groups: dict[str, str]  # «точка или группа → родительская группа» — дерево кластеров всех масштабов
+
+
+@app.post("/api/{slug}/groups")
+def post_groups(slug: str, body: GroupsRequest):
+    """Метрики и ответственный групп точек листа (кластеры карты, интерфейс group_values). Один запрос на экран:
+    дерево кластеров всех масштабов, дальше зум карты данных не запрашивает."""
+    s = scenario(slug)
+    flt = _context(s, body.view, body.node, body.period, body.month, body.filters)
+    if not s.nodes[body.node]["is_leaf"]:
+        raise HTTPException(422, f"Узел {body.node} — не лист: у него нет точек")
+    if len(body.groups) > MAX_GROUP_EDGES:
+        raise HTTPException(413, f"Слишком большое дерево групп: {len(body.groups)} > {MAX_GROUP_EDGES}")
+    groups = orjson.dumps(body.groups, option=orjson.OPT_SORT_KEYS).decode()
+    key = ("groups", body.node, body.period, body.month, flt, hashlib.sha1(groups.encode()).hexdigest())
+    hit = s.cache.get(key)
+    if hit is not None:
+        return hit
+    view_metrics = set(s.meta["views"][body.view]["metrics"])
+    rows = q(f"SELECT * FROM {s.mart}.group_values(%s, %s, %s, %s::jsonb, %s::jsonb)",
+             (body.node, body.period, body.month, json.dumps(dict(flt), ensure_ascii=False), groups))
+    out: dict[str, dict] = {}
+    for r in rows:
+        g = out.setdefault(r["node_id"], {"manager_name": r["manager_name"],
+                                          "manager_position": r["manager_position"], "metrics": {}})
+        if r["metric"] in view_metrics:
+            g["metrics"][r["metric"]] = {
+                "value": _f(r["value"]), "yoy": _f(r["yoy"]), "short_term": _f(r["short_term"]),
+                "trend_value": _f(r["trend_value"]), "status": r["status"], "trend": r["trend"]}
+    s.cache.put(key, out)
+    return out
 
 
 # ---------------------------------------------------------------- фронтенд: / — список сценариев, /<slug>/ — дашборд

@@ -79,6 +79,8 @@ SETTINGS = {
         "filter_path": {**FILTER_KEYS, "description": "Фильтры, выбранные значения которых показываются над картой"},
         "filter_path_all": {"type": "string", "description": "Подпись, если ни один из filter_path не выбран"},
         "cluster_from": {"type": "integer", "description": "Кластеризовать точки, если их больше"},
+        "cluster_values": {"type": "boolean",
+                           "description": "Кластер точек — бублик метрик группы и её ответственный (интерфейс group_values)"},
     },
     "table": {
         "filter_path": FILTER_KEYS,
@@ -94,6 +96,23 @@ CATALOG = {
     "map": (["metric_values", "hierarchy", "geometry"], check_map),
     "table": (["metric_values", "hierarchy"], _none),
 }
+
+
+# Интерфейсы, которые нужны виджету только при включённой настройке: type → {настройка: интерфейс}
+OPTIONAL = {"map": {"cluster_values": "group_values"}}
+
+
+def interfaces(dash: dict) -> list[str]:
+    """Интерфейсы данных, нужные виджетам платформы на страницах сценария (с учётом их настроек)."""
+    need = set()
+    for view in dash["views"].values():
+        for w in view["widgets"]:
+            t = w["type"]
+            if ":" in t or t not in CATALOG:
+                continue
+            need.update(CATALOG[t][0])
+            need.update(i for k, i in OPTIONAL.get(t, {}).items() if w.get(k))
+    return sorted(need)
 
 
 def settings_schema(widget_type: str) -> dict:

@@ -106,6 +106,13 @@ export interface Screen {
   outline: NodeFeature | null;
 }
 
+/** Группа точек листа (кластер карты): метрики по суммам её точек и ответственный (интерфейс group_values). */
+export interface GroupData {
+  manager_name: string | null;
+  manager_position: string | null;
+  metrics: Record<string, MetricValue>;
+}
+
 /** Значения фильтров: ключ из dashboard.yaml → значение строкой (null — «все»). */
 export type Filters = Record<string, string | null>;
 
@@ -128,6 +135,12 @@ export interface ScenarioCard {
   unavailable?: boolean;
 }
 
+async function post<T>(url: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal });
+  if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+  return (await r.json()) as T;
+}
+
 async function get<T>(url: string, signal?: AbortSignal): Promise<T> {
   const r = await fetch(url, { signal });
   if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
@@ -147,6 +160,12 @@ export function scenarioApi(slug: string) {
       const p = new URLSearchParams({ view, node, period: period.type, month: period.month });
       for (const [k, v] of Object.entries(f)) if (v !== null && v !== "") p.set(k, v);
       return get<Screen>(`${base}/screen?${p}`, signal);
+    },
+    /** groups — дерево «точка или группа → родительская группа»; ответ — группа → метрики и ответственный. */
+    groups(view: ViewId, node: string, period: Period, f: Filters, groups: Record<string, string>, signal: AbortSignal) {
+      const filters = Object.fromEntries(Object.entries(f).filter(([, v]) => v !== null && v !== ""));
+      return post<Record<string, GroupData>>(`${base}/groups`,
+        { view, node, period: period.type, month: period.month, filters, groups }, signal);
     },
   };
 }
