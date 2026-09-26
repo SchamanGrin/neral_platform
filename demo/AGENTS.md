@@ -22,11 +22,12 @@ SQL-слои + `dashboard.yaml` (визуал из конфигурации) + �
 ## Текущее состояние
 
 Платформа в миграции (ветка `feature/demo-platform`, план — раздел «План миграции» в `docs/platform-design.md`).
-Шаг 1 (раскладка) выполнен: `core/neral_core` (сценарий, база, контрольные суммы, CLI `neral`), сценарий
-`scenarios/aurevia/`, схемы `aurevia_raw` и `aurevia_mart`. Ещё нет: `dashboard.yaml` и контракта витрины (шаг 2),
-`web` на несколько сценариев — он показывает только `aurevia_mart` (шаг 3), `scenarios/_template` и `neral new`
-(шаг 4). Прежде чем опираться на путь или команду из этого файла, проверь, что они уже существуют; не выдумывай
-недостающее.
+Готово: шаг 1 (раскладка `core/` + `scenarios/aurevia/`, схемы `aurevia_raw`/`aurevia_mart`) и шаг 2 (конвейер
+`neral_core.pipeline`: всё собирается и проверяется на staging, одна атомарная подмена raw + mart, реестр
+`platform.scenario`; интерфейсы `metric_values`/`hierarchy`; `dashboard.yaml` → `cfg_dashboard`; каталог виджетов;
+типовые проверки). Ещё нет: `web` на несколько сценариев, контекст и виджеты с headless-хуками, кастомизация
+(шаг 3) — `web` показывает один сценарий из `NERAL_SCENARIO`; `scenarios/_template` и `neral new` (шаг 4).
+Прежде чем опираться на путь или команду из этого файла, проверь, что они уже существуют; не выдумывай недостающее.
 
 ## Структура
 
@@ -34,31 +35,33 @@ SQL-слои + `dashboard.yaml` (визуал из конфигурации) + �
 AGENTS.md, CLAUDE.md          инструкции агентам (CLAUDE.md ссылается сюда)
 .claude/skills/<skill>/       скиллы проекта (формат SKILL.md, см. ниже)
 docs/platform-design.md       проект платформы
-core/neral_core/              сборка, подмена схем, контрольные суммы, CLI `neral` (контракт и проверки — шаг 2)
-scenarios/<id>/               демосценарий: scenario.yaml, config.yaml, generator/, sql/, tests/, cache/, README.md
-                              (+ dashboard.yaml — шаг 2)
+core/neral_core/              платформа: scenario, db, pipeline, dashboard, interfaces, widgets, checks, checksum, CLI
+core/neral_core/schema/       JSON Schema для dashboard.yaml
+core/tests/                   тесты платформы
+scenarios/<id>/               демосценарий: scenario.yaml (манифест + декларативные проверки), dashboard.yaml,
+                              config.yaml, generator/ (hooks.py — интерфейс для платформы), sql/, tests/, cache/
 scenarios/_template/          скелет нового сценария (шаг 4)
-web/                          один API + один фронтенд (+ библиотека виджетов для всех сценариев — шаг 3)
+web/                          API + фронтенд (библиотека виджетов для всех сценариев — шаг 3)
 ```
 
-Сценарий — Python-пакет `scenarios.<id>.generator`; шаги сборки и проверки перечислены в `scenario.yaml`
-(`pipeline`, `verify`) и запускаются `neral` как `python -m scenarios.<id>.generator[.<шаг>]`. Схемы
-базы сценарий не выбирает: `neral_core.scenario` выводит их из id и подставляет в `cfg["db"]`.
+Интерфейс сценария — `scenarios/<id>/generator/hooks.py`: `generate`, `build_marts`, `install_functions`, `export`,
+`checks` (раздел 3 проекта). Схемы базы сценарий не выбирает: `neral_core` передаёт их в `ctx` (staging при
+сборке, рабочие при `verify`). Виджеты читают данные только через интерфейсы витрины (раздел 4 проекта).
 
 ## Команды
 
 ```bash
 ./deploy.sh [--regen]                                # инфраструктура и данные (пока — только aurevia)
 docker compose run --rm gen neral list               # сценарии
-docker compose run --rm gen neral build <id>         # полный прогон сценария (шаги pipeline)
-docker compose run --rm gen neral verify <id>        # только проверки (шаги verify)
+docker compose run --rm gen neral build <id>         # сборка на staging → проверки → подмена → реестр
+docker compose run --rm gen neral verify <id>        # проверки платформы, виджетов, сценария по рабочим схемам
 docker compose run --rm gen neral run <id> <шаг>     # один модуль генератора
 docker compose run --rm gen neral checksum <id> --compare   # данные = эталон scenarios/<id>/tests/baseline.json
 docker compose run --rm gen python -m pytest -q      # тесты платформы и сценариев
 ```
 
-Сценарии монтируются в `gen` из репозитория: правка сценария не требует `docker compose build gen`;
-пересборка нужна только при смене `requirements.txt` или `core/`. Локально без Docker:
+`core/` и `scenarios/` монтируются в `gen` из репозитория: правки не требуют `docker compose build gen`;
+пересборка нужна только при смене `requirements.txt`. Локально без Docker:
 `PYTHONPATH=.:core .venv/bin/python -m neral_core …` (переменные базы — из `.env`).
 
 Эталон `baseline.json` обновляется (`neral checksum <id> --save`) только при намеренном изменении данных

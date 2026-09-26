@@ -21,7 +21,7 @@ dc up -d --wait postgres web
 has_data() {
   dc exec -T postgres sh -c \
     'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT to_regclass('"'"'aurevia_mart.geo_node'"'"') IS NOT NULL"' | grep -q t &&
-  dc run --rm --no-deps gen test -s web/data/geo/nodes.geojson
+  dc run --rm --no-deps gen test -s web/data/geo/aurevia/nodes.geojson
 }
 
 if [ "${1:-}" = "--regen" ] || ! has_data; then

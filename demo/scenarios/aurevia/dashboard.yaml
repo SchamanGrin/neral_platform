@@ -1,0 +1,48 @@
+# Дашборд Ауревии: метрики, фильтры, views и виджеты их страниц. Схема — core/neral_core/schema/dashboard.schema.json.
+# Проверяется до генерации; при сборке кладётся в aurevia_mart.cfg_dashboard вместе с данными.
+title: Ауревия
+note: демо-данные синтетические
+
+# Порядок метрик — порядок карточек. Пороги статуса и стрелки — правило модели, в config.yaml → metrics.
+metrics:
+  sell_out: {name: Sell-out, value_unit: rub, yoy_kind: growth, yoy_unit: pct}
+  volume: {name: Volume, value_unit: units, yoy_kind: growth, yoy_unit: pct}
+  market_share: {name: Market Share, value_unit: pct, yoy_kind: delta, yoy_unit: pp}
+  wd: {name: Weighted Distribution, value_unit: pct, yoy_kind: delta, yoy_unit: pp}
+  velocity: {name: Velocity, value_unit: units_per_sku_outlet_month, yoy_kind: growth, yoy_unit: pct}
+
+# Ключ фильтра = ключ в filters jsonb интерфейса metric_values. source — таблица витрины, value/text — её колонки.
+filters:
+  category: {label: Категория, all: Все категории, source: dim_product, value: category}
+  subcategory_key: {label: Подкатегория, all: Все подкатегории, source: dim_product, value: subcategory_key,
+                    text: subcategory, depends_on: [category]}
+  sku: {label: SKU, all: Все SKU, source: dim_product, value: sku_id, text: sku_name,
+        depends_on: [category, subcategory_key]}
+  brand: {label: Бренд, all: Все бренды, source: dim_product, value: brand}
+  channel: {label: Канал, all: Все каналы, source: dim_retailer, value: channel_id, text: channel_name}
+  retailer: {label: Сеть, all: Все сети, source: dim_retailer, value: retailer_id, text: retailer_name,
+             depends_on: [channel]}
+
+periods: [month, quarter, ytd, mat]
+
+views:
+  cd:
+    label: Commercial Director
+    hierarchy: cd
+    metrics: [sell_out, volume, market_share]
+    filters: [category, brand, channel, retailer]
+    widgets:
+      - {type: period}
+      - {type: filters}
+      - {type: kpi_cards}
+      - {type: map}
+  ce:
+    label: Commercial Excellence
+    hierarchy: ce
+    metrics: [wd, velocity, market_share]
+    filters: [category, subcategory_key, sku, brand, channel, retailer]
+    widgets:
+      - {type: period}
+      - {type: filters}
+      - {type: kpi_cards}
+      - {type: map}

@@ -1,4 +1,5 @@
-"""API дашборда Neral demo: тонкий слой над витринами mart (функция mart.kpi) и GeoJSON карты.
+"""API дашборда Neral demo: тонкий слой над интерфейсами данных витрины сценария (metric_values, hierarchy)
+и GeoJSON карты. До шага 3 миграции платформы показывает один сценарий — NERAL_SCENARIO.
 
 Один экран карты = один запрос /api/screen: headline KPI узла, breadcrumb, дочерние узлы с метриками
 и их геометрия. Статусы, стрелки и пороги считает база — фронтенд только рисует.
@@ -24,7 +25,9 @@ from psycopg_pool import ConnectionPool
 
 DATA = Path(os.environ.get("NERAL_DATA_DIR", Path(__file__).resolve().parent.parent / "data"))
 STATIC = Path(os.environ.get("NERAL_STATIC_DIR", Path(__file__).resolve().parent.parent / "frontend" / "dist"))
-MART = os.environ.get("NERAL_MART_SCHEMA", "mart")
+SCENARIO = os.environ.get("NERAL_SCENARIO", "aurevia")
+MART = f"{SCENARIO}_mart"
+GEO = DATA / "geo" / SCENARIO
 ROOTS = {"cd": "cd", "ce": "ce"}
 
 pool = ConnectionPool(
@@ -43,7 +46,7 @@ async def lifespan(_app):
 app = FastAPI(title="Neral demo API", default_response_class=ORJSONResponse, lifespan=lifespan)
 app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=5)  # точки: 9 МБ JSON → ~1 МБ
 executor = ThreadPoolExecutor(max_workers=4)
-NO_DATA = "Данные не сгенерированы: docker compose run --rm gen neral build aurevia, затем docker compose restart web"
+NO_DATA = f"Данные не сгенерированы: docker compose run --rm gen neral build {SCENARIO}, затем docker compose restart web"
 
 
 @app.exception_handler(FileNotFoundError)
@@ -65,18 +68,18 @@ def q(sql: str, params: dict | tuple | None = None) -> list[dict]:
 @lru_cache(maxsize=1)
 def nodes() -> dict[str, dict]:
     return {r["node_id"]: r for r in q(f"SELECT node_id, view, level, level_name, parent_id, node_name, "
-                                       f"manager_name, manager_position, is_leaf FROM {MART}.geo_node")}
+                                       f"manager_name, manager_position, is_leaf FROM {MART}.hierarchy")}
 
 
 @lru_cache(maxsize=1)
 def geo_features() -> dict[str, dict]:
-    fc = json.loads((DATA / "geo" / "nodes.geojson").read_text())
+    fc = json.loads((GEO / "nodes.geojson").read_text())
     return {f["properties"]["node_id"]: f for f in fc["features"]}
 
 
 @lru_cache(maxsize=1)
 def background() -> bytes:
-    return (DATA / "geo" / "background.geojson").read_bytes()
+    return (GEO / "background.geojson").read_bytes()
 
 
 @lru_cache(maxsize=1)
@@ -116,8 +119,10 @@ def get_background():
 @lru_cache(maxsize=512)
 def kpi(node: str, scope: str, period: str, month: date, brand: str | None, category: str | None,
         subcategory_key: str | None, sku: str | None, channel: int | None, retailer: int | None) -> tuple:
-    rows = q(f"SELECT * FROM {MART}.kpi(%s, %s, %s, %s, %s, %s, %s, %s, %s::smallint, %s::smallint)",
-             (node, scope, period, month, brand, category, subcategory_key, sku, channel, retailer))
+    flt = {k: v for k, v in (("brand", brand), ("category", category), ("subcategory_key", subcategory_key),
+                             ("sku", sku), ("channel", channel), ("retailer", retailer)) if v is not None}
+    rows = q(f"SELECT * FROM {MART}.metric_values(%s, %s, %s, %s, %s::jsonb)",
+             (node, scope, period, month, json.dumps(flt, ensure_ascii=False)))
     out: dict[str, dict] = {}
     for r in rows:
         n = out.setdefault(r["node_id"], {

@@ -1,7 +1,7 @@
 """Контрольные суммы данных сценария: число строк и сумма хэшей строк по каждой таблице слоёв raw и mart.
 
 Сумма хэшей не зависит от порядка строк и имени схемы, поэтому сравнима между сборками и после переименования.
-Таблицы с временем прогона (metadata) исключены: они различаются при любом запуске.
+Исключены отчёты прогона: raw.metadata (время запуска) и mart.validation_report (отчёт проверок, не данные).
 """
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pathlib import Path
 from . import db
 from .scenario import Scenario
 
-SKIP = {"raw.metadata"}
+SKIP = {"raw.metadata", "mart.validation_report"}
 
 
 def compute(s: Scenario) -> dict[str, str]:
@@ -31,8 +31,14 @@ def compute(s: Scenario) -> dict[str, str]:
 
 
 def compare(actual: dict[str, str], baseline_path: Path) -> list[str]:
-    """Расхождения с эталоном; пустой список — данные совпадают."""
+    """Расхождения с эталоном: изменённые, пропавшие и новые таблицы; пустой список — данные совпадают."""
     base = json.loads(Path(baseline_path).read_text())
-    diffs = [f"{k}: эталон {base.get(k)}, сейчас {actual.get(k)}"
-             for k in sorted(set(base) | set(actual)) if base.get(k) != actual.get(k)]
+    diffs = []
+    for k in sorted(set(base) | set(actual)):
+        if k not in actual:
+            diffs.append(f"{k}: пропала (эталон {base[k]})")
+        elif k not in base:
+            diffs.append(f"{k}: новая таблица ({actual[k]})")
+        elif base[k] != actual[k]:
+            diffs.append(f"{k}: эталон {base[k]}, сейчас {actual[k]}")
     return diffs

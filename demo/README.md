@@ -26,8 +26,8 @@ Postgres (порт 5433) и дашборд (http://localhost:8080) и, если 
 ## Команды платформы
 
 Генератор `gen` запускается только по требованию; сценарии монтируются в него из репозитория, поэтому
-правка сценария не требует пересборки образа (`docker compose build gen` — только при смене `requirements.txt`
-или `core/`).
+правки сценариев и платформы не требуют пересборки образа (`docker compose build gen` — только при смене
+`requirements.txt`).
 
 ```bash
 docker compose run --rm gen neral list                        # сценарии
@@ -53,7 +53,7 @@ docker compose build web          # образ: npm ci + vite build, pip install
 docker compose up -d web          # http://localhost:8080 (порт — WEB_PORT); Postgres не перезапускается
 ```
 
-Локальная разработка: API — `cd web && NERAL_MART_SCHEMA=aurevia_mart uvicorn api.main:app --port 8091`
+Локальная разработка: API — `cd web && NERAL_SCENARIO=aurevia uvicorn api.main:app --port 8091`
 (переменные из `.env`), фронтенд — `cd web/frontend && npm install && npm run dev` (http://localhost:5180,
 `/api` проксируется на 8091).
 

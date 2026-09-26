@@ -15,9 +15,9 @@
 Сценарий платформы Neral demo (`scenarios/aurevia/`); развёртывание платформы — в корневом `README.md`.
 
 ```bash
-docker compose run --rm gen neral build aurevia                     # генерация + витрины → сверка → геометрия карты (~8 мин)
-docker compose run --rm gen neral run aurevia marts                 # только пересборка витрин + сверка (~4 мин)
-docker compose run --rm gen neral verify aurevia                    # независимая SQL-сверка сценариев и витрин
+docker compose run --rm gen neral build aurevia                     # генерация → витрины → карта → проверки → подмена (~9 мин)
+docker compose run --rm gen neral run aurevia marts                 # только витрины: staging → сверка → подмена (~4 мин)
+docker compose run --rm gen neral verify aurevia                    # все проверки по рабочим схемам (~1,5 мин)
 docker compose run --rm gen neral checksum aurevia --compare        # данные совпадают с эталоном tests/baseline.json
 docker compose run --rm gen python -m pytest -q scenarios/aurevia   # unit-тесты формул WD, Velocity, тренда
 docker compose restart web                                          # после перегенерации: API кэширует справочники
@@ -44,9 +44,11 @@ seed 42 даёт тот же датасет. Без сети к PyPI образ 
    на фокус (территории × категории × сети × каналы) с весами — так провал/рост локален.
    E, F, G, H — правила на аптечную дерму, 3 SKU волос и Hero SKU. До 10 итераций корректировки.
 5. **Загрузка** в `aurevia_raw_staging` через `COPY` помесячно, затем индексы и внешние ключи.
-6. **Валидация** (раздел 13 ТЗ) по данным staging → `validation_report`. При успехе staging
-   атомарно переименовывается в `aurevia_raw`; при провале рабочая схема не трогается,
-   код выхода ненулевой, в `metadata.dataset_valid = false`.
+6. **Валидация** (раздел 13 ТЗ) по данным staging → `aurevia_raw_staging.validation_report`.
+7. **Витрины, интерфейсы, геометрия карты** — в `aurevia_mart_staging` и staging-каталог геометрии.
+8. **Проверки платформы, виджетов и сценария** на staging → `aurevia_mart_staging.validation_report`.
+   Всё зелёное — `aurevia_raw` и `aurevia_mart` подменяются одной транзакцией, статус в `platform.scenario` —
+   `ready`; иначе рабочие схемы не трогаются, статус `failed`, staging остаётся для разбора, код выхода ненулевой.
 
 ## Таблицы (схема `aurevia_raw`)
 
@@ -164,4 +166,7 @@ SELECT * FROM aurevia_mart.kpi('ce:fd4', 'children', 'ytd', '2026-08-01',
 - `tests/` — unit-тесты формул WD, Velocity, тренда; `baseline.json` — эталон контрольных сумм данных (seed 42).
 - `cache/osm/` — кэш OSM (часть репозитория, 34 МБ).
 - `docs/dashboard.md` — описание дашборда и отличия от ТЗ; `docs/demo-script.md` — сценарий показа с цифрами.
-- `scenario.yaml` — манифест сценария для платформы: id, адрес, шаги сборки и проверки.
+- `scenario.yaml` — манифест для платформы: id, адрес, версия, декларативные проверки сюжетов A–H (кроме F) через
+  интерфейс `metric_values`.
+- `dashboard.yaml` — метрики, фильтры, views и виджеты их страниц (→ `aurevia_mart.cfg_dashboard`).
+- `generator/hooks.py` — интерфейс сценария для платформы; `sql/interfaces.sql` — `metric_values` и `hierarchy`.

@@ -44,7 +44,7 @@ services:
         condition: service_healthy
     environment:
       <<: *pg-env
-      NERAL_MART_SCHEMA: aurevia_mart   # до шага 3 миграции web показывает один сценарий
+      NERAL_SCENARIO: aurevia   # до шага 3 миграции web показывает один сценарий
     ports:
       - "${WEB_PORT:-8080}:8080"
     volumes:
@@ -63,7 +63,8 @@ services:
         condition: service_healthy
     environment: *pg-env
     volumes:
-      - ./scenarios:/app/scenarios     # сценарии и их кэши — из репозитория, без пересборки образа
+      - ./core:/app/core               # платформа и сценарии — из репозитория: правки без пересборки образа
+      - ./scenarios:/app/scenarios
       - geodata:/app/web/data/geo
 volumes:
   pgdata:

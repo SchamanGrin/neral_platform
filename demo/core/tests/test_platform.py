@@ -1,0 +1,76 @@
+"""Unit-тесты платформы без базы: dashboard.yaml (схема и ссылки), каталог виджетов, манифест сценария."""
+import copy
+import json
+
+import pytest
+
+from neral_core import dashboard, scenario, widgets
+
+SCHEMA = json.loads(dashboard.SCHEMA.read_text())
+DASH = {
+    "title": "Тест",
+    "metrics": {"sales": {"name": "Продажи", "value_unit": "rub", "yoy_kind": "growth", "yoy_unit": "pct"}},
+    "filters": {"region": {"label": "Регион", "source": "dim_region", "value": "region_id", "text": "name"},
+                "city": {"label": "Город", "source": "dim_city", "value": "city_id", "depends_on": ["region"]}},
+    "views": {"main": {"label": "Главная", "hierarchy": "geo", "metrics": ["sales"], "filters": ["region", "city"],
+                       "widgets": [{"type": "kpi_cards"}, {"type": "filters"}, {"type": "demo:funnel"}]}},
+}
+
+
+def test_valid_dashboard_has_no_errors():
+    assert dashboard.validate(DASH, SCHEMA) == []
+    assert dashboard.references(DASH, "demo") == []
+
+
+def test_schema_reports_missing_field_wrong_enum_and_extra_field():
+    d = copy.deepcopy(DASH)
+    del d["metrics"]["sales"]["name"]
+    d["metrics"]["sales"]["yoy_kind"] = "ratio"
+    d["views"]["main"]["colour"] = "red"
+    errs = " | ".join(dashboard.validate(d, SCHEMA))
+    assert "нет обязательного поля 'name'" in errs
+    assert "'ratio' не из" in errs
+    assert "лишнее поле 'colour'" in errs
+
+
+def test_schema_rejects_bad_widget_type_pattern():
+    d = copy.deepcopy(DASH)
+    d["views"]["main"]["widgets"] = [{"type": "Map View"}]
+    assert any("не соответствует" in e for e in dashboard.validate(d, SCHEMA))
+
+
+def test_references_catch_unknown_metric_filter_dependency_and_widgets():
+    d = copy.deepcopy(DASH)
+    d["views"]["main"]["metrics"].append("margin")
+    d["views"]["main"]["filters"].append("sku")
+    d["filters"]["city"]["depends_on"] = ["country"]
+    d["views"]["main"]["widgets"] += [{"type": "sankey"}, {"type": "other:funnel"}]
+    errs = " | ".join(dashboard.references(d, "demo"))
+    for part in ("нет метрики 'margin'", "нет фильтра 'sku'", "нет фильтра 'country'", "нет виджета 'sankey'",
+                 "виджет чужого сценария"):
+        assert part in errs
+
+
+def test_widgets_used_skips_scenario_widgets_and_collects_views():
+    d = copy.deepcopy(DASH)
+    d["views"]["second"] = copy.deepcopy(d["views"]["main"])
+    assert widgets.used(d) == {"kpi_cards": ["main", "second"], "filters": ["main", "second"]}
+
+
+def test_scenario_schemas_come_from_id_and_id_is_validated(tmp_path, monkeypatch):
+    (tmp_path / "demo").mkdir()
+    (tmp_path / "demo" / "scenario.yaml").write_text("id: demo\ntitle: Демо\n")
+    monkeypatch.setattr(scenario, "SCENARIOS", tmp_path)
+    s = scenario.load("demo")
+    assert s.schemas == {"schema": "demo_raw", "staging_schema": "demo_raw_staging",
+                         "mart_schema": "demo_mart", "mart_staging_schema": "demo_mart_staging"}
+    assert s.slug == "demo"
+    with pytest.raises(ValueError):
+        scenario.load("Demo; DROP")
+
+
+def test_aurevia_dashboard_is_valid():
+    s = scenario.load("aurevia")
+    dash, res = dashboard.load(s.dir, s.id)
+    assert res.passed, res.details
+    assert list(dash["metrics"])[:2] == ["sell_out", "volume"]

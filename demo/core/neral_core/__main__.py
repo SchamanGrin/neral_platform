@@ -1,8 +1,8 @@
 """CLI платформы: python -m neral_core <команда> <сценарий> [аргументы].
 
   list                          сценарии в scenarios/
-  build <id> [--seed N ...]     полный прогон: шаги pipeline из scenario.yaml (аргументы — первому шагу)
-  verify <id>                   шаги verify из scenario.yaml
+  build <id> [--seed N]         сборка на staging → проверки → атомарная подмена raw + mart → реестр
+  verify <id>                   проверки платформы, виджетов и сценария по рабочим схемам
   run <id> <шаг> [аргументы]    один модуль генератора: run aurevia marts --check-only
   checksum <id> [--save|--compare [файл]]
                                 контрольные суммы raw и mart; эталон по умолчанию — scenarios/<id>/tests/baseline.json
@@ -13,10 +13,9 @@ import json
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
-from . import checksum, scenario as sc
+from . import checksum, pipeline, scenario as sc
 
 
 def run_step(s: sc.Scenario, step: str, args: list[str]) -> int:
@@ -28,21 +27,6 @@ def run_step(s: sc.Scenario, step: str, args: list[str]) -> int:
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [str(sc.REPO), str(sc.REPO / "core"),
                                                                      os.environ.get("PYTHONPATH")]))}
     return subprocess.call([sys.executable, "-m", module, *args], cwd=sc.REPO, env=env)
-
-
-def run_steps(s: sc.Scenario, key: str, args: list[str]) -> int:
-    steps = s.manifest.get(key) or []
-    if not steps:
-        print(f"В {s.dir / 'scenario.yaml'} нет шагов {key}", file=sys.stderr)
-        return 2
-    t0 = time.time()
-    for i, step in enumerate(steps):
-        rc = run_step(s, step, args if i == 0 else [])
-        if rc:
-            print(f"ОШИБКА: {s.id}: шаг {step} завершился с кодом {rc}", file=sys.stderr)
-            return rc
-    print(f"=== {s.id}: {key} завершён за {time.time() - t0:.0f} с", flush=True)
-    return 0
 
 
 def main(argv=None) -> int:
@@ -75,9 +59,10 @@ def main(argv=None) -> int:
     if cmd in ("build", "verify", "run") and rest:
         s = sc.load(rest[0])
         if cmd == "build":
-            return run_steps(s, "pipeline", rest[1:])
+            seed = int(rest[rest.index("--seed") + 1]) if "--seed" in rest else None
+            return pipeline.build(s, seed)
         if cmd == "verify":
-            return run_steps(s, "verify", rest[1:])
+            return pipeline.verify(s)
         if len(rest) < 2:
             print("run <id> <шаг> [аргументы]", file=sys.stderr)
             return 2

@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "neral/dashboard.schema.json",
+  "title": "dashboard.yaml демосценария Neral demo platform",
+  "type": "object",
+  "required": ["title", "metrics", "views"],
+  "additionalProperties": false,
+  "properties": {
+    "title": {"type": "string", "description": "Название в шапке дашборда"},
+    "note": {"type": "string", "description": "Подпись рядом с названием (дисклеймер)"},
+    "metrics": {
+      "type": "object",
+      "description": "Метрики сценария; порядок — порядок карточек",
+      "minProperties": 1,
+      "additionalProperties": {"$ref": "#/$defs/metric"}
+    },
+    "filters": {
+      "type": "object",
+      "description": "Фильтры; ключ — ключ в filters jsonb интерфейса metric_values",
+      "additionalProperties": {"$ref": "#/$defs/filter"}
+    },
+    "periods": {
+      "type": "array",
+      "items": {"enum": ["month", "quarter", "ytd", "mat"]},
+      "minItems": 1
+    },
+    "views": {
+      "type": "object",
+      "description": "Страницы по ролям",
+      "minProperties": 1,
+      "additionalProperties": {"$ref": "#/$defs/view"}
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+    "metric": {
+      "type": "object",
+      "required": ["name", "value_unit", "yoy_kind", "yoy_unit"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"type": "string"},
+        "value_unit": {"type": "string", "description": "rub, units, pct или своя единица сценария"},
+        "yoy_kind": {"enum": ["growth", "delta"], "description": "growth — темп, %; delta — разница, п.п."},
+        "yoy_unit": {"enum": ["pct", "pp"]},
+        "higher_is_better": {"type": "boolean"}
+      }
+    },
+    "filter": {
+      "type": "object",
+      "required": ["label", "source", "value"],
+      "additionalProperties": false,
+      "properties": {
+        "label": {"type": "string"},
+        "all": {"type": "string", "description": "Подпись пункта «все»"},
+        "source": {"$ref": "#/$defs/id", "description": "Таблица витрины с вариантами"},
+        "value": {"$ref": "#/$defs/id", "description": "Колонка значения"},
+        "text": {"$ref": "#/$defs/id", "description": "Колонка подписи (по умолчанию — value)"},
+        "depends_on": {"type": "array", "items": {"$ref": "#/$defs/id"}}
+      }
+    },
+    "widget": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": {"type": "string", "pattern": "^([a-z][a-z0-9_]*:)?[a-z][a-z0-9_]*$",
+                 "description": "Виджет платформы или <сценарий>:<имя>"},
+        "id": {"$ref": "#/$defs/id"}
+      }
+    },
+    "view": {
+      "type": "object",
+      "required": ["label", "hierarchy", "metrics", "widgets"],
+      "additionalProperties": false,
+      "properties": {
+        "label": {"type": "string"},
+        "hierarchy": {"type": "string", "description": "view иерархии в интерфейсе hierarchy (корень — узел без родителя)"},
+        "metrics": {"type": "array", "items": {"$ref": "#/$defs/id"}, "minItems": 1},
+        "filters": {"type": "array", "items": {"$ref": "#/$defs/id"}},
+        "widgets": {"type": "array", "items": {"$ref": "#/$defs/widget"}, "minItems": 1}
+      }
+    }
+  }
+}

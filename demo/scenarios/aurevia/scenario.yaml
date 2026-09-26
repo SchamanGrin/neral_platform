@@ -1,15 +1,57 @@
 # Манифест демосценария. Схемы в базе выводятся из id: aurevia_raw, aurevia_mart (+ _staging).
+# Сборка: neral build aurevia [--seed N]; интерфейс сценария для платформы — generator/hooks.py.
 id: aurevia
 slug: aurevia
 title: "Ауревия — косметический бренд, Commercial Director и Commercial Excellence"
-version: 1.0.0
+version: 1.1.0
 
-# Шаги полного прогона (python -m neral_core build aurevia): модули scenarios.aurevia.generator[.<шаг>].
-# Аргументы build передаются первому шагу: neral build aurevia --seed 7
-pipeline:
-  - generator        # генерация → staging → валидация → подмена raw → витрины
-  - verify           # независимая SQL-сверка сценариев
-  - geo_export       # геометрия карты (том geodata)
-verify:
-  - verify
-  - marts --check-only
+# Декларативные проверки (типы — core/neral_core/checks.py) выполняются на staging до подмены.
+# Сюжеты ТЗ через metric_values — то, что видит зритель. Единицы: YoY темпов в %, Δ доли и WD в п.п.
+# Сюжет F (3 SKU вместе) фильтром одного SKU не выражается — его проверяет hooks.checks (VERIFY).
+checks:
+  # ---- Commercial Director: зоны, август 2026 (месяц — знак и стрелка, Q3 — знак)
+  - {type: expect_kpi, id: A_month, name: "A Юг: падение, восстановление (август)", node: "cd:6", period: month, month: 2026-08-01,
+     expect: {sell_out: {yoy: [null, 0], trend: up}, volume: {yoy: [null, 0], trend: up}, market_share: {yoy: [null, 0], trend: up}}}
+  - {type: expect_kpi, id: A_q3, name: "A Юг: падение (Q3)", node: "cd:6", period: quarter, month: 2026-08-01,
+     expect: {sell_out: {yoy: [null, 0]}, volume: {yoy: [null, 0]}, market_share: {yoy: [null, 0]}}}
+  - {type: expect_kpi, id: B_month, name: "B Урал: рост затухает (август)", node: "cd:5", period: month, month: 2026-08-01,
+     expect: {sell_out: {yoy: [0, null], trend: down}, volume: {yoy: [0, null], trend: down}, market_share: {yoy: [0, null], trend: down}}}
+  - {type: expect_kpi, id: B_q3, name: "B Урал: рост (Q3)", node: "cd:5", period: quarter, month: 2026-08-01,
+     expect: {sell_out: {yoy: [0, null]}, volume: {yoy: [0, null]}, market_share: {yoy: [0, null]}}}
+  - {type: expect_kpi, id: C_month, name: "C Волга: ускорение (август)", node: "cd:4", period: month, month: 2026-08-01,
+     expect: {sell_out: {yoy: [0, null], trend: up}, volume: {yoy: [0, null], trend: up}, market_share: {yoy: [0, null], trend: up}}}
+  - {type: expect_kpi, id: C_q3, name: "C Волга: рост (Q3)", node: "cd:4", period: quarter, month: 2026-08-01,
+     expect: {sell_out: {yoy: [0, null]}, volume: {yoy: [0, null]}, market_share: {yoy: [0, null]}}}
+  - {type: expect_kpi, id: D_month, name: "D Сибирь: отставание углубляется (август)", node: "cd:7", period: month, month: 2026-08-01,
+     expect: {sell_out: {yoy: [null, 0], trend: down}, volume: {yoy: [null, 0], trend: down}, market_share: {yoy: [null, 0], trend: down}}}
+  - {type: expect_kpi, id: D_q3, name: "D Сибирь: отставание (Q3)", node: "cd:7", period: quarter, month: 2026-08-01,
+     expect: {sell_out: {yoy: [null, 0]}, volume: {yoy: [null, 0]}, market_share: {yoy: [null, 0]}}}
+  - {type: expect_kpi, id: CD_center, name: "Центр: умеренный рост (август)", node: "cd:2", period: month, month: 2026-08-01,
+     expect: {sell_out: {yoy: [0, null]}}}
+  - {type: expect_kpi, id: CD_center_q3, name: "Центр: рост (Q3)", node: "cd:2", period: quarter, month: 2026-08-01,
+     expect: {sell_out: {yoy: [0, null]}}}
+  - {type: expect_kpi, id: CD_nw, name: "Северо-Запад: умеренный рост (август)", node: "cd:3", period: month, month: 2026-08-01,
+     expect: {sell_out: {yoy: [0, null]}}}
+  - {type: expect_kpi, id: CD_nw_q3, name: "Северо-Запад: рост (Q3)", node: "cd:3", period: quarter, month: 2026-08-01,
+     expect: {sell_out: {yoy: [0, null]}}}
+  - {type: expect_kpi, id: PV_month, name: "Price/Volume: деньги растут, штуки падают (август)", node: cd, period: month, month: 2026-08-01,
+     expect: {sell_out: {yoy: [7, 10]}, volume: {yoy: [-4, -2]}}}
+  - {type: expect_kpi, id: PV_ytd, name: "Price/Volume (YTD 2026)", node: cd, period: ytd, month: 2026-08-01,
+     expect: {sell_out: {yoy: [7, 10]}, volume: {yoy: [-4, -2]}}}
+  # ---- Commercial Excellence: YTD 2026 к YTD 2025
+  - {type: expect_kpi, id: E, name: "E Сибирский ФО × Аптеки × Дерма: расширение без скорости", node: "ce:fd4", period: ytd, month: 2026-08-01,
+     filters: {channel: 2, category: Дермокосметика},
+     expect: {wd: {yoy: [0, null]}, velocity: {yoy: [null, 0]}, market_share: {yoy: [null, 0]}}}
+  - {type: expect_kpi, id: G, name: "G Россия × Аптеки × Дерма: успешное расширение", node: ce, period: ytd, month: 2026-08-01,
+     filters: {channel: 2, category: Дермокосметика},
+     expect: {wd: {yoy: [0, null]}, velocity: {yoy: [0, null]}, market_share: {yoy: [0, null]}}}
+  - {type: expect_kpi, id: H, name: "H Hero SKU: потеря скорости при стабильной дистрибуции", node: ce, period: ytd, month: 2026-08-01,
+     filters: {sku: SKU001},
+     expect: {wd: {yoy: [-2, null], value: [70, null]}, velocity: {yoy: [-30, -20]}}}
+  - {type: expect_kpi, id: H_face, name: "H Уход за лицом падает вместе с Hero SKU", node: ce, period: ytd, month: 2026-08-01,
+     filters: {category: Уход за лицом}, expect: {sell_out: {yoy: [null, 0]}}}
+  # ---- аддитивность ₽ и шт. по обеим иерархиям (правило модели: метрики аддитивны по узлам)
+  - {type: rollup, id: cd, name: "CD: Sell-out и Volume дочерних узлов в сумме = узлу", nodes: [cd, "cd:6"],
+     metrics: [sell_out, volume], period: month, month: 2026-08-01}
+  - {type: rollup, id: ce, name: "CE: Sell-out и Volume дочерних узлов в сумме = узлу", nodes: [ce, "ce:fd4"],
+     metrics: [sell_out, volume], period: ytd, month: 2026-08-01}
