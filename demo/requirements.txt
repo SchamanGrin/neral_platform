@@ -1,4 +1,4 @@
-# Генератор aurevia_gen. Версии точные: от numpy / scipy / scikit-learn зависит, что seed 42 даёт тот же датасет.
+# Библиотеки генератора платформы (neral_core и сценарии). Версии точные: от numpy / scipy / scikit-learn зависит, что seed даёт тот же датасет.
 numpy==1.26.4
 pandas==2.3.2
 scipy==1.11.4

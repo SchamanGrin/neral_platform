@@ -43,7 +43,7 @@ async def lifespan(_app):
 app = FastAPI(title="Neral demo API", default_response_class=ORJSONResponse, lifespan=lifespan)
 app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=5)  # точки: 9 МБ JSON → ~1 МБ
 executor = ThreadPoolExecutor(max_workers=4)
-NO_DATA = "Данные не сгенерированы: docker compose run --rm gen, затем docker compose restart web"
+NO_DATA = "Данные не сгенерированы: docker compose run --rm gen neral build aurevia, затем docker compose restart web"
 
 
 @app.exception_handler(FileNotFoundError)

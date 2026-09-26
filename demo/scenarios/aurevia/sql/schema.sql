@@ -1,4 +1,4 @@
--- DDL датасета «Ауревия» (Neral demo). {schema} подставляется генератором (neral_demo_staging → neral_demo).
+-- DDL датасета «Ауревия» (Neral demo). {schema} подставляется генератором (aurevia_raw_staging → aurevia_raw).
 -- Индексы и внешние ключи создаются после загрузки: см. sql/constraints.sql.
 
 DROP SCHEMA IF EXISTS {schema} CASCADE;

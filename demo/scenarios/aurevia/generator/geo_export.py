@@ -1,21 +1,22 @@
 """Геометрия карты дашборда → GeoJSON для сервиса визуализации (web/data/geo).
 
-python -m aurevia_gen.geo_export [--config config.yaml] [--out web/data/geo]
+python -m neral_core run aurevia geo_export [--out web/data/geo]
 
 - background.geojson — все субъекты РФ, серая подложка;
-- nodes.geojson — полигоны узлов обеих иерархий из mart.geo_node (node_id, parent_id, view, level, name,
+- nodes.geojson — полигоны узлов обеих иерархий из aurevia_mart.geo_node (node_id, parent_id, view, level, name,
   lx/ly — точка подписи).
 
 Коммерческая иерархия (cd): регион продаж = субъекты его городов, плюс субъекты без наших городов,
 присоединённые к соседнему региону наращиванием по смежности (зоны и регионы сплошные и покрывают
 страну); зона = объединение её регионов; территория продаж = ячейки Вороного точек территории внутри
 границы города. Административная (ce): ФО и субъекты — границы OSM, город — граница города.
-Границы субъектов и ФО берутся из OSM (Overpass — индекс, Nominatim — полигоны) с кэшем в cache/osm.
+Границы субъектов и ФО берутся из OSM (Overpass — индекс, Nominatim — полигоны) с кэшем в scenarios/aurevia/cache/osm.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 import urllib.parse
@@ -23,9 +24,10 @@ from pathlib import Path
 
 import numpy as np
 import shapely
-import yaml
 from shapely.geometry import MultiPoint, mapping, shape
 from shapely.ops import unary_union, voronoi_diagram
+
+from neral_core import scenario as platform
 
 from . import db, osm
 
@@ -237,11 +239,10 @@ def build(cfg: dict, out_dir: Path, log=print):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="aurevia_gen.geo_export", description="GeoJSON карты дашборда")
-    ap.add_argument("--config", default=str(ROOT / "config.yaml"))
-    ap.add_argument("--out", default=str(ROOT / "web" / "data" / "geo"))
+    ap = argparse.ArgumentParser(prog="scenarios.aurevia.generator.geo_export", description="GeoJSON карты дашборда")
+    ap.add_argument("--out", default=os.environ.get("NERAL_GEO_DIR", str(platform.REPO / "web" / "data" / "geo")))
     a = ap.parse_args(argv)
-    build(yaml.safe_load(Path(a.config).read_text()), Path(a.out))
+    build(platform.of_file(__file__).config(), Path(a.out))
     return 0
 
 

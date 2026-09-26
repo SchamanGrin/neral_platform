@@ -22,33 +22,47 @@ SQL-слои + `dashboard.yaml` (визуал из конфигурации) + �
 ## Текущее состояние
 
 Платформа в миграции (ветка `feature/demo-platform`, план — раздел «План миграции» в `docs/platform-design.md`).
-Пока шаг 1 не завершён, единственный сценарий «Ауревия» живёт в старой раскладке: `aurevia_gen/`,
-`config.yaml`, `sql/`, схемы `neral_demo` и `mart`. Прежде чем опираться на путь или команду из этого файла,
-проверь, что они уже существуют; если нет — работай по старой раскладке и не выдумывай недостающее.
+Шаг 1 (раскладка) выполнен: `core/neral_core` (сценарий, база, контрольные суммы, CLI `neral`), сценарий
+`scenarios/aurevia/`, схемы `aurevia_raw` и `aurevia_mart`. Ещё нет: `dashboard.yaml` и контракта витрины (шаг 2),
+`web` на несколько сценариев — он показывает только `aurevia_mart` (шаг 3), `scenarios/_template` и `neral new`
+(шаг 4). Прежде чем опираться на путь или команду из этого файла, проверь, что они уже существуют; не выдумывай
+недостающее.
 
-## Структура (целевая)
+## Структура
 
 ```
 AGENTS.md, CLAUDE.md          инструкции агентам (CLAUDE.md ссылается сюда)
 .claude/skills/<skill>/       скиллы проекта (формат SKILL.md, см. ниже)
 docs/platform-design.md       проект платформы
-core/neral_core/              сборка, подмена схем, контракт, проверки, CLI `neral`
-scenarios/<id>/               демосценарий: scenario.yaml, config.yaml, dashboard.yaml, generator/, sql/, tests/
-scenarios/_template/          скелет нового сценария
-web/                          один API + один фронтенд + библиотека виджетов для всех сценариев
+core/neral_core/              сборка, подмена схем, контрольные суммы, CLI `neral` (контракт и проверки — шаг 2)
+scenarios/<id>/               демосценарий: scenario.yaml, config.yaml, generator/, sql/, tests/, cache/, README.md
+                              (+ dashboard.yaml — шаг 2)
+scenarios/_template/          скелет нового сценария (шаг 4)
+web/                          один API + один фронтенд (+ библиотека виджетов для всех сценариев — шаг 3)
 ```
+
+Сценарий — Python-пакет `scenarios.<id>.generator`; шаги сборки и проверки перечислены в `scenario.yaml`
+(`pipeline`, `verify`) и запускаются `neral` как `python -m scenarios.<id>.generator[.<шаг>]`. Схемы
+базы сценарий не выбирает: `neral_core.scenario` выводит их из id и подставляет в `cfg["db"]`.
 
 ## Команды
 
 ```bash
-./deploy.sh [<id>] [--regen]                         # инфраструктура и данные
-docker compose run --rm gen neral build <id>         # сборка сценария: генерация → витрины → проверки → подмена
-docker compose run --rm gen neral verify <id>        # только проверки
-docker compose run --rm gen neral new <id>           # скелет из scenarios/_template
-docker compose run --rm gen python -m pytest -q scenarios/<id>/tests
+./deploy.sh [--regen]                                # инфраструктура и данные (пока — только aurevia)
+docker compose run --rm gen neral list               # сценарии
+docker compose run --rm gen neral build <id>         # полный прогон сценария (шаги pipeline)
+docker compose run --rm gen neral verify <id>        # только проверки (шаги verify)
+docker compose run --rm gen neral run <id> <шаг>     # один модуль генератора
+docker compose run --rm gen neral checksum <id> --compare   # данные = эталон scenarios/<id>/tests/baseline.json
+docker compose run --rm gen python -m pytest -q      # тесты платформы и сценариев
 ```
 
-До миграции: `docker compose run --rm gen` (полный прогон Ауревии), остальное — в `README.md`.
+Сценарии монтируются в `gen` из репозитория: правка сценария не требует `docker compose build gen`;
+пересборка нужна только при смене `requirements.txt` или `core/`. Локально без Docker:
+`PYTHONPATH=.:core .venv/bin/python -m neral_core …` (переменные базы — из `.env`).
+
+Эталон `baseline.json` обновляется (`neral checksum <id> --save`) только при намеренном изменении данных
+сценария и с объяснением в коммите. Рефакторинг, не меняющий данных, обязан проходить `--compare`.
 
 ## Правила
 

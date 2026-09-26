@@ -4,7 +4,7 @@ import math
 import numpy as np
 import pytest
 
-from aurevia_gen import metrics as M
+from scenarios.aurevia.generator import metrics as M
 
 
 def test_wd_single_sku_is_category_market_share_of_selling_outlets():

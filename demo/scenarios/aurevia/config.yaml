@@ -15,11 +15,7 @@ period:
   months: 32            # январь 2024 – август 2026
   check_month: "2026-08-01"
 
-db:
-  schema: neral_demo
-  staging_schema: neral_demo_staging
-  mart_schema: mart                   # витрины дашборда (python -m aurevia_gen.marts)
-  mart_staging_schema: mart_staging
+# Схемы базы (секция db) не задаются здесь: neral_core выводит их из id сценария (aurevia_raw, aurevia_mart).
 
 osm:
   cache_dir: cache/osm

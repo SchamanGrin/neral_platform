@@ -1,49 +1,18 @@
-"""PostgreSQL: подключение из окружения, DDL, загрузка через COPY, атомарная замена схемы."""
+"""Загрузка датасета Ауревии в staging. Подключение, COPY, подмена схем — общие, из neral_core.db."""
 from __future__ import annotations
 
-import io
 import json
-import os
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import psycopg
+from neral_core.db import connect, copy_df, run_sql, swap, write_metadata, write_validation  # noqa: F401
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def load_env(path: Path = ROOT / ".env"):
-    """Подхватывает .env, не перетирая уже заданные переменные окружения."""
-    if not path.exists():
-        return
-    for line in path.read_text().splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            k, v = line.split("=", 1)
-            os.environ.setdefault(k.strip(), v.strip())
-
-
-def connect() -> psycopg.Connection:
-    load_env()
-    return psycopg.connect(host=os.environ["PGHOST"], port=os.environ.get("PGPORT", "5432"),
-                           dbname=os.environ["PGDATABASE"], user=os.environ["PGUSER"],
-                           password=os.environ.get("PGPASSWORD"), autocommit=True)
-
-
 def run_sql_file(conn, name: str, schema: str):
-    sql = (ROOT / "sql" / name).read_text().replace("{schema}", schema)
-    with conn.cursor() as cur:
-        cur.execute(sql)
-
-
-def copy_df(conn, schema: str, table: str, df: pd.DataFrame):
-    buf = io.StringIO()
-    df.to_csv(buf, index=False, header=False, na_rep="")
-    cols = ", ".join(df.columns)
-    with conn.cursor() as cur:
-        with cur.copy(f"COPY {schema}.{table} ({cols}) FROM STDIN (FORMAT csv, NULL '')") as cp:
-            cp.write(buf.getvalue())
+    run_sql(conn, ROOT / "sql" / name, schema=schema)
 
 
 def month_start(t: int) -> str:
@@ -97,27 +66,3 @@ def write_registry(conn, schema: str, scenarios: list[dict]):
                         (s["scenario_id"], s["scenario_name"], s["dashboard"], json.dumps(s["scope"], ensure_ascii=False),
                          s["period"], json.dumps(s["expected"], ensure_ascii=False),
                          json.dumps(s["actual"], ensure_ascii=False), s["passed"]))
-
-
-def write_validation(conn, schema: str, checks: list[dict]):
-    with conn.cursor() as cur:
-        cur.execute(f"TRUNCATE {schema}.validation_report")
-        for c in checks:
-            cur.execute(f"INSERT INTO {schema}.validation_report VALUES (%s,%s,%s,%s,%s,%s)",
-                        (c["check_id"], c["check_name"], str(c["expected"]), str(c["actual"]), bool(c["passed"]),
-                         c.get("details")))
-
-
-def write_metadata(conn, schema: str, items: dict):
-    with conn.cursor() as cur:
-        for k, v in items.items():
-            cur.execute(f"INSERT INTO {schema}.metadata VALUES (%s,%s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                        (k, json.dumps(v, ensure_ascii=False, default=str)))
-
-
-def swap(conn, staging: str, target: str):
-    """Атомарно: staging становится рабочей схемой, предыдущая версия удаляется."""
-    with conn.transaction():
-        with conn.cursor() as cur:
-            cur.execute(f"DROP SCHEMA IF EXISTS {target} CASCADE")
-            cur.execute(f"ALTER SCHEMA {staging} RENAME TO {target}")

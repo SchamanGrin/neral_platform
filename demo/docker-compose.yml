@@ -1,4 +1,5 @@
-# Neral demo: PostgreSQL, сервис визуализации web и генератор данных gen (запуск по требованию).
+# Neral demo platform: PostgreSQL, сервис визуализации web и генератор gen (запуск по требованию).
+# Демосценарии — scenarios/<id>/, у каждого свои схемы <id>_raw и <id>_mart.
 # Развёртывание с нуля — ./deploy.sh. Настройки — .env (шаблон .env.example); без .env обязателен только PGPASSWORD.
 name: neral-demo
 
@@ -41,13 +42,15 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    environment: *pg-env
+    environment:
+      <<: *pg-env
+      NERAL_MART_SCHEMA: aurevia_mart   # до шага 3 миграции web показывает один сценарий
     ports:
       - "${WEB_PORT:-8080}:8080"
     volumes:
       - geodata:/app/data/geo:ro
-  # Генератор: данные → витрины → сверка → геометрия карты. Не стартует с up, только
-  # docker compose run --rm gen (полный прогон ~7 мин) или отдельная команда, напр. ... gen python -m aurevia_gen.marts
+  # Генератор платформы. Не стартует с up, только по требованию:
+  # docker compose run --rm gen neral build aurevia (полный прогон ~8 мин), neral list, neral run aurevia marts --check-only
   gen:
     build:
       context: .
@@ -60,7 +63,7 @@ services:
         condition: service_healthy
     environment: *pg-env
     volumes:
-      - ./cache/osm:/app/cache/osm
+      - ./scenarios:/app/scenarios     # сценарии и их кэши — из репозитория, без пересборки образа
       - geodata:/app/web/data/geo
 volumes:
   pgdata:

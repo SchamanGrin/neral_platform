@@ -1,4 +1,4 @@
-"""CLI: python -m aurevia_gen --config config.yaml --seed 42"""
+"""Генерация Ауревии: python -m neral_core build aurevia [--seed 42] (или python -m scenarios.aurevia.generator)."""
 from __future__ import annotations
 
 import argparse
@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
-import yaml
+from neral_core import scenario as platform
 
 from . import __version__, db, dims as dims_mod, marts, metrics, osm, scenarios, validate
 from .model import Model
@@ -34,8 +34,7 @@ def initial_knobs(cfg):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="aurevia_gen", description="Генератор синтетического датасета «Ауревия»")
-    ap.add_argument("--config", default=str(ROOT / "config.yaml"))
+    ap = argparse.ArgumentParser(prog="scenarios.aurevia.generator", description="Генератор синтетического датасета «Ауревия»")
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--max-iter", type=int, default=10)
     ap.add_argument("--no-load", action="store_true", help="только генерация и проверка сценариев, без базы")
@@ -43,7 +42,7 @@ def main(argv=None):
 
     started = datetime.now(timezone.utc)
     t0 = time.time()
-    cfg = yaml.safe_load(Path(args.config).read_text())
+    cfg = platform.of_file(__file__).config()
     cfg_orig = copy.deepcopy(cfg)
     seed = args.seed if args.seed is not None else cfg["seed"]
     rng = np.random.default_rng(seed)

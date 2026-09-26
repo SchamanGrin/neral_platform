@@ -33,7 +33,7 @@ core/neral_core/            общий Python-пакет
   pipeline.py               прогон: generate → validate → marts → verify → geo_export → register
   contract.py               проверка, что <id>_mart соответствует контракту витрины
   dashboard.py              загрузка и валидация dashboard.yaml (JSON Schema) → <id>_mart.cfg_*
-  geo_export.py             полигоны узлов иерархий (из текущего aurevia_gen)
+  checksum.py               контрольные суммы слоёв raw/mart: детерминизм и регрессия (neral checksum)
   sql/kpi_common.sql        необязательный модуль: периоды month/quarter/ytd/mat, status/trend по порогам
   cli.py                    neral build|verify|drop|list|new <id>
 scenarios/
@@ -154,7 +154,8 @@ docker compose run --rm gen neral build aurevia --seed 42
 docker compose run --rm gen neral new pharma   # скелет из scenarios/_template
 ```
 
-Один образ генератора с общим набором библиотек (numpy/scipy/sklearn/psycopg). Зависимости сценария — через
+Один образ генератора с общим набором библиотек (numpy/scipy/sklearn/psycopg) и `core`; `scenarios/` монтируется
+в него из репозитория — новый или изменённый сценарий не требует пересборки образа. Зависимости сценария — через
 `scenario.yaml → requires`, при сборке образа ставятся из `docker/wheels` (медленная сеть на сервере).
 
 ## 9. План миграции (в ветке, каждый шаг — рабочее состояние)
@@ -170,6 +171,9 @@ docker compose run --rm gen neral new pharma   # скелет из scenarios/_te
 с другим набором метрик, поэтому остатки хардкода Ауревии в `core`/`web` на нём всплывут. Вливание в `main` —
 только по отдельной команде владельца, после полного тестирования платформы; до этого все работы в ветке.
 Совместимость старого адреса `/` не поддерживается (этап разработки).
+
+Геометрия карты Ауревии (`geo_export`: OSM, Вороной, наращивание регионов по смежности) остаётся в сценарии:
+она специфична для его иерархий. В платформу пойдёт только контракт виджета карты (формат `nodes.geojson`).
 
 ## 10. Риски
 

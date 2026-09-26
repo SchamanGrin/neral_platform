@@ -1,0 +1,15 @@
+# Манифест демосценария. Схемы в базе выводятся из id: aurevia_raw, aurevia_mart (+ _staging).
+id: aurevia
+slug: aurevia
+title: "Ауревия — косметический бренд, Commercial Director и Commercial Excellence"
+version: 1.0.0
+
+# Шаги полного прогона (python -m neral_core build aurevia): модули scenarios.aurevia.generator[.<шаг>].
+# Аргументы build передаются первому шагу: neral build aurevia --seed 7
+pipeline:
+  - generator        # генерация → staging → валидация → подмена raw → витрины
+  - verify           # независимая SQL-сверка сценариев
+  - geo_export       # геометрия карты (том geodata)
+verify:
+  - verify
+  - marts --check-only

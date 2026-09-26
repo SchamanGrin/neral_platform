@@ -1,6 +1,6 @@
-"""Витрины дашборда: сборка схемы mart из neral_demo и сверка с независимым SQL-пересчётом (verify).
+"""Витрины дашборда: сборка схемы aurevia_mart из aurevia_raw и сверка с независимым SQL-пересчётом (verify).
 
-python -m aurevia_gen.marts [--config config.yaml] [--check-only]
+python -m neral_core run aurevia marts [--check-only]
 """
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-import yaml
+from neral_core import scenario as platform
 
 from . import db, verify
 
@@ -27,9 +27,7 @@ VIEWS = {"cd": ["sell_out", "volume", "market_share"], "ce": ["wd", "velocity", 
 
 
 def run_sql(conn, name: str, schema: str, src: str):
-    sql = (ROOT / "sql" / name).read_text().replace("{schema}", schema).replace("{src}", src)
-    with conn.cursor() as cur:
-        cur.execute(sql)
+    db.run_sql(conn, ROOT / "sql" / name, schema=schema, src=src)
 
 
 def build(conn, cfg: dict, log=print):
@@ -111,9 +109,9 @@ def check(conn, cfg: dict, log=print) -> bool:
     mart = kpi(conn, s, "ce", "self", "mat", "2026-08-01", subcategory_key=sk, retailer=3)["ce"]
     mat26 = [verify.ym(2025, m) for m in range(9, 13)] + ytd26
     mat25 = [verify.ym(2024, m) for m in range(9, 13)] + ytd25
-    ref = verify.yoy(verify.kpi(conn, src, "o.outlet_id IN (SELECT outlet_id FROM neral_demo.dim_outlet WHERE retailer_id = 3)",
+    ref = verify.yoy(verify.kpi(conn, src, "o.outlet_id IN (SELECT outlet_id FROM " + src + ".dim_outlet WHERE retailer_id = 3)",
                                 "subcategory = 'Увлажнение' AND category = 'Уход за лицом'", mat26),
-                     verify.kpi(conn, src, "o.outlet_id IN (SELECT outlet_id FROM neral_demo.dim_outlet WHERE retailer_id = 3)",
+                     verify.kpi(conn, src, "o.outlet_id IN (SELECT outlet_id FROM " + src + ".dim_outlet WHERE retailer_id = 3)",
                                 "subcategory = 'Увлажнение' AND category = 'Уход за лицом'", mat25))
     cmp("ЛЭТУАЛЬ × Лицо / Увлажнение, MAT", mart,
         {"sell_out": ref["sellout"] * 100, "volume": ref["volume"] * 100, "velocity": ref["velocity"] * 100,
@@ -147,11 +145,10 @@ def check(conn, cfg: dict, log=print) -> bool:
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="aurevia_gen.marts", description="Витрины дашборда Neral demo")
-    ap.add_argument("--config", default=str(ROOT / "config.yaml"))
+    ap = argparse.ArgumentParser(prog="scenarios.aurevia.generator.marts", description="Витрины дашборда Neral demo")
     ap.add_argument("--check-only", action="store_true", help="только сверка готовых витрин")
     a = ap.parse_args(argv)
-    cfg = yaml.safe_load(Path(a.config).read_text())
+    cfg = platform.of_file(__file__).config()
     conn = db.connect()
     if not a.check_only:
         build(conn, cfg)

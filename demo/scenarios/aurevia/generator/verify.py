@@ -1,13 +1,15 @@
 """Независимая проверка готового датасета: сценарии пересчитываются чистым SQL по таблицам схемы
 и сверяются с ожиданиями ТЗ и с actual из scenario_registry.
 
-python -m aurevia_gen.verify [--schema neral_demo]
+python -m neral_core run aurevia verify [--schema aurevia_raw]
 """
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+
+from neral_core import scenario as platform
 
 from . import db
 
@@ -60,7 +62,7 @@ def ym(y, mth):
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--schema", default="neral_demo")
+    ap.add_argument("--schema", default=platform.of_file(__file__).schemas["schema"])
     a = ap.parse_args(argv)
     s = a.schema
     conn = db.connect()
