@@ -40,8 +40,8 @@ docker compose run --rm gen neral list                        # сценарии
 docker compose run --rm gen neral new <id> [название]         # scenarios/<id>/ из scenarios/_template
 docker compose run --rm gen neral build <id> [--seed N]       # staging → проверки → атомарная подмена → реестр
 docker compose run --rm gen neral build <id> --reuse-raw      # без генерации: витрины, файлы и проверки (Ауревия 7 мин)
-docker compose run --rm gen neral verify <id>                 # проверки платформы, виджетов, сценария по рабочим схемам
-docker compose run --rm gen neral smoke <id>|--all            # страницы через работающий web: 200 в бюджет времени
+docker compose run --rm gen neral verify <id>                 # проверки платформы и сценария по рабочим схемам
+docker compose run --rm gen neral smoke <id>|--all            # через работающий web: страница, конфиг, образцы вызовов; время — в отчёт
 docker compose run --rm gen neral checksum <id> --compare     # данные = эталон scenarios/<id>/tests/baseline.json
 docker compose run --rm gen neral drop <id>                   # снять сценарий с показа: данные, реестр (код остаётся)
 docker compose run --rm gen neral remove <id> [--yes]         # удалить сценарий целиком, с каталогом кода
@@ -64,7 +64,7 @@ docker compose run --rm gen python -m pytest -q               # тесты пл�
 
 | Способ | Что удаляется |
 | --- | --- |
-| `docker compose run --rm gen neral drop <id>` | данные, запись реестра, файлы виджетов; код остаётся — `neral build <id>` вернёт |
+| `docker compose run --rm gen neral drop <id>` | данные, запись реестра, файлы выгрузки; код остаётся — `neral build <id>` вернёт |
 | `docker compose run --rm gen neral remove <id> --yes` | то же + каталог `scenarios/<id>/` (без `--yes` — только показывает, что удалит) |
 | `DELETE /api/admin/scenarios/<id>`, заголовок `X-Admin-Token` | как `drop`; ручка включена, только если в `.env` задан `NERAL_ADMIN_TOKEN` |
 
@@ -73,10 +73,10 @@ docker compose run --rm gen python -m pytest -q               # тесты пл�
 
 ## Браузерные тесты (Playwright)
 
-`core/e2e/` — тесты платформы для всех развёрнутых сценариев: страница, тема сценария, виджеты из
-`dashboard.yaml`, KPI без `NaN`, drill-down, фильтр, отсутствие ошибок в консоли, ручка удаления (неразрушающе) и
-скриншот каждого view против эталона `scenarios/<id>/tests/visual/<view>.png` (холст карты и её подписи
-маскируются). Свои тесты сценария — `scenarios/<id>/tests/e2e/*.spec.ts` (импорт из `core/e2e/lib/fixtures`).
+`core/e2e/` — тесты платформы для всех развёрнутых сценариев: список, ручка удаления (неразрушающе), страница
+сценария открывается, дисклеймер виден, тема применена только к ней, в консоли нет ошибок. Содержимое страницы —
+тесты сценария `scenarios/<id>/tests/e2e/*.spec.ts` (импорт из `core/e2e/lib/fixtures`) со скриншотами-эталонами
+`scenarios/<id>/tests/visual/*.png` (у Ауревии холст карты и подписи маскируются).
 
 ```bash
 docker compose --profile tools build e2e          # один раз: образ mcr.microsoft.com/playwright:v1.63.0 (~1,5 ГБ)
@@ -85,24 +85,24 @@ docker compose run --rm e2e -g aurevia            # только тесты с �
 docker compose run --rm e2e --update-snapshots    # принять изменения внешнего вида как новые эталоны
 ```
 
-Нет эталона — первый прогон записывает его и проходит; эталон, изменившийся не по задаче, — регрессия.
+Нет эталона — первый прогон записывает его и падает, повторный проходит (посмотрите записанный скриншот глазами); эталон, изменившийся не по задаче, — регрессия.
 Эталоны коммитятся вместе с изменением, которое их меняет. Тесты и сценарии монтируются в контейнер —
 правки без пересборки образа.
 
 ## Сервис визуализации (`web/`)
 
-Один контейнер на все сценарии: FastAPI (`web/api`) и фронтенд (`web/frontend`: React, TypeScript, MapLibre GL).
-Страница сценария строится по его `dashboard.yaml`: views, метрики, фильтры и виджеты (`period`, `filters`,
-`kpi_cards`, `map`, `table`). Кастомизация сценария — `scenarios/<id>/web/`:
+Один контейнер на все сценарии: FastAPI (`web/api`) и фронтенд (`web/frontend`: React, TypeScript). Платформа
+отдаёт список сценариев, конфиг, функции витрины сценария (`/api/<slug>/fn/<имя>`) и файлы его выгрузки; страницу
+рисует сам сценарий — `scenarios/<id>/web/`:
 
 | Что | Файл | Пересборка `web` |
 | --- | --- | --- |
+| Страница сценария (у Ауревии — карта, фильтры, KPI) | `index.tsx` (+ свои модули и стили в слое `page`) | да |
 | Тема: цвета, шрифты, скругления | `theme.json` (токены W3C DTCG → CSS-переменные) | нет |
-| Стили по публичным частям виджетов (`data-widget`, `data-part`, `data-status`) | `overrides.css` (слой `scenario`) | нет |
-| Своя отрисовка виджета поверх headless-хука платформы или новый виджет | `widgets/<type>/index.tsx` | да |
+| Точечные правки стилей | `overrides.css` (слой `scenario`) | нет |
 
 ```bash
-docker compose build web          # нужна при изменении web/ или виджетов сценариев (widgets/*.tsx)
+docker compose build web          # нужна при изменении web/ или страницы сценария (scenarios/<id>/web/*.tsx)
 docker compose up -d web          # http://localhost:8080 (порт — WEB_PORT); Postgres не перезапускается
 ```
 
@@ -114,11 +114,10 @@ docker compose up -d web          # http://localhost:8080 (порт — WEB_PORT
 
 - `core/e2e/` — браузерные тесты платформы (Playwright): `specs/` — общие, `lib/` — фикстуры для тестов сценариев.
 - `core/neral_core/` — платформа: сценарий и схемы (`scenario`), база (`db`), конвейер сборки (`pipeline`),
-  `dashboard.yaml` (`dashboard`, `schema/`), интерфейсы данных (`interfaces`), каталог виджетов (`widgets`), проверки
-  (`checks`), дымовая проверка (`smoke`), контрольные суммы (`checksum`), администрирование (`admin`), CLI `neral`.
+  `dashboard.yaml` (`dashboard`, `schema/`), функции страницы (`api`), проверки (`checks`), дымовая проверка (`smoke`), контрольные суммы (`checksum`), администрирование (`admin`), CLI `neral`.
 - `scenarios/<id>/` — демосценарий: `scenario.yaml`, `dashboard.yaml`, `config.yaml`, `generator/` (`hooks.py` —
-  интерфейс для платформы), `sql/`, `web/`, `tests/`, `README.md`.
-- `web/` — API, фронтенд (`src/platform` — контекст и headless-хуки, `src/widgets` — виджеты), Dockerfile.
+  код для платформы), `sql/`, `web/` (страница), `tests/`, `README.md`.
+- `web/` — API, фронтенд (список сценариев, хост страницы, `src/platform` — SDK страниц сценариев), Dockerfile.
 - `docker-compose.yml` — PostgreSQL, `web`, `gen`; `Dockerfile` — образ генератора; `deploy.sh` — развёртывание
   с нуля; `.env.example` — шаблон настроек (`.env` в git не хранится).
 - `AGENTS.md`, `CLAUDE.md`, `.claude/skills/` — инструкции и скиллы для AI-агентов.

@@ -1,5 +1,5 @@
 {
-  "mart.cfg_dashboard": "1:-2927774068223446619",
+  "mart.cfg_dashboard": "2:4629709630748763157",
   "mart.cfg_metric": "5:13178365313478763944",
   "mart.cfg_view_metric": "6:3710464520415613226",
   "mart.dim_category": "6:8385308155877641386",
@@ -13,6 +13,7 @@
   "mart.geo_node": "105:-104584476339422753444",
   "mart.geo_node_territory": "320:-90843094344529336877",
   "mart.meta": "2:-3134159368646921321",
+  "mart.node_feature": "103:-26476295071261439277",
   "raw.bridge_outlet_commercial_unit": "38000:-234913092706071039126",
   "raw.dim_channel": "3:-544502115000125758",
   "raw.dim_commercial_unit": "58:7260011333919461162",

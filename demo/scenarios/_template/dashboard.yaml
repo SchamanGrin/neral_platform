@@ -1,28 +1,14 @@
-# Дашборд сценария: метрики, фильтры, views и виджеты. Схема — core/neral_core/schema/dashboard.schema.json,
-# виджеты и их настройки — core/neral_core/widgets.py (CATALOG, SETTINGS). Образец с картой — scenarios/aurevia.
+# Конфиг страницы сценария (web/index.tsx читает его через client.config()). Платформе нужны title и дисклеймер
+# note (core/neral_core/schema/dashboard.schema.json); остальное — ваше: при желании своя схема dashboard.schema.json
+# рядом и проверка ссылок hooks.validate_config(dash). Образец большого конфига (views, фильтры, виджеты) —
+# scenarios/aurevia/dashboard.yaml.
 title: "__TITLE__"
 note: демо-данные синтетические
 
+# Метрики карточек в порядке показа; higher_is_better и пороги (config.yaml) — в cfg_metric для статусов.
 metrics:
-  revenue: {name: Выручка, value_unit: rub, yoy_kind: growth, yoy_unit: pct}
-  checks: {name: Чеки, value_unit: units, yoy_kind: growth, yoy_unit: pct}
-  avg_check: {name: Средний чек, short: Ср. чек, value_unit: rub_per_check, unit_label: ₽, digits: 0,
-              yoy_kind: growth, yoy_unit: pct}
+  revenue: {name: Выручка}
+  checks: {name: Чеки}
+  avg_check: {name: Средний чек}
 
-filters:
-  category: {label: Категория, all: Все категории, source: dim_category, value: category_id, text: category_name,
-             order: [category_id]}
-
-periods: [month, quarter, ytd, mat]
-
-views:
-  main:
-    label: Сеть
-    hierarchy: main
-    metrics: [revenue, checks, avg_check]
-    filters: [category]
-    widgets:
-      - {type: period}
-      - {type: filters}
-      - {type: kpi_cards}
-      - {type: table, filter_path: [category], filter_path_all: Все категории}
+periods: {month: Месяц, quarter: Квартал, ytd: YTD, mat: MAT}

@@ -7,7 +7,7 @@ import maplibregl, {
 import { useEffect, useRef, useState } from "react";
 import type { MetricDef, NodeData, Status } from "../api";
 import { ARROW, formatDelta } from "../format";
-import { useMapWidget, type ClusterFeature } from "../platform/hooks";
+import { useMapWidget, type ClusterFeature } from "../page/hooks";
 import { donutArcs, readTheme, type Theme } from "../theme";
 import { Breadcrumb } from "../components/Breadcrumb";
 import { donutSvg } from "../components/Donut";

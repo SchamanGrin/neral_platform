@@ -40,6 +40,14 @@ class Scenario:
         cfg["db"] = self.schemas
         return cfg
 
+    def sql_files(self, part: str) -> list[Path]:
+        """SQL-часть манифеста (marts, functions): файлы по порядку исполнения, пути от каталога сценария."""
+        files = [self.dir / f for f in self.manifest.get(part) or []]
+        missing = [str(f.relative_to(self.dir)) for f in files if not f.is_file()]
+        if missing:
+            raise FileNotFoundError(f"scenario.yaml → {part}: нет файлов {missing}")
+        return files
+
 
 def load(scenario_id: str) -> Scenario:
     if not ID_RE.match(scenario_id) or scenario_id in RESERVED:

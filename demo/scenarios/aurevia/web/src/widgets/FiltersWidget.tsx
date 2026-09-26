@@ -1,5 +1,5 @@
 import type { WidgetProps } from "./types";
-import { useFilters, usePeriod } from "../platform/hooks";
+import { useFilters, usePeriod } from "../page/hooks";
 
 const PERIOD_LABELS: Record<string, string> = { month: "Month", quarter: "Quarter", ytd: "YTD", mat: "MAT" };
 

@@ -5,6 +5,23 @@ slug: __SLUG__
 title: "__TITLE__"
 version: 0.1.0
 
+# SQL сценария исполняет платформа по порядку, подставляя {mart} и {raw} — имена схем сборки.
+# Витрины — на staging; функции — на staging и заново после подмены (plpgsql хранит имена схем текстом).
+marts: [sql/marts.sql]
+functions: [sql/interfaces.sql]
+
+# API: функции витрины (p jsonb) RETURNS jsonb, открытые фронтенду ручкой /api/<slug>/fn/<имя>. Платформа
+# проверяет параметры по объявлению (type, required, enum), держит тайм-аут и кэширует ответ до пересборки.
+api:
+  summary:
+    params:
+      month: {type: string}
+      period: {type: string, enum: [month, quarter, ytd, mat]}
+
+# Образцы вызовов для neral smoke: ответ 200, время и размер — в отчёт.
+smoke:
+  - {fn: summary, name: "сводка YTD", params: {period: ytd}}
+
 # Декларативные проверки смысла (типы — core/neral_core/checks.py), выполняются на staging до подмены.
 # Каждый сюжет брифа — expect_kpi через metric_values: то, что видит зритель. Единицы YoY — %.
 checks:

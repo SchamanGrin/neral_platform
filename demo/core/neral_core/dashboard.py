@@ -1,4 +1,7 @@
-"""dashboard.yaml сценария: загрузка, проверка по JSON Schema и по смыслу ссылок, запись в <id>_mart.cfg_dashboard.
+"""dashboard.yaml сценария — конфиг его страницы: загрузка, проверка, запись в <id>_mart.cfg_dashboard.
+
+Платформе нужны только название и дисклеймер (schema/dashboard.schema.json); остальное — дело сценария: своя схема
+scenarios/<id>/dashboard.schema.json (если есть) и своя проверка ссылок hooks.validate_config(dash) → [ошибки].
 
 Валидатор — встроенное подмножество JSON Schema (type, required, properties, additionalProperties, enum, pattern,
 items, minItems, minProperties, $ref на $defs): на сервере нет надёжной сети к PyPI для пакета jsonschema.
@@ -12,7 +15,6 @@ from pathlib import Path
 
 import yaml
 
-from . import widgets
 from .checks import CheckResult
 
 SCHEMA = Path(__file__).resolve().parent / "schema" / "dashboard.schema.json"
@@ -55,33 +57,10 @@ def validate(doc, schema: dict, root: dict | None = None, path: str = "$") -> li
     return errs
 
 
-def references(dash: dict, scenario_id: str) -> list[str]:
-    """Ссылки внутри dashboard.yaml: метрики и фильтры views объявлены, виджеты есть в каталоге."""
-    errs = []
-    metrics, filters = set(dash["metrics"]), set(dash.get("filters") or {})
-    for key, f in (dash.get("filters") or {}).items():
-        errs += [f"filters.{key}.depends_on: нет фильтра {d!r}" for d in f.get("depends_on", []) if d not in filters]
-    for v, view in dash["views"].items():
-        errs += [f"views.{v}.metrics: нет метрики {m!r}" for m in view["metrics"] if m not in metrics]
-        errs += [f"views.{v}.filters: нет фильтра {k!r}" for k in view.get("filters", []) if k not in filters]
-        for w in view["widgets"]:
-            t = w["type"]
-            if ":" in t:
-                if t.split(":")[0] != scenario_id:
-                    errs.append(f"views.{v}.widgets: {t!r} — виджет чужого сценария")
-            elif t not in widgets.CATALOG:
-                errs.append(f"views.{v}.widgets: нет виджета {t!r} в каталоге платформы ({sorted(widgets.CATALOG)})")
-            else:
-                errs += validate(w, widgets.settings_schema(t), path=f"views.{v}.widgets[{t}]")
-                errs += [f"views.{v}.widgets[{t}].filter_path: нет фильтра {k!r}"
-                         for k in w.get("filter_path", []) if k not in filters]
-    return errs
-
-
-def load(scenario_dir: Path, scenario_id: str) -> tuple[dict | None, CheckResult]:
-    """Чтение и полная проверка; при ошибке — (None, провал проверки)."""
+def load(scenario_dir: Path, check=None) -> tuple[dict | None, CheckResult]:
+    """Чтение и полная проверка; при ошибке — (None, провал проверки). check — проверка сценария (validate_config)."""
     path = scenario_dir / "dashboard.yaml"
-    name = "dashboard.yaml: схема и ссылки на метрики, фильтры, виджеты"
+    name = "dashboard.yaml: название и дисклеймер, схема и ссылки сценария"
     if not path.exists():
         return None, CheckResult("P_dashboard", name, "platform", False, str(path), "нет файла")
     try:
@@ -89,8 +68,11 @@ def load(scenario_dir: Path, scenario_id: str) -> tuple[dict | None, CheckResult
     except yaml.YAMLError as e:
         return None, CheckResult("P_dashboard", name, "platform", False, "YAML", "", str(e))
     errs = validate(dash, json.loads(SCHEMA.read_text()))
-    if not errs:
-        errs = references(dash, scenario_id)
+    own = scenario_dir / "dashboard.schema.json"
+    if not errs and own.exists():
+        errs = validate(dash, json.loads(own.read_text()))
+    if not errs and check:
+        errs = check(dash)
     if errs:
         return None, CheckResult("P_dashboard", name, "platform", False, "без ошибок", f"{len(errs)} ошибок",
                                  "; ".join(errs))

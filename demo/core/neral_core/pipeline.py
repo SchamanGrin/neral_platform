@@ -1,8 +1,10 @@
 """Конвейер сборки сценария: всё собирается и проверяется на staging, затем одна атомарная подмена raw + mart.
 
-build: dashboard.yaml → generate (или --reuse-raw: рабочий raw без перегенерации) → build_marts →
-       cfg_dashboard → install_functions → export (staging) → проверки платформы, виджетов и сценария →
-       подмена (или отказ; рабочая версия не тронута) → реестр.
+build: dashboard.yaml → generate (или --reuse-raw: рабочий raw без перегенерации) → витрины (scenario.yaml → marts,
+       затем hooks.build_marts) → cfg_dashboard → функции (scenario.yaml → functions, затем hooks.install_functions)
+       → export (staging) → проверки платформы и сценария → подмена (или отказ; рабочая версия не тронута)
+       → функции заново в рабочей схеме → реестр.
+SQL-файлы сценария исполняет ядро с подстановкой {mart} и {raw} — именами схем из ctx.
 verify: те же проверки (кроме проверок модели из generate) по рабочим схемам.
 """
 from __future__ import annotations
@@ -17,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import admin, checks as chk, dashboard, db, interfaces, widgets
+from . import admin, api, checks as chk, dashboard, db
 from .checks import CheckResult
 from .scenario import REPO, Scenario
 
@@ -57,6 +59,36 @@ def hooks(s: Scenario):
     return importlib.import_module(f"{s.module}.hooks")
 
 
+def run_sql_part(ctx: Ctx, part: str):
+    for f in ctx.scenario.sql_files(part):
+        db.run_sql(ctx.conn, f, mart=ctx.mart, raw=ctx.raw)
+
+
+def build_marts(ctx: Ctx, h):
+    run_sql_part(ctx, "marts")
+    if hasattr(h, "build_marts"):  # наполнение из Python (конфиг, пороги), если сценарию нужно
+        h.build_marts(ctx)
+
+
+def install_functions(ctx: Ctx, h):
+    """Функции витрины. Тело plpgsql хранит имена схем текстом — после подмены ставятся заново в рабочей схеме."""
+    run_sql_part(ctx, "functions")
+    if hasattr(h, "install_functions"):
+        h.install_functions(ctx)
+
+
+def manifest_check(s: Scenario) -> CheckResult:
+    name = "scenario.yaml: SQL-части на месте, объявления api и smoke без ошибок"
+    errs = api.spec(s.manifest)[1] + api.smoke_samples(s.manifest)[1]
+    for part in ("marts", "functions"):
+        try:
+            s.sql_files(part)
+        except FileNotFoundError as e:
+            errs.append(str(e))
+    return CheckResult("P_manifest", name, "platform", not errs, "без ошибок", f"{len(errs)} ошибок" if errs else "ок",
+                       "; ".join(errs) or None)
+
+
 def geo_dirs(s: Scenario) -> tuple[Path, Path]:
     return GEO_ROOT / s.id, GEO_ROOT / f".{s.id}.staging"
 
@@ -64,13 +96,8 @@ def geo_dirs(s: Scenario) -> tuple[Path, Path]:
 # ---------------------------------------------------------------- проверки
 
 def platform_checks(ctx: Ctx) -> list[CheckResult]:
-    """Интерфейсы, нужные виджетам сценария, реализованы; контракты используемых виджетов выполнены."""
-    used = widgets.used(ctx.dashboard)
-    out = [interfaces.CATALOG[i](ctx.conn, ctx.mart, ctx.dashboard, ctx.geo_dir) for i in widgets.interfaces(ctx.dashboard)]
-    if all(r.passed for r in out):  # контракт виджета имеет смысл, только если интерфейсы на месте
-        for t, views in used.items():
-            out += widgets.CATALOG[t][1](ctx.conn, ctx.mart, ctx.dashboard, ctx.geo_dir, views)
-    return out
+    """Функции api сценария на месте и с сигнатурой (jsonb) → jsonb | json."""
+    return api.check_functions(ctx.conn, ctx.mart, api.spec(ctx.scenario.manifest)[0])
 
 
 def all_checks(ctx: Ctx, h) -> list[CheckResult]:
@@ -148,15 +175,18 @@ def build(s: Scenario, seed: int | None = None, reuse_raw: bool = False) -> int:
     t0 = time.time()
     sch = s.schemas
     geo_live, geo_stage = geo_dirs(s)
-    dash, dres = dashboard.load(s.dir, s.id)
+    h = hooks(s)
+    dash, dres = dashboard.load(s.dir, getattr(h, "validate_config", None))
+    mres = manifest_check(s)
     conn = db.connect()
     lock(conn, s)
-    if dash is None:  # до 8-минутной генерации: конфиг с ошибкой не соберётся
-        log(f"ОШИБКА: {dres.check_name}: {dres.details}")
-        register(conn, s, "failed", [dres], seed)
+    if dash is None or not mres.passed:  # до 8-минутной генерации: конфиг с ошибкой не соберётся
+        bad = [r for r in (dres, mres) if not r.passed]
+        for r in bad:
+            log(f"ОШИБКА: {r.check_name}: {r.details}")
+        register(conn, s, "failed", bad, seed)
         return 1
     register(conn, s, "building", seed=seed)
-    h = hooks(s)
     with conn.cursor() as cur:
         if reuse_raw:
             cur.execute("SELECT to_regnamespace(%s) IS NOT NULL", (sch["schema"],))
@@ -169,7 +199,7 @@ def build(s: Scenario, seed: int | None = None, reuse_raw: bool = False) -> int:
     shutil.rmtree(geo_stage, ignore_errors=True)
     raw = sch["schema"] if reuse_raw else sch["staging_schema"]
     ctx = Ctx(s, s.config(), conn, raw, sch["mart_staging_schema"], geo_stage, dash, seed)
-    results = [dres]
+    results = [dres, mres]
     try:
         if reuse_raw:
             log(f"{s.id}: --reuse-raw — сырые данные из рабочей {raw}, генерации нет")
@@ -178,9 +208,10 @@ def build(s: Scenario, seed: int | None = None, reuse_raw: bool = False) -> int:
             results += h.generate(ctx)
         if all(r.passed for r in results):
             log(f"{s.id}: витрины в {ctx.mart}")
-            h.build_marts(ctx)
+            build_marts(ctx, h)
             dashboard.write(conn, ctx.mart, dash)
-            h.install_functions(ctx)
+            api.write(conn, ctx.mart, api.spec(s.manifest)[0])
+            install_functions(ctx, h)
             if hasattr(h, "export"):
                 log(f"{s.id}: файлы виджетов в {geo_stage}")
                 h.export(ctx)
@@ -203,7 +234,7 @@ def build(s: Scenario, seed: int | None = None, reuse_raw: bool = False) -> int:
         if not reuse_raw:
             db.swap(conn, sch["staging_schema"], sch["schema"])
         db.swap(conn, sch["mart_staging_schema"], sch["mart_schema"])
-        h.install_functions(live)
+        install_functions(live, h)
     if geo_stage.exists():
         old = GEO_ROOT / f".{s.id}.old"
         shutil.rmtree(old, ignore_errors=True)
@@ -221,13 +252,14 @@ def build(s: Scenario, seed: int | None = None, reuse_raw: bool = False) -> int:
 
 def verify(s: Scenario) -> int:
     """Проверки по рабочим схемам. Ничего не пишет."""
-    dash, dres = dashboard.load(s.dir, s.id)
+    h = hooks(s)
+    dash, dres = dashboard.load(s.dir, getattr(h, "validate_config", None))
     results = [dres]
     if dash is not None:
         conn = db.connect()
         sch = s.schemas
         ctx = Ctx(s, s.config(), conn, sch["schema"], sch["mart_schema"], geo_dirs(s)[0], dash)
-        results += all_checks(ctx, hooks(s))
+        results += all_checks(ctx, h)
     report(results)
     failed = [r for r in results if not r.passed]
     log(f"{s.id}: {len(results) - len(failed)}/{len(results)} проверок пройдено")

@@ -1,6 +1,6 @@
 import type React from "react";
 import type { WidgetProps } from "./types";
-import { useKpiCards } from "../platform/hooks";
+import { useKpiCards } from "../page/hooks";
 import { ARROW, formatDelta, formatValue, trendLabel } from "../format";
 
 /** KPI-карточки: значение метрик узла и выбор метрики для карты или таблицы страницы (п. 6, 9–11 ТЗ).

@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS platform.scenario (
 );
 
 -- Удаление развёрнутого сценария: схемы raw, mart и их staging, запись реестра. Одна точка для neral drop и
--- для кнопки на странице списка: SECURITY DEFINER — роль web вызывает только её, прав на DROP у неё нет.
+-- для ручки API DELETE /api/admin/scenarios/<id>: SECURITY DEFINER — роль web вызывает только её, прав на DROP у неё нет.
 CREATE OR REPLACE FUNCTION platform.drop_scenario(p_id text) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE

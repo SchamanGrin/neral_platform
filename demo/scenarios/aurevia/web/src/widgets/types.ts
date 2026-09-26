@@ -1,7 +1,7 @@
 import type { ComponentType } from "react";
 import type { WidgetConfig } from "../api";
 
-/** Пропсы любого виджета — платформы или сценария: запись виджета из dashboard.yaml (type + настройки). */
+/** Пропсы виджета: его запись из dashboard.yaml (type + настройки). */
 export interface WidgetProps {
   config: WidgetConfig;
 }
