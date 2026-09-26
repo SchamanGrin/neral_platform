@@ -1,5 +1,6 @@
-"""Дымовая проверка развёрнутого сценария через работающий web: мета, фильтры, экран корня каждого view и
-одного уровня ниже — ответ 200 в бюджет времени (проект, раздел 7: «страница дашборда отвечает без ошибок»).
+"""Дымовая проверка развёрнутого сценария через работающий web: страница фронтенда, файлы темы сценария, мета,
+фильтры, экран корня каждого view и одного уровня ниже — ответ 200 в бюджет времени (проект, раздел 7).
+Ошибки исполнения JavaScript в браузере не ловит — для этого визуальная проверка страницы.
 
 Запускается после развёртывания (deploy.sh) или вручную: neral smoke <id>|--all [--base http://web:8080].
 """
@@ -19,16 +20,19 @@ BASE = os.environ.get("NERAL_WEB_URL", "http://web:8080")
 BUDGET_S = float(os.environ.get("NERAL_SCREEN_BUDGET_S", "1.5"))
 
 
-def _get(url: str) -> tuple[int, float, object]:
+def _get(url: str, as_json: bool = True) -> tuple[int, float, object]:
     t0 = time.monotonic()
     try:
         with urllib.request.urlopen(url, timeout=30) as r:
-            body = json.loads(r.read())
+            raw = r.read()
+            body = json.loads(raw) if as_json else raw.decode("utf-8", "replace")
             return r.status, time.monotonic() - t0, body
     except urllib.error.HTTPError as e:
         return e.code, time.monotonic() - t0, None
     except (urllib.error.URLError, TimeoutError) as e:
         return 0, time.monotonic() - t0, str(e)
+    except ValueError as e:  # не JSON (например, theme.json с ошибкой)
+        return -1, time.monotonic() - t0, str(e)
 
 
 def run(s: Scenario, base: str = BASE) -> list[CheckResult]:
@@ -41,6 +45,16 @@ def run(s: Scenario, base: str = BASE) -> list[CheckResult]:
         out.append(CheckResult(cid, name, "platform", ok, f"200 за ≤ {budget} с", f"{code} за {dt:.2f} с"))
         return body if code == 200 else None
 
+    code, dt, html = _get(f"{base}/{s.slug}/", as_json=False)
+    ok = code == 200 and '<div id="root">' in str(html) and "/assets/" in str(html)
+    out.append(CheckResult("SMOKE_page", f"/{s.slug}/: страница фронтенда", "platform", ok, "200, index.html с бандлом",
+                           f"{code} за {dt:.2f} с"))
+    # кастомизация без пересборки: файлы сценария отдаются, theme.json — валидный JSON
+    for name, as_json in (("theme.json", True), ("overrides.css", False)):
+        if (s.dir / "web" / name).exists():
+            code, dt, _ = _get(f"{api}/web/{name}", as_json=as_json)
+            out.append(CheckResult(f"SMOKE_{name}", f"/{s.slug}/: web/{name} отдаётся" + (" и разбирается" if as_json else ""),
+                                   "platform", code == 200, 200, code))
     meta = check("SMOKE_meta", f"/{s.slug}/: мета сценария", f"{api}/meta")
     check("SMOKE_filters", f"/{s.slug}/: варианты фильтров", f"{api}/filters")
     if not meta:

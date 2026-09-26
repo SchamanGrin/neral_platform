@@ -3,10 +3,10 @@ import type { WidgetProps } from "./types";
 import { useKpiCards } from "../platform/hooks";
 import { ARROW, formatDelta, formatValue, trendLabel } from "../format";
 
-/** KPI-карточки: значение метрик узла и одновременно переключатель режима карты (п. 6, 9–11 ТЗ).
+/** KPI-карточки: значение метрик узла и выбор метрики для карты или таблицы страницы (п. 6, 9–11 ТЗ).
  *  Публичные части для CSS сценария: data-part="kpi-card|kpi-title|kpi-value|kpi-delta|kpi-sub", data-status. */
 export function KpiCardsWidget(_: WidgetProps) {
-  const { cards, pending, toggle } = useKpiCards();
+  const { cards, target, pending, toggle } = useKpiCards();
   return (
     <section className="kpis" data-widget="kpi_cards" style={{ "--kpi-count": cards.length } as React.CSSProperties}>
       {cards.map(({ def: d, value: m, selected }) => (
@@ -17,7 +17,8 @@ export function KpiCardsWidget(_: WidgetProps) {
           data-metric={d.metric}
           data-status={m?.status ?? "no_data"}
           aria-pressed={selected}
-          title={selected ? `Вернуть все KPI на карте` : `Окрасить карту по ${d.metric_name}`}
+          data-selected-label={target.label}
+          title={selected ? target.reset : target.hint(d.metric_name)}
           onClick={() => toggle(d.metric)}
         >
           <div className="kpi__title" data-part="kpi-title">{d.metric_name}</div>

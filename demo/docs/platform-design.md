@@ -92,7 +92,7 @@ web/                        один API + один фронтенд + библ�
 
 | Интерфейс | Объект витрины | Что отдаёт | Кто читает |
 | --- | --- | --- | --- |
-| `meta` | `meta(key, value jsonb)`, `cfg_dashboard` | период, бренд, дисклеймер; проверенный `dashboard.yaml` | все |
+| `meta` | `meta(key, value jsonb)`, `cfg_dashboard` | обязателен ключ `period` (`min_month`, `max_month`); название и дисклеймер — `title`/`note` из `dashboard.yaml` (платформа кладёт его в `cfg_dashboard`) | все |
 | `metric_values` | функция `metric_values(node, scope, period, month, filters jsonb)` | узел × метрика → `value, yoy, short_term, trend_value, status, trend` + атрибуты узла | KPI-карточки, карта, таблица, рейтинг |
 | `hierarchy` | таблица или представление `hierarchy` | `node_id, parent_id, view, level, level_name, node_name, is_leaf` + необязательные атрибуты (`manager_name`, …) | карта, хлебные крошки, таблица с drill-down |
 | `geometry` | файлы `geo/<id>/nodes.geojson`, `background.geojson` | полигоны узлов по `node_id` | карта |
@@ -104,6 +104,11 @@ web/                        один API + один фронтенд + библ�
   виджет получает готовое значение и красит его цветом темы.
 - Нужны данные вне каталога — сценарий объявляет свою функцию в витрине и явно перечисляет её в `dashboard.yaml`;
   произвольный SQL API не принимает.
+- Колонка `view` в `hierarchy` — id иерархии (`dashboard.yaml → views.<v>.hierarchy`), не id view: два view могут
+  смотреть на одну иерархию. Имя историческое (Ауревия: иерархии cd и ce совпадают с views).
+- Метрика, знаменатель которой не складывается по измерению фильтра (чек с несколькими категориями, уникальные
+  покупатели), не считается суммой по срезам фильтра: сценарий хранит её на своём грейне отдельно (пример —
+  чеки аптек в сценарии, созданном сквозным тестом скилла) и документирует смысл метрики под фильтром.
 - `is_leaf` — «дети узла — точки (`scope = children` у листа отдаёт точки)», а не «у узла нет детей»: в узел
   можно провалиться, если он `is_leaf` или у него есть дочерние узлы (у магазинов шаблона нет ни того ни другого).
 - Известный долг: у Ауревии `metric_values` на уровне точек для подкатегории и SKU читает `aurevia_raw` — роль
@@ -157,6 +162,9 @@ headless-хуке, а не в сценарии.
   чанк на сценарий; типы проверяются при сборке, React один. Module federation (загрузка в рантайме) отвергнута:
   она для независимых команд с раздельными релизами, здесь это лишние конфликты зависимостей.
 - Тема и CSS (уровни 0–2) отдаются статикой из каталога сценария — без пересборки образа.
+- Цвет акцента клиента не должен совпадать со статусными цветами (`--status-positive` и т. п.): иначе выбранная
+  карточка и «рост» неразличимы. Совпадает — сдвинуть статусные токены в `theme.json` или оставить их платформенными
+  и проверить различимость визуально.
 - Изоляция: CSS сценария подключается только на его странице под `[data-scenario="<id>"]`, порядок —
   `@layer platform, scenario` (стили сценария побеждают без `!important` и не протекают в другие сценарии).
   Код сценария исполняется без песочницы: он из репозитория и проходит ревью.
@@ -219,12 +227,13 @@ views:
 `expect_kpi` (значение, которое видит зритель, в заданном коридоре). Пример `scenario.yaml`:
 
 ```yaml
-checks:
-  - {type: rollup, source: fact_brand, measure: brand_sales_rub, hierarchy: cd}
-  - {type: expect_kpi, name: "A Урал, август", node: "zone:Урал", period: month, month: 2026-08-01,
-     metric: sell_out, yoy: [0.03, 0.05]}
-  - {type: expect_kpi, name: "E Сибирь × Аптеки × Дерма", node: "fd:4", period: ytd, month: 2026-08-01,
-     filters: {channel: 2, category: Дермокосметика}, metric: sell_out, yoy: [-0.15, -0.08]}
+checks:   # единицы коридоров — как у metric_values: YoY темпов в %, Δ долей в п.п.; null — открытая граница
+  - {type: rollup, id: cd, nodes: [cd, "cd:6"], metrics: [sell_out, volume], period: month, month: 2026-08-01}
+  - {type: expect_kpi, id: B_month, name: "B Урал: рост затухает", node: "cd:5", period: month, month: 2026-08-01,
+     expect: {sell_out: {yoy: [0, null], trend: down}}}
+  - {type: expect_kpi, id: E, name: "E Сибирь × Аптеки × Дерма", node: "ce:fd4", period: ytd, month: 2026-08-01,
+     filters: {channel: 2, category: Дермокосметика}, expect: {wd: {yoy: [0, null]}, velocity: {yoy: [null, 0]}}}
+  - {type: range, table: fact_sales_monthly, layer: raw, column: revenue, range: [0, null]}
 ```
 
 Нетиповые проверки — `hooks.checks(ctx)` сценария (у Ауревии: раздел 13 ТЗ, независимый SQL-пересчёт `verify`,

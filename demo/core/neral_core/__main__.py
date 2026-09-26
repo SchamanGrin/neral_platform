@@ -68,6 +68,7 @@ def main(argv=None) -> int:
         sums = checksum.compute(s)
         if "--save" in rest:
             path.write_text(json.dumps(sums, indent=2, ensure_ascii=False) + "\n")
+            admin.give_to_owner(path)
             print(f"Эталон сохранён: {path} ({len(sums)} таблиц)")
             return 0
         if "--compare" in rest:

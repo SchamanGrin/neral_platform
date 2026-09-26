@@ -103,7 +103,7 @@ button, select { font: inherit; color: inherit; }
 .kpi:hover:not(:disabled) { border-color: var(--ink-3); }
 .kpi[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent), var(--shadow-card); }
 .kpi[aria-pressed="true"]::after {
-  content: "на карте";
+  content: attr(data-selected-label);   /* «на карте» / «в таблице» — по виджетам страницы */
   position: absolute; top: var(--gap-md); right: var(--gap-lg);
   font-size: var(--fs-xs); color: var(--accent); font-weight: var(--fw-medium);
 }

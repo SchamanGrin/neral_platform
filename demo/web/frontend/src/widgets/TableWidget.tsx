@@ -4,9 +4,9 @@ import { ARROW, formatDelta, formatValue } from "../format";
 import { Breadcrumb } from "../components/Breadcrumb";
 
 /** Таблица дочерних узлов с метриками view и drill-down по клику (hierarchy + metric_values) — для сценариев
- *  без карты. Строки — по убыванию первой метрики; на уровне точек показываются первые 200. */
+ *  без карты. Строки — по убыванию метрики, выбранной на KPI-карточке (иначе первой); на уровне точек — первые 200. */
 export function TableWidget({ config }: WidgetProps) {
-  const { defs, rows, total, loading, error, notice, settings, hierarchy, filterPath } = useTable(config);
+  const { defs, rows, total, sortedBy, loading, error, notice, settings, hierarchy, filterPath } = useTable(config);
   return (
     <section className="tableblock" data-widget="table">
       <div className="mapbar">
@@ -20,7 +20,11 @@ export function TableWidget({ config }: WidgetProps) {
           <thead>
             <tr>
               <th>{rows[0]?.level_name ?? ""}</th>
-              {defs.map((d) => <th key={d.metric} className="num" colSpan={2}>{d.metric_name}</th>)}
+              {defs.map((d) => (
+                <th key={d.metric} className="num" colSpan={2} aria-sort={d.metric === sortedBy ? "descending" : undefined}>
+                  {d.metric_name}{d.metric === sortedBy ? " ↓" : ""}
+                </th>
+              ))}
             </tr>
           </thead>
           <tbody>

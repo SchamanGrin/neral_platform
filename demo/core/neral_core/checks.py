@@ -108,6 +108,16 @@ def row_count(conn, schema: str, spec: dict) -> CheckResult:
                        spec["range"], n)
 
 
+def range_(conn, schema: str, spec: dict) -> CheckResult:
+    """Значения колонки в коридоре: spec {table, column, range: [min, max]} (null — открытая граница)."""
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT min({spec['column']})::float, max({spec['column']})::float FROM {schema}.{spec['table']}")
+        lo, hi = cur.fetchone()
+    ok = lo is not None and _in(lo, spec["range"]) and _in(hi, spec["range"])
+    return CheckResult(f"RANGE_{spec['table']}_{spec['column']}", f"{spec['table']}.{spec['column']} в коридоре",
+                       "scenario", ok, spec["range"], [lo, hi])
+
+
 def unique(conn, schema: str, spec: dict) -> CheckResult:
     cols = ", ".join(spec["columns"])
     with conn.cursor() as cur:
@@ -138,7 +148,7 @@ def relationships(conn, schema: str, spec: dict) -> CheckResult:
                        "scenario", n == 0, 0, n)
 
 
-TYPES = {"expect_kpi": expect_kpi, "rollup": rollup, "row_count": row_count, "unique": unique,
+TYPES = {"expect_kpi": expect_kpi, "rollup": rollup, "row_count": row_count, "range": range_, "unique": unique,
          "not_null": not_null, "relationships": relationships}
 
 

@@ -336,6 +336,10 @@ def get_screen(slug: str, request: Request, view: str, node: str, period: str, m
     if bad:
         raise HTTPException(422, f"Фильтры {bad} недоступны во view {view} (доступны: {sorted(allowed)})")
     flt = tuple(sorted((k, v) for k, v in params.items() if v != ""))
+    opts = s.filter_options
+    unknown = [f"{k}={v}" for k, v in flt if not any(str(o["value"]) == v for o in opts.get(k, []))]
+    if unknown:  # иначе опечатка в значении даёт «нет данных», а не ошибку
+        raise HTTPException(422, f"Нет таких значений фильтров: {', '.join(unknown)}")
     requested = node
     while True:
         self_f = executor.submit(s.kpi, node, "self", period, month, flt)

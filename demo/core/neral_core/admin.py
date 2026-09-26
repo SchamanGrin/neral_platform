@@ -10,6 +10,16 @@ from . import db
 from .scenario import ID_RE, RESERVED, SCENARIOS, Scenario
 
 
+def give_to_owner(path):
+    """В контейнере gen процесс работает от root: созданное в scenarios/ отдаётся владельцу scenarios/,
+    чтобы его правили с хоста."""
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return
+    st = SCENARIOS.stat()
+    for f in [path, *(path.rglob("*") if path.is_dir() else [])]:
+        os.chown(f, st.st_uid, st.st_gid)
+
+
 def web_role() -> tuple[str, str | None]:
     return os.environ.get("WEB_PGUSER", "neral_web"), os.environ.get("WEB_PGPASSWORD")
 
@@ -77,11 +87,7 @@ def new(scenario_id: str, title: str | None = None, log=print) -> int:
             text = text.replace("__ID__", scenario_id).replace("__SLUG__", slug)
             text = text.replace("__TITLE__", title or scenario_id)
             f.write_text(text)
-    # в контейнере gen процесс работает от root: каталог отдаётся владельцу scenarios/, чтобы его правили с хоста
-    st = SCENARIOS.stat()
-    if hasattr(os, "chown") and os.geteuid() == 0:
-        for f in [dst, *dst.rglob("*")]:
-            os.chown(f, st.st_uid, st.st_gid)
+    give_to_owner(dst)
     log(f"Создан {dst} (id {scenario_id}, адрес /{slug}/). Дальше: заполнить BRIEF.md, dashboard.yaml, генератор; "
         f"neral build {scenario_id}")
     return 0

@@ -109,12 +109,22 @@ export interface KpiCard {
   selected: boolean;
 }
 
+/** Что делает выбор метрики на этой странице: красит карту, сортирует таблицу — по виджетам view. */
+export function useMetricTarget(): { label: string; hint: (name: string) => string; reset: string } {
+  const { viewDef } = useDashboard();
+  const types = new Set(viewDef.widgets.map((w) => w.type));
+  if (types.has("map")) return { label: "на карте", hint: (n) => `Окрасить карту по ${n}`, reset: "Вернуть все KPI на карте" };
+  if (types.has("table")) return { label: "в таблице", hint: (n) => `Сортировать таблицу по ${n}`, reset: "Сортировать по первой метрике" };
+  return { label: "", hint: (n) => n, reset: "" };
+}
+
 export function useKpiCards() {
   const { defs, screen, selected, setSelected, loading } = useDashboard();
   const metrics = screen?.node.metrics;
   const cards: KpiCard[] = defs.map((d) => ({ def: d, value: metrics?.[d.metric], selected: selected === d.metric }));
   return {
     cards,
+    target: useMetricTarget(),
     loading,
     /** Первая загрузка view: значений ещё нет — скелетон, а не прочерки. */
     pending: loading && !metrics,
@@ -168,15 +178,17 @@ export function useTable(config: WidgetConfig, limit = 200) {
   const d = useDashboard();
   const settings = config as { filter_path?: string[]; filter_path_all?: string };
   const h = useHierarchy();
-  const first = d.defs[0]?.metric;
+  // сортировка — по метрике, выбранной на KPI-карточке, иначе по первой метрике view
+  const by = d.selected ?? d.defs[0]?.metric;
   const rows = useMemo(
-    () => [...h.children].sort((a, b) => (b.metrics[first]?.value ?? -Infinity) - (a.metrics[first]?.value ?? -Infinity)),
-    [h.children, first],
+    () => [...h.children].sort((a, b) => (b.metrics[by]?.value ?? -Infinity) - (a.metrics[by]?.value ?? -Infinity)),
+    [h.children, by],
   );
   return {
     defs: d.defs,
     rows: rows.slice(0, limit),
     total: rows.length,
+    sortedBy: by,
     loading: d.loading,
     error: d.error,
     notice: d.notice,
