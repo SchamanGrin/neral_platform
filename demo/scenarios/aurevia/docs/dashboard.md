@@ -172,7 +172,7 @@ Lost Sales, Price/Volume/Mix, прогнозы, AI-рекомендации, д�
 | --- | --- |
 | Пороги цвета и стрелки, сценарии | `config.yaml` → `metrics`, `zone_scenarios`, `ce_scenarios` |
 | Расчёт KPI, статусов и стрелок | `sql/marts_kpi.sql` → `aurevia_mart.kpi(...)` |
-| API (один запрос на экран) | `web/api/main.py` → `/api/screen` |
+| API (один запрос на экран) | `web/api/main.py` → `/api/aurevia/screen` |
 | Карта, подписи, маркеры | `web/frontend/src/components/MapView.tsx` |
 | KPI-карточки, фильтры, tooltip | `web/frontend/src/components/` |
 | Форматирование чисел и периодов | `web/frontend/src/format.ts` |

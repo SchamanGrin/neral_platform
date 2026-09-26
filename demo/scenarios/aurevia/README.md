@@ -20,7 +20,6 @@ docker compose run --rm gen neral run aurevia marts                 # тольк
 docker compose run --rm gen neral verify aurevia                    # все проверки по рабочим схемам (~1,5 мин)
 docker compose run --rm gen neral checksum aurevia --compare        # данные совпадают с эталоном tests/baseline.json
 docker compose run --rm gen python -m pytest -q scenarios/aurevia   # unit-тесты формул WD, Velocity, тренда
-docker compose restart web                                          # после перегенерации: API кэширует справочники
 ```
 
 Пик памяти генератора около 1 ГБ. Версии библиотек генератора зафиксированы в корневом `requirements.txt`: от numpy, SciPy и scikit-learn зависит, что
@@ -143,7 +142,8 @@ SELECT * FROM aurevia_mart.kpi('ce:fd4', 'children', 'ytd', '2026-08-01',
 
 ## Дашборд (`web/`)
 
-Один контейнер `web`: FastAPI (`web/api`) отдаёт API над `aurevia_mart.kpi` и собранный фронтенд
+Дашборд — `http://localhost:8080/aurevia/`, сервис `web` платформы: API над интерфейсами `aurevia_mart`
+(`metric_values` поверх `kpi`, `hierarchy`) и фронтенд, страница строится по `dashboard.yaml`. Фронтенд
 (`web/frontend`: React, TypeScript, MapLibre GL; без UI-кита, внешних тайлов и шрифтов — вся графика в CSS-токенах
 `src/tokens.css`). Геометрию карты пишет генератор в том `geodata`, `web` читает его только на чтение.
 
@@ -151,7 +151,7 @@ SELECT * FROM aurevia_mart.kpi('ce:fd4', 'children', 'ytd', '2026-08-01',
   объединение субъектов с наращиванием по смежности до сплошного покрытия страны; территории продаж — ячейки
   Вороного точек внутри границы города). После пересборки витрин геометрию обновлять не нужно, если не менялась
   коммерческая иерархия; пересборка образа не нужна в любом случае.
-- **API:** `GET /api/meta`, `/api/filters`, `/api/geo/background`, `/api/screen?view&node&period&month&фильтры` —
+- **API:** `GET /api/aurevia/meta`, `/filters`, `/geo/background`, `/screen?view&node&period&month&фильтры` —
   один запрос на экран: headline KPI, breadcrumb, дочерние узлы с метриками и их полигоны. Если в узле после фильтра
   нет данных, ответ поднимается к ближайшему родителю с данными (`adjusted: true`).
 - **До первой генерации** API отвечает 503 с подсказкой, какую команду запустить.

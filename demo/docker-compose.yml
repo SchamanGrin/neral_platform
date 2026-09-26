@@ -71,6 +71,7 @@ services:
       <<: *pg-env
       WEB_PGUSER: ${WEB_PGUSER:-neral_web}      # роль web: neral build выдаёт ей права на чтение витрин
       WEB_PGPASSWORD: ${WEB_PGPASSWORD:-}
+      NERAL_WEB_URL: http://web:8080            # neral smoke — через работающий web
     volumes:
       - ./core:/app/core               # платформа и сценарии — из репозитория: правки без пересборки образа
       - ./scenarios:/app/scenarios

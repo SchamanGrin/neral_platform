@@ -21,13 +21,10 @@ SQL-слои + `dashboard.yaml` (визуал из конфигурации) + �
 
 ## Текущее состояние
 
-Платформа в миграции (ветка `feature/demo-platform`, план — раздел «План миграции» в `docs/platform-design.md`).
-Готово: шаг 1 (раскладка `core/` + `scenarios/aurevia/`, схемы `aurevia_raw`/`aurevia_mart`) и шаг 2 (конвейер
-`neral_core.pipeline`: всё собирается и проверяется на staging, одна атомарная подмена raw + mart, реестр
-`platform.scenario`; интерфейсы `metric_values`/`hierarchy`; `dashboard.yaml` → `cfg_dashboard`; каталог виджетов;
-типовые проверки). Ещё нет: `web` на несколько сценариев, контекст и виджеты с headless-хуками, кастомизация
-(шаг 3) — `web` показывает один сценарий из `NERAL_SCENARIO`; `scenarios/_template` и `neral new` (шаг 4).
-Прежде чем опираться на путь или команду из этого файла, проверь, что они уже существуют; не выдумывай недостающее.
+Платформа собрана в ветке `feature/demo-platform` (план и статус шагов — раздел «План миграции» в
+`docs/platform-design.md`); в `main` не влита — вливание только по команде владельца. Развёрнут сценарий
+«Ауревия» (`/aurevia/`); `scenarios/_template` — скелет для `neral new`. Известный долг — раздел «Риски» проекта.
+Прежде чем опираться на путь или команду из этого файла, проверь, что они существуют; не выдумывай недостающее.
 
 ## Структура
 
@@ -35,34 +32,45 @@ SQL-слои + `dashboard.yaml` (визуал из конфигурации) + �
 AGENTS.md, CLAUDE.md          инструкции агентам (CLAUDE.md ссылается сюда)
 .claude/skills/<skill>/       скиллы проекта (формат SKILL.md, см. ниже)
 docs/platform-design.md       проект платформы
-core/neral_core/              платформа: scenario, db, pipeline, dashboard, interfaces, widgets, checks, checksum, CLI
+core/neral_core/              платформа: scenario, db, pipeline, dashboard, interfaces, widgets, checks, smoke,
+                              checksum, admin, CLI neral
 core/neral_core/schema/       JSON Schema для dashboard.yaml
 core/tests/                   тесты платформы
 scenarios/<id>/               демосценарий: scenario.yaml (манифест + декларативные проверки), dashboard.yaml,
-                              config.yaml, generator/ (hooks.py — интерфейс для платформы), sql/, tests/, cache/
-scenarios/_template/          скелет нового сценария (шаг 4)
-web/                          API + фронтенд (библиотека виджетов для всех сценариев — шаг 3)
+                              config.yaml, generator/ (hooks.py — интерфейс для платформы), sql/, web/, tests/
+scenarios/_template/          скелет нового сценария (neral new <id>), без карты
+web/api/                      API на все сценарии из реестра platform.scenario
+web/frontend/src/platform/    контекст страницы и headless-хуки — публичный API для виджетов сценариев (@platform)
+web/frontend/src/widgets/     виджеты платформы и реестр (подмена виджетом сценария)
 ```
 
 Интерфейс сценария — `scenarios/<id>/generator/hooks.py`: `generate`, `build_marts`, `install_functions`, `export`,
 `checks` (раздел 3 проекта). Схемы базы сценарий не выбирает: `neral_core` передаёт их в `ctx` (staging при
 сборке, рабочие при `verify`). Виджеты читают данные только через интерфейсы витрины (раздел 4 проекта).
+Каталог виджетов и их настройки — `core/neral_core/widgets.py` (проверки) и `web/frontend/src/widgets/registry.tsx`
+(отрисовка): новый виджет платформы добавляется в оба.
 
 ## Команды
 
 ```bash
-./deploy.sh [--regen]                                # инфраструктура и данные (пока — только aurevia)
+./deploy.sh [<id>] [--regen]                         # инфраструктура, сборка сценариев без данных, web, smoke
 docker compose run --rm gen neral list               # сценарии
-docker compose run --rm gen neral build <id>         # сборка на staging → проверки → подмена → реестр
+docker compose run --rm gen neral new <id> [название]  # scenarios/<id>/ из _template
+docker compose run --rm gen neral build <id>         # сборка на staging → проверки → подмена → реестр → права web
+docker compose run --rm gen neral build <id> --reuse-raw   # без генерации: витрины, файлы, проверки
 docker compose run --rm gen neral verify <id>        # проверки платформы, виджетов, сценария по рабочим схемам
+docker compose run --rm gen neral smoke <id>|--all   # страницы через работающий web
+docker compose run --rm gen neral drop <id>          # удалить данные сценария (код остаётся)
 docker compose run --rm gen neral run <id> <шаг>     # один модуль генератора
 docker compose run --rm gen neral checksum <id> --compare   # данные = эталон scenarios/<id>/tests/baseline.json
 docker compose run --rm gen python -m pytest -q      # тесты платформы и сценариев
+cd web/frontend && npm run build                     # проверка типов и сборка фронтенда вместе с виджетами сценариев
+docker compose up -d --build web                     # после правок web/ или widgets/*.tsx сценариев
 ```
 
-`core/` и `scenarios/` монтируются в `gen` из репозитория: правки не требуют `docker compose build gen`;
-пересборка нужна только при смене `requirements.txt`. Локально без Docker:
-`PYTHONPATH=.:core .venv/bin/python -m neral_core …` (переменные базы — из `.env`).
+`core/`, `scenarios/` и `pytest.ini` монтируются в `gen` из репозитория: правки не требуют
+`docker compose build gen`; пересборка нужна только при смене `requirements.txt`. Файлы, созданные в контейнере
+(`neral new`), отдаются владельцу `scenarios/`.
 
 Эталон `baseline.json` обновляется (`neral checksum <id> --save`) только при намеренном изменении данных
 сценария и с объяснением в коммите. Рефакторинг, не меняющий данных, обязан проходить `--compare`.
@@ -83,7 +91,12 @@ docker compose run --rm gen python -m pytest -q      # тесты платфор
 - Сценарий не пишет в чужие схемы и не импортирует код другого сценария. Общее — выносить в `core`.
 - Правка `core` или `web` ради одного сценария — только если это обобщаемая возможность (новый виджет,
   новый тип проверки). Специфику сценария в платформу не протаскивать; сомневаешься — спроси.
-- Смена контракта витрины или виджета затрагивает все сценарии: пересобери и проверь каждый.
+- Смена контракта витрины или виджета затрагивает все сценарии: пересобери и проверь каждый
+  (`neral verify`, `neral smoke --all`, визуально — страницы всех сценариев).
+- Внешний вид сценария — по лестнице кастомизации (раздел 5 проекта), с самого дешёвого уровня: `theme.json` →
+  настройки виджета в `dashboard.yaml` → `overrides.css` по `data-part`/`data-status` → свой виджет в
+  `web/widgets/<type>/` поверх хука из `@platform`. Внутренние классы виджетов платформы — не API, на них не
+  опираться. Логику виджета (данные, контекст) в своём виджете не дублировать — брать из хука.
 
 **Инфраструктура**
 - Сеть на сервере медленная (PyPI 5–30 КБ/с): колёса — из `docker/wheels`, внешние данные — из кэша

@@ -2,12 +2,17 @@
 
 Платформа для демо-дашбордов на синтетических данных: одна инфраструктура (PostgreSQL, сервис показа `web`,
 генератор `gen`) и подключаемые демосценарии `scenarios/<id>/`. У каждого сценария свои схемы в базе —
-`<id>_raw` (сырые данные) и `<id>_mart` (витрины дашборда).
+`<id>_raw` (сырые данные) и `<id>_mart` (витрины) — и свой адрес `http://host/<slug>/`; на `/` — список сценариев.
 
 > Все данные демосценариев синтетические и созданы исключительно для демонстрационных целей.
 
-Проект платформы — [docs/platform-design.md](docs/platform-design.md); правила для AI-агентов — [AGENTS.md](AGENTS.md).
-Платформа в миграции: пока `web` показывает один сценарий — «Ауревию» ([scenarios/aurevia](scenarios/aurevia/README.md)).
+Проект платформы — [docs/platform-design.md](docs/platform-design.md); правила для AI-агентов — [AGENTS.md](AGENTS.md);
+сквозное создание сценария агентом — скилл [create-demo-scenario](.claude/skills/create-demo-scenario/SKILL.md).
+
+| Сценарий | Адрес | Что показывает |
+| --- | --- | --- |
+| [Ауревия](scenarios/aurevia/README.md) | `/aurevia/` | косметический бренд: Commercial Director и Commercial Excellence, карта РФ с drill-down до точек |
+| [_template](scenarios/_template/README.md) | — | скелет для `neral new`: мини-сеть магазинов без карты (таблица), собирается за секунды |
 
 ## Быстрый старт
 
@@ -15,29 +20,36 @@
 
 ```bash
 git clone <репозиторий> && cd demo
-./deploy.sh                          # .env с паролем → сборка → Postgres + web → данные, витрины, карта
+./deploy.sh                 # .env с паролями → образы → Postgres → сборка сценариев без данных → web → smoke
+./deploy.sh aurevia --regen # пересобрать данные одного сценария
 ```
 
-`deploy.sh` создаёт `.env` из `.env.example` (пароль базы генерируется), собирает образы, поднимает
-Postgres (порт 5433) и дашборд (http://localhost:8080) и, если данных ещё нет, собирает сценарий (~8 минут,
-пик памяти около 1 ГБ). Повторный запуск безопасен; `./deploy.sh --regen` — пересборка данных.
-Порты, имя базы и прочее — в `.env` (все значения, кроме пароля, необязательны).
+`deploy.sh` создаёт `.env` из `.env.example` (пароли базы и роли `web` генерируются), собирает образы, поднимает
+Postgres (порт 5433), собирает сценарии, у которых ещё нет данных (Ауревия ~12 минут, пик памяти около 1 ГБ),
+выдаёт права роли `web`, поднимает дашборд (http://localhost:8080) и прогоняет дымовую проверку страниц.
+Повторный запуск безопасен. Порты и прочее — в `.env` (все значения, кроме паролей, необязательны).
 
 ## Команды платформы
 
-Генератор `gen` запускается только по требованию; сценарии монтируются в него из репозитория, поэтому
-правки сценариев и платформы не требуют пересборки образа (`docker compose build gen` — только при смене
-`requirements.txt`).
+Генератор `gen` запускается только по требованию; `core/` и `scenarios/` монтируются в него из репозитория —
+правки не требуют пересборки образа (`docker compose build gen` — только при смене `requirements.txt`).
 
 ```bash
 docker compose run --rm gen neral list                        # сценарии
-docker compose run --rm gen neral build <id> [--seed N]       # полный прогон: шаги pipeline из scenario.yaml
-docker compose run --rm gen neral verify <id>                 # шаги verify из scenario.yaml
-docker compose run --rm gen neral run <id> <шаг> [аргументы]  # один модуль генератора сценария
-docker compose run --rm gen neral checksum <id> --compare     # данные совпадают с эталоном scenarios/<id>/tests/baseline.json
+docker compose run --rm gen neral new <id> [название]         # scenarios/<id>/ из scenarios/_template
+docker compose run --rm gen neral build <id> [--seed N]       # staging → проверки → атомарная подмена → реестр
+docker compose run --rm gen neral build <id> --reuse-raw      # без генерации: витрины, файлы и проверки (Ауревия 7 мин)
+docker compose run --rm gen neral verify <id>                 # проверки платформы, виджетов, сценария по рабочим схемам
+docker compose run --rm gen neral smoke <id>|--all            # страницы через работающий web: 200 в бюджет времени
+docker compose run --rm gen neral checksum <id> --compare     # данные = эталон scenarios/<id>/tests/baseline.json
+docker compose run --rm gen neral drop <id>                   # удалить данные сценария (код остаётся)
+docker compose run --rm gen neral grant --all                 # права роли web (build выдаёт сам)
 docker compose run --rm gen python -m pytest -q               # тесты платформы и сценариев
-docker compose restart web                                    # после пересборки: API кэширует справочники
 ```
+
+Сборка не трогает то, что видят зрители, пока все проверки не пройдены на staging; при провале рабочая версия
+остаётся, в реестре `platform.scenario` — статус `failed`. После успешной сборки `web` подхватывает новые данные
+сам, перезапуск не нужен.
 
 Версии библиотек зафиксированы в `requirements.txt`: от numpy, SciPy и scikit-learn зависит, что seed даёт тот же
 датасет. Без сети к PyPI образ собирается из локальных колёс: положить их в `docker/wheels` (или указать папку
@@ -45,24 +57,33 @@ docker compose restart web                                    # после пе�
 
 ## Сервис визуализации (`web/`)
 
-Один контейнер: FastAPI (`web/api`) и собранный фронтенд (`web/frontend`: React, TypeScript, MapLibre GL).
-Геометрию карты пишет генератор в том `geodata`, `web` читает его только на чтение.
+Один контейнер на все сценарии: FastAPI (`web/api`) и фронтенд (`web/frontend`: React, TypeScript, MapLibre GL).
+Страница сценария строится по его `dashboard.yaml`: views, метрики, фильтры и виджеты (`period`, `filters`,
+`kpi_cards`, `map`, `table`). Кастомизация сценария — `scenarios/<id>/web/`:
+
+| Что | Файл | Пересборка `web` |
+| --- | --- | --- |
+| Тема: цвета, шрифты, скругления | `theme.json` (токены W3C DTCG → CSS-переменные) | нет |
+| Стили по публичным частям виджетов (`data-widget`, `data-part`, `data-status`) | `overrides.css` (слой `scenario`) | нет |
+| Своя отрисовка виджета поверх headless-хука платформы или новый виджет | `widgets/<type>/index.tsx` | да |
 
 ```bash
-docker compose build web          # образ: npm ci + vite build, pip install
+docker compose build web          # нужна при изменении web/ или виджетов сценариев (widgets/*.tsx)
 docker compose up -d web          # http://localhost:8080 (порт — WEB_PORT); Postgres не перезапускается
 ```
 
-Локальная разработка: API — `cd web && NERAL_SCENARIO=aurevia uvicorn api.main:app --port 8091`
-(переменные из `.env`), фронтенд — `cd web/frontend && npm install && npm run dev` (http://localhost:5180,
-`/api` проксируется на 8091).
+`web` ходит в базу ролью `neral_web` только на чтение реестра и витрин (`WEB_PGUSER`/`WEB_PGPASSWORD` в `.env`).
+Локальная разработка: API — `cd web && uvicorn api.main:app --port 8091` (переменные базы и роли web из `.env`),
+фронтенд — `cd web/frontend && npm install && npm run dev` (http://localhost:5180, `/api` проксируется на 8091).
 
 ## Состав
 
-- `core/neral_core/` — платформа: манифест и схемы сценария (`scenario`), база (`db`: подключение, SQL, COPY,
-  атомарная подмена схем), контрольные суммы (`checksum`), CLI `neral` (`__main__`).
-- `scenarios/<id>/` — демосценарий: `scenario.yaml`, `config.yaml`, `generator/`, `sql/`, `tests/`, `cache/`, `README.md`.
-- `web/` — API, фронтенд, Dockerfile.
+- `core/neral_core/` — платформа: сценарий и схемы (`scenario`), база (`db`), конвейер сборки (`pipeline`),
+  `dashboard.yaml` (`dashboard`, `schema/`), интерфейсы данных (`interfaces`), каталог виджетов (`widgets`), проверки
+  (`checks`), дымовая проверка (`smoke`), контрольные суммы (`checksum`), администрирование (`admin`), CLI `neral`.
+- `scenarios/<id>/` — демосценарий: `scenario.yaml`, `dashboard.yaml`, `config.yaml`, `generator/` (`hooks.py` —
+  интерфейс для платформы), `sql/`, `web/`, `tests/`, `README.md`.
+- `web/` — API, фронтенд (`src/platform` — контекст и headless-хуки, `src/widgets` — виджеты), Dockerfile.
 - `docker-compose.yml` — PostgreSQL, `web`, `gen`; `Dockerfile` — образ генератора; `deploy.sh` — развёртывание
   с нуля; `.env.example` — шаблон настроек (`.env` в git не хранится).
 - `AGENTS.md`, `CLAUDE.md`, `.claude/skills/` — инструкции и скиллы для AI-агентов.

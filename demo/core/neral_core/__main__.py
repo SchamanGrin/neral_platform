@@ -9,6 +9,7 @@
   grant <id>|--all              права роли web (только чтение) на реестр и витрины; neral build делает сам
   drop <id>                     удалить данные сценария: схемы, файлы виджетов, запись реестра (код остаётся)
   new <id> [название]           scenarios/<id>/ из scenarios/_template
+  smoke <id>|--all [--base URL]  через работающий web: мета, фильтры, экраны views — 200 в бюджет времени
   checksum <id> [--save|--compare [файл]]
                                 контрольные суммы raw и mart; эталон по умолчанию — scenarios/<id>/tests/baseline.json
 """
@@ -20,7 +21,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import admin, checksum, db, pipeline, scenario as sc
+from . import admin, checksum, db, pipeline, scenario as sc, smoke
 
 
 def run_step(s: sc.Scenario, step: str, args: list[str]) -> int:
@@ -52,6 +53,13 @@ def main(argv=None) -> int:
         for i in (sc.available() if rest[0] == "--all" else [rest[0]]):
             admin.grant(conn, sc.load(i))
         return 0
+    if cmd == "smoke" and rest:
+        base = rest[rest.index("--base") + 1] if "--base" in rest else smoke.BASE
+        results = [r for i in (sc.available() if rest[0] == "--all" else [rest[0]]) for r in smoke.run(sc.load(i), base)]
+        pipeline.report(results)
+        failed = [r for r in results if not r.passed]
+        pipeline.log(f"smoke: {len(results) - len(failed)}/{len(results)} пройдено")
+        return 1 if failed else 0
     if cmd == "drop" and rest:
         return admin.drop(sc.load(rest[0]), pipeline.GEO_ROOT)
     if cmd == "checksum" and rest:

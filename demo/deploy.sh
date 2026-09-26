@@ -45,5 +45,6 @@ for id in $ids; do
 done
 dc run --rm gen neral grant --all
 dc up -d --wait web
+dc run --rm gen neral smoke --all || echo "ВНИМАНИЕ: дымовая проверка web не пройдена (см. выше)"
 port=${WEB_PORT:-$(grep -oP '^WEB_PORT=\K.*' .env || echo 8080)}
 echo "Готово: http://localhost:$port/ — список сценариев"
