@@ -135,17 +135,6 @@ async function get<T>(url: string, signal?: AbortSignal): Promise<T> {
 }
 
 export const fetchScenarios = () => get<ScenarioCard[]>("/api/scenarios");
-export const fetchAdmin = () => get<{ delete_enabled: boolean }>("/api/admin");
-
-/** Снять сценарий с платформы (данные и страница; код в репозитории остаётся). Нужен токен администратора. */
-export async function deleteScenario(id: string, token: string): Promise<void> {
-  const r = await fetch(`/api/admin/scenarios/${encodeURIComponent(id)}`, { method: "DELETE", headers: { "X-Admin-Token": token } });
-  if (!r.ok) {
-    const body = await r.json().catch(() => ({ detail: r.statusText }));
-    throw new Error(body.detail ?? String(r.status));
-  }
-}
-
 export function scenarioApi(slug: string) {
   const base = `/api/${encodeURIComponent(slug)}`;
   return {

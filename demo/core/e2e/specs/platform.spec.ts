@@ -12,30 +12,12 @@ test("список сценариев на / совпадает с реестр�
   for (const s of list) await expect(page.locator(`a[href="/${s.slug}/"]`)).toBeVisible();
 });
 
-test("удаление со страницы списка: без токена не удаляет, подтверждение требует id", async ({ page }) => {
+test("ручка удаления: без верного токена не удаляет, в интерфейсе кнопки нет", async ({ page }) => {
   const admin = (await (await page.request.get("/api/admin")).json()) as { delete_enabled: boolean };
   const r = await page.request.delete("/api/admin/scenarios/aurevia", { headers: { "X-Admin-Token": "заведомо-неверный" } });
   expect(r.status(), "неверный токен — отказ").toBe(admin.delete_enabled ? 403 : 404);
   await page.goto("/");
-  const buttons = page.locator("[data-part=scenario-delete]");
-  if (!admin.delete_enabled) {
-    await expect(buttons).toHaveCount(0);
-    return;
-  }
-  // неразрушающе: открыть диалог, убедиться, что без id кнопка неактивна, закрыть
-  const card = page.locator("[data-part=scenario-card]").first();
-  const id = await card.getAttribute("data-scenario-id");
-  await card.locator("[data-part=scenario-delete]").click();
-  const dialog = page.locator("[data-part=delete-dialog]");
-  await expect(dialog).toBeVisible();
-  const confirm = dialog.getByRole("button", { name: "Удалить", exact: true });
-  await dialog.locator("input").first().fill("любой-токен");
-  await expect(confirm).toBeDisabled();
-  await dialog.locator("input").nth(1).fill(`${id}-не-тот`);
-  await expect(confirm).toBeDisabled();
-  await dialog.getByRole("button", { name: "Отмена" }).click();
-  await expect(dialog).toHaveCount(0);
-  await expect(page.locator(`[data-scenario-id="${id}"]`)).toHaveCount(1);
+  await expect(page.getByRole("button", { name: /удалить/i })).toHaveCount(0);
 });
 
 for (const s of scenarios()) {

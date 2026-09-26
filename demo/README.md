@@ -58,20 +58,22 @@ docker compose run --rm gen python -m pytest -q               # тесты пл�
 
 ## Удаление сценария
 
-| Как | Что удаляется | Команда |
-| --- | --- | --- |
-| Со страницы списка `http://localhost:8080/` | данные, запись реестра, файлы виджетов; код остаётся — `neral build <id>` вернёт | кнопка «Удалить…» на карточке: токен администратора и id сценария |
-| Снять с показа из консоли | то же | `docker compose run --rm gen neral drop <id>` |
-| Удалить целиком | то же + каталог `scenarios/<id>/` (без `--yes` — только показывает, что удалит) | `docker compose run --rm gen neral remove <id> --yes` |
+Для агентов и администраторов — кнопки в интерфейсе нет. Порядок действий — скилл
+[remove-demo-scenario](.claude/skills/remove-demo-scenario/SKILL.md).
 
-Кнопка появляется, только если в `.env` задан `NERAL_ADMIN_TOKEN` (после изменения — `docker compose up -d web`).
+| Способ | Что удаляется |
+| --- | --- |
+| `docker compose run --rm gen neral drop <id>` | данные, запись реестра, файлы виджетов; код остаётся — `neral build <id>` вернёт |
+| `docker compose run --rm gen neral remove <id> --yes` | то же + каталог `scenarios/<id>/` (без `--yes` — только показывает, что удалит) |
+| `DELETE /api/admin/scenarios/<id>`, заголовок `X-Admin-Token` | как `drop`; ручка включена, только если в `.env` задан `NERAL_ADMIN_TOKEN` |
+
 Удаление делает функция `platform.drop_scenario` в базе — роль `web` может вызвать только её, других прав на
-запись у неё нет. Каждое удаление через web пишется в его лог.
+запись у неё нет. Каждое удаление через ручку пишется в лог `web`.
 
 ## Браузерные тесты (Playwright)
 
 `core/e2e/` — тесты платформы для всех развёрнутых сценариев: страница, тема сценария, виджеты из
-`dashboard.yaml`, KPI без `NaN`, drill-down, фильтр, отсутствие ошибок в консоли, удаление (неразрушающе) и
+`dashboard.yaml`, KPI без `NaN`, drill-down, фильтр, отсутствие ошибок в консоли, ручка удаления (неразрушающе) и
 скриншот каждого view против эталона `scenarios/<id>/tests/visual/<view>.png` (холст карты и её подписи
 маскируются). Свои тесты сценария — `scenarios/<id>/tests/e2e/*.spec.ts` (импорт из `core/e2e/lib/fixtures`).
 

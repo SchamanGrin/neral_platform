@@ -50,7 +50,7 @@ services:
       <<: *pg-env
       PGUSER: ${WEB_PGUSER:-neral_web}          # роль только на чтение витрин (создаёт neral build)
       PGPASSWORD: ${WEB_PGPASSWORD:?не задан WEB_PGPASSWORD — запустите ./deploy.sh или добавьте его в .env}
-      NERAL_ADMIN_TOKEN: ${NERAL_ADMIN_TOKEN:-}  # пусто — удаление сценариев со страницы списка выключено
+      NERAL_ADMIN_TOKEN: ${NERAL_ADMIN_TOKEN:-}  # ручка DELETE /api/admin/scenarios/<id>; пусто — выключена
     ports:
       - "${WEB_PORT:-8080}:8080"
     volumes:

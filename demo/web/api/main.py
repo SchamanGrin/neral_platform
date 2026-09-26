@@ -38,7 +38,7 @@ STATIC = Path(os.environ.get("NERAL_STATIC_DIR", APP_DIR / "frontend" / "dist"))
 SCENARIOS = Path(os.environ.get("NERAL_SCENARIOS_DIR", APP_DIR.parent / "scenarios"))
 CACHE_MB = int(os.environ.get("NERAL_CACHE_MB", "128"))  # на воркер: ответ уровня точек — до 9 МБ
 REGISTRY_TTL = 3.0
-# Удаление сценария со страницы списка — только если задан токен администратора (иначе выключено)
+# Ручка удаления сценария (для агентов и администраторов, в интерфейсе её нет) — только если задан токен
 ADMIN_TOKEN = os.environ.get("NERAL_ADMIN_TOKEN", "")
 log = logging.getLogger("uvicorn.error")
 RESERVED = {"api", "assets", "health", "scenarios", "platform", "public"}  # = neral_core.scenario.RESERVED
@@ -286,7 +286,7 @@ def get_admin():
 
 @app.delete("/api/admin/scenarios/{scenario_id}")
 def delete_scenario(scenario_id: str, request: Request):
-    """Снять сценарий с платформы: данные и запись реестра (platform.drop_scenario — единственное, что роль web
+    """Ручка для агентов и администраторов (скилл remove-demo-scenario). Снять сценарий с платформы: данные и запись реестра (platform.drop_scenario — единственное, что роль web
     может изменить), файлы виджетов. Код сценария в репозитории остаётся: полное удаление — neral remove."""
     if not ADMIN_TOKEN:
         raise HTTPException(404, "Удаление через web выключено: задайте NERAL_ADMIN_TOKEN в .env")

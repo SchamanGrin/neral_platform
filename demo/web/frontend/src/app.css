@@ -246,28 +246,8 @@ button, select { font: inherit; color: inherit; }
   position: relative; display: block; padding: var(--gap-lg);
   background: var(--bg-surface); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow-card);
 }
-.landing__link { display: block; text-decoration: none; color: inherit; }
-.landing__delete {
-  position: absolute; top: var(--gap-md); right: var(--gap-md); border: 1px solid var(--line); background: var(--bg-surface);
-  border-radius: var(--radius-sm); padding: 2px 8px; font-size: var(--fs-xs); color: var(--ink-3); cursor: pointer;
-}
-.landing__delete:hover { color: var(--status-negative); border-color: var(--status-negative); }
-
-/* ---------------------------------------------------------------- диалог подтверждения */
-.dialog__backdrop { position: fixed; inset: 0; background: rgba(20, 30, 50, 0.35); display: flex; align-items: center;
-  justify-content: center; z-index: 50; }
-.dialog { width: min(480px, calc(100vw - 32px)); background: var(--bg-surface); border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-pop); padding: var(--gap-xl); display: flex; flex-direction: column; gap: var(--gap-md); }
-.dialog__title { font-size: var(--fs-lg); margin: 0; }
-.dialog__text { margin: 0; color: var(--ink-2); font-size: var(--fs-sm); line-height: 1.5; }
-.dialog__text code { font-size: var(--fs-xs); background: var(--bg-page); padding: 1px 4px; border-radius: 4px; }
-.dialog__field { max-width: none; }
-.dialog__field input { font: inherit; padding: 7px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); }
-.dialog__actions { display: flex; justify-content: flex-end; gap: var(--gap-sm); }
-.dialog__btn { border: 1px solid var(--line); background: var(--bg-surface); border-radius: var(--radius-sm); padding: 7px 14px; cursor: pointer; }
-.dialog__btn--danger { background: var(--status-negative); border-color: var(--status-negative); color: #fff; }
-.dialog__btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .landing__card:hover { border-color: var(--accent); }
+.landing__link { display: block; text-decoration: none; color: inherit; }
 .landing__name { font-size: var(--fs-lg); font-weight: var(--fw-bold); }
 .landing__desc { color: var(--ink-2); margin-top: 4px; }
 .landing__views { color: var(--ink-2); font-size: var(--fs-sm); margin-top: var(--gap-sm); }
