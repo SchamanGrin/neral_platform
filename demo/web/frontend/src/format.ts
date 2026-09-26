@@ -34,7 +34,7 @@ export function formatValue(def: MetricDef, v: number | null | undefined): strin
     case "pct":
       return `${num(v, 1)}%`;
     case "units_per_sku_outlet_month":
-      return `${num(v, 1)}${NBSP}шт./SKU-точку/мес.`;
+      return `${num(v, 1)}${NBSP}шт.`;
   }
 }
 
