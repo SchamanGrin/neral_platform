@@ -64,7 +64,7 @@ def segment_detail(q: Query, segment: str, current: str, previous: str) -> Facts
     f = Facts()
     for item in sorted(set(cur) | set(prev)):
         f.add("item_delta." + item, (cur.get(item) or 0) - (prev.get(item) or 0), unit="rub")
-    return f.table(rows)
+    return f.table(rows, key=["period", "item"])
 
 
 @tool

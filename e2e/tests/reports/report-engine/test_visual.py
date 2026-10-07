@@ -231,8 +231,38 @@ def long_table(q: Query, note: str) -> Facts:
     Args:
         note: любая строка.
     """
-    rows = [{"Позиция": "Позиция " + str(i), "Значение": i} for i in range(120)]
-    return Facts().add("rows", len(rows)).table(rows)
+    rows = [{"Позиция": "Позиция " + str(i), "Значение": i * 7} for i in range(120)]
+    return Facts().add("rows", len(rows)).table(rows, key=["Позиция"])
+
+
+@tool
+def dup_table(q: Query, note: str) -> Facts:
+    """Таблица с повтором ключа.
+
+    Args:
+        note: любая строка.
+    """
+    return Facts().table([{"k": "a", "v": 1}, {"k": "a", "v": 2}], key=["k"])
+
+
+@tool
+def nokey_table(q: Query, note: str) -> Facts:
+    """Таблица с числами без ключа.
+
+    Args:
+        note: любая строка.
+    """
+    return Facts().table([{"k": "a", "v": 1}])
+
+
+@tool
+def text_number_table(q: Query, note: str) -> Facts:
+    """Число строкой вне ключа.
+
+    Args:
+        note: любая строка.
+    """
+    return Facts().table([{"k": "a", "note": "Итого 9000", "v": 1}], key=["k"])
 '''
 
 SENTENCE = ("Сегменты показали разную динамику, и методика предписывает рассматривать вклад каждого из них отдельно, "
@@ -271,15 +301,32 @@ def test_T45_pagination(runner, llm, chrome_pages):
     assert first_on_sheet["id"] == heading["id"], "ручной разрыв не перенёс раздел на новый лист"
     parts = c.js("return [...document.querySelectorAll('[data-block-id=\"tbl\"] thead')].map(e => e.innerText.trim())")
     assert len(parts) >= 2 and len(set(parts)) == 1 and parts[0], f"шапка таблицы не повторяется: {parts}"
-    cells = c.js("return [...document.querySelectorAll('[data-block-id=tbl] td')]"
-                 ".filter(td => /^[\\s\\d.,\\u2212-]+$/.test(td.innerText.trim()))"
-                 ".map(td => td.dataset.factId || null)")
-    fact_ids = {f["id"] for f in load(r.outdir / "facts.json")}
-    assert cells and all(fid in fact_ids for fid in cells), "числовые ячейки таблицы не ссылаются на факты"
+    rows = c.js("return [...document.querySelectorAll('[data-block-id=tbl] tbody tr')].map(tr => ({"
+                "key: tr.dataset.rowKey, cells: [...tr.querySelectorAll('td')].map(td => td.dataset.factId || null)}))")
+    facts = {f["id"]: f for f in load(r.outdir / "facts.json")}
+    assert len(rows) == 120, f"строк таблицы на листах: {len(rows)}"
+    seen = set()
+    for row in rows:
+        i = int(json.loads(row["key"])[0].split()[-1])
+        fids = [fid for fid in row["cells"] if fid]
+        assert len(fids) == 1 and fids[0] in facts, f"строка {i}: числовая ячейка без своего факта: {row}"
+        assert float(str(facts[fids[0]]["value"])) == i * 7, f"строка {i}: значение факта не то"
+        seen.add(fids[0])
+    assert len(seen) == 120, "числовые ячейки ссылаются на общие факты"
     for s in range(n):
         on = sorted((b for b in dom if b["sheet"] == s), key=lambda b: b["rect"][3])
         if on:
             assert on[-1]["type"] != "heading", f"заголовок последний на листе {s + 1}"
+
+
+@pytest.mark.parametrize("tool", ["dup_table", "nokey_table", "text_number_table"])
+def test_T45b_bad_tables(runner, tool):
+    """A25: таблица с повтором ключа, без ключа или с числом строкой вне ключа → tool_error."""
+    p = vis_package()
+    p.files["tools.py"] += LONG_TOOL
+    p.files["report.yaml"]["prepare"].append({"as": "bad", "tool": tool, "args": {"note": "x"}})
+    r = runner.run(runner.package(p))
+    assert r.code == 1 and r.json["code"] == "tool_error", r.describe()
 
 
 # --- A26 --------------------------------------------------------------------------------------------------------
