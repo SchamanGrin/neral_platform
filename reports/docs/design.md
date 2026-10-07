@@ -3,7 +3,7 @@
 Статус: **проект на согласовании** (2026-10-07). Работы не начаты; старт — после утверждения владельцем.
 Изменения — в ветках, в `main` — только после зелёных тестов и по команде владельца.
 Перенесён из `neral-demo/docs/reports-design.md` (2026-10-07). Шлюз — `neral-reports-llm/docs/design.md`;
-подключение к Neral — `neral-demo/docs/reports-design.md`; принципы платформы — `neral-demo/docs/platform-design.md`.
+подключение к Neral — `Neral platform/docs/neral-integration.md`; принципы платформы — `neral-demo/docs/platform-design.md`.
 
 ## 1. Итог
 
