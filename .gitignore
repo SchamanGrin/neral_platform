@@ -2,6 +2,7 @@
 /demo/
 /reports/
 /reports-llm/
+/e2e/
 .env
 *.log
 review.md
