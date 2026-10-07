@@ -1,6 +1,6 @@
 # report-engine — каталог приёмки
 
-Спека 0.8, критерии A1–A38 → сквозные тесты в `neral-e2e`, ветка `test/report-engine`, каталог
+Спека 0.9, критерии A1–A39 → сквозные тесты в `neral-e2e`, ветка `test/report-engine`, каталог
 `tests/reports/report-engine/`. Чёрный ящик: CLI `report` (`REPORTS_CLI`, по умолчанию `$REPORTS_REPO/.venv/bin/report`),
 Postgres теста в контейнере из локального `postgres:16`, страницы отчёта — в локальном `chrome-headless-shell`
 (`lib/chrome.py`: свой клиент по `--remote-debugging-pipe`, без зависимостей; путь — `REPORTS_CHROME` или кэш Playwright), данные создаёт тест; модель — управляемая заглушка
@@ -48,6 +48,7 @@ OpenAI-совместимого API (`lib/llm_stub.py`). Хоста и его д
 | T35 | A35 | R4 | `report new --source --table` → черновик описания данных с полями и показателями, `validate` ok | `test_T35_new_from_table` |
 | T37 | A37 | R18 | RLS по `reports.scope` и роль без `BYPASSRLS`: SQL без фильтра даёт только строки области | `test_universal.py::test_T37_scope_reaches_rls` |
 | T38 | A38 | R22 | HTTP 200 с `error` в теле → `llm_error`, без повтора | `test_run.py::test_T38_error_in_body` |
+| T51 | A39 | R34, R37 | свой блок с числом не из фактов → `lint` предупреждение `unverified_number`, `ok` true, код 0; на чистом пакете предупреждений нет | `test_visual.py::test_T51_unverified_number_warning` |
 | T36 | A36 | R43, R44 | свои `queries.sql` и построенные запросы → одинаковые факты | `test_T36_built_and_custom_queries_agree` |
 | T40 | A20 | R35, R36 | `report.html` без сети: листы A4, все блоки на листах, значение факта в KPI, «стр. N из M», нет сети и ошибок консоли | `test_visual.py::test_T40_report_html_sheets` |
 | T41 | A21 | R30, R31 | токены пакета перекрывают тему `default` (`--nr-color-accent`) | `test_T41_theme_tokens_override` |
@@ -60,12 +61,12 @@ OpenAI-совместимого API (`lib/llm_stub.py`). Хоста и его д
 | T48 | A28 | R38 | `render` дважды — побайтно равный HTML; правка CSS пакета — `render_changed` | `test_T48_render_repeatable` |
 | T49 | A29 | R36 | печать в PDF из Chromium — страниц столько же, сколько листов | `test_T49_print_matches_sheets` |
 | T50 | A30 | R40, R45 | скилл описывает минимальный путь и цикл `render --png` → `lint`; `render`, `lint --help` | `test_T50_skill_design_loop` |
-**Покрытие.** A1–A38 — все; R1–R45 — через A (R45 — скилл, проверка T15) (R7 — косвенно: модель получает только тулы, SQL нет в контракте;
+**Покрытие.** A1–A39 — все; R1–R45 — через A (R45 — скилл, проверка T15) (R7 — косвенно: модель получает только тулы, SQL нет в контракте;
 R24 — неявно, порядок сообщений не проверяется сквозным тестом, проверка — модульная, этап 4; R28 — проверка
 репозитория на этапе 4: закрепление с хэшами). Отказы раздела 4 — T18–T23.
 
 **Ручных проверок нет.** Только с командой владельца — T16 (платный).
 
-**Красная проверка (2026-10-07, спека 0.8):** 71 тест падает по ожидаемой причине — нет CLI (`make venv` в `neral-reports`),
+**Красная проверка (2026-10-07, спека 0.8):** 72 теста падают по ожидаемой причине — нет CLI (`make venv` в `neral-reports`),
 нет `skills/create-ai-report/SKILL.md`, нет `neral_reports/`; T16 пропущен без `E2E_LIVE=1`. Обвязка проверена
 отдельно: подмена схемы меняет OID, заглушка отдаёт факты, 429 с `Retry-After`, поток SSE.
