@@ -19,8 +19,8 @@
 ~/project/Neral/neral_platform/
   docs/                    ← этот каталог: вход, бриф и решения, ревью, исследования, бэклог хостов
   demo/                    neral-demo (хост), main — без изменений от проекта отчётов
-  reports/                 neral-reports (модуль), ветка docs/project — СПЕЦИФИКАЦИЯ
-  reports-llm/             neral-reports-llm (шлюз), ветка docs/project — проект шлюза
+  reports/                 neral-reports (модуль), main — СПЕЦИФИКАЦИЯ
+  reports-llm/             neral-reports-llm (шлюз), main — проект шлюза
 ```
 
 | Документ | Путь | Роль |
@@ -35,16 +35,16 @@
 | Исследования | `docs/research/` | практика 2026: семантика, grounding, стабильность, OpenRouter, печать, шлюзы, встраивание |
 | Бэклог хостов | `docs/backlog-hosts.md` | задачи Neral, найденные попутно (H1 дедлок подмены, H2 права) |
 
-Ссылки в `docs/` — символические, на файлы в рабочих деревьях; они верны, пока в `reports` и `reports-llm` выбрана ветка `docs/project`.
-Иначе: `git -C reports show docs/project:docs/spec.md`.
+Ссылки в `docs/` — символические, на файлы в рабочих деревьях; они верны, пока в `reports` и `reports-llm` выбрана ветка `main` (или ветка задачи от неё).
+Иначе: `git -C reports show main:docs/spec.md`.
 
 ## 3. Состояние
 
 | Репозиторий | GitHub (private) | Ветка с работой | В `main` |
 | --- | --- | --- | --- |
-| neral-demo | `SchamanGrin/neral-demo` | — (изменений от проекта отчётов нет) | без изменений |
-| neral-reports | `SchamanGrin/neral-reports` | `docs/project` (запушена) | пустой init-коммит, локально, не запушен |
-| neral-reports-llm | `SchamanGrin/neral-reports-llm` | `docs/project` (запушена) | пустой init-коммит, локально, не запушен |
+| neral-demo | `SchamanGrin/neral-demo` | — | + ссылка на процесс разработки в `AGENTS.md` (2026-10-07) |
+| neral-reports | `SchamanGrin/neral-reports` | `docs/project` — влита в `main` | проект + процесс разработки (2026-10-07) |
+| neral-reports-llm | `SchamanGrin/neral-reports-llm` | `docs/project` — влита в `main` | проект + процесс разработки (2026-10-07) |
 
 - Кода нет — только документы и каркасы (`AGENTS.md`, `CLAUDE.md`, `README.md`, хук запрета коммитов в `main`).
 - Спецификация 1.3: блокирующих вопросов нет; **ждёт утверждения владельцем**. До утверждения работы не начинать.
