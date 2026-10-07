@@ -36,6 +36,15 @@
   листе) (части 1, 3).
 - **В20. Редактор — Tiptap 3 (MIT) внутри блоков**, KPI и графики — неделимые узлы со ссылкой на факт; раскладка
   листов — не редактора (часть 3, выводы 4, 5).
+- **В21. Браузер для картинок листов, проверки вёрстки и PDF — `chrome-headless-shell` с закреплённой версией и
+  свой клиент на стандартной библиотеке Python через `--remote-debugging-pipe`** (прототип ~60 строк: PNG по листам,
+  геометрия и стили блоков, консоль, сеть, PDF за ~2 с). Python-зависимостей ноль; против Playwright — минус ~48 МБ
+  скачивания и ~143 МБ на диске (его Node-драйвер). Шелл: 124 МБ скачать / 282 МБ на диске (полный Chrome for
+  Testing — 198 / 417). Цена — свой код ~200–300 строк; протокол без semver — версию шелла закреплять. Флаги Chrome
+  без клиента (`--screenshot`, `--print-to-pdf`, `--dump-dom`) — только запасной путь. Готовые образы с Playwright и
+  browserless (~1 ГБ) — не брать; не брать nodriver / zendriver (AGPL), pyppeteer, pycdp, wkhtmltopdf (заброшены),
+  Lightpanda, Servo, Ladybird, WebKit (другая отрисовка) (часть 4). На машине разработки шелл уже есть
+  (`~/.cache/ms-playwright/chromium_headless_shell-*`) — скачивание для разработки и тестов не нужно.
 
 ## Не подтверждено (проверить прототипом до спеки рендера)
 
@@ -44,6 +53,7 @@
 - Побайтная стабильность SVG `vl-convert` между запусками; совпадение метрик шрифта у `vl-convert` и движка листов.
 - Насколько хорошо агенты пишут код на Typst (для разработки тем модуля), количественных данных нет.
 - Эффект каталога компонентов на качество генерации — только позиция вендоров и практиков.
+- Расхождение отрисовки `chrome-headless-shell` с обычным Chrome на SVG и `@page`; системные библиотеки шелла в образе.
 
 
 ---
@@ -315,3 +325,101 @@
 - Наличие пагинации в BlockNote и Lexical — не найдено ни в документации, ни в релизах (вероятно, нет).
 - Дата и содержание `frontend-skill` в `openai/skills` и текст `SKILL.md` `anthropics/skills/frontend-design` — не прочитаны напрямую (страница GitHub не отдала содержимое).
 - `toHaveScreenshot` отсутствует в Playwright for Python (только JS runner) — по памяти модели, не перепроверено.
+
+---
+
+## Часть 4. Ресерч: лёгкая замена Playwright для PNG листов, lint вёрстки и PDF (на 2026-10-07)
+
+Задача: самодостаточный HTML с листами A4 и Vega-Lite (SVG в браузере) → (1) PNG по листам, (2) lint геометрии
+(rect, scroll*, computed style, консоль, сеть), (3) PDF. Пользователи — Chromium. Linux x86_64, медленная сеть.
+
+Метки: **[проверено]** — замер/запуск на машине разработчика 2026-10-07; **[источник]** — по ссылке; **[оценка]** — без подтверждения.
+
+### 1. Размеры: что придётся скачать и хранить
+
+| Компонент | Скачать | На диске | Зависимости | Лицензия | Источник |
+| --- | --- | --- | --- | --- | --- |
+| `playwright` 1.63.0 (2026-09-15), колесо manylinux x86_64 | 48 MB | 143 MB (из них `driver/node` 127 MB) | `pyee`, `greenlet` | Apache-2.0 | PyPI JSON + центральный каталог zip [проверено] |
+| Chrome for Testing 155.0.8059.39 `chrome-linux64.zip` (= Playwright `chromium`) | 198 MB | 417 MB (`chrome` 298 MB) | системные libs (X11/GTK/NSS…) | BSD + сторонние | CfT JSON + HEAD/zip [проверено] |
+| CfT `chrome-headless-shell-linux64.zip` (= Playwright `chromium-headless-shell`) | 124 MB | 282 MB (бинарь 205 MB); локально установленный 262 MB | меньше: без X11/Wayland/D-Bus | то же | [проверено], [chrome-headless-shell](https://developer.chrome.com/blog/chrome-headless-shell) |
+| Debian 13 пакет `chromium-headless-shell` 154.0.8037.92 | 63 MB `.deb` (+`chromium-common`, libs) | н/д | apt-зависимости (список включает libx11, libnss3, libgbm…) | BSD | [packages.debian.org](https://packages.debian.org/trixie/chromium-headless-shell) [проверено] |
+| `websocket-client` 1.9.2 | 0.1 MB | — | нет | Apache-2.0 | PyPI [проверено] |
+| `websockets` 17.2 | ~0.2 MB | — | нет | BSD-3 | PyPI [проверено] |
+| `selenium` 4.50.0 | 12 MB | 28 MB | trio, urllib3, certifi, websocket-client… | Apache-2.0 | PyPI [проверено] |
+| `puppeteer-core` 25.12.0 (npm) | 6 MB + Node.js рантайм | — | ws, chromium-bidi, devtools-protocol… | Apache-2.0 | registry.npmjs.org [проверено] |
+
+Playwright: браузер на Linux x86_64 — это сборки Chrome for Testing (`cftUrl('linux64/chrome-linux64.zip')` в
+`registry/index.ts` v1.63.0) [проверено](https://github.com/microsoft/playwright/blob/v1.63.0/packages/playwright-core/src/server/registry/index.ts).
+`browsers.json` 1.63.0: chromium и chromium-headless-shell rev 1243, 153.0.8010.12.
+
+**Итого «Playwright + headless shell»: ≈172 MB скачать, ≈425 MB на диске; «stdlib-CDP + headless shell»: ≈124 MB и ≈282 MB.**
+Разница — Node-драйвер Playwright (48/143 MB).
+
+### 2. Варианты по функциям
+
+| Вариант | PNG по листам | Lint (rect/стили/консоль/сеть) | PDF | Поставка | Сопровождение | Вердикт |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Playwright Python** + `chromium-headless-shell` | да (`clip`, `element.screenshot`) | да, всё из коробки (`page.on('console')`, `route`) | да (`page.pdf`) | колесо 48 MB + браузер; `install --only-shell` | Microsoft, релиз раз в ~месяц | эталон удобства, +143 MB на диске |
+| Playwright с системным браузером | да | да | да | `channel='chrome'/'msedge'` — только брендовые Chrome/Edge stable/beta; `executable_path=` — любой Chromium (совместимость версий не гарантирована) | — | убирает скачивание браузера, но не Node-драйвер [docs](https://playwright.dev/python/docs/browsers) |
+| **Прямой CDP через `--remote-debugging-pipe`, только stdlib** | да (`Page.captureScreenshot` + `clip` по rect листа) | да (`Runtime.evaluate`, `Runtime.consoleAPICalled`, `Network.requestWillBeSent`, перехват — `Fetch.enable`) | да (`Page.printToPDF`) | 0 Python-зависимостей; ~60 строк кода | протокол Chrome стабилен, но не семвер; клиент свой | **[проверено]**: 2 листа PNG 793×1122, lint JSON, консоль, сеть, PDF — за 2 с |
+| Прямой CDP по WebSocket (`websocket-client`) | да | да | да | +0.1 MB | — | то же, но нужен порт и лишняя зависимость; pipe проще |
+| Готовые CDP-клиенты: `pydoll` 3.0.0 (MIT, 2026-09-29) | да | да | да | тянет aiohttp, pydantic, websockets, aiofiles | активный | тяжелее stdlib-варианта, без выигрыша |
+| `nodriver` 0.50.5 / `zendriver` 0.17.1 | да | да | да | websockets, mss… | активные | **AGPL-3.0** — не брать |
+| `pycdp` 0.2.0 (2023, 1 КБ), `chrome-devtools-protocol` 0.4.0 (2020) | — | — | — | — | заброшены | не брать |
+| `pyppeteer` 2.0.0 (2024-02) | да | да | да | websockets<11, urllib3<2 | последний push 2024-06, де-факто заброшен | не брать |
+| Selenium 4.50 | только viewport/элемент; CDP — через обёртку | частично (BiDi/CDP) | `print_page` | 12 MB + chromedriver | активный | тяжелее и беднее CDP |
+| Голые флаги Chrome (`--screenshot`, `--print-to-pdf`, `--dump-dom`, `--virtual-time-budget`) | только один PNG окна `--window-size` (весь документ, не по листам; резать Pillow-ом) | только то, что JS страницы сам запишет в DOM → `--dump-dom` (rect/scroll/стили — да; консоль и сеть — нет, если не перехватывать в JS) | да | 0 зависимостей | флаги задокументированы [Chrome headless](https://developer.chrome.com/docs/chromium/headless) | **[проверено]**: lint-JSON через `--dump-dom`, PNG 794×2246, PDF; 3 запуска браузера на отчёт |
+| Go: `chromedp` v0.20.1 (2026-10-05, MIT) / `rod` v0.116.2 (2024-07, MIT) | да | да | да | один статический бинарь (~10–20 MB [оценка]) + браузер | chromedp активен, rod без релизов 2 года | имеет смысл, только если нужен отдельный CLI не на Python |
+| Puppeteer (Node) | да | да | да | Node.js + 6 MB | активный | Node в образе = тот же вес, что у Playwright |
+
+### 3. Альтернативные движки (не Chromium)
+
+| Движок | Статус (2026) | Layout + JS + скриншот | Совпадение с Chromium | Вердикт |
+| --- | --- | --- | --- | --- |
+| Lightpanda 1.0.0 (2026-10-02, AGPL-3.0, образ 84 MB) | активен, CDP-совместим | скриншот/PDF «рендерят markdown страницы», не пиксели; layout зачаточный | нет | для визуала не годится [releases](https://github.com/lightpanda-io/browser/releases), [обзор](https://wavect.io/blog/lightpanda-headless-browser-ai-agents/) |
+| Servo 0.7.0 (2026-10-05), crate с 0.1.0 (2026-04) | embedding API, headless pixel readback | да, но покрытие CSS/SVG неполное; нужен свой Rust-бинарь | нет | эксперимент [servo.org](https://servo.org/blog/2026/04/13/servo-0.1.0-release/) |
+| Ladybird | pre-alpha, alpha обещана на 2026; `--headless` со скриншотом | да | нет | не готов [ladybird.org](https://ladybird.org/) |
+| WebKit (WPE/webkitgtk, Playwright webkit) | зрелый | да | нет (другой движок; пользователи на Chromium) | эталоны разойдутся с пользователем |
+| wkhtmltopdf/wkhtmltoimage | архив с 2023-01-02, QtWebKit ~2015 | устаревший JS/CSS | нет | не брать [status](https://wkhtmltopdf.org/status.html) |
+| WeasyPrint 70.0 (2026-09) | активен | без JS → Vega-Lite не нарисуется | нет | не подходит |
+
+### 4. Образы Docker (сжатый размер, linux/amd64)
+
+| Образ | Размер | Источник |
+| --- | --- | --- |
+| `mcr.microsoft.com/playwright/python:v1.63.0-noble` | ≈1014 MB (все браузеры + Node + Python) | MCR manifest [проверено] |
+| `ghcr.io/browserless/chromium:latest` (v2.38.x) | ≈979 MB | GHCR manifest [проверено] |
+| `chromedp/headless-shell:155.0.8059.40` (2026-10-07) | ≈157 MB | Docker Hub API [проверено] |
+| `lightpanda/browser:1.0.0` | ≈84 MB | Docker Hub API [проверено] |
+
+Свой образ «python-slim + CfT headless shell + системные libs» [оценка]: ≈ 50 MB (python-slim) + 124 MB (шелл) + ≈30–60 MB libs/шрифты.
+Шрифты — обязательный слой для одинаковой отрисовки (кириллица), учитывать в эталонах.
+
+### Выводы
+
+1. **Рекомендация: свой минимальный CDP-клиент на stdlib через `--remote-debugging-pipe` + `chrome-headless-shell` из Chrome for Testing с закреплённой версией.**
+   Покрывает PNG по листам, полный lint (геометрия, стили, консоль, сеть, перехват) и PDF; 0 Python-зависимостей;
+   экономия ≈48 MB скачивания и ≈143 MB диска против Playwright. Прототип (~60 строк) отработал за 2 с. Цена:
+   поддержка своего кода (ожидания загрузки, таймауты, обработка падений браузера, ≈200–300 строк в итоге).
+   Риск: CDP не семвер — закрепить версию шелла и прогонять тест при её обновлении.
+2. **Браузер — только `chrome-headless-shell` (124 MB / 282 MB), не полный Chrome (198/417 MB).** Это та же сборка, что
+   `playwright install --only-shell chromium`. Для эталонов зафиксировать версию, шрифты и `deviceScaleFactor`.
+   Риск: шелл — «старый headless», не 1:1 с Chrome пользователя в мелочах; для отчёта к печати это приемлемо.
+3. **Голые флаги — запасной режим без клиента**: lint через JS страницы → `--dump-dom`, PDF через `--print-to-pdf`,
+   PNG одним кадром с нарезкой. Консоль и сеть не видны; три запуска браузера; годится для smoke-проверки, не для агента.
+4. **Playwright оставить для e2e в `neral-e2e`, где он уже уместен**; в модуль отчётов его не тянуть. При желании
+   единой поставки — Playwright с `executable_path` на тот же шелл (без второй копии браузера).
+5. **Не брать**: nodriver/zendriver (AGPL), pyppeteer, pycdp, wkhtmltopdf, WeasyPrint, Lightpanda (нет пиксельной отрисовки),
+   Servo/Ladybird/WebKit (другой движок — эталоны разойдутся с Chromium пользователя).
+   Готовые образы Playwright/browserless (~1 GB) — несовместимы с медленной сетью; `chromedp/headless-shell` (157 MB) —
+   допустимая готовая база, если не собирать свой образ.
+
+### Не подтверждено
+
+- Точный набор системных библиотек для CfT `chrome-headless-shell` в `python:3.x-slim` и итоговый размер образа — не собирал (сборка — по команде владельца).
+- Размер одиночного бинаря chromedp/rod — оценка.
+- Расхождения отрисовки `chrome-headless-shell` и новой headless/обычного Chrome на SVG Vega-Lite и `@page` — не замерял.
+- Совместимость Playwright 1.63 с произвольной версией шелла через `executable_path` — документацией не гарантируется.
+- Даты релиза Lightpanda 1.0.0 в выдаче GitHub отображались некорректно; дата 2026-10-02 — по Docker Hub.
+- Прототип проверен на локальном шелле 151.0.7922.34 (из кэша Playwright), не на текущем 155.
+
