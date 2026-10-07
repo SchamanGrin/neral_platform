@@ -259,7 +259,8 @@ snapshot_id`.
 | Ссылка | `https://<сервис>/r/<report>?context=…&token=…` | письма, кнопка в BI без встраивания |
 
 ```html
-<neral-report report="region_drivers" mode="inline"          <!-- или mode="button" -->
+<!-- mode="inline" — встроенный блок, mode="button" — кнопка -->
+<neral-report report="region_drivers" mode="inline"
               api="https://reports.example.ru" installation="neral-demo"></neral-report>
 <script>
   const el = document.querySelector('neral-report');
