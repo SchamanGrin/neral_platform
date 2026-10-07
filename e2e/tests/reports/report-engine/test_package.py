@@ -24,7 +24,8 @@ def test_T1_new_package_validates(bare):
     r = bare.cli("new", "fresh_report", "--dir", str(bare.tmp), "--json")
     assert r.code == 0, r.describe()
     pkg = bare.tmp / "fresh_report"
-    assert (pkg / "report.yaml").is_file(), f"нет report.yaml в {pkg}"
+    for name in ("report.yaml", "dataset.yaml", "methodology.md"):
+        assert (pkg / name).is_file(), f"нет обязательного {name} в {pkg}"
     v = bare.cli("validate", str(pkg), "--json")
     assert v.code == 0, v.describe()
     assert v.json["ok"] is True and v.json["errors"] == [], v.describe()
@@ -40,7 +41,8 @@ def test_T1b_synthetic_package_validates(bare):
 def _broken_package():
     """По одной ошибке в каждой части; у каждой — свой узнаваемый идентификатор."""
     p = sales_package().copy()
-    rep, ds, tpl = p.files["report.yaml"], p.files["dataset.yaml"], p.files["template.json"]
+    rep = p.files["report.yaml"]
+    cl, tpl = rep["claims"], rep["layout"]
     rep["steps"] = ["prepare", "agent", "write", "render", "check", "fly_step"]           # схема
     rep["prepare"].append({"as": "ghost", "tool": "compare",
                            "args": {"query": "no_such_query", "args": {}, "period_col": "period",
@@ -49,9 +51,9 @@ def _broken_package():
     rep["tools"].append("no_such_tool")                                                 # тул
     rep["model"]["provider"]["require_parameters"] = False                              # provider
     p.files["queries.sql"] += "\n-- name: leaky_query\nSELECT period, amount FROM data.sales;\n"  # без scope_*
-    ds["claims"]["kinds"]["weird_kind"] = {"causal": False, "predicates": [{"magic_predicate": {"fact": 0}}]}
-    ds["claims"]["rules"]["empty_rule"] = {"predicates": []}
-    ds["claims"]["fields"]["huge_field"] = {"values": [f"v{i}" for i in range(1001)]}    # предел strict enum
+    cl["kinds"]["weird_kind"] = {"causal": False, "predicates": [{"magic_predicate": {"fact": 0}}]}
+    cl["rules"]["empty_rule"] = {"predicates": []}
+    cl["fields"]["huge_field"] = {"values": [f"v{i}" for i in range(1001)]}    # предел strict enum
     tpl["sections"][0]["blocks"].append({"type": "kpi", "ref": "phantom_alias.delta"})  # ссылка шаблона
     p.files["tools.py"] += '''
 
@@ -67,8 +69,8 @@ def odd_tool(q: Query, value: complex) -> Facts:
     expected = {  # идентификатор → файл, где должна быть ошибка
         "fly_step": "report.yaml", "no_such_query": "report.yaml", "no_such_param": "report.yaml",
         "no_such_tool": "report.yaml", "require_parameters": "report.yaml", "leaky_query": "queries.sql",
-        "magic_predicate": "dataset.yaml", "empty_rule": "dataset.yaml", "huge_field": "dataset.yaml",
-        "phantom_alias": "template.json", "odd_tool": "tools.py",
+        "magic_predicate": "report.yaml", "empty_rule": "report.yaml", "huge_field": "report.yaml",
+        "phantom_alias": "report.yaml", "odd_tool": "tools.py",
     }
     return p, expected
 

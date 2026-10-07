@@ -1,4 +1,7 @@
-"""Синтетический пакет отчёта и данные теста — по контракту спеки `report-engine` (раздел 3), без привязки к хосту.
+"""Синтетический пакет отчёта и данные теста — по контракту спеки `report-engine` 0.6 (раздел 3), без привязки к хосту.
+
+Пакет — три обязательных файла: `report.yaml` (с разделами claims, layout, checks, cases), `dataset.yaml`,
+`methodology.md`; плюс необязательные `queries.sql` и `tools.py`.
 
 Части пакета в YAML пишутся JSON-текстом (JSON — подмножество YAML): так тесту не нужна библиотека YAML.
 Варианты для отрицательных тестов — правка копии словаря `Package.files`.
@@ -113,8 +116,10 @@ DATASET = {
     }],
     "metrics": [{"name": "amount", "expression": "sum(amount)", "unit": "rub", "format": {"decimals": 0},
                  "additive": True}],
-    "ai_context": "Синтетические продажи для приёмочного теста механизма.",
-    "claims": {
+    "ai_context": "Синтетические продажи для приёмочного теста механизма."
+}
+
+CLAIMS = {
         "fields": {
             "metric": {"values": ["amount"]},
             "direction": {"values": ["up", "down", "flat"]},
@@ -128,10 +133,9 @@ DATASET = {
         "rules": {"keep_driver": {"predicates": [{"sign": {"fact": 0, "equals": "up"}}]},
                   "cut_driver": {"predicates": [{"sign": {"fact": 0, "equals": "down"}}]}},
         "causal_lexicon": ["из-за", "благодаря", "вызван"],
-    },
 }
 
-TEMPLATE = {"sections": [
+LAYOUT = {"sections": [
     {"slot": "summary", "title": "Итог", "required": True,
      "blocks": [{"type": "kpi", "ref": "total.current"}, {"type": "kpi", "ref": "total.delta"}, {"type": "text"}]},
     {"slot": "drivers", "title": "Факторы", "required": True,
@@ -139,7 +143,7 @@ TEMPLATE = {"sections": [
 ]}
 
 CHECKS = {"allow_numbers": [], "number_words": [], "identity_tolerance": 1e-9}
-EVALS = {"cases": [{"name": "base", "params": T1, "scope": SCOPE_T1}]}
+CASES = [{"name": "base", "params": T1, "scope": SCOPE_T1}]
 
 
 @dataclass
@@ -158,16 +162,16 @@ class Package:
 
 
 def sales_package() -> Package:
+    rep = copy.deepcopy(REPORT)
+    rep.update({"claims": copy.deepcopy(CLAIMS), "layout": copy.deepcopy(LAYOUT), "checks": copy.deepcopy(CHECKS),
+                "cases": copy.deepcopy(CASES)})
     return Package({
-        "report.yaml": copy.deepcopy(REPORT),
+        "report.yaml": rep,
         "dataset.yaml": copy.deepcopy(DATASET),
         "queries.sql": QUERIES,
-        "methodology.md": "# Методология\n\nОбъясни изменение суммы между периодами и вклад сегментов.\n",
+        "methodology.md": ("# Синтетический пакет приёмочного теста\n\n"
+                           "Объясни изменение суммы между периодами и вклад сегментов.\n"),
         "tools.py": TOOLS,
-        "template.json": copy.deepcopy(TEMPLATE),
-        "checks.yaml": copy.deepcopy(CHECKS),
-        "evals.yaml": copy.deepcopy(EVALS),
-        "README.md": "# Синтетический пакет приёмочного теста\n",
     })
 
 
@@ -247,15 +251,15 @@ def tools_package(extra_prepare: list[dict]) -> Package:
                               "fields": [{"name": "period", "expression": "period", "dimension": {"is_time": True},
                                           "datatype": "string"},
                                          {"name": "seg", "expression": "seg", "datatype": "string"}]})
-    ds["claims"]["kinds"] = {"change": ds["claims"]["kinds"]["change"]}
-    tpl = {"sections": [{"slot": "summary", "title": "Итог", "required": True,
-                         "blocks": [{"type": "kpi", "ref": "cmp.delta"}, {"type": "text"}]}]}
+    rep["claims"] = copy.deepcopy(CLAIMS)
+    rep["claims"]["kinds"] = {"change": rep["claims"]["kinds"]["change"]}
+    rep["layout"] = {"sections": [{"slot": "summary", "title": "Итог", "required": True,
+                                   "blocks": [{"type": "kpi", "ref": "cmp.delta"}, {"type": "text"}]}]}
+    rep["checks"] = copy.deepcopy(CHECKS)
+    rep["cases"] = [{"name": "main", "params": {}, "scope": {"scope_tenant": "main"}}]
     return Package({
         "report.yaml": rep, "dataset.yaml": ds, "queries.sql": TOOLS_QUERIES,
-        "methodology.md": "# Методология\n\nПроверка стандартных тулов.\n",
-        "template.json": tpl, "checks.yaml": copy.deepcopy(CHECKS),
-        "evals.yaml": {"cases": [{"name": "main", "params": {}, "scope": {"scope_tenant": "main"}}]},
-        "README.md": "# Пакет проверки стандартных тулов\n",
+        "methodology.md": "# Пакет проверки стандартных тулов\n\nПроверка стандартных тулов.\n",
     })
 
 
@@ -267,3 +271,64 @@ def tools_write(facts: list[dict]) -> dict:
                         "fact_ids": [d["id"]], "rule": None}],
             "sections": [{"slot": "summary", "paragraphs": [{"text": "Изменение суммы: {{%s}}." % d["id"],
                                                               "claims": [0]}]}]}
+
+
+# --- универсальный пакет: три обязательных файла и построенные запросы (A31–A36) -------------------------------
+
+MIN_DATASET = {
+    "datasets": [{
+        "name": "sales", "source": "data.sales", "primary_key": ["period", "tenant", "segment", "item"],
+        "fields": [
+            {"name": "period", "expression": "period", "dimension": {"is_time": True}, "datatype": "string"},
+            {"name": "tenant", "expression": "tenant", "datatype": "string"},
+            {"name": "segment", "expression": "segment", "datatype": "string"},
+            {"name": "item", "expression": "item", "datatype": "string"},
+        ],
+    }],
+    "metrics": [{"name": "amount", "expression": "sum(amount)", "unit": "rub", "format": {"decimals": 0},
+                 "additive": True}],
+    "period": "period",
+    "scope": {"scope_tenant": "tenant"},
+    "ai_context": "Синтетические продажи для приёмочного теста механизма.",
+}
+
+
+def min_package() -> Package:
+    """Только report.yaml, dataset.yaml, methodology.md: запросы строит механизм, макет и проверки — умолчания."""
+    rep = {k: copy.deepcopy(REPORT[k]) for k in
+           ("format_version", "id", "title", "locale", "source", "params", "scope", "model", "gateway_key")}
+    rep["id"] = "sales_min"
+    rep["tools"] = ["compare", "decompose"]
+    rep["prepare"] = [
+        {"as": "total", "tool": "compare",
+         "args": {"metric": "amount", "current": "${params.current}", "previous": "${params.previous}"}},
+        {"as": "by_segment", "tool": "decompose",
+         "args": {"metric": "amount", "by": ["segment"], "method": "additive",
+                  "current": "${params.current}", "previous": "${params.previous}"}},
+    ]
+    rep["claims"] = {"kinds": {"change": {"$preset": "change"}, "driver": {"$preset": "driver"}},
+                     "rules": {"keep_driver": {"predicates": [{"sign": {"fact": 0, "equals": "up"}}]}}}
+    return Package({
+        "report.yaml": rep,
+        "dataset.yaml": copy.deepcopy(MIN_DATASET),
+        "methodology.md": "# Изменение продаж\n\nОбъясни изменение суммы между периодами и вклад сегментов.\n",
+    })
+
+
+def standard_write(facts: list[dict], driver_direction: str = "up") -> dict:
+    """Ответ write под макет модуля `standard` (разделы summary и details) и готовые типы change / driver."""
+    delta, cur = by_ref(facts, "total.delta"), by_ref(facts, "total.current")
+    contrib_b, share_b = by_ref(facts, "by_segment.contrib.B"), by_ref(facts, "by_segment.share.B")
+    return {
+        "claims": [
+            {"direction": "up", "share": None, "kind": "change", "fact_ids": [delta["id"]], "rule": None},
+            {"direction": driver_direction, "share": ">=50%", "kind": "driver",
+             "fact_ids": [contrib_b["id"], share_b["id"]], "rule": "keep_driver"},
+        ],
+        "sections": [
+            {"slot": "summary", "paragraphs": [
+                {"text": "Сумма выросла на {{%s}} и составила {{%s}}." % (delta["id"], cur["id"]), "claims": [0]}]},
+            {"slot": "details", "paragraphs": [
+                {"text": "Рост получен благодаря сегменту B: {{%s}}." % contrib_b["id"], "claims": [1]}]},
+        ],
+    }
