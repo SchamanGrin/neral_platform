@@ -1,10 +1,11 @@
 # report-engine — каталог приёмки
 
-Спека 0.3, критерии A1–A19 → сквозные тесты в `neral-e2e`, ветка `test/report-engine`, каталог
+Спека 0.6, критерии A1–A19 и A31–A36 (визуал A20–A30 — тесты следующим шагом) → сквозные тесты в `neral-e2e`, ветка `test/report-engine`, каталог
 `tests/reports/report-engine/`. Чёрный ящик: CLI `report` (`REPORTS_CLI`, по умолчанию `$REPORTS_REPO/.venv/bin/report`),
 Postgres теста в контейнере из локального `postgres:16`, данные создаёт тест; модель — управляемая заглушка
 OpenAI-совместимого API (`lib/llm_stub.py`). Хоста и его данных тесты не знают: пакеты и данные синтетические
-(`report_engine_pkgs.py`). Все тесты — маркер `local`; A10 со сменой схемы — ещё `destructive` (только своя база
+(`report_engine_pkgs.py`); пакеты — в составе спеки 0.6: `report.yaml` (с разделами `claims`, `layout`,
+`checks`, `cases`), `dataset.yaml`, `methodology.md`, по необходимости `queries.sql`, `tools.py`. Все тесты — маркер `local`; A10 со сменой схемы — ещё `destructive` (только своя база
 теста); A16 — `live` (платный, `E2E_LIVE=1`).
 
 Запуск: `REPORTS_REPO=../reports DEMO_REPO=../demo .venv/bin/pytest tests/reports -m local` из `neral-e2e`.
@@ -39,12 +40,18 @@ OpenAI-совместимого API (`lib/llm_stub.py`). Хоста и его д
 | T23 | §4 | R8 | SIGINT во время `agent` → документа нет, трейс есть | `test_T23_interrupt_leaves_no_document` |
 | T24 | — | R6 | `--json` — объект `ok/code/errors/out` | `test_T24_json_output_contract` |
 
-**Покрытие.** A1–A19 — все; R1–R29 — все через A (R7 — косвенно: модель получает только тулы, SQL нет в контракте;
+| T31 | A31 | R1, R41, R43 | пакет из трёх файлов → `validate` ok, `run` по макету `standard`, факты равны данным | `test_universal.py::test_T31_three_files_package` |
+| T32 | A32 | R43 | `--show-sql` показывает построенный запрос; поле не из описания — ошибка; значение фильтра с SQL-инъекцией уходит параметром, данные целы | `test_T32_show_sql_and_safety` |
+| T33 | A33 | R42 | Б наследует А, заголовок переопределён; изменение А → `package_mismatch` у `replay` Б; цикл `extends` → ошибка | `test_T33_extends` |
+| T34 | A34 | R41 | готовый тип `driver` проверяет строку по умолчанию модуля | `test_T34_preset_kind_checks` |
+| T35 | A35 | R4 | `report new --source --table` → черновик описания данных с полями и показателями, `validate` ok | `test_T35_new_from_table` |
+| T36 | A36 | R43, R44 | свои `queries.sql` и построенные запросы → одинаковые факты | `test_T36_built_and_custom_queries_agree` |
+**Покрытие.** A1–A19, A31–A36 — все; R1–R29, R41–R45 — через A (R45 — скилл, проверка T15) (R7 — косвенно: модель получает только тулы, SQL нет в контракте;
 R24 — неявно, порядок сообщений не проверяется сквозным тестом, проверка — модульная, этап 4; R28 — проверка
 репозитория на этапе 4: закрепление с хэшами). Отказы раздела 4 — T18–T23.
 
 **Ручных проверок нет.** Только с командой владельца — T16 (платный).
 
-**Красная проверка (2026-10-07):** 50 тестов падают по ожидаемой причине — нет CLI (`make venv` в `neral-reports`),
+**Красная проверка (2026-10-07, спека 0.6):** 56 тестов падают по ожидаемой причине — нет CLI (`make venv` в `neral-reports`),
 нет `skills/create-ai-report/SKILL.md`, нет `neral_reports/`; T16 пропущен без `E2E_LIVE=1`. Обвязка проверена
 отдельно: подмена схемы меняет OID, заглушка отдаёт факты, 429 с `Retry-After`, поток SSE.
