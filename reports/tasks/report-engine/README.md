@@ -49,5 +49,6 @@
 vega-embed 7.3.0, Golos Text 5.3.0) — войдут в модуль на этапе 4.
 
 ## Артефакты
+Отчёт для владельца (HTML, бизнес-язык): https://claude.ai/artifact/HxhZ1KcWMY8TbCy7qUVPgE ·
 `research.md` · `spec.md` · `acceptance.md` · `reviews/` · `journal.md` · `model-log.md`; код — пакет `neral_reports/`
 (уточняется спекой); сквозные тесты — `neral-e2e/tests/reports/report-engine/`.
