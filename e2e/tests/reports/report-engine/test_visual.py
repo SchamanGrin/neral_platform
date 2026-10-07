@@ -157,8 +157,9 @@ def test_T43_charts(runner, chrome_pages):
                " const s = document.querySelector(`[data-block-id=\"${id}\"] svg`);"
                " return [id, s ? s.getBoundingClientRect().width : 0]; }))")
     assert all(w > 0 for w in svg.values()), f"нет SVG графика: {svg}"
-    labels = c.js("return document.querySelector('[data-block-id=ch_custom] svg').textContent")
-    assert "contrib.A" in labels and "contrib.B" in labels, f"подписи категорий не из фактов блока: {labels[:200]}"
+    for bid in ("ch_custom", "ch_bar", "ch_wf"):
+        labels = c.js(f"return document.querySelector('[data-block-id={bid}] svg').textContent")
+        assert "contrib.A" in labels and "contrib.B" in labels, f"{bid}: подписи категорий не из фактов блока"
     assert c.console_errors() == [], c.console_errors()
 
 
@@ -270,6 +271,11 @@ def test_T45_pagination(runner, llm, chrome_pages):
     assert first_on_sheet["id"] == heading["id"], "ручной разрыв не перенёс раздел на новый лист"
     parts = c.js("return [...document.querySelectorAll('[data-block-id=\"tbl\"] thead')].map(e => e.innerText.trim())")
     assert len(parts) >= 2 and len(set(parts)) == 1 and parts[0], f"шапка таблицы не повторяется: {parts}"
+    cells = c.js("return [...document.querySelectorAll('[data-block-id=tbl] td')]"
+                 ".filter(td => /^[\\s\\d.,\\u2212-]+$/.test(td.innerText.trim()))"
+                 ".map(td => td.dataset.factId || null)")
+    fact_ids = {f["id"] for f in load(r.outdir / "facts.json")}
+    assert cells and all(fid in fact_ids for fid in cells), "числовые ячейки таблицы не ссылаются на факты"
     for s in range(n):
         on = sorted((b for b in dom if b["sheet"] == s), key=lambda b: b["rect"][3])
         if on:
@@ -375,6 +381,8 @@ def test_T49_print_matches_sheets(runner, chrome_pages):
         text = subprocess.run(["pdftotext", "-f", str(i), "-l", str(i), str(pdf), "-"],
                               capture_output=True, text=True).stdout
         assert re.search(rf"стр\.\s*{i}\s*из\s*{n}", text), f"страница {i} PDF пуста или не своя: {text[:200]!r}"
+        if i == 2:
+            assert "Факторы" in text, "раздел после разрыва не попал на вторую страницу PDF"
 
 
 # --- A30 --------------------------------------------------------------------------------------------------------

@@ -42,21 +42,17 @@ class Chrome:
         from_r, from_w = os.pipe()   # браузер → тест (fd 4 у браузера)
         self._profile = tempfile.TemporaryDirectory()
 
-        def child():
-            # сначала уводим концы на высокие номера, чтобы dup2 в 3 и 4 не затёр их друг другом
-            a, b = os.dup(to_r) + 100, os.dup(from_w) + 100
-            os.dup2(to_r, a)
-            os.dup2(from_w, b)
-            os.dup2(a, 3)
-            os.dup2(b, 4)
-            os.set_inheritable(3, True)
-            os.set_inheritable(4, True)
-
-        self.proc = subprocess.Popen(
-            [str(self.exe), "--remote-debugging-pipe", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
-             "--font-render-hinting=none", "--no-first-run", f"--user-data-dir={self._profile.name}",
-             "about:blank"],
-            preexec_fn=child, close_fds=True, pass_fds=(3, 4), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # дескрипторы 3 и 4 раздаёт bash (dash не умеет номера > 9) уже в дочернем процессе: preexec_fn небезопасен рядом с потоками теста
+        args = ["--remote-debugging-pipe", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
+                "--font-render-hinting=none", "--no-first-run", f"--user-data-dir={self._profile.name}", "about:blank"]
+        import fcntl
+        hi_r, hi_w = fcntl.fcntl(to_r, fcntl.F_DUPFD, 10), fcntl.fcntl(from_w, fcntl.F_DUPFD, 10)  # не 3 и не 4
+        os.close(to_r)
+        os.close(from_w)
+        to_r, from_w = hi_r, hi_w
+        script = f'exec 3<&{to_r} 4>&{from_w} {to_r}<&- {from_w}>&- "$0" "$@"'
+        self.proc = subprocess.Popen(["/bin/bash", "-c", script, str(self.exe), *args], pass_fds=(to_r, from_w),
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         os.close(to_r)
         os.close(from_w)
         self._w, self._r = to_w, from_r

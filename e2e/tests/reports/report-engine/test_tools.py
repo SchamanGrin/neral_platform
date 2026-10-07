@@ -123,6 +123,13 @@ def test_T13f_lmdi_identity_with_zero(trun):
     assert all(math.isfinite(v(f[k])) for k in ("lm.effect.f1", "lm.effect.f2"))
 
 
+def test_T13l_lmdi_two_zero_factors(trun):
+    """A13: значение обнуляется двумя множителями сразу → эффект поровну между ними, сумма = Δ."""
+    f = facts_of(trun, [step("lm", "decompose", "rows", method="lmdi", by="seg", factors=["f1", "f2"])], "zero2")
+    assert v(f["lm.delta"]) == -50
+    assert close(v(f["lm.effect.f1"]), -25, 50) and close(v(f["lm.effect.f2"]), -25, 50), f
+
+
 def test_T13g_lmdi_sign_change_is_tool_error(trun):
     """A13: смена знака множителя в LMDI → ошибка тула (`tool_error`)."""
     p = tools_package([step("lm", "decompose", "rows", method="lmdi", by="seg", factors=["f1", "f2"])])

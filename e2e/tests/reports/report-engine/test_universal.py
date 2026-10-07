@@ -165,25 +165,21 @@ RLS_SQL = """
 ALTER TABLE data.sales ENABLE ROW LEVEL SECURITY;
 CREATE POLICY by_scope ON data.sales
   USING (tenant = (current_setting('reports.scope', true)::jsonb ->> 'scope_tenant'));
-CREATE ROLE e2e_reader LOGIN PASSWORD '{pw}' NOBYPASSRLS;
-GRANT USAGE ON SCHEMA data TO e2e_reader;
-GRANT SELECT ON ALL TABLES IN SCHEMA data TO e2e_reader;
+CREATE ROLE {role} LOGIN PASSWORD '{pw}' NOBYPASSRLS;
+GRANT USAGE ON SCHEMA data TO {role};
+GRANT SELECT ON ALL TABLES IN SCHEMA data TO {role};
 """
 
 
 def test_T37_scope_reaches_rls(runner, db):
     """A37: SQL пакета не фильтрует по области, но источник с RLS отдаёт только строки области из reports.scope."""
     import secrets
-    pw = secrets.token_hex(8)
-    try:
-        db.sql(RLS_SQL.format(pw=pw))
-    except RuntimeError:          # роль уже есть в кластере (повторный прогон) — пересоздать пароль
-        db.sql(RLS_SQL.split("CREATE ROLE")[0] + f"ALTER ROLE e2e_reader PASSWORD '{pw}';"
-               "GRANT USAGE ON SCHEMA data TO e2e_reader; GRANT SELECT ON ALL TABLES IN SCHEMA data TO e2e_reader;")
+    pw, role = secrets.token_hex(8), "e2e_reader_" + secrets.token_hex(4)   # роль — на кластер, имя уникально
+    db.sql(RLS_SQL.format(pw=pw, role=role))
     p = sales_package().copy()
     p.files["queries.sql"] = p.files["queries.sql"].replace("WHERE tenant = :scope_tenant GROUP BY period ORDER BY period",
                                                             "WHERE :scope_tenant::text IS NOT NULL GROUP BY period ORDER BY period")
-    dsn = db.dsn.replace("postgres:" + db.server.password + "@", f"e2e_reader:{pw}@")
+    dsn = db.dsn.replace("postgres:" + db.server.password + "@", f"{role}:{pw}@")
     r = runner.run(runner.package(p), env=runner.env(E2E_SOURCE_DSN=dsn))
     assert r.code == 0, r.describe()
     assert refs(r.outdir / "facts.json")["total.current"] == 400, "строки чужой области попали в расчёт"

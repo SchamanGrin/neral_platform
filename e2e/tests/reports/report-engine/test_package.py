@@ -53,7 +53,8 @@ def _broken_package():
     p.files["queries.sql"] += "\n-- name: leaky_query\nSELECT period, amount FROM data.sales;\n"  # без scope_*
     cl["kinds"]["weird_kind"] = {"causal": False, "predicates": [{"magic_predicate": {"fact": 0}}]}
     cl["rules"]["empty_rule"] = {"predicates": []}
-    cl["fields"]["huge_field"] = {"values": [f"v{i}" for i in range(1001)]}    # предел strict enum
+    cl["fields"]["huge_field"] = {"values": [f"v{i}" for i in range(1001)]}    # предел strict: число значений enum
+    cl["fields"]["wide_field"] = {"values": [f"w{i:03d}-" + "я" * 55 for i in range(300)]}  # > 250 и > 15 000 символов
     tpl["sections"][0]["blocks"].append({"type": "kpi", "ref": "phantom_alias.delta"})  # ссылка шаблона
     p.files["tools.py"] += '''
 
@@ -69,7 +70,7 @@ def odd_tool(q: Query, value: complex) -> Facts:
     expected = {  # идентификатор → файл, где должна быть ошибка
         "fly_step": "report.yaml", "no_such_query": "report.yaml", "no_such_param": "report.yaml",
         "no_such_tool": "report.yaml", "require_parameters": "report.yaml", "leaky_query": "queries.sql",
-        "magic_predicate": "report.yaml", "empty_rule": "report.yaml", "huge_field": "report.yaml",
+        "magic_predicate": "report.yaml", "empty_rule": "report.yaml", "huge_field": "report.yaml", "wide_field": "report.yaml",
         "phantom_alias": "report.yaml", "odd_tool": "tools.py",
     }
     return p, expected

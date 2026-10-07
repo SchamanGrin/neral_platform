@@ -184,7 +184,7 @@ def test_T11_model_requests_and_no_key_leak(runner):
 
 ENV_IMPORT = '''
 import json as _json, os as _os, pathlib as _pl
-_p = _pl.Path(__file__).parent / ("import_env_" + str(_os.getpid()) + ".json")
+_p = _pl.Path("@DUMP@") / ("import_env_" + str(_os.getpid()) + ".json")
 _p.write_text(_json.dumps(dict(_os.environ)), encoding="utf-8")
 '''
 
@@ -198,7 +198,7 @@ def env_dump(q: Query, note: str) -> Facts:
         note: любая строка.
     """
     import json, os, pathlib
-    (pathlib.Path(__file__).parent / "call_env.json").write_text(json.dumps(dict(os.environ)), encoding="utf-8")
+    (pathlib.Path("@DUMP@") / "call_env.json").write_text(json.dumps(dict(os.environ)), encoding="utf-8")
     return Facts().add("ok", 1)
 
 
@@ -216,8 +216,10 @@ def long_text(q: Query, note: str) -> Facts:
 def test_T12_package_code_has_no_secrets(runner, db):
     """A12: код пакета при импорте (validate и run) и при вызове тула не видит ни ключа модели, ни DSN источника;
     к модели из тулов уходят только факты; строковый факт сверх предела — tool_error."""
+    dump = runner.tmp / "dumps"          # вне пакета: дампы не меняют хэш проверяемого артефакта
+    dump.mkdir()
     p = sales_package().copy()
-    p.files["tools.py"] = ENV_IMPORT + p.files["tools.py"] + ENV_TOOL
+    p.files["tools.py"] = (ENV_IMPORT + p.files["tools.py"] + ENV_TOOL).replace("@DUMP@", str(dump))
     p.files["report.yaml"]["prepare"].append({"as": "env", "tool": "env_dump", "args": {"note": "x"}})
     pkg = runner.package(p)
     v = runner.cli("validate", str(pkg), "--json")
@@ -231,7 +233,7 @@ def test_T12_package_code_has_no_secrets(runner, db):
     runner.stub.scenario = scenario
     r = runner.run(pkg)
     assert r.code == 0, r.describe()
-    dumps = list(pkg.glob("import_env_*.json")) + [pkg / "call_env.json"]
+    dumps = list(dump.glob("import_env_*.json")) + [dump / "call_env.json"]
     assert len(dumps) >= 3, f"код пакета не исполнялся при validate / run: {[d.name for d in dumps]}"
     secrets_ = {"ключ модели": runner.key, "пароль источника": db.server.password}
     for d in dumps:
@@ -245,7 +247,7 @@ def test_T12_package_code_has_no_secrets(runner, db):
         body = json.loads(m["content"]) if isinstance(m["content"], str) else m["content"]
         assert set(body) == {"facts"}, f"модели ушло не только факты: {sorted(body)}"
     long = sales_package().copy()
-    long.files["tools.py"] += ENV_TOOL
+    long.files["tools.py"] += ENV_TOOL.replace("@DUMP@", str(dump))
     long.files["report.yaml"]["prepare"].append({"as": "lt", "tool": "long_text", "args": {"note": "x"}})
     r = runner.run(runner.package(long, "long"))
     assert r.code == 1 and r.json["code"] == "tool_error", r.describe()
