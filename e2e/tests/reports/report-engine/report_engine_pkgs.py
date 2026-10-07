@@ -157,6 +157,7 @@ class Package:
         root.mkdir(parents=True, exist_ok=True)
         for name, body in self.files.items():
             text = body if isinstance(body, str) else json.dumps(body, ensure_ascii=False, indent=2)
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_text(text, encoding="utf-8")
         return root
 

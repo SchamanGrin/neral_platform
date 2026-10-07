@@ -36,6 +36,11 @@ class Runner:
             e["LLM_BASE_URL"] = self.stub.base_url
         if self.db is not None:
             e[DSN_ENV] = self.db.dsn
+        try:
+            from lib.chrome import find_chrome
+            e["REPORTS_CHROME"] = str(find_chrome())
+        except RuntimeError:
+            pass
         e.update(self.env_extra)
         e.update(override)
         return rc.base_env(**{k: v for k, v in e.items() if v is not None})
