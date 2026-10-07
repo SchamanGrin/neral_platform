@@ -1,0 +1,8 @@
+# Проекты — самостоятельные репозитории, здесь не версионируются
+/demo/
+/reports/
+/reports-llm/
+.env
+*.log
+review.md
+prompt.md
