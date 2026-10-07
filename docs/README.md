@@ -46,7 +46,7 @@
 | neral-demo | `SchamanGrin/neral-demo` | — | + ссылка на процесс разработки в `AGENTS.md` (2026-10-07) |
 | neral-reports | `SchamanGrin/neral-reports` | `docs/project` — влита в `main` | проект + процесс разработки (2026-10-07) |
 | neral-reports-llm | `SchamanGrin/neral-reports-llm` | `docs/project` — влита в `main` | проект + процесс разработки (2026-10-07) |
-| neral-e2e | локальный (удалённый — по команде владельца) | `docs/e2e-process` | инициализация (2026-10-07) |
+| neral-e2e | `SchamanGrin/neral-e2e` | `docs/e2e-process` — влита в `main` | каркас сквозных тестов (2026-10-07) |
 
 - Кода нет — только документы и каркасы (`AGENTS.md`, `CLAUDE.md`, `README.md`, хук запрета коммитов в `main`).
 - Спецификация 1.3: блокирующих вопросов нет; **ждёт утверждения владельцем**. До утверждения работы не начинать.
