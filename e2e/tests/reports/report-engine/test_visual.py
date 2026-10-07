@@ -301,7 +301,7 @@ def test_T46_lint(runner):
         assert lr.code == 1, lr.describe()
         hit = [i for i in lr.json["issues"] if i["rule"] == rule]
         assert hit, f"lint не нашёл {rule}: {lr.json['issues']}"
-        for k in ("rule", "block", "page", "detail", "hint"):
+        for k in ("rule", "severity", "block", "page", "detail", "hint"):
             assert k in hit[0], f"нет поля {k}: {hit[0]}"
         if rule in ("overflow", "contrast"):
             assert any(i["block"] == "kpi_total" for i in hit), hit
@@ -392,3 +392,19 @@ def test_T50_skill_design_loop(runner):
     for cmd in ("render", "lint"):
         h = runner.cli(cmd, "--help")
         assert h.code == 0, h.describe()
+
+
+# --- A39 --------------------------------------------------------------------------------------------------------
+
+def test_T51_unverified_number_warning(runner):
+    """A39: свой блок показывает число не из фактов → предупреждение unverified_number, ok остаётся true."""
+    p = vis_package(**{"blocks/made_up.js":
+                       "export function render(el, data, ctx) { el.textContent = 'Итого: 98765'; }\n"})
+    p.files["report.yaml"]["layout"]["sections"][1]["blocks"][:0] = [{"id": "c_num", "type": "custom:made_up"}]
+    r = runner.run(runner.package(p))
+    assert r.code == 0, r.describe()
+    lr = lint(runner, r)
+    assert lr.code == 0 and lr.json["ok"] is True, lr.describe()
+    warn = [i for i in lr.json["issues"] if i["rule"] == "unverified_number"]
+    assert warn and all(i["severity"] == "warning" for i in warn), lr.json["issues"]
+    assert {i["block"] for i in warn} == {"c_num"}, f"предупреждение не только у своего блока: {warn}"
