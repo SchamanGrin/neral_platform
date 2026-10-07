@@ -1,6 +1,6 @@
 # report-engine — каталог приёмки
 
-Спека 0.10, критерии A1–A39 → сквозные тесты в `neral-e2e`, ветка `test/report-engine`, каталог
+Спека 0.12, критерии A1–A39 → сквозные тесты в `neral-e2e`, ветка `test/report-engine`, каталог
 `tests/reports/report-engine/`. Чёрный ящик: CLI `report` (`REPORTS_CLI`, по умолчанию `$REPORTS_REPO/.venv/bin/report`),
 Postgres теста в контейнере из локального `postgres:16`, страницы отчёта — в локальном `chrome-headless-shell`
 (`lib/chrome.py`: свой клиент по `--remote-debugging-pipe`, без зависимостей; путь — `REPORTS_CHROME` или кэш Playwright), данные создаёт тест; модель — управляемая заглушка
@@ -15,7 +15,7 @@ OpenAI-совместимого API (`lib/llm_stub.py`). Хоста и его д
 | --- | --- | --- | --- | --- |
 | T1 | A1 | R3, R4 | `report new` → `validate --json` → `ok`, ошибок 0 | `test_package.py::test_T1_new_package_validates` |
 | T1b | A1 | R1–R3 | эталонный синтетический пакет теста проходит `validate` | `test_T1b_synthetic_package_validates` |
-| T2 | A2 | R3, R12, R16, R22 | пакет с 11 ошибками во всех частях → код 1, все найдены за проход, у каждой `file/path/code/message/hint` | `test_T2_validate_reports_all_errors` |
+| T2 | A2 | R3, R12, R16, R22 | пакет с 12 ошибками во всех частях → код 1, все найдены за проход, у каждой `file/path/code/message/hint` | `test_T2_validate_reports_all_errors` |
 | T3 | A3 | R2 | `format_version: "2.0"` → `unsupported_format` | `test_T3_unsupported_format_version` |
 | T4 | A4 | R5, R8, R9, R13, R18 | прогон с вызовом тула агентом → 4 артефакта, код 0; числовые блоки связаны с фактами; чужая область данных не попала; ссылки подставлены | `test_run.py::test_T4_run_builds_document_from_facts` |
 | T5, T5b | A5 | R8, R14а | голое число → повтор `write` с текстом ошибки → успех; голое число дважды → `checks_failed` | `test_T5_*` |
@@ -56,6 +56,7 @@ OpenAI-совместимого API (`lib/llm_stub.py`). Хоста и его д
 | T43 | A23 | R33 | свой график Vega-Lite и пресеты `bar`, `waterfall` → SVG, без ошибок консоли | `test_T43_charts` |
 | T44 | A24 | R31, R34, §4 | свой блок рисуется; внешний запрос не доходит (локальный сервер без обращений), `lint` — `external_request`; падающий блок — плашка, `lint` — `console_error` | `test_T44_custom_blocks` |
 | T45 | A25 | R36 | длинный текст и таблица — ≥ 3 листов, блоки в границах листов, ручной разрыв, шапка таблицы на каждой части, заголовок не последний | `test_T45_pagination` |
+| T45b | A25 | R36 | таблица с повтором ключа, без ключа, с числом строкой вне ключа → `tool_error` | `test_T45b_bad_tables` |
 | T46 | A26 | R37 | чистый пакет — `ok`; `overflow`, `contrast` (с id блока), `empty_page`; поля проблемы | `test_T46_lint` |
 | T47 | A27 | R35, R39 | `render --png` — PNG на каждый лист, пропорции A4; без браузера — `render_unavailable`, HTML есть | `test_T47_png_pages` |
 | T48 | A28 | R38 | `render` дважды — побайтно равный HTML; правка CSS пакета — `render_changed` | `test_T48_render_repeatable` |
@@ -67,6 +68,6 @@ R24 — неявно, порядок сообщений не проверяет�
 
 **Ручных проверок нет.** Только с командой владельца — T16 (платный).
 
-**Красная проверка (2026-10-07, спека 0.10):** 73 теста падают по ожидаемой причине — нет CLI (`make venv` в `neral-reports`),
+**Красная проверка (2026-10-07, спека 0.12):** 76 тестов падают по ожидаемой причине — нет CLI (`make venv` в `neral-reports`),
 нет `skills/create-ai-report/SKILL.md`, нет `neral_reports/`; T16 пропущен без `E2E_LIVE=1`. Обвязка проверена
 отдельно: подмена схемы меняет OID, заглушка отдаёт факты, 429 с `Retry-After`, поток SSE.
