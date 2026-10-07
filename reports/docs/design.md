@@ -3,7 +3,7 @@
 Статус: **проект на согласовании** (2026-10-07). Работы не начаты; старт — после утверждения владельцем.
 Изменения — в ветках, в `main` — только после зелёных тестов и по команде владельца.
 Перенесён из `neral-demo/docs/reports-design.md` (2026-10-07). Шлюз — `neral-reports-llm/docs/design.md`;
-подключение к Neral — `Neral platform/docs/neral-integration.md`; принципы платформы — `neral-demo/docs/platform-design.md`.
+подключение к Neral — `neral_platform/docs/neral-integration.md`; принципы платформы — `neral-demo/docs/platform-design.md`.
 
 ## 1. Итог
 
@@ -253,7 +253,7 @@ neral-demo ──закреплённая версия──▶ neral-reports �
   контейнера `gen`), архив `@neral/reports` для сборки `web`. `neral-demo` кладёт колесо в `docker/wheels`, архив
   фронтенда — рядом с `web/frontend`, версию закрепляет; обновление версии — отдельная ветка с прогоном e2e.
 - `neral-reports-llm` выпускает образ шлюза (бинарник ~15 МБ).
-- Разработка — соседними каталогами `~/project/Neral/Neral platform/{demo,reports,reports-llm}`; для отладки `neral-demo` может
+- Разработка — соседними каталогами `~/project/Neral/neral_platform/{demo,reports,reports-llm}`; для отладки `neral-demo` может
   подключать `neral-reports` из соседнего каталога вместо выпуска.
 
 **Тесты по репозиториям:** `neral-reports-llm` — свои, с заглушкой провайдера и нагрузочным замером;
