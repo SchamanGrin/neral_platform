@@ -1,0 +1,15 @@
+[project]
+name = "neral-e2e"
+version = "0.1.0"
+description = "Сквозные приёмочные тесты платформы Neral"
+requires-python = ">=3.12"
+# Версии закрепляются при первой задаче (этап 2 infra-deploy) по ресерчу.
+dependencies = ["pytest", "httpx"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "local: только локальный стенд",
+    "destructive: ломает или пересоздаёт данные — только локально",
+    "server: допустим против боевого сервера, данные не меняет",
+]
