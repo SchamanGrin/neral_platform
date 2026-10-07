@@ -1,8 +1,9 @@
 # report-engine — каталог приёмки
 
-Спека 0.6, критерии A1–A19 и A31–A36 (визуал A20–A30 — тесты следующим шагом) → сквозные тесты в `neral-e2e`, ветка `test/report-engine`, каталог
+Спека 0.7, критерии A1–A36 → сквозные тесты в `neral-e2e`, ветка `test/report-engine`, каталог
 `tests/reports/report-engine/`. Чёрный ящик: CLI `report` (`REPORTS_CLI`, по умолчанию `$REPORTS_REPO/.venv/bin/report`),
-Postgres теста в контейнере из локального `postgres:16`, данные создаёт тест; модель — управляемая заглушка
+Postgres теста в контейнере из локального `postgres:16`, страницы отчёта — в локальном `chrome-headless-shell`
+(`lib/chrome.py`: свой клиент по `--remote-debugging-pipe`, без зависимостей; путь — `REPORTS_CHROME` или кэш Playwright), данные создаёт тест; модель — управляемая заглушка
 OpenAI-совместимого API (`lib/llm_stub.py`). Хоста и его данных тесты не знают: пакеты и данные синтетические
 (`report_engine_pkgs.py`); пакеты — в составе спеки 0.6: `report.yaml` (с разделами `claims`, `layout`,
 `checks`, `cases`), `dataset.yaml`, `methodology.md`, по необходимости `queries.sql`, `tools.py`. Все тесты — маркер `local`; A10 со сменой схемы — ещё `destructive` (только своя база
@@ -46,12 +47,23 @@ OpenAI-совместимого API (`lib/llm_stub.py`). Хоста и его д
 | T34 | A34 | R41 | готовый тип `driver` проверяет строку по умолчанию модуля | `test_T34_preset_kind_checks` |
 | T35 | A35 | R4 | `report new --source --table` → черновик описания данных с полями и показателями, `validate` ok | `test_T35_new_from_table` |
 | T36 | A36 | R43, R44 | свои `queries.sql` и построенные запросы → одинаковые факты | `test_T36_built_and_custom_queries_agree` |
-**Покрытие.** A1–A19, A31–A36 — все; R1–R29, R41–R45 — через A (R45 — скилл, проверка T15) (R7 — косвенно: модель получает только тулы, SQL нет в контракте;
+| T40 | A20 | R35, R36 | `report.html` без сети: листы A4, все блоки на листах, значение факта в KPI, «стр. N из M», нет сети и ошибок консоли | `test_visual.py::test_T40_report_html_sheets` |
+| T41 | A21 | R30, R31 | токены пакета перекрывают тему `default` (`--nr-color-accent`) | `test_T41_theme_tokens_override` |
+| T42 | A22 | R30, R31 | `print.css` пакета перекрывает токены и применяется к заголовкам | `test_T42_package_css_wins` |
+| T43 | A23 | R33 | свой график Vega-Lite и пресеты `bar`, `waterfall` → SVG, без ошибок консоли | `test_T43_charts` |
+| T44 | A24 | R31, R34, §4 | свой блок рисуется; внешний запрос не доходит (локальный сервер без обращений), `lint` — `external_request`; падающий блок — плашка, `lint` — `console_error` | `test_T44_custom_blocks` |
+| T45 | A25 | R36 | длинный текст и таблица — ≥ 3 листов, блоки в границах листов, ручной разрыв, шапка таблицы на каждой части, заголовок не последний | `test_T45_pagination` |
+| T46 | A26 | R37 | чистый пакет — `ok`; `overflow`, `contrast` (с id блока), `empty_page`; поля проблемы | `test_T46_lint` |
+| T47 | A27 | R35, R39 | `render --png` — PNG на каждый лист, пропорции A4; без браузера — `render_unavailable`, HTML есть | `test_T47_png_pages` |
+| T48 | A28 | R38 | `render` дважды — побайтно равный HTML; правка CSS пакета — `render_changed` | `test_T48_render_repeatable` |
+| T49 | A29 | R36 | печать в PDF из Chromium — страниц столько же, сколько листов | `test_T49_print_matches_sheets` |
+| T50 | A30 | R40, R45 | скилл описывает минимальный путь и цикл `render --png` → `lint`; `render`, `lint --help` | `test_T50_skill_design_loop` |
+**Покрытие.** A1–A36 — все; R1–R45 — через A (R45 — скилл, проверка T15) (R7 — косвенно: модель получает только тулы, SQL нет в контракте;
 R24 — неявно, порядок сообщений не проверяется сквозным тестом, проверка — модульная, этап 4; R28 — проверка
 репозитория на этапе 4: закрепление с хэшами). Отказы раздела 4 — T18–T23.
 
 **Ручных проверок нет.** Только с командой владельца — T16 (платный).
 
-**Красная проверка (2026-10-07, спека 0.6):** 56 тестов падают по ожидаемой причине — нет CLI (`make venv` в `neral-reports`),
+**Красная проверка (2026-10-07, спека 0.7):** 67 тестов падают по ожидаемой причине — нет CLI (`make venv` в `neral-reports`),
 нет `skills/create-ai-report/SKILL.md`, нет `neral_reports/`; T16 пропущен без `E2E_LIVE=1`. Обвязка проверена
 отдельно: подмена схемы меняет OID, заглушка отдаёт факты, 429 с `Retry-After`, поток SSE.
