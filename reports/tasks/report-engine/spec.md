@@ -1,6 +1,6 @@
 # report-engine — спека
 
-Версия 0.2 (2026-10-07), этап 1; 0.2 — открытые вопросы закрыты владельцем (раздел 7). Источник истины — `docs/spec.md` 1.3 (разделы 2, 3.1–3.3, 3.6, 3.8, 4, 5);
+Версия 0.3 (2026-10-07), этап 2; 0.2 — открытые вопросы закрыты владельцем (раздел 7); 0.3 — контракты уточнены под приёмку: формат утверждений, шаблона, стандартных тулов, вывод CLI, имена проверок, контракт проверки (раздел 3). Источник истины — `docs/spec.md` 1.3 (разделы 2, 3.1–3.3, 3.6, 3.8, 4, 5);
 обоснования — `docs/design.md` (разделы 3–7, 8б, 9); практика — `research.md` (выводы `В<n>`); решения владельца —
 карточка `README.md`.
 
@@ -106,41 +106,85 @@ title: <строка>
 locale: ru-RU
 source: {adapter: postgres, consistency: strict | version | none}
 params:   <JSON Schema контекста запуска>
-scope:    <JSON Schema области данных>          # параметры scope_* запросов
+scope:    <JSON Schema области данных>          # значения параметров :scope_* запросов
 model:
   id: <идентификатор модели>
   provider: {order: [<один>], allow_fallbacks: false, require_parameters: true, data_collection: deny, zdr: true}
   temperature: 0
   seed: <целое>
-gateway_key: <строка>          # ключ биллинга; при прямом выходе — в заголовок X-Report-Id
+gateway_key: <строка>          # ключ биллинга; заголовок X-Report-Id
 tools: [<имена стандартных и своих тулов, доступных агенту>]
-prepare:                       # обязательные расчёты — вызовы тулов без модели
-  - {tool: <имя>, args: {<параметр>: <значение | ${params.<имя>}>}}
+prepare:                       # обязательные расчёты — вызовы тулов без модели, по порядку
+  - {as: <имя>, tool: <имя>, args: {<параметр>: <значение | "${params.<имя>}">}}
 steps: [prepare, agent, write, render, check]
 ```
 
-**`dataset.yaml`** — подмножество Ossie как словарь имён, без привязки к его версии (у Ossie нет релиза — В2): `datasets` (`name, source, primary_key, fields{name, expression, dimension.is_time, label, datatype, ai_context}`), `metrics` (`name, expression`), `relationships`, `ai_context`; расширение модуля — единицы, формат, аддитивность, иерархии, и `claims`: поля строки
-утверждений и справочники их значений, `kinds` (типы: предикаты, `causal: true|false`), `rules` (рекомендации:
-условие на фактах), `causal_lexicon`.
+**`dataset.yaml`** — подмножество Ossie как словарь имён, без привязки к его версии (у Ossie нет релиза — В2):
+`datasets` (`name, source, primary_key, fields{name, expression, dimension.is_time, label, datatype, ai_context}`),
+`metrics` (`name, expression`, расширение: `unit`, `format`, `additive`), `relationships`, `ai_context`; расширение
+модуля — `hierarchies` и `claims`:
+
+```yaml
+claims:
+  fields:                          # поля строки утверждений и справочники значений (enum в схеме write)
+    <поле>: {values: [<значение>, …]}
+    <поле>: {buckets: {"<метка>": [<от>, <до>), …}}     # корзины для долей: [от, до)
+  kinds:                           # типы утверждений: все предикаты истинны → строка верна
+    <тип>:
+      causal: true | false         # допускает причинную лексику в связанных абзацах
+      predicates:                  # fact: индекс в fact_ids строки
+        - {sign: {fact: 0, field: <поле со значениями up|down|flat>}}
+        - {share_bucket: {fact: 1, field: <поле с buckets>}}
+        - {top_n: {fact: 2, n: <целое>}}            # факт-ранг ≤ n
+  rules:                           # разрешённые рекомендации: условие на фактах строки
+    <правило>: {predicates: [{sign: {fact: 0, equals: up | down | flat}}, …]}
+  causal_lexicon: [<слово или основа>, …]
+```
+
+Строка утверждений с `rule` ≠ `null` верна, когда истинны и предикаты её `kind`, и предикаты правила.
+
+**`template.json`** — разделы документа: `{"sections": [{"slot": "<имя>", "title": "...", "required": true|false,
+"blocks": [{"type": "kpi|number", "ref": "<as>.<key>"}, {"type": "table", "refs": ["<as>.<key>", …]},
+{"type": "chart", "refs": [...]}, {"type": "text"}]}]}`; блок `text` — место абзацев раздела из ответа `write`.
+Ссылки `ref` — на факты шагов `prepare`.
+
+**`checks.yaml`** — `{"allow_numbers": ["<регулярное выражение>", …], "number_words": ["<слово>", …],
+"identity_tolerance": <число, по умолчанию 1e-9>}`.
+
+**`evals.yaml`** — `{"cases": [{"name": "...", "params": {...}, "scope": {...}}]}` (в этой задаче читается только
+`run --case`).
 
 **`queries.sql`** — именованные запросы: блок начинается строкой `-- name: <имя>`, параметры — `:имя` (переходник
 переводит в серверные параметры, текст запроса не склеивается); у каждого запроса параметры `:scope_*`; необязательный
-запрос `version` даёт метку версии данных.
+запрос `version` (без параметров области) даёт метку версии данных.
 
 **Тул** (`tools.py`):
 
 ```python
-from neral_reports import tool, Facts
+from neral_reports import tool, Query, Facts
 
 @tool
 def my_tool(q: Query, period: str, top_n: int = 5) -> Facts:
     """Что считает. Args: period — …"""
+    rows = q("<имя запроса>", period=period)       # единственный доступ к данным
+    return Facts().add("<key>", value, unit="...", format={...}).table(rows)
 ```
 
-`Query` — доступ к именованным запросам пакета через переходник; другого доступа к данным у тула нет.
+**Стандартные тулы** — читают данные именованным запросом пакета; общие аргументы: `query` (имя запроса),
+`args` (параметры запроса), `period_col`, `current`, `previous` (значения столбца периода), `value_col`.
 
-**Факт:** `{"id": "f_<12 hex>", "value": <число | строка>, "unit": "...", "format": {...}, "source": {"tool": "...",
-"params": {...}}, "snapshot_id": "..."}`; `id` = первые 12 hex sha256 канонического JSON `{tool, params, key}`.
+| Тул | Свои аргументы | Факты (`key`) |
+| --- | --- | --- |
+| `compare` | — | `current`, `previous`, `delta`, `delta_pct` (`null` при `previous` = 0) |
+| `decompose` | `method: additive \| kitagawa \| lmdi`; `by` (столбец элемента); для `kitagawa` — `weight_col` (ставка = `value_col` / `weight_col`); для `lmdi` — `factors` (столбцы, произведение = значение) | `delta`; `additive` — `contrib.<элемент>`, `share.<элемент>`; `kitagawa` — `mix`, `rate`; `lmdi` — `effect.<фактор>` |
+| `top_contributors` | `by`, `n` | `contrib.<элемент>`, `share.<элемент>`, `rank.<элемент>` (1 — наибольший по модулю, отдельно для роста и падения: `rank_up.<элемент>`, `rank_down.<элемент>`) |
+| `trend` | ряд по `period_col` без `current` / `previous` | `direction` (`up` / `down` / `flat`), `slope`, `acceleration` |
+
+**Факт:** `{"id": "f_<12 hex>", "key": "<key>", "ref": "<as>.<key>" | null, "value": <число | строка | null>,
+"unit": "...", "format": {...}, "source": {"tool": "...", "params": {...}}, "snapshot_id": "..."}`;
+`id` = первые 12 hex sha256 канонического JSON `{tool, params, key}`; `ref` — у фактов шагов `prepare`.
+Результат вызова тула модели — сообщение `role: tool`, содержимое — JSON `{"facts": [<факты>], "table": [...]}`;
+факты F0 — тем же JSON в сообщении перед шагом `agent`.
 
 **Ответ `write`** (strict): `{"claims": [{<поля пакета>, "kind": "...", "fact_ids": ["f_…"], "rule": "..." | null}],
 "sections": [{"slot": "...", "paragraphs": [{"text": "... {{f_…}} ...", "claims": [<индексы строк>]}]}]}`.
@@ -149,15 +193,33 @@ def my_tool(q: Query, period: str, top_n: int = 5) -> Facts:
 guarantee, taken_at, snapshot_id}, "blocks": [{"type": "text|number|kpi|chart|table", "id": "...", "fact_ids": [...],
 ...}], "claims": [...], "checks": [...], "status": "generated"}`.
 
-**Трейс** (`trace.json`): `{run_id, report, params, steps: [{name, started_at, ms, llm_calls: [{request_id, model,
-provider, usage, cost, ms}], tool_calls: [{tool, args, fact_ids, ms, error}]}], checks, outcome, totals}`.
+**Трейс** (`trace.json`): `{run_id, report, params, attempts: [{n, error}], steps: [{name, started_at, ms,
+llm_calls: [{request_id, status, model, provider, usage, cost, ms}], tool_calls: [{tool, args, fact_ids, ms,
+error}]}], checks: [{check, block, message}], outcome: {status, code}, totals}`.
+
+**Проверки** — имена в `checks` документа и трейса: `bare_number`, `unknown_fact`, `claim_predicate`, `rule`,
+`causal_lexicon`, `identity`, `form`.
+
+**CLI.** `report new | validate | run | replay`, у каждой `--help`; `--json` — один объект в stdout:
+`{"ok": bool, "code": "<код ошибки>" | null, "errors": [...], "out": "<каталог>" | null}`.
+`run` и `replay` берут источник из `--source <файл>`: `{dsn_env: <имя переменной с DSN>, schemas: [<рабочие схемы
+для strict>], statement_timeout_ms, max_rows, max_bytes}`.
 
 **Окружение:** `LLM_BASE_URL` (по умолчанию — адрес OpenRouter на время отступления), `LLM_API_KEY`, `LLM_TIMEOUT_S`,
-`REPORTS_SOURCE_DSN` (или имя переменной в `--source`), `MAX_LLM_CALLS`; конфиг источника — рабочие схемы для
-`strict`, `statement_timeout`, пределы строк и байт.
+`MAX_LLM_CALLS` (R29 — дополняются из `.env` каталога запуска).
 
-**Коды ошибок прогона:** `package_invalid`, `source_error`, `consistency_lost`, `tool_error`, `llm_error`, `llm_truncated`,
-`loop_guard`, `checks_failed`.
+**Коды ошибок:** `package_invalid`, `unsupported_format`, `config_missing`, `source_error`, `consistency_lost`,
+`snapshot_miss`, `package_mismatch`, `tool_error`, `llm_error`, `llm_truncated`, `loop_guard`, `checks_failed`.
+
+**Контракт проверки** (для сквозных тестов `neral-e2e`):
+
+| Что | Договорённость |
+| --- | --- |
+| CLI | `make venv` в корне репозитория создаёт `.venv` с модулем и extra `postgres` (зависимости — закреплённые с хэшами); CLI — `.venv/bin/report`; тесты берут путь из `REPORTS_CLI` (по умолчанию `$REPORTS_REPO/.venv/bin/report`) |
+| Модель | `LLM_BASE_URL` — адрес заглушки теста; заглушка различает шаги по заголовку `X-Step` (`agent`, `write`) |
+| Источник | Postgres теста в контейнере из локального образа `postgres:16`; данные и схемы создаёт тест |
+| Скилл | `skills/create-ai-report/SKILL.md` в корне репозитория |
+| Код модуля | `neral_reports/` в корне репозитория (для проверки R27) |
 
 ## 4. Поведение при сбоях
 
@@ -190,11 +252,11 @@ provider, usage, cost, ms}], tool_calls: [{tool, args, fact_ids, ms, error}]}], 
 | A6 | Ссылка на несуществующий факт; строка утверждений с ложным предикатом; рекомендация не по правилу; причинное слово в абзаце без причинной строки → каждое — провал проверки с понятным `check` | R14 |
 | A7 | Заглушка вызывает тулы бесконечно → прогон останавливается на 50 вызовах, `loop_guard` | R11 |
 | A8 | Два `run` подряд на неизменных данных → факты F0 побайтно равны; `replay` по слепку с теми же ответами заглушки → `facts.json` и `document.json` побайтно равны прогону | R9, R26 |
-| A9 | `replay` после изменения данных в базе — источник не читается (данные слепка); запрос не из слепка → ошибка; изменён файл пакета → ошибка хэша | R21 |
-| A10 | `strict`: тест подменяет рабочую схему (переименование) во время прогона → прогон перезапущен, документ построен на данных одной версии, уровень `strict`; подмена при каждой попытке → `consistency_lost` | R20 |
+| A9 | `replay` после изменения данных в базе — источник не читается (данные слепка); запрос не из слепка → `snapshot_miss`; изменён файл пакета → `package_mismatch` | R21 |
+| A10 | `strict`: тест подменяет рабочую схему (переименование) во время прогона → прогон перезапущен, документ построен на данных одной версии, уровень `strict`; подмена при каждой попытке → `consistency_lost`; уровень `version`: метка сменилась между запросами → прогон перезапущен | R20 |
 | A11 | Запросы к заглушке модели: `provider`, `temperature`, `seed`, `parallel_tool_calls: false`, `session_id`, `response_format strict` на `write`, заголовки `X-Report-Id`, `X-Run-Id`, `X-Step`; ключ — в `Authorization`; в `trace.json` и stderr ключа нет | R22, R23 |
 | A12 | Код тула пакета читает переменные окружения → ключа модели среди них нет | R10 |
-| A13 | Стандартные тулы на синтетических данных теста с известным ответом: Δ и Δ%; аддитивный вклад с отрицательными и нулевыми значениями; `kitagawa` на опубликованном примере Das Gupta 1993 (Example 5.1) даёт 1.227 / 1.740; `lmdi` — сумма вкладов = Δ в допуске, в т. ч. с нулевым значением; смена знака в `lmdi` — ошибка тула; нулевая Δ — доли `null`; топ-N в обе стороны | R17 |
+| A13 | Стандартные тулы на синтетических данных теста с известным ответом: Δ и Δ%; аддитивный вклад с отрицательными и нулевыми значениями; `kitagawa` на синтетических данных с ответом, посчитанным тестом по формуле (симметричная форма, В7), — без остатка; эталон Das Gupta 1993 — модульный тест; `lmdi` — сумма вкладов = Δ в допуске, в т. ч. с нулевым значением; смена знака в `lmdi` — ошибка тула; нулевая Δ — доли `null`; топ-N в обе стороны | R17 |
 | A14 | Переходник: запрос пишет в базу → отказ (`READ ONLY`); ответ больше предела строк → ошибка предела | R18 |
 | A15 | Скилл: `SKILL.md` проходит проверку формата (В9: `name`, `description`, размер); команды и файлы, на которые он ссылается, существуют | R25 |
 | A16 | Дымовой живой прогон (маркер `live`, только по команде владельца — платный): `run` синтетического пакета против настоящей модели → код 0, проверки пройдены, в трейсе — стоимость | R22 |
