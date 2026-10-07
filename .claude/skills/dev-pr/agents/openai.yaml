@@ -1,0 +1,3 @@
+# Codex: PR открывается только по явному вызову $dev-pr (аналог disable-model-invocation в Claude Code)
+policy:
+  allow_implicit_invocation: false
