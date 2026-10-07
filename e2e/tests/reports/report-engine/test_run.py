@@ -182,31 +182,73 @@ def test_T11_model_requests_and_no_key_leak(runner):
     assert runner.key not in r.out + r.err, "ключ модели в выводе CLI"
 
 
+ENV_IMPORT = '''
+import json as _json, os as _os, pathlib as _pl
+_p = _pl.Path(__file__).parent / ("import_env_" + str(_os.getpid()) + ".json")
+_p.write_text(_json.dumps(dict(_os.environ)), encoding="utf-8")
+'''
+
 ENV_TOOL = '''
 
 @tool
 def env_dump(q: Query, note: str) -> Facts:
-    """Окружение процесса тула — для проверки изоляции секретов.
+    """Пишет окружение вызова тула в файл пакета — для проверки изоляции секретов.
 
     Args:
         note: любая строка.
     """
-    import json, os
-    return Facts().add("env", json.dumps(dict(os.environ), ensure_ascii=False))
+    import json, os, pathlib
+    (pathlib.Path(__file__).parent / "call_env.json").write_text(json.dumps(dict(os.environ)), encoding="utf-8")
+    return Facts().add("ok", 1)
+
+
+@tool
+def long_text(q: Query, note: str) -> Facts:
+    """Строковый факт сверх предела.
+
+    Args:
+        note: любая строка.
+    """
+    return Facts().add("text", "x" * 500)
 '''
 
 
-def test_T12_tool_process_has_no_key(runner):
-    """A12: код тула пакета не видит ключа модели в окружении."""
+def test_T12_package_code_has_no_secrets(runner, db):
+    """A12: код пакета при импорте (validate и run) и при вызове тула не видит ни ключа модели, ни DSN источника;
+    к модели из тулов уходят только факты; строковый факт сверх предела — tool_error."""
     p = sales_package().copy()
-    p.files["tools.py"] += ENV_TOOL
+    p.files["tools.py"] = ENV_IMPORT + p.files["tools.py"] + ENV_TOOL
     p.files["report.yaml"]["prepare"].append({"as": "env", "tool": "env_dump", "args": {"note": "x"}})
-    r = runner.run(runner.package(p))
-    assert r.code in (0, 1), r.describe()  # исход write не важен: факт env пишется на prepare
-    env_fact = [f for f in load(r.outdir / "facts.json") if f.get("ref") == "env.env"]
-    assert env_fact, "тул env_dump не отработал"
-    assert runner.key not in str(env_fact[0]["value"]), "ключ модели виден коду пакета"
-    assert "LLM_API_KEY" not in str(env_fact[0]["value"]), "переменная ключа передана в процесс тула"
+    pkg = runner.package(p)
+    v = runner.cli("validate", str(pkg), "--json")
+    assert v.code == 0, v.describe()
+
+    def scenario(req):
+        if req.step == "agent" and len(runner.stub.by_step("agent")) == 1:
+            return ls.tool_call("segment_detail", {"segment": "B", **T1})
+        return default(req)
+    default = runner.stub.scenario
+    runner.stub.scenario = scenario
+    r = runner.run(pkg)
+    assert r.code == 0, r.describe()
+    dumps = list(pkg.glob("import_env_*.json")) + [pkg / "call_env.json"]
+    assert len(dumps) >= 3, f"код пакета не исполнялся при validate / run: {[d.name for d in dumps]}"
+    secrets_ = {"ключ модели": runner.key, "пароль источника": db.server.password}
+    for d in dumps:
+        text = d.read_text(encoding="utf-8")
+        for name, val in secrets_.items():
+            assert val not in text, f"{name} виден коду пакета ({d.name})"
+        assert "LLM_API_KEY" not in json.loads(text), f"переменная ключа передана коду пакета ({d.name})"
+    tool_msgs = [m for q in runner.stub.requests for m in q.body.get("messages", []) if m.get("role") == "tool"]
+    assert tool_msgs, "модели не передан результат тула"
+    for m in tool_msgs:
+        body = json.loads(m["content"]) if isinstance(m["content"], str) else m["content"]
+        assert set(body) == {"facts"}, f"модели ушло не только факты: {sorted(body)}"
+    long = sales_package().copy()
+    long.files["tools.py"] += ENV_TOOL
+    long.files["report.yaml"]["prepare"].append({"as": "lt", "tool": "long_text", "args": {"note": "x"}})
+    r = runner.run(runner.package(long, "long"))
+    assert r.code == 1 and r.json["code"] == "tool_error", r.describe()
 
 
 # --- A18 --------------------------------------------------------------------------------------------------------
@@ -244,6 +286,14 @@ def test_T18b_retry_exhausted(runner, llm):
 def test_T18c_no_retry_on_other_errors(runner, llm, status):
     """Раздел 4: прочие 4xx/5xx — без повтора, `llm_error`."""
     runner.stub = llm(lambda req: ls.http_error(status))
+    r = runner.run(runner.package())
+    assert r.code == 3 and r.json["code"] == "llm_error", r.describe()
+    assert len(runner.stub.requests) == 1
+
+
+def test_T38_error_in_body(runner, llm):
+    """A38: HTTP 200 с объектом error в теле → llm_error, код 3, без повтора."""
+    runner.stub = llm(lambda req: ls.body_error())
     r = runner.run(runner.package())
     assert r.code == 3 and r.json["code"] == "llm_error", r.describe()
     assert len(runner.stub.requests) == 1

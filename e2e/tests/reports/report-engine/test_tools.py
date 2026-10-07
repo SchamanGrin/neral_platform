@@ -83,6 +83,23 @@ def test_T13d_additive_zero_delta(trun):
     assert v(f["dec.contrib.A"]) == 0 and f["dec.share.A"] is None
 
 
+def test_T13j_compensating_changes(trun):
+    """A13: +10 и −10 → Δ = 0, вклады ненулевые с суммой 0, доли null."""
+    f = facts_of(trun, [step("dec", "decompose", "rows", method="additive", by="seg")], "comp")
+    assert v(f["dec.delta"]) == 0
+    assert v(f["dec.contrib.A"]) == 10 and v(f["dec.contrib.B"]) == -10
+    assert f["dec.share.A"] is None and f["dec.share.B"] is None
+
+
+def test_T13k_empty_selection(trun):
+    """A13: пустая выборка → значения null, без ошибки тула."""
+    r = trun.run(trun.package(tools_package([step("empty", "compare", "nothing")])), params={},
+                 scope={"scope_tenant": "main"})
+    assert r.code == 0, r.describe()
+    f = {x["ref"]: x["value"] for x in load(r.outdir / "facts.json") if x.get("ref", "").startswith("empty.")}
+    assert f and all(f[k] is None for k in ("empty.current", "empty.previous", "empty.delta")), f
+
+
 def test_T13e_kitagawa_symmetric(trun, tdb):
     """A13: Kitagawa (симметричная форма) — состав и ставка по формуле, без остатка."""
     f = facts_of(trun, [step("kit", "decompose", "rows", method="kitagawa", by="seg", weight_col="qty")], "main")

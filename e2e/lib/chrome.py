@@ -2,7 +2,7 @@
 
 Тесту нужно немногое: открыть страницу, дождаться признака готовности, выполнить JS, снять консоль и сетевые
 запросы, напечатать PDF. Браузер — `REPORTS_CHROME` или последний шелл из кэша Playwright
-(`~/.cache/ms-playwright/chromium_headless_shell-*`); скачивание — только по команде владельца.
+(`~/.cache/ms-playwright/chromium_headless_shell-<сборка>`, сборка закреплена); скачивание — только по команде владельца.
 """
 
 import base64
@@ -15,15 +15,18 @@ from pathlib import Path
 
 
 def find_chrome() -> Path:
+    """`REPORTS_CHROME`, иначе закреплённая сборка шелла из кэша Playwright (`E2E_CHROME_BUILD`, по умолчанию 1234):
+    эталоны и проверки вёрстки сравнимы только на одной версии браузера."""
     v = os.environ.get("REPORTS_CHROME")
     if v:
         return Path(v)
-    cache = Path.home() / ".cache" / "ms-playwright"
-    found = sorted(cache.glob("chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell"),
-                   key=lambda p: int(p.parts[-3].rsplit("-", 1)[1]))
-    if not found:
-        raise RuntimeError("нет chrome-headless-shell: задайте REPORTS_CHROME (скачивание — по команде владельца)")
-    return found[-1]
+    build = os.environ.get("E2E_CHROME_BUILD", "1234")
+    exe = (Path.home() / ".cache" / "ms-playwright" / f"chromium_headless_shell-{build}" /
+           "chrome-headless-shell-linux64" / "chrome-headless-shell")
+    if not exe.is_file():
+        raise RuntimeError(f"нет chrome-headless-shell сборки {build}: задайте REPORTS_CHROME или E2E_CHROME_BUILD "
+                           "(скачивание — по команде владельца)")
+    return exe
 
 
 class Chrome:
@@ -53,7 +56,7 @@ class Chrome:
             [str(self.exe), "--remote-debugging-pipe", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
              "--font-render-hinting=none", "--no-first-run", f"--user-data-dir={self._profile.name}",
              "about:blank"],
-            preexec_fn=child, close_fds=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            preexec_fn=child, close_fds=True, pass_fds=(3, 4), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         os.close(to_r)
         os.close(from_w)
         self._w, self._r = to_w, from_r
@@ -122,7 +125,10 @@ class Chrome:
         self.call("Page.navigate", {"url": url})
         end = time.monotonic() + wait_ready
         while time.monotonic() < end:
-            state = self.eval("document.documentElement.dataset.reportReady || ''")
+            try:
+                state = self.eval("document.documentElement.dataset.reportReady || ''")
+            except RuntimeError:     # контекст страницы ещё не создан — навигация идёт
+                state = ""
             if state in ("1", "error"):
                 self.ready_state = state
                 return

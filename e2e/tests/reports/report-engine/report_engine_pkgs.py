@@ -219,6 +219,8 @@ INSERT INTO data.t VALUES
   ('2026-01','flat','B', 50, 5, 5,10), ('2026-02','flat','B', 50, 5, 5,10),
   ('2026-01','fromzero','A',0,1,0,1), ('2026-02','fromzero','A',10,1,10,1),
   ('2026-01','neg','A', 50,5, 5,10), ('2026-02','neg','A',-50,5,-5,10),
+  ('2026-01','comp','A',100,10,10,10), ('2026-02','comp','A',110,10,11,10),
+  ('2026-01','comp','B', 50, 5, 5,10), ('2026-02','comp','B', 40, 5, 4,10),
   ('2026-01','series','A',10,1,10,1), ('2026-02','series','A',20,1,20,1),
   ('2026-03','series','A',40,1,40,1), ('2026-04','series','A',80,1,80,1);
 CREATE TABLE data.meta (key text PRIMARY KEY, value text);
@@ -230,6 +232,9 @@ SELECT period, seg, amount, qty, f1, f2 FROM data.t WHERE tenant = :scope_tenant
 
 -- name: totals
 SELECT period, sum(amount) AS amount FROM data.t WHERE tenant = :scope_tenant GROUP BY period ORDER BY period;
+
+-- name: nothing
+SELECT period, sum(amount) AS amount FROM data.t WHERE tenant = :scope_tenant AND false GROUP BY period;
 """
 
 P = {"period_col": "period", "current": "2026-02", "previous": "2026-01"}

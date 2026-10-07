@@ -66,6 +66,11 @@ def http_error(status: int, retry_after: str | None = None) -> Reply:
     return Reply(status=status, headers=h, error={"message": f"заглушка: {status}", "code": status})
 
 
+def body_error() -> Reply:
+    """HTTP 200, но в теле — объект error (так отвечают некоторые провайдеры при сбое после приёма запроса)."""
+    return Reply(status=200, error={"message": "заглушка: ошибка провайдера", "code": 502})
+
+
 def truncated() -> Reply:
     return Reply(content='{"claims": [', finish_reason="length")
 
@@ -92,7 +97,7 @@ class LLMStub:
                 with stub._lock:
                     stub.requests.append(req)
                 rep = stub.scenario(req)
-                if rep.status != 200:
+                if rep.status != 200 or rep.error is not None:
                     self._send(rep.status, {"error": rep.error or {}}, rep.headers)
                 elif body.get("stream"):
                     self._stream(body, rep)

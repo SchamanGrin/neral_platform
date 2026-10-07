@@ -157,6 +157,8 @@ def test_T43_charts(runner, chrome_pages):
                " const s = document.querySelector(`[data-block-id=\"${id}\"] svg`);"
                " return [id, s ? s.getBoundingClientRect().width : 0]; }))")
     assert all(w > 0 for w in svg.values()), f"нет SVG графика: {svg}"
+    labels = c.js("return document.querySelector('[data-block-id=ch_custom] svg').textContent")
+    assert "contrib.A" in labels and "contrib.B" in labels, f"подписи категорий не из фактов блока: {labels[:200]}"
     assert c.console_errors() == [], c.console_errors()
 
 
@@ -363,7 +365,16 @@ def test_T49_print_matches_sheets(runner, chrome_pages):
     c = chrome_pages(r)
     n = len(sheets(c))
     assert n >= 2
-    assert pdf_page_count(c.pdf()) == n
+    pdf = runner.tmp / "out.pdf"
+    pdf.write_bytes(c.pdf())
+    assert pdf_page_count(pdf.read_bytes()) == n
+    import shutil
+    import subprocess
+    assert shutil.which("pdftotext"), "нет pdftotext (poppler-utils) для проверки текста страниц PDF"
+    for i in range(1, n + 1):
+        text = subprocess.run(["pdftotext", "-f", str(i), "-l", str(i), str(pdf), "-"],
+                              capture_output=True, text=True).stdout
+        assert re.search(rf"стр\.\s*{i}\s*из\s*{n}", text), f"страница {i} PDF пуста или не своя: {text[:200]!r}"
 
 
 # --- A30 --------------------------------------------------------------------------------------------------------

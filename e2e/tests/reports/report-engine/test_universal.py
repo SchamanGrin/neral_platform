@@ -7,7 +7,7 @@ import pytest
 
 from lib import llm_stub as ls
 from report_engine_kit import load
-from report_engine_pkgs import Package, min_package, sales_package, standard_write
+from report_engine_pkgs import T1, Package, min_package, sales_package, standard_write
 
 pytestmark = pytest.mark.local
 
@@ -54,17 +54,27 @@ def test_T32_show_sql_and_safety(runner, llm, db):
     v = runner.cli("validate", str(runner.package(bad, "bad")), "--json")
     assert v.code == 1 and any("no_such_field" in f"{e['path']} {e['message']}" for e in v.json["errors"]), v.describe()
 
-    evil = min_package().copy()
-    rep = evil.files["report.yaml"]
-    rep["params"]["properties"]["segment"] = {"type": "string"}
-    rep["prepare"][0]["args"]["filters"] = {"segment": "${params.segment}"}
+    def filtered(value):
+        p = min_package().copy()
+        rep = p.files["report.yaml"]
+        rep["params"]["properties"]["segment"] = {"type": "string"}
+        rep["prepare"].append({"as": "filtered", "tool": "compare",
+                               "args": {"metric": "amount", "filters": {"segment": "${params.segment}"},
+                                        "current": "${params.current}", "previous": "${params.previous}"}})
+        return p
+
+    runner.stub = llm(std_scenario())
+    ok = runner.run(runner.package(filtered("A"), "flt_a"), params={**T1, "segment": "A"})
+    assert ok.code == 0, ok.describe()
+    assert refs(ok.outdir / "facts.json")["filtered.current"] == 160, "фильтр по разрезу не применён"
     before = db.sql("SELECT count(*) FROM data.sales")
     runner.stub = llm(std_scenario())
-    params = {"current": "2026-02", "previous": "2026-01", "segment": "A'); DELETE FROM data.sales; --"}
-    r = runner.run(runner.package(evil, "evil"), params=params)
+    evil = "A'); DELETE FROM data.sales; --"
+    r = runner.run(runner.package(filtered(evil), "evil"), params={**T1, "segment": evil})
+    assert r.code == 0, f"значение фильтра должно уйти параметром и дать пустую выборку:\n{r.describe()}"
     assert db.sql("SELECT count(*) FROM data.sales") == before, "значение фильтра исполнилось как SQL"
-    assert r.json.get("code") != "source_error", f"значение фильтра попало в текст SQL:\n{r.describe()}"
-
+    cur = [f for f in load(r.outdir / "facts.json") if f.get("ref") == "filtered.current"]
+    assert cur and cur[0]["value"] is None, f"фильтр со странным значением дал данные: {cur}"
 
 def _extends_pair(runner):
     a = runner.package(min_package(), "pkg_a")
@@ -87,6 +97,18 @@ def test_T33_extends(runner, llm):
     doc = load(r.outdir / "document.json")
     assert doc["report"]["title"] == "Отчёт Б", doc["report"]
     assert refs(r.outdir / "facts.json")["total.delta"] == 50, "унаследованные расчёты не выполнены"
+
+    b2 = Package({
+        "report.yaml": {"extends": "../pkg_a/report.yaml",
+                        "claims": {"rules": {"keep_driver": {"predicates": [{"sign": {"fact": 0, "equals": "down"}}]}}}},
+        "dataset.yaml": {"extends": "../pkg_a/dataset.yaml"},
+        "methodology.md": "# Отчёт Б2\n\nПравило рекомендации переопределено.\n",
+    })
+    runner.stub = llm(std_scenario())
+    r2 = runner.run(runner.package(b2, "pkg_b2"))
+    assert r2.code == 1 and r2.json["code"] == "checks_failed", r2.describe()
+    from report_engine_kit import trace_of
+    assert "rule" in {c["check"] for c in trace_of(r2)["checks"]}, "переопределённое правило не применилось"
 
     ds = json.loads((a / "dataset.yaml").read_text(encoding="utf-8"))
     ds["ai_context"] = "Изменённое описание в пакете А."
@@ -137,3 +159,31 @@ def test_T36_built_and_custom_queries_agree(runner, llm):
     fa, fb = refs(a.outdir / "facts.json"), refs(b.outdir / "facts.json")
     for k in ("total.current", "total.previous", "total.delta", "by_segment.contrib.A", "by_segment.contrib.B"):
         assert fa[k] == fb[k], f"{k}: {fa[k]} ≠ {fb[k]}"
+
+
+RLS_SQL = """
+ALTER TABLE data.sales ENABLE ROW LEVEL SECURITY;
+CREATE POLICY by_scope ON data.sales
+  USING (tenant = (current_setting('reports.scope', true)::jsonb ->> 'scope_tenant'));
+CREATE ROLE e2e_reader LOGIN PASSWORD '{pw}' NOBYPASSRLS;
+GRANT USAGE ON SCHEMA data TO e2e_reader;
+GRANT SELECT ON ALL TABLES IN SCHEMA data TO e2e_reader;
+"""
+
+
+def test_T37_scope_reaches_rls(runner, db):
+    """A37: SQL пакета не фильтрует по области, но источник с RLS отдаёт только строки области из reports.scope."""
+    import secrets
+    pw = secrets.token_hex(8)
+    try:
+        db.sql(RLS_SQL.format(pw=pw))
+    except RuntimeError:          # роль уже есть в кластере (повторный прогон) — пересоздать пароль
+        db.sql(RLS_SQL.split("CREATE ROLE")[0] + f"ALTER ROLE e2e_reader PASSWORD '{pw}';"
+               "GRANT USAGE ON SCHEMA data TO e2e_reader; GRANT SELECT ON ALL TABLES IN SCHEMA data TO e2e_reader;")
+    p = sales_package().copy()
+    p.files["queries.sql"] = p.files["queries.sql"].replace("WHERE tenant = :scope_tenant GROUP BY period ORDER BY period",
+                                                            "WHERE :scope_tenant::text IS NOT NULL GROUP BY period ORDER BY period")
+    dsn = db.dsn.replace("postgres:" + db.server.password + "@", f"e2e_reader:{pw}@")
+    r = runner.run(runner.package(p), env=runner.env(E2E_SOURCE_DSN=dsn))
+    assert r.code == 0, r.describe()
+    assert refs(r.outdir / "facts.json")["total.current"] == 400, "строки чужой области попали в расчёт"
