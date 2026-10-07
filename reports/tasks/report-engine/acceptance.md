@@ -1,6 +1,6 @@
 # report-engine — каталог приёмки
 
-Спека 0.9, критерии A1–A39 → сквозные тесты в `neral-e2e`, ветка `test/report-engine`, каталог
+Спека 0.10, критерии A1–A39 → сквозные тесты в `neral-e2e`, ветка `test/report-engine`, каталог
 `tests/reports/report-engine/`. Чёрный ящик: CLI `report` (`REPORTS_CLI`, по умолчанию `$REPORTS_REPO/.venv/bin/report`),
 Postgres теста в контейнере из локального `postgres:16`, страницы отчёта — в локальном `chrome-headless-shell`
 (`lib/chrome.py`: свой клиент по `--remote-debugging-pipe`, без зависимостей; путь — `REPORTS_CHROME` или кэш Playwright), данные создаёт тест; модель — управляемая заглушка
@@ -27,7 +27,7 @@ OpenAI-совместимого API (`lib/llm_stub.py`). Хоста и его д
 | T10c | A10 | R20 | уровень `version`: метка сменилась → перезапуск, версия в документе новая | `test_T10c_version_label_changed_restarts` |
 | T11 | A11 | R22, R23 | все запросы к модели: ключ в `Authorization`, `X-Report-Id/X-Run-Id/X-Step`, `provider`, `temperature`, `seed`, `session_id`, `parallel_tool_calls: false`, strict на `write`; ключа нет в артефактах и выводе | `test_run.py::test_T11_*` |
 | T12 | A12 | R10 | код пакета при импорте (validate, run) и вызове не видит ключа модели и пароля источника; к модели из тулов — только факты; длинный строковый факт → `tool_error` | `test_T12_package_code_has_no_secrets` |
-| T13–T13k | A13 | R16, R17 | `compare` (в т. ч. база 0), `additive` (рост, падение, обнуление, Δ = 0), `kitagawa` по формуле, `lmdi` — тождество с нулём и `tool_error` при смене знака, `top_contributors`, `trend`; компенсирующие изменения при Δ = 0; пустая выборка — `null` | `test_tools.py` |
+| T13–T13l | A13 | R16, R17 | `compare` (в т. ч. база 0), `additive` (рост, падение, обнуление, Δ = 0), `kitagawa` по формуле, `lmdi` — тождество с нулём и `tool_error` при смене знака, `top_contributors`, `trend`; компенсирующие изменения при Δ = 0; пустая выборка — `null`; два нулевых множителя LMDI — эффект поровну | `test_tools.py` |
 | T14, T14b | A14 | R18 | запрос с записью → `source_error`, данные не изменились; ответ сверх `max_rows` → `source_error` | `test_snapshot.py::test_T14_*` |
 | T15 | A15 | R25 | `SKILL.md`: frontmatter, `name` = каталог, `description` ≤ 1024, < 500 строк; упомянутые команды отвечают на `--help`, ссылки на файлы целы | `test_package.py::test_T15_skill_format` |
 | T16 | A16 | R22 | живая модель (`live`, по команде владельца) → код 0, стоимость в трейсе, ключа нет в артефактах | `test_live.py::test_T16_live_model_run` |
@@ -67,6 +67,6 @@ R24 — неявно, порядок сообщений не проверяет�
 
 **Ручных проверок нет.** Только с командой владельца — T16 (платный).
 
-**Красная проверка (2026-10-07, спека 0.8):** 72 теста падают по ожидаемой причине — нет CLI (`make venv` в `neral-reports`),
+**Красная проверка (2026-10-07, спека 0.10):** 73 теста падают по ожидаемой причине — нет CLI (`make venv` в `neral-reports`),
 нет `skills/create-ai-report/SKILL.md`, нет `neral_reports/`; T16 пропущен без `E2E_LIVE=1`. Обвязка проверена
 отдельно: подмена схемы меняет OID, заглушка отдаёт факты, 429 с `Retry-After`, поток SSE.
