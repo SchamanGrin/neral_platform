@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Разовое скачивание сторонних файлов визуала отчёта (команда владельца): сборки Vega / Vega-Lite / vega-embed
-# и шрифт Golos Text (OFL, кириллица). Файлы кладутся в vendor/ репозитория, версии и sha256 — в vendor/VERSIONS.txt.
+# и шрифт Golos Text (OFL, кириллица). Файлы кладутся в neral_reports/render/vendor/ (в составе модуля), версии и sha256 — в vendor/VERSIONS.txt.
 # Повторный запуск с теми же версиями даёт те же файлы: версии закрепляются в VERSIONS.txt и передаются аргументами.
 #   scripts/fetch-vendor.sh                      — последние версии из npm
 #   VEGA=6.2.0 VEGA_LITE=6.4.3 ... scripts/fetch-vendor.sh — закреплённые
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT="$ROOT/vendor"
+OUT="$ROOT/neral_reports/render/vendor"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 

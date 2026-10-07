@@ -70,6 +70,47 @@ def cmd_replay(args) -> int:
                  f"повтор не удался: {res.get('code')}")
 
 
+def cmd_render(args) -> int:
+    from .browser import BrowserUnavailable
+    from .lint import png_pages
+    from .render import render_dir
+    try:
+        r = render_dir(Path(args.run_dir), Path(args.out) if args.out else None,
+                       Path(args.package) if args.package else None)
+    except (OSError, KeyError, ValueError) as e:
+        return _emit(args, {"ok": False, "code": "usage", "errors": [{"file": "", "path": "", "code": "usage",
+                                                                      "message": str(e), "hint": ""}],
+                            "out": None, "_exit": 2}, f"render: {e}")
+    res = {"ok": True, "code": None, "errors": [], "out": r["out"], "warnings": r["warnings"], "pages": None,
+           "blocks": None}
+    if args.png:
+        try:
+            info = png_pages(Path(r["html"]), Path(r["out"]) / "pages")
+        except BrowserUnavailable as e:
+            return _emit(args, {"ok": False, "code": e.code, "errors": [{"file": "", "path": "", "code": e.code,
+                                                                         "message": str(e), "hint": "REPORTS_CHROME"}],
+                                "out": r["out"], "warnings": r["warnings"], "_exit": 2}, str(e))
+        res["pages"], res["blocks"] = info["pages"], info["blocks"]
+    return _emit(args, res, f"report.html: {r['html']}" + (f", листов {res['pages']}" if res["pages"] else ""))
+
+
+def cmd_lint(args) -> int:
+    from .browser import BrowserUnavailable
+    from .lint import lint
+    html = Path(args.run_dir) / "report.html"
+    if not html.is_file():
+        return _emit(args, {"ok": False, "code": "usage", "errors": [], "issues": [], "out": None, "_exit": 2},
+                     f"нет {html}: сначала report run или report render")
+    try:
+        res = lint(html)
+    except BrowserUnavailable as e:
+        return _emit(args, {"ok": False, "code": e.code, "errors": [], "issues": [], "out": None, "_exit": 2}, str(e))
+    res.update({"code": None if res["ok"] else "lint_failed", "errors": [], "out": str(html.parent)})
+    text = "вёрстка чистая" if not res["issues"] else "\n".join(
+        f"  {i['severity']} {i['rule']} блок {i['block']} лист {i['page']}: {i['detail']}" for i in res["issues"])
+    return _emit(args, res, text)
+
+
 def cmd_pending(args) -> int:
     msg = f"report {args.cmd}: появится в следующей вехе реализации"
     return _emit(args, {"ok": False, "code": "not_implemented", "errors": [], "out": None, "_exit": 2}, msg)
@@ -112,11 +153,18 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_replay)
 
-    for name, helptext in (("render", "HTML-листы и картинки листов"), ("lint", "проверить вёрстку листов")):
-        s = sub.add_parser(name, help=helptext)
-        s.add_argument("target")
-        s.add_argument("--json", action="store_true")
-        s.set_defaults(fn=cmd_pending)
+    s = sub.add_parser("render", help="HTML-листы отчёта (report.html) и, по желанию, картинки листов")
+    s.add_argument("run_dir", help="каталог прогона (document.json)")
+    s.add_argument("--package", help="пакет (по умолчанию — путь из document.json)")
+    s.add_argument("--out", help="куда положить report.html и pages/ (по умолчанию — каталог прогона)")
+    s.add_argument("--png", action="store_true", help="картинки листов pages/page-<n>.png (нужен chrome-headless-shell)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_render)
+
+    s = sub.add_parser("lint", help="проверить вёрстку листов: ошибки и предупреждения с id блока")
+    s.add_argument("run_dir", help="каталог прогона с report.html")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_lint)
     return p
 
 

@@ -14,7 +14,7 @@ from pathlib import Path
 
 import jsonschema
 
-from . import adapter, calc, canon, checks as checks_mod, config, document, sqlbuild, stdtools, writeschema
+from . import adapter, calc, canon, checks as checks_mod, config, document, fmt, sqlbuild, stdtools, writeschema
 from .executor import Runner
 from .llm import Client, LLMError, LLMTruncated, LoopGuard
 from .package import load_package, resolved
@@ -218,7 +218,7 @@ class Attempt:
                 if isinstance(v, (int, float)) and not isinstance(v, bool) and c not in key:
                     f = self._fact(tool, args, alias, f"{name}.{c}.{'|'.join(kv)}", v, table=True)
                     facts.append(f)
-                    cells.append({"col": c, "value": v, "text": None, "fact_id": f["id"]})
+                    cells.append({"col": c, "value": v, "text": fmt.fact(f), "fact_id": f["id"]})
                 else:
                     cells.append({"col": c, "text": "" if v is None else str(v)})
             out_rows.append({"key": list(kv), "cells": cells})
@@ -493,6 +493,8 @@ def execute(package, params=None, scope=None, source_file=None, out_dir=None, ca
             adapter.write_snapshot(out / "snapshot.json.gz", snap_in)
         _dump(out / "facts.json", result["facts"])
         _dump(out / "document.json", doc)
+        from .render import build_html
+        (out / "report.html").write_text(build_html(doc, pkg.dir), encoding="utf-8")
         if result["checks"]:
             raise RunError("checks_failed", f"проверки не пройдены: {len(result['checks'])}", 1)
         trace["outcome"] = {"status": "succeeded", "code": None}

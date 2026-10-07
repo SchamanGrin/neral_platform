@@ -38,10 +38,14 @@ def build(rep: dict, pkg, facts: list, tables: dict, answer, data: dict, status:
     sections = {s["slot"]: s for s in (answer or {}).get("sections", [])} if isinstance(answer, dict) else {}
     blocks = []
     for si, sec in enumerate(rep["layout"].get("sections", [])):
+        sb = list(enumerate(sec.get("blocks", [])))
+        while sb and sb[0][1].get("type") == "page_break":      # разрыв в начале раздела — до его заголовка
+            blocks.append({"id": f"s{si}_b{sb[0][0]}", "type": "page_break", "section": sec["slot"], "fact_ids": []})
+            sb.pop(0)
         if sec.get("title"):
             blocks.append({"id": f"s{si}_title", "type": "heading", "section": sec["slot"], "text": sec["title"],
                            "fact_ids": []})
-        for bi, b in enumerate(sec.get("blocks", [])):
+        for bi, b in sb:
             bid = b.get("id") or f"s{si}_b{bi}"
             t = b.get("type")
             blk = {"id": bid, "type": t, "section": sec["slot"], "fact_ids": []}
