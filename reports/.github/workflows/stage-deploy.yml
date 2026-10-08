@@ -1,0 +1,46 @@
+# Влив в stage: сборка образа на раннере и выкатка на сервер (docker save | ssh), дымовые проверки, откат
+# (схема шлюза, infra-deploy R15–R17; спека reports-service R35). Одна выкатка за раз; ожидающая заменяется более
+# новой — уходит последняя голова stage.
+name: stage-deploy
+
+on:
+  push:
+    branches: [stage]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-reports
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Сборка образа
+        env:
+          REPORTS_TAG: ${{ github.sha }}
+          CHROME_DOWNLOAD: "1"
+        run: make build
+      - name: Выкатка
+        env:
+          REPORTS_TAG: ${{ github.sha }}
+          REPORTS_DOMAIN: reports.neral.tech
+          TLS_MODE: acme
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          PGPASSWORD: ${{ secrets.PGPASSWORD }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          ACME_EMAIL: ${{ secrets.ACME_EMAIL }}
+          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
+          S3_REGION: ${{ secrets.S3_REGION }}
+          S3_BUCKET_SNAPSHOT: ${{ secrets.S3_BUCKET_SNAPSHOT }}
+          S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
+          S3_SECRET_KEY: ${{ secrets.S3_SECRET_KEY }}
+        run: make deploy

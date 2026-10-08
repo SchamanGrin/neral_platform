@@ -1,0 +1,31 @@
+# PR в stage: все проверки и сборка образа; сервер не трогается, секреты не нужны (схема шлюза, infra-deploy R14).
+name: stage-pr
+
+on:
+  pull_request:
+    branches: [stage]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Проверки
+        env:
+          CHECK_BASE: origin/stage
+        run: make check
+      - name: Сборка образа
+        env:
+          CHROME_DOWNLOAD: "1"
+        run: make build
