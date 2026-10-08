@@ -28,6 +28,7 @@ class Installation:
     sources: dict = field(default_factory=dict)         # имя → конфиг источника (формат --source механизма)
     packages_dir: str = ""
     limits: dict = field(default_factory=dict)
+    public_scope: dict = field(default_factory=dict)    # область данных анонимов режима public (R16)
 
     @property
     def tool_timeout_s(self) -> float:

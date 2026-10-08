@@ -104,3 +104,33 @@ class Artifact(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Embed(unittest.TestCase):
+    """М2: параметры по умолчанию (R6), метка анонима (R16), CORS (R24)."""
+
+    def test_default_params_only_declared(self):
+        from neral_reports_service.api import default_params
+        schema = {"properties": {"a": {"type": "string", "default": "x"}, "b": {"type": "string"},
+                                 "c": {"type": "object", "default": {"k": 1}}}}
+        got = default_params(schema)
+        self.assertEqual(got, {"a": "x", "c": {"k": 1}})
+        got["c"]["k"] = 2                                       # копия, схема пакета не меняется
+        self.assertEqual(schema["properties"]["c"]["default"], {"k": 1})
+        self.assertEqual(default_params({}), {})
+
+    def test_public_sub_shape(self):
+        from neral_reports_service.access import PUBLIC_SUB
+        self.assertTrue(PUBLIC_SUB.fullmatch("pub_" + "A" * 22))
+        for bad in ("pub_short", "user-1", "pub_" + "A" * 21, "pub_" + "a" * 22 + "!"):
+            self.assertIsNone(PUBLIC_SUB.fullmatch(bad), bad)
+
+    def test_cors_origin_from_installations(self):
+        from neral_reports_service import web
+        with tempfile.TemporaryDirectory() as d:
+            for i, origins in (("a", ["https://a.test"]), ("b", ["https://b.test", "https://a.test"])):
+                Path(d, f"{i}.yaml").write_text(json.dumps({"id": i, "origins": origins}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"REPORTS_CONFIG_DIR": d}):
+                self.assertTrue(web.origin_allowed("https://b.test"))
+                self.assertFalse(web.origin_allowed("https://evil.test"))
+                self.assertEqual(web.all_origins(), ["https://a.test", "https://b.test"])

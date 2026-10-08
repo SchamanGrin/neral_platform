@@ -10,6 +10,28 @@
 CREATE SCHEMA reports;
 
 --
+-- Name: access_code; Type: TABLE; Schema: reports; Owner: -
+--
+
+CREATE TABLE reports.access_code (
+    id text NOT NULL,
+    installation text NOT NULL,
+    kind text NOT NULL,
+    code_hash text NOT NULL,
+    document_id text,
+    sub text NOT NULL,
+    roles jsonb NOT NULL,
+    scope jsonb NOT NULL,
+    reports jsonb NOT NULL,
+    token_exp timestamp with time zone,
+    expires_at timestamp with time zone,
+    used_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT access_code_check CHECK (((kind = 'session'::text) OR (document_id IS NOT NULL))),
+    CONSTRAINT access_code_kind_check CHECK ((kind = ANY (ARRAY['session'::text, 'link'::text])))
+);
+
+--
 -- Name: document; Type: TABLE; Schema: reports; Owner: -
 --
 
@@ -115,6 +137,7 @@ CREATE TABLE reports.run (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     started_at timestamp with time zone,
     finished_at timestamp with time zone,
+    client_ip text,
     CONSTRAINT run_status_check CHECK ((status = ANY (ARRAY['queued'::text, 'running'::text, 'succeeded'::text, 'failed'::text, 'cancelled'::text])))
 );
 
@@ -146,6 +169,25 @@ CREATE SEQUENCE reports.run_event_seq_seq
 --
 
 ALTER SEQUENCE reports.run_event_seq_seq OWNED BY reports.run_event.seq;
+
+--
+-- Name: session_token; Type: TABLE; Schema: reports; Owner: -
+--
+
+CREATE TABLE reports.session_token (
+    token_hash text NOT NULL,
+    installation text NOT NULL,
+    kind text NOT NULL,
+    sub text NOT NULL,
+    roles jsonb NOT NULL,
+    scope jsonb NOT NULL,
+    reports jsonb NOT NULL,
+    document_id text,
+    code_id text,
+    expires_at timestamp with time zone NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT session_token_kind_check CHECK ((kind = ANY (ARRAY['public'::text, 'session'::text, 'link'::text])))
+);
 
 --
 -- Name: snapshot; Type: TABLE; Schema: reports; Owner: -
@@ -188,6 +230,20 @@ ALTER TABLE ONLY reports.package_version ALTER COLUMN id SET DEFAULT nextval('re
 --
 
 ALTER TABLE ONLY reports.run_event ALTER COLUMN seq SET DEFAULT nextval('reports.run_event_seq_seq'::regclass);
+
+--
+-- Name: access_code access_code_code_hash_key; Type: CONSTRAINT; Schema: reports; Owner: -
+--
+
+ALTER TABLE ONLY reports.access_code
+    ADD CONSTRAINT access_code_code_hash_key UNIQUE (code_hash);
+
+--
+-- Name: access_code access_code_pkey; Type: CONSTRAINT; Schema: reports; Owner: -
+--
+
+ALTER TABLE ONLY reports.access_code
+    ADD CONSTRAINT access_code_pkey PRIMARY KEY (id);
 
 --
 -- Name: document document_pkey; Type: CONSTRAINT; Schema: reports; Owner: -
@@ -239,6 +295,13 @@ ALTER TABLE ONLY reports.run
     ADD CONSTRAINT run_pkey PRIMARY KEY (id);
 
 --
+-- Name: session_token session_token_pkey; Type: CONSTRAINT; Schema: reports; Owner: -
+--
+
+ALTER TABLE ONLY reports.session_token
+    ADD CONSTRAINT session_token_pkey PRIMARY KEY (token_hash);
+
+--
 -- Name: snapshot snapshot_pkey; Type: CONSTRAINT; Schema: reports; Owner: -
 --
 
@@ -251,6 +314,12 @@ ALTER TABLE ONLY reports.snapshot
 
 ALTER TABLE ONLY reports.sync
     ADD CONSTRAINT sync_pkey PRIMARY KEY (id);
+
+--
+-- Name: access_code_document; Type: INDEX; Schema: reports; Owner: -
+--
+
+CREATE INDEX access_code_document ON reports.access_code USING btree (document_id);
 
 --
 -- Name: document_slot; Type: INDEX; Schema: reports; Owner: -
@@ -271,6 +340,12 @@ CREATE INDEX document_version_snapshot ON reports.document_version USING btree (
 CREATE INDEX run_active ON reports.run USING btree (created_at) WHERE (status = ANY (ARRAY['queued'::text, 'running'::text]));
 
 --
+-- Name: run_client_ip; Type: INDEX; Schema: reports; Owner: -
+--
+
+CREATE INDEX run_client_ip ON reports.run USING btree (installation, client_ip, created_at) WHERE (client_ip IS NOT NULL);
+
+--
 -- Name: run_dedup_active; Type: INDEX; Schema: reports; Owner: -
 --
 
@@ -283,6 +358,12 @@ CREATE UNIQUE INDEX run_dedup_active ON reports.run USING btree (dedup_key) WHER
 CREATE INDEX run_event_run ON reports.run_event USING btree (run_id, seq);
 
 --
+-- Name: session_token_expires; Type: INDEX; Schema: reports; Owner: -
+--
+
+CREATE INDEX session_token_expires ON reports.session_token USING btree (expires_at);
+
+--
 -- Name: snapshot_document; Type: INDEX; Schema: reports; Owner: -
 --
 
@@ -293,6 +374,13 @@ CREATE INDEX snapshot_document ON reports.snapshot USING btree (document_id);
 --
 
 CREATE UNIQUE INDEX sync_active ON reports.sync USING btree (installation) WHERE (status = ANY (ARRAY['queued'::text, 'running'::text]));
+
+--
+-- Name: access_code access_code_document_id_fkey; Type: FK CONSTRAINT; Schema: reports; Owner: -
+--
+
+ALTER TABLE ONLY reports.access_code
+    ADD CONSTRAINT access_code_document_id_fkey FOREIGN KEY (document_id) REFERENCES reports.document(id) ON DELETE CASCADE;
 
 --
 -- Name: document_version document_version_document_id_fkey; Type: FK CONSTRAINT; Schema: reports; Owner: -
@@ -335,6 +423,20 @@ ALTER TABLE ONLY reports.run_event
 
 ALTER TABLE ONLY reports.run
     ADD CONSTRAINT run_package_version_id_fkey FOREIGN KEY (package_version_id) REFERENCES reports.package_version(id);
+
+--
+-- Name: session_token session_token_code_id_fkey; Type: FK CONSTRAINT; Schema: reports; Owner: -
+--
+
+ALTER TABLE ONLY reports.session_token
+    ADD CONSTRAINT session_token_code_id_fkey FOREIGN KEY (code_id) REFERENCES reports.access_code(id) ON DELETE CASCADE;
+
+--
+-- Name: session_token session_token_document_id_fkey; Type: FK CONSTRAINT; Schema: reports; Owner: -
+--
+
+ALTER TABLE ONLY reports.session_token
+    ADD CONSTRAINT session_token_document_id_fkey FOREIGN KEY (document_id) REFERENCES reports.document(id) ON DELETE CASCADE;
 
 --
 -- Name: snapshot snapshot_document_id_fkey; Type: FK CONSTRAINT; Schema: reports; Owner: -

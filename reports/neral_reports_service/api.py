@@ -4,6 +4,8 @@
 записи (R17). Обработчики синхронные по сути (psycopg) и идут в потоках `anyio`.
 """
 
+import copy
+import dataclasses
 import json
 import time
 import uuid
@@ -12,13 +14,14 @@ from pathlib import Path
 import anyio
 import jsonschema
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from neral_reports import canon
 
-from . import API_VERSION, auth, config, db, metrics, version
+from . import API_VERSION, access, auth, config, db, metrics, version, web
 from .db import Jsonb
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -52,9 +55,9 @@ async def sync(fn, *args):
 
 # --- личность и права -----------------------------------------------------------------------------------------
 
-def principal(request: Request) -> auth.Principal:
+async def principal(request: Request) -> auth.Principal:
     try:
-        return auth.authenticate(request.headers.get("authorization"))
+        return await sync(auth.authenticate, request.headers.get("authorization"))
     except auth.Unauthenticated:
         raise Problem(401, "unauthenticated", "нужен действующий токен встраивания или ключ инсталляции") from None
     except config.ConfigError as e:
@@ -72,7 +75,14 @@ def same_area(p: auth.Principal, row: dict) -> bool:
         return False
     if p.kind == "server":
         return True
+    if p.kind == "public" and row.get("sub") != p.sub and row.get("slot") != "shared":
+        return False                        # аноним видит свои документы и общий слот (R16)
     return canon.dumps(row["scope"] or {}) == canon.dumps(p.scope or {}) and p.may_report(row["report_id"])
+
+
+def client_ip(request: Request) -> str:
+    """Адрес клиента: прямое соединение (за Caddy uvicorn берёт его из X-Forwarded-For, --proxy-headers)."""
+    return request.client.host if request.client else ""
 
 
 async def body_json(request: Request) -> dict:
@@ -126,12 +136,29 @@ def slot_key(p: auth.Principal, report: str, context: dict, slot: str | None) ->
                          "slot": slot, "sub": p.sub if slot == "personal" else None})
 
 
-def _create_run(p: auth.Principal, body: dict) -> tuple[dict, int]:
-    report, params = body.get("report"), body.get("params", {})
+def default_params(schema: dict) -> dict:
+    """Значения `default` схемы параметров пакета — для запуска без поля `params` (виджет, iframe; R6)."""
+    props = (schema or {}).get("properties") or {}
+    return {k: copy.deepcopy(v["default"]) for k, v in props.items() if isinstance(v, dict) and "default" in v}
+
+
+def _rate_limit(c, p: auth.Principal, client_ip: str) -> None:
+    """Режим public: не больше `public_runs_per_ip_hour` запусков в час с одного адреса (R16)."""
+    inst = config.installation(p.installation)
+    limit = int((inst.limits if inst else {}).get("public_runs_per_ip_hour") or 10)
+    db.one(c, "SELECT pg_advisory_xact_lock(hashtext(%s))", f"rate:{p.installation}:{client_ip}")
+    n = db.one(c, "SELECT count(*) AS n FROM reports.run WHERE installation = %s AND client_ip = %s "
+                  "AND created_at > now() - interval '1 hour'", p.installation, client_ip)["n"]
+    if n >= limit:
+        raise Problem(429, "rate_limited", f"не больше {limit} запусков в час с одного адреса")
+
+
+def _create_run(p: auth.Principal, body: dict, client_ip: str | None = None) -> tuple[dict, int]:
+    report, params = body.get("report"), body.get("params")
     context, slot = body.get("context") or {}, body.get("slot")
     if not isinstance(report, str) or not report:
         raise Problem(422, "invalid_params", "нужно поле report — id пакета")
-    if not isinstance(params, dict) or not isinstance(context, dict):
+    if not isinstance(params or {}, dict) or not isinstance(context, dict):
         raise Problem(422, "invalid_params", "params и context — JSON-объекты")
     if slot is not None and slot not in SLOTS:
         raise Problem(422, "invalid_params", "slot — personal или shared")
@@ -140,24 +167,42 @@ def _create_run(p: auth.Principal, body: dict) -> tuple[dict, int]:
         raise Problem(403, "forbidden", "токен ссылки — только чтение документа")
     if not p.may_report(report):
         raise Problem(403, "forbidden", f"пакет {report} вне reports токена")
+    if p.kind == "server" and "scope" in body:           # ключ инсталляции передаёт область в теле (R18)
+        if not isinstance(body["scope"], dict):
+            raise Problem(422, "invalid_params", "scope — JSON-объект")
+        p = dataclasses.replace(p, scope=body["scope"])
+    if p.kind == "public" and not p.scope:
+        raise Problem(403, "forbidden", "у инсталляции public не задана public_scope")
     with db.pool().conn() as c:
         pv = _published(c, p.installation, report)
         if pv is None:
             raise Problem(404, "report_not_found", f"пакет {report} не опубликован")
+        if p.kind == "public" and not pv["meta"].get("public"):
+            raise Problem(403, "forbidden", f"пакет {report} не опубликован для public")
+        if params is None:
+            params = default_params(pv["meta"].get("params"))
         errs = [e.message for e in jsonschema.Draft202012Validator(pv["meta"].get("params") or {}).iter_errors(params)]
         if errs:
             raise Problem(422, "invalid_params", "; ".join(errs[:5]))
+        if p.kind == "server":
+            errs = [e.message for e in jsonschema.Draft202012Validator(pv["meta"].get("scope") or {})
+                    .iter_errors(p.scope)]
+            if errs:
+                raise Problem(422, "invalid_params", "scope: " + "; ".join(errs[:5]))
+        if p.kind == "public":
+            _rate_limit(c, p, client_ip or "")
         dedup = canon.sha256({"installation": p.installation, "package": pv["hash"], "params": params,
                               "context": context, "slot": slot, "scope": p.scope, "sub": p.sub})
         for _ in range(5):
             run_id = "r_" + uuid.uuid4().hex
             row = db.one(c, """
                 INSERT INTO reports.run (id, installation, report_id, package_version_id, params, context, slot,
-                                         slot_key, scope, sub, dedup_key)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                         slot_key, scope, sub, dedup_key, client_ip)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (dedup_key) WHERE status IN ('queued', 'running') DO NOTHING RETURNING id, status""",
                 run_id, p.installation, report, pv["id"], Jsonb(params), Jsonb(context), slot,
-                slot_key(p, report, context, slot), Jsonb(p.scope), p.sub, dedup)
+                slot_key(p, report, context, slot), Jsonb(p.scope), p.sub, dedup,
+                client_ip if p.kind == "public" else None)
             if row:
                 db.run(c, "INSERT INTO reports.run_event (run_id, event, data) VALUES (%s, 'status', %s)",
                        run_id, Jsonb({"status": "queued"}))
@@ -175,9 +220,9 @@ def _run_ref(row: dict) -> dict:
 
 
 async def create_run(request: Request):
-    p = principal(request)
+    p = await principal(request)
     body = await body_json(request)
-    res, status = await sync(_create_run, p, body)
+    res, status = await sync(_create_run, p, body, client_ip(request))
     return ok(res, status)
 
 
@@ -205,7 +250,7 @@ def run_view(row: dict) -> dict:
 
 
 async def get_run(request: Request):
-    p = principal(request)
+    p = await principal(request)
     row = await sync(_load_run, p, request.path_params["run_id"])
     return ok(run_view(row))
 
@@ -227,7 +272,7 @@ def _cancel(p: auth.Principal, run_id: str) -> dict:
 
 
 async def cancel_run(request: Request):
-    p = principal(request)
+    p = await principal(request)
     return ok(await sync(_cancel, p, request.path_params["run_id"]), 202)
 
 
@@ -240,7 +285,7 @@ def _trace(p: auth.Principal, run_id: str) -> dict:
 
 
 async def get_trace(request: Request):
-    p = principal(request)
+    p = await principal(request)
     return ok(await sync(_trace, p, request.path_params["run_id"]))
 
 
@@ -253,7 +298,7 @@ def _events_after(run_id: str, after: int) -> tuple[list[dict], str]:
 
 
 async def run_events(request: Request):
-    p = principal(request)
+    p = await principal(request)
     run_id = request.path_params["run_id"]
     await sync(_load_run, p, run_id)
     try:
@@ -305,7 +350,7 @@ def _doc(p: auth.Principal, doc_id: str) -> dict:
 
 
 async def get_document(request: Request):
-    p = principal(request)
+    p = await principal(request)
     return ok(await sync(_doc, p, request.path_params["doc_id"]))
 
 
@@ -323,7 +368,7 @@ def _version_row(p: auth.Principal, doc_id: str, n: str) -> dict:
 
 
 async def get_version(request: Request):
-    p = principal(request)
+    p = await principal(request)
     v = await sync(_version_row, p, request.path_params["doc_id"], request.path_params["n"])
     return ok({"document_id": v["document_id"], "version": v["version"], "status": v["status"],
                "snapshot_id": v["snapshot_id"], "author": v["author"], "created_at": _ts(v["created_at"]),
@@ -339,7 +384,7 @@ def _html(p: auth.Principal, doc_id: str, n: str) -> str:
 
 
 async def get_version_html(request: Request):
-    p = principal(request)
+    p = await principal(request)
     html = await sync(_html, p, request.path_params["doc_id"], request.path_params["n"])
     return Response(html, media_type="text/html; charset=utf-8",
                     headers={"Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"})
@@ -361,7 +406,7 @@ def _delete_version(p: auth.Principal, doc_id: str, n: str) -> None:
 
 
 async def delete_version(request: Request):
-    p = principal(request)
+    p = await principal(request)
     await sync(_delete_version, p, request.path_params["doc_id"], request.path_params["n"])
     return Response(status_code=204)
 
@@ -379,7 +424,7 @@ def _snapshot(p: auth.Principal, snap_id: str) -> dict:
 
 
 async def get_snapshot(request: Request):
-    p = principal(request)
+    p = await principal(request)
     return ok(await sync(_snapshot, p, request.path_params["snap_id"]))
 
 
@@ -410,8 +455,99 @@ def _slot(p: auth.Principal, q) -> dict:
 
 
 async def get_slot(request: Request):
-    p = principal(request)
+    p = await principal(request)
     return ok(await sync(_slot, p, request.query_params))
+
+
+def _put_version(p: auth.Principal, doc_id: str, body: dict) -> dict:
+    """Новая неизменяемая версия `edited` (R26); журнал правок и проверка раскладки — веха М3."""
+    need(p, "editor")
+    base, document = body.get("base_version"), body.get("document")
+    if not isinstance(base, int) or isinstance(base, bool):
+        raise Problem(422, "invalid_document", "нужно base_version — номер версии, от которой правка")
+    if not isinstance(document, dict) or not isinstance(document.get("blocks"), list):
+        raise Problem(422, "invalid_document", "document — документ отчёта с полем blocks")
+    with db.pool().conn() as c:
+        _load_doc(p, doc_id, c)
+        db.one(c, "SELECT id FROM reports.document WHERE id = %s FOR UPDATE", doc_id)
+        last = db.one(c, "SELECT * FROM reports.document_version WHERE document_id = %s ORDER BY version DESC "
+                         "LIMIT 1", doc_id)
+        if last is None or last["version"] != base:
+            raise Problem(409, "version_conflict", f"последняя версия — {last['version'] if last else None}, "
+                                                   f"правка от {base}", current_version=last and last["version"])
+        n = last["version"] + 1
+        db.run(c, "INSERT INTO reports.document_version (document_id, version, status, snapshot_id, "
+                  "package_version_id, document, author) VALUES (%s, %s, 'edited', %s, %s, %s, %s)",
+               doc_id, n, last["snapshot_id"], last["package_version_id"], Jsonb(document), p.sub)
+    return {"document_id": doc_id, "version": n, "status": "edited"}
+
+
+async def put_version(request: Request):
+    p = await principal(request)
+    body = await body_json(request)
+    return ok(await sync(_put_version, p, request.path_params["doc_id"], body), 201)
+
+
+# --- коды доступа и режим public (R16, R19) --------------------------------------------------------------------
+
+def _create_code(p: auth.Principal, body: dict) -> dict:
+    kind, doc_id = body.get("kind"), body.get("document_id")
+    if kind not in ("session", "link"):
+        raise Problem(422, "invalid_params", "kind — session или link")
+    need(p, "viewer")
+    if p.document_id or p.kind == "public":
+        raise Problem(403, "forbidden", "этот токен не выдаёт коды")
+    if kind == "link":
+        if not isinstance(doc_id, str):
+            raise Problem(422, "invalid_params", "для link нужен document_id")
+        with db.pool().conn() as c:
+            _load_doc(p, doc_id, c)
+    else:
+        doc_id = None
+    return access.create_code(p, kind, doc_id)
+
+
+async def create_code(request: Request):
+    p = await principal(request)
+    body = await body_json(request)
+    return ok(await sync(_create_code, p, body), 201)
+
+
+def _exchange(body: dict) -> dict:
+    code = body.get("code")
+    if not isinstance(code, str) or not code:
+        raise Problem(401, "unauthenticated", "код неизвестен")
+    try:
+        res = access.exchange(code)
+    except access.CodeUsed:
+        raise Problem(409, "code_used", "код уже использован") from None
+    if res is None:
+        raise Problem(401, "unauthenticated", "код неизвестен, истёк или отозван")
+    return {"token": res["token"], "expires_at": res["expires_at"]}
+
+
+async def exchange_code(request: Request):
+    return ok(await sync(_exchange, await body_json(request)))
+
+
+def _revoke(p: auth.Principal, code_id: str) -> None:
+    need(p, "editor")
+    if p.document_id or not access.revoke(p, code_id):
+        raise Problem(404, "not_found", "ссылки нет")
+
+
+async def revoke_code(request: Request):
+    p = await principal(request)
+    await sync(_revoke, p, request.path_params["code_id"])
+    return Response(status_code=204)
+
+
+async def public_token(request: Request):
+    body = await body_json(request)
+    res = await sync(access.public_token, body.get("installation"), body.get("sub"))
+    if not res:
+        raise Problem(403, "forbidden", "инсталляция не в режиме public")
+    return ok(res)
 
 
 # --- администратор --------------------------------------------------------------------------------------------
@@ -451,7 +587,7 @@ def _get_sync(p: auth.Principal, sid: str) -> dict:
 
 
 async def admin_sync(request: Request):
-    p = principal(request)
+    p = await principal(request)
     sid = await sync(_start_sync, p)
     deadline = time.monotonic() + config.env_float("REPORTS_SYNC_WAIT_S", 120)
     while True:
@@ -464,7 +600,7 @@ async def admin_sync(request: Request):
 
 
 async def admin_get_sync(request: Request):
-    p = principal(request)
+    p = await principal(request)
     return ok(_sync_view(await sync(_get_sync, p, request.path_params["sync_id"])))
 
 
@@ -497,11 +633,21 @@ routes = [
     Route("/v1/documents/{doc_id}", get_document),
     Route("/v1/snapshots/{snap_id}", get_snapshot),
     Route("/v1/slots", get_slot),
+    Route("/v1/documents/{doc_id}/versions", put_version, methods=["PUT"]),
+    Route("/v1/codes", create_code, methods=["POST"]),
+    Route("/v1/codes:exchange", exchange_code, methods=["POST"]),
+    Route("/v1/codes/{code_id}", revoke_code, methods=["DELETE"]),
+    Route("/v1/public/token", public_token, methods=["POST"]),
+    Route("/widget/neral-report.js", web.widget),
+    Route("/embed/{report}", web.embed_page),
+    Route("/r/{doc_id}", web.link_page),
+    Route("/documents/{doc_id}", web.document_page),
     Route("/v1/admin/packages:sync", admin_sync, methods=["POST"]),
     Route("/v1/admin/syncs/{sync_id}", admin_get_sync),
 ]
 
 
 def create_app() -> Starlette:
-    return Starlette(routes=routes, exception_handlers={Problem: on_problem, db.DbUnavailable: on_db_down,
-                                                        config.ConfigError: on_config})
+    return Starlette(routes=routes, middleware=[Middleware(web.Cors)],
+                     exception_handlers={Problem: on_problem, db.DbUnavailable: on_db_down,
+                                         config.ConfigError: on_config})

@@ -496,9 +496,10 @@ components:
       required: [report]
       properties:
         report: {type: string, description: "id опубликованного пакета"}
-        params: {type: object, description: "по JSON Schema params пакета"}
+        params: {type: object, description: "по JSON Schema params пакета; без поля — значения default схемы пакета"}
         context: {type: object, description: "контекст дашборда (ключ слота)"}
         slot: {type: string, enum: [personal, shared]}
+        scope: {type: object, description: "область прогона — только для ключа инсталляции (R18); у токена игнорируется"}
     RunRef:
       type: object
       required: [run_id, status, events]

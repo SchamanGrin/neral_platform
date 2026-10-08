@@ -35,9 +35,9 @@ class Principal:
     roles: list
     scope: dict = field(default_factory=dict)
     reports: list = field(default_factory=lambda: ["*"])
-    kind: str = "token"                 # token | server | session | link
+    kind: str = "token"                 # token | server | public | session | link
     exp: int | None = None
-    document_id: str | None = None      # токен по ссылке — только этот документ (М2)
+    document_id: str | None = None      # токен по ссылке — только этот документ (R19)
 
     def has(self, role: str) -> bool:
         return role in self.roles
@@ -124,6 +124,12 @@ def authenticate(header: str | None) -> Principal:
     if not header or not header.startswith("Bearer "):
         raise Unauthenticated("нет Bearer")
     cred = header[7:].strip()
+    if cred.startswith("st_"):
+        from . import access
+        p = access.verify_token(cred)
+        if p is None:
+            raise Unauthenticated("токен сеанса неизвестен, истёк или отозван")
+        return p
     if cred.count(".") == 2:
         return verify_jws(cred)
     p = verify_server_key(cred)
