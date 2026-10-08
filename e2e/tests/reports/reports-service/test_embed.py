@@ -213,9 +213,18 @@ def test_T39_iframe_foreign_ancestor_blocked(service_factory, host, foreign):
     url = foreign.page("/embed.html", embed_page(svc, _session_code(svc, svc.token())))
     with Chrome() as ch:
         ch.open(url)
-        time.sleep(3)
+        # Блокировка — по состоянию фрейма: заблокированный iframe браузер переводит на страницу ошибки. Событие CSP
+        # в консоли Chrome доставляет в сеанс CDP не всегда (~30 % запусков, прогон 1) — оно не обязательно.
+        end, url_rep = time.monotonic() + 15, ""
+        while time.monotonic() < end:
+            kids = ch.call("Page.getFrameTree")["frameTree"].get("childFrames", [])
+            url_rep = next((k["frame"]["url"] for k in kids if k["frame"].get("name") == "rep"), "")
+            if url_rep.startswith("chrome-error://"):
+                break
+            time.sleep(0.2)
         errs = " ".join(ch.console_errors())
-        assert re.search(r"frame-ancestors|Refused to frame", errs), f"iframe на чужом origin не заблокирован: {errs[:300]}"
+        assert url_rep.startswith("chrome-error://"), f"iframe на чужом origin не заблокирован: {url_rep} {errs[:300]}"
+        time.sleep(3)
         assert not ch.eval("window.__msgs.length"), "iframe на чужом origin прислал сообщения"
 
 

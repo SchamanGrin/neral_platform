@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from lib import llm_stub as ls
-from rs_kit import default_scenario, document_id
+from rs_kit import SCOPE_T1, default_scenario, document_id
 from rs_stand import Stand, bridge_ip, sh
 
 pytestmark = [pytest.mark.local, pytest.mark.destructive]
@@ -26,7 +26,9 @@ def stand(service_factory, pg, source_db, tmp_path):
     cfg = service_factory()
     cfg.write_installation()
     cfg.add_package()
-    dsn = f"postgresql://postgres:{pg.password}@{pg.name}:5432/{source_db.name}"
+    # роль только на чтение, как в М1–М3: суперпользователя сервис отвергает (R5, source_unsafe); адрес — внутри сети стенда
+    dsn = cfg.source_dsn.replace(f"@127.0.0.1:{pg.port}/", f"@{pg.name}:5432/")
+    assert pg.name in dsn, dsn
     port = stub.base_url.rsplit(":", 1)[1]
     s = Stand(repo, tmp_path, cfg, f"http://host.docker.internal:{port}", {"SRC_MAIN_DSN": dsn})
     s.server_key = cfg.server_key
@@ -78,7 +80,8 @@ def test_T50_stand_healthy_only_caddy_outside(stand):
 def test_T51_recreate_keeps_documents(stand):
     with stand.client(Authorization=f"Bearer {stand.server_key}") as c:
         assert c.post("/v1/admin/packages:sync").status_code == 200
-        r = c.post("/v1/runs", json={"report": "sales_change", "params": {"current": "2026-02", "previous": "2026-01"}})
+        r = c.post("/v1/runs", json={"report": "sales_change", "params": {"current": "2026-02", "previous": "2026-01"},
+                                        "scope": SCOPE_T1})          # область ключа — в теле (R18, спека 0.7)
         assert r.status_code == 202, r.text
         run_id = r.json()["run_id"]
         end = time.monotonic() + 180
