@@ -142,7 +142,7 @@ def test_T62_public_widget_keeps_personal_slot(service_factory, host):
     pub = public_package()
     pub.files["report.yaml"]["id"] = "sales_public"
     svc.add_package(pub, "sales_public")
-    svc.write_installation(mode="public", keys={})
+    svc.write_installation(mode="public", keys={}, public_scope={"scope_tenant": "t1"})
     svc.start()
     url = host.page("/public.html", public_widget_page(svc, {"node": "n:6"}))
     with Chrome() as ch:

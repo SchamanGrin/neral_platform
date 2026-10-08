@@ -8,6 +8,8 @@ import httpx
 import pytest
 
 from lib import jws
+from lib import llm_stub as ls
+from report_engine_pkgs import SCOPE_T1, by_ref, good_write
 from rs_kit import INSTALLATION, doc_values, document_id, problem, public_package
 
 pytestmark = pytest.mark.local
@@ -53,7 +55,7 @@ def _public(service_factory, demo: bool = False, per_ip: int = 100):
     pub = public_package()
     pub.files["report.yaml"]["id"] = "sales_public"
     svc.add_package(pub, "sales_public")
-    svc.write_installation(mode="public", demo=demo, keys={},
+    svc.write_installation(mode="public", demo=demo, keys={}, public_scope=SCOPE_T1,
                            limits={"runs_parallel": 2, "public_runs_per_ip_hour": per_ip})
     return svc.start()
 
@@ -133,7 +135,27 @@ def test_T29_roles_and_reports_claim(svc):
         problem(svc.start_run(c), 403, "forbidden")
 
 
-def test_T30_scope_isolation(svc):
+def _total_write(facts: list[dict]) -> dict:
+    """Ответ шага write только по итогу — для области t2 (там нет сегмента B, падение суммы)."""
+    delta, cur = by_ref(facts, "total.delta"), by_ref(facts, "total.current")
+    return {"claims": [{"metric": "amount", "direction": "down", "share": None, "kind": "change",
+                        "fact_ids": [delta["id"]], "rule": None}],
+            "sections": [{"slot": "summary", "paragraphs": [
+                {"text": f"Сумма снизилась на {{{{{delta['id']}}}}} и составила {{{{{cur['id']}}}}}.",
+                 "claims": [0]}]},
+                         {"slot": "drivers", "paragraphs": [{"text": "Сумма снизилась в сегменте A.", "claims": [0]}]}]}
+
+
+def _by_area(req: ls.Request) -> ls.Reply:
+    if req.step == "write":
+        facts = req.facts()
+        has_b = any(f.get("ref") == "by_segment.contrib.B" for f in facts)
+        return ls.answer(good_write(facts) if has_b else _total_write(facts))
+    return ls.text("Дополнительных срезов не нужно.")
+
+
+def test_T30_scope_isolation(service_factory):
+    svc = service_factory(_by_area).start()
     with svc.client(svc.token(sub="u1", scope={"scope_tenant": "t1"})) as c1:
         d1 = document_id(svc.run_ok(c1))
     with svc.client(svc.token(sub="u2", scope={"scope_tenant": "t2"})) as c2:
@@ -144,8 +166,8 @@ def test_T30_scope_isolation(svc):
 
 
 def test_T31_server_key(svc):
-    with svc.client(server_key=True) as c:
-        svc.run_ok(c)
+    with svc.client(server_key=True) as c:                     # область — в теле запроса ключа (R18)
+        svc.run_ok(c, scope=SCOPE_T1)
     with httpx.Client(base_url=svc.url, headers={"Authorization": "Bearer rk-wrong-" + "0" * 32}) as c:
         problem(svc.start_run(c), 401, "unauthenticated")
     with svc.client(svc.token(roles=("viewer", "editor", "debugger"))) as c:
