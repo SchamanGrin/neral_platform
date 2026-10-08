@@ -88,7 +88,7 @@ API; режим `proxy`; печать PNG (бэклог); конкретные �
 | ID | Требование | Источник |
 | --- | --- | --- |
 | R30 | Образ: `python:3.14-slim` (по digest), установка из колёс `--require-hashes`, пользователь не root, healthcheck по `/health`, тег — git SHA, версия — в `/health`; без Chromium | В9; `infra-deploy` R6 |
-| R31 | `compose.yaml` + `compose.local.yaml` / `compose.prod.yaml` по схеме шлюза: `caddy` (TLS для домена `REPORTS_DOMAIN` — имя даёт владелец, запись A — он же; наружу только 80 / 443; публикует `/health`, `/v1/*`, `/widget/*`, `/embed/*`, `/r/*`, `/documents/*`, `/static/*`), `reports` (API), `worker` (исполнители очереди), `migrate`, `postgres` (18), мониторинг; у каждого — `restart: unless-stopped` и healthcheck; сторонние образы — по digest | `infra-deploy` R4, R5, R9; В6 владельца |
+| R31 | `compose.yaml` + `compose.local.yaml` / `compose.prod.yaml` по схеме шлюза: `caddy` (TLS для домена `REPORTS_DOMAIN` = `reports.neral.tech` (Let's Encrypt, HTTP-01), запись A добавляет владелец; наружу только 80 / 443; публикует `/health`, `/v1/*`, `/widget/*`, `/embed/*`, `/r/*`, `/documents/*`, `/static/*`), `reports` (API), `worker` (исполнители очереди), `migrate`, `postgres` (18), мониторинг; у каждого — `restart: unless-stopped` и healthcheck; сторонние образы — по digest | `infra-deploy` R4, R5, R9; В6 владельца |
 | R32 | Сеть к источникам: источник — адрес и порт в DSN конфига инсталляции, в том числе на той же машине; сервис не входит в сети compose других проектов | C1, C8; решение владельца |
 | R33 | Данные (Postgres сервиса, хранилище Caddy, Prometheus) — в `/srv/reports` на отдельном диске; каталог пакетов и конфиг инсталляций — `/srv/reports/config`, монтируются только на чтение | `infra-deploy` R3 |
 | R34 | `Makefile` — точка входа: `help`, `up`, `down`, `logs`, `test`, `check`, `migrate`, `build`, `deploy`, `publish`; логика — в `scripts/*.sh`, `deploy/*.sh` | `infra-deploy` R27 |
@@ -229,9 +229,8 @@ DSN источников (по именам из конфига). `.env.example`
 
 ## 7. Открытые вопросы
 
-1. **Имя домена** сервиса (`REPORTS_DOMAIN`) — владелец; до него стенд выкатки работает по IP с внутренним
-   сертификатом, как шлюз на первом этапе. На критерии приёмки не влияет.
+Нет.
 
 Решено в 0.2 (владелец, 2026-10-08): домен будет; выкатка — копия скриптов шлюза, общий шаблон — отдельной задачей;
 `starlette` и правка без Tiptap — согласованы (спецификация 1.5); ресурсы — настройка, не лимит; порог оповещения —
-на усмотрение агента (20% за час); источник — по адресу и порту из конфига.
+на усмотрение агента (20% за час); источник — по адресу и порту из конфига; домен — `reports.neral.tech`.
