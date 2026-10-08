@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -59,6 +60,18 @@ def test_T21_slot_shows_without_model(svc):
     assert len(svc.stub.requests) == calls, "показ слота вызвал модель"
 
 
+def test_T60_metrics_after_run(svc):
+    with svc.client(svc.token()) as c:
+        svc.run_ok(c)
+    r = httpx.get(svc.url + "/metrics")                          # тест ходит изнутри: адрес api — 127.0.0.1
+    assert r.status_code == 200, r.status_code
+    m = re.search(r'^reports_runs_total\{[^}]*status="succeeded"[^}]*\}\s+([\d.e+]+)', r.text, re.M)
+    assert m and float(m.group(1)) >= 1, f"нет счётчика успешных прогонов: {r.text[:500]}"
+    for name in ("reports_run_duration_seconds", "reports_queue_depth", "reports_queue_oldest_seconds",
+                 "reports_cost_usd_total"):
+        assert name in r.text, f"нет метрики {name}"
+
+
 def test_T22_health_version(svc):
     r = httpx.get(svc.url + "/health")
     assert r.status_code == 200
@@ -87,6 +100,12 @@ def test_T23_migrations_clean_and_idempotent(service_factory):
     assert svc.db.sql("SELECT to_regclass('reports.run') IS NOT NULL") == "t", "нет таблицы очереди reports.run"
     svc.migrate()
     assert int(svc.db.sql(q)) == n1, "повторный migrate применил миграции ещё раз"
+    ref = svc.pg.create_db()                                     # эталон schema.sql — та же структура (R14)
+    ref.sql((Path(os.environ["REPORTS_REPO"]) / "migrations" / "schema.sql").read_text(encoding="utf-8"))
+    cols = ("SELECT string_agg(table_name || '.' || column_name || ':' || data_type || ':' || is_nullable, ',' "
+            "ORDER BY table_name, column_name) FROM information_schema.columns WHERE table_schema = 'reports' "
+            "AND table_name <> 'schema_migrations'")
+    assert svc.db.sql(cols) == ref.sql(cols), "структура после миграций расходится с эталоном migrations/schema.sql"
 
 
 def test_T24_db_down_503(svc):

@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from report_engine_pkgs import DATA_SQL, SCOPE_T1, sales_package
-from rs_kit import REPORT, Gate, doc_values, document_id, problem, sse_events
+from rs_kit import REPORT, Gate, doc_values, document_id, problem, reader_dsn, sse_events
 
 pytestmark = pytest.mark.local
 
@@ -113,6 +113,61 @@ def test_T6_invalid_params_rejected_before_queue(svc):
     assert not svc.stub.requests
 
 
+def test_T56_repeat_after_done_is_new_run(service_factory):
+    """R6: повтор — только пока прежний прогон в полёте; «Обновить» после завершения, другой slot / context — новый."""
+    gate = Gate()
+    svc = service_factory(gate).start()
+    with svc.client(svc.token()) as c:
+        a = svc.start_run(c, context={"node": "n:6"}, slot="personal").json()["run_id"]
+        other_slot = svc.start_run(c, context={"node": "n:6"}, slot="shared").json()["run_id"]
+        other_ctx = svc.start_run(c, context={"node": "n:7"}, slot="personal").json()["run_id"]
+        gate.open()
+        for rid in (a, other_slot, other_ctx):
+            svc.wait_run(c, rid)
+        b = svc.start_run(c, context={"node": "n:6"}, slot="personal").json()["run_id"]
+        svc.wait_run(c, b)
+    assert len({a, other_slot, other_ctx}) == 3, "разные slot / context слились в один прогон"
+    assert b != a, "тот же запрос после завершения прогона вернул старый run_id («Обновить» не работает)"
+
+
+def test_T57_unsafe_source_role_rejected(service_factory, source_db):
+    """R4: источник под суперпользователем или ролью с правом записи — ошибка sync `source_unsafe`."""
+    writer = f"wr_{source_db.name}"
+    source_db.sql(f"CREATE ROLE {writer} LOGIN PASSWORD 'wr'; GRANT USAGE ON SCHEMA data TO {writer};"
+                  f"GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA data TO {writer};")
+    port = source_db.server.port
+    for name, dsn in {"суперпользователь": source_db.dsn,
+                      "право INSERT": f"postgresql://{writer}:wr@127.0.0.1:{port}/{source_db.name}"}.items():
+        svc = service_factory()
+        svc.env_extra["SRC_MAIN_DSN"] = dsn
+        svc.start(sync=False)
+        r = svc.sync()
+        assert "source_unsafe" in r.text, f"{name}: sync не отверг роль источника: {r.status_code} {r.text[:300]}"
+        with svc.client(svc.token()) as c:
+            r = svc.start_run(c)
+            if r.status_code == 202:                             # пакет опубликован — прогон обязан отказать
+                st = svc.wait_run(c, r.json()["run_id"])
+                assert st["status"] == "failed" and st["error"]["code"] == "source_unsafe", f"{name}: {st}"
+            else:
+                problem(r, 404, "report_not_found")
+        assert not svc.stub.requests, f"{name}: прогон на небезопасном источнике дошёл до модели"
+        svc.stop()
+    safe = service_factory().start()                             # роль только на чтение — прогон идёт
+    with safe.client(safe.token()) as c:
+        safe.run_ok(c)
+
+
+def test_T59_package_artifact_survives_catalog_removal(svc):
+    """R5: прогон и HTML версии — из сохранённого артефакта, а не из каталога."""
+    import shutil
+    with svc.client(svc.token()) as c:
+        did = document_id(svc.run_ok(c))
+        shutil.rmtree(svc.packages_dir / REPORT)                 # каталог пакета удалён без sync
+        h = c.get(f"/v1/documents/{did}/versions/1/html")
+        assert h.status_code == 200 and "nr-doc" in h.text, f"HTML версии зависит от каталога: {h.status_code}"
+        svc.run_ok(c)                                            # опубликованная версия исполняется из артефакта
+
+
 def test_T7_double_submit_same_run(svc):
     with svc.client(svc.token()) as c:
         a, b = svc.start_run(c), svc.start_run(c)
@@ -186,7 +241,7 @@ def test_T54_format_11_named_source(service_factory, pg):
     sources = dict(svc.installation["sources"])
     sources["alt"] = dict(sources["main"], dsn_env="SRC_ALT_DSN")
     svc.write_installation(sources=sources)
-    svc.env_extra["SRC_ALT_DSN"] = alt.dsn
+    svc.env_extra["SRC_ALT_DSN"] = reader_dsn(alt)[0]
     svc.add_package(_v11("named", "alt"), "named")
     svc.add_package(_v11("noname"), "noname")
     svc.start(sync=False)

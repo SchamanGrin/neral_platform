@@ -1,5 +1,7 @@
 """М2: токен встраивания, режим public, права, ключ инсталляции, одноразовые коды, CORS (A13–A17, A20)."""
 
+import json
+import re
 import time
 
 import httpx
@@ -56,10 +58,28 @@ def _public(service_factory, demo: bool = False, per_ip: int = 100):
     return svc.start()
 
 
-def _public_token(svc) -> str:
-    r = httpx.post(svc.url + "/v1/public/token", json={"installation": INSTALLATION})
+def _public_token(svc, sub: str | None = None) -> str:
+    body = {"installation": INSTALLATION, **({"sub": sub} if sub else {})}
+    r = httpx.post(svc.url + "/v1/public/token", json=body)
     assert r.status_code == 200, r.text
     return r.json()["token"]
+
+
+def test_T61_public_sub_survives_reload(service_factory):
+    """R16: метка анонима хранится у виджета; токен с прежней меткой видит личный слот."""
+    svc = _public(service_factory)
+    first = httpx.post(svc.url + "/v1/public/token", json={"installation": INSTALLATION})
+    sub = first.json().get("sub", "")
+    assert first.status_code == 200 and re.fullmatch(r"pub_[A-Za-z0-9_-]{22,}", sub), first.text
+    ctx = {"node": "n:6"}
+    with svc.client(first.json()["token"]) as c:
+        did = document_id(svc.run_ok(c, report="sales_public", context=ctx, slot="personal"))
+    slot = {"report": "sales_public", "context": json.dumps(ctx), "slot": "personal"}
+    with svc.client(_public_token(svc, sub)) as again:            # перезагрузка страницы: та же метка
+        r = again.get("/v1/slots", params=slot)
+        assert r.status_code == 200 and r.json()["document_id"] == did, f"личный слот потерян: {r.text}"
+    with svc.client(_public_token(svc)) as stranger:              # новая метка — свой пустой слот
+        assert stranger.get("/v1/slots", params=slot).status_code == 404
 
 
 def test_T26_public_mode_rules(service_factory):
@@ -80,8 +100,13 @@ def test_T27_public_demo_allows_personal_edit(service_factory):
     with svc.client(_public_token(svc)) as c:
         did = document_id(svc.run_ok(c, report="sales_public"))
         doc = c.get(f"/v1/documents/{did}/versions/1").json()["document"]
+        text = next(b for b in doc["blocks"] if b.get("type") == "text")
+        text["paragraphs"][0]["runs"] = [{"text": "Правка анонима."}]
         r = c.put(f"/v1/documents/{did}/versions", json={"base_version": 1, "document": doc})
         assert r.status_code in (200, 201), r.text
+        v2 = c.get(f"/v1/documents/{did}/versions/2")
+        assert v2.status_code == 200 and v2.json()["status"] == "edited", v2.text
+        assert "Правка анонима." in json.dumps(v2.json()["document"], ensure_ascii=False), "правка не сохранена"
     with svc.client(_public_token(svc)) as other:
         r = other.get(f"/v1/documents/{did}")
         assert r.status_code in (403, 404), "правка анонима видна другому анониму"
@@ -139,6 +164,25 @@ def test_T32_code_single_use(svc):
     first = httpx.post(svc.url + "/v1/codes:exchange", json={"code": code})
     assert first.status_code == 200, first.text
     problem(httpx.post(svc.url + "/v1/codes:exchange", json={"code": code}), 409, "code_used")
+
+
+def test_T58_link_scoped_and_revocable(svc):
+    """R19: код `link` — только чтение своего документа; отзыв одной ссылки."""
+    with svc.client(svc.token(roles=("viewer", "editor"))) as c:
+        mine = document_id(svc.run_ok(c))
+        other = document_id(svc.run_ok(c))                      # повтор после завершения — новый документ (R6)
+        link = c.post("/v1/codes", json={"kind": "link", "document_id": mine}).json()
+        ex = httpx.post(svc.url + "/v1/codes:exchange", json={"code": link["code"]})
+        assert ex.status_code == 200 and ex.json()["token"], ex.text
+        with svc.client(ex.json()["token"]) as viewer:
+            assert viewer.get(f"/v1/documents/{mine}").status_code == 200
+            assert viewer.get(f"/v1/documents/{other}").status_code in (403, 404), "ссылка открыла чужой документ"
+            problem(svc.start_run(viewer), 403, "forbidden")
+            problem(viewer.put(f"/v1/documents/{mine}/versions", json={"base_version": 1, "document": {}}),
+                    403, "forbidden")
+        r = c.delete(f"/v1/codes/{link['id']}")
+        assert r.status_code in (200, 204), r.text
+    problem(httpx.post(svc.url + "/v1/codes:exchange", json={"code": link["code"]}), 401, "unauthenticated")
 
 
 def test_T33_cors_only_installation_origins(service_factory):

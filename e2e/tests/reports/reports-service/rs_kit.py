@@ -50,6 +50,15 @@ def service_exe() -> Path:
     return Path(repo) / ".venv" / "bin" / "reports-service"
 
 
+def reader_dsn(db, schemas=("data",)) -> tuple[str, str]:
+    """Роль источника только на чтение (R4): `SELECT` схем данных, не владелец, без `BYPASSRLS`. → (DSN, пароль)."""
+    role, pw = f"rd_{db.name}", secrets.token_hex(12)
+    grants = "".join(f"GRANT USAGE ON SCHEMA {s} TO {role}; GRANT SELECT ON ALL TABLES IN SCHEMA {s} TO {role};"
+                     for s in schemas)
+    db.sql(f"CREATE ROLE {role} LOGIN PASSWORD '{pw}'; GRANT CONNECT ON DATABASE {db.name} TO {role};" + grants)
+    return f"postgresql://{role}:{pw}@127.0.0.1:{db.server.port}/{db.name}", pw
+
+
 def public_package(pkg: Package | None = None) -> Package:
     p = (pkg or sales_package()).copy()
     p.files["report.yaml"]["format_version"] = "1.1"            # поле public — с формата 1.1 (R38)
@@ -66,6 +75,7 @@ class Service:
         self.pg = pg
         self.db = pg.create_db()                      # база сервиса (схема reports)
         self.source_db = source_db
+        self.source_dsn, self.source_pw = reader_dsn(source_db)
         self.stub = stub
         self.lease_s = lease_s
         self.workers_n = workers
@@ -87,7 +97,6 @@ class Service:
                                  "max_bytes": 10_000_000}},
             "packages_dir": str(self.packages_dir),
             "limits": {"runs_parallel": 2, "public_runs_per_ip_hour": 100},
-            "codes": {"link_ttl_s": 3600},
         }
         self.api_proc: subprocess.Popen | None = None
         self.workers: list[subprocess.Popen] = []
@@ -113,7 +122,7 @@ class Service:
             "PGHOST": "127.0.0.1", "PGPORT": str(self.pg.port), "PGUSER": "postgres",
             "PGPASSWORD": self.pg.password, "PGDATABASE": self.db.name,
             "LLM_BASE_URL": self.stub.base_url, "LLM_API_KEY": self.llm_key, "LLM_TIMEOUT_S": "30",
-            "SRC_MAIN_DSN": self.source_db.dsn,
+            "SRC_MAIN_DSN": self.source_dsn,
             "REPORTS_KEY_CI_SHA256": hashlib.sha256(self.server_key.encode()).hexdigest(),
         })
         try:
@@ -213,7 +222,7 @@ class Service:
         return "\n".join(p.read_text(errors="replace") for p in self._logs if p.exists())
 
     def masked(self, text: str) -> str:
-        return mask_text(text, self.llm_key, self.server_key, self.pg.password)
+        return mask_text(text, self.llm_key, self.server_key, self.pg.password, self.source_pw)
 
     # --- доступ ---------------------------------------------------------------------------------------------
 

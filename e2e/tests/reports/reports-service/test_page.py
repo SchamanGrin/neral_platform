@@ -164,6 +164,7 @@ def test_T48_print_chromium_and_firefox_hint(svc):
         assert boxes and all(abs(float(w) - 595.3) < 2 and abs(float(h) - 841.9) < 2 for w, h in boxes), boxes[:3]
         ch.eval("window.print = () => { window.__printed = true; }")
         ch.eval("document.querySelector('[data-part=\"print\"]').click()")
+        assert ch.eval("window.__printed === true"), "кнопка печати не вызвала window.print в Chromium"
         assert not ch.eval("!!document.querySelector('[data-part=\"print-hint\"]')?.offsetParent"), \
             "в Chromium показана подсказка печати"
     with Chrome() as ch:

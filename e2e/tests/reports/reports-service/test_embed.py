@@ -5,6 +5,7 @@
 """
 
 import json
+import re
 import time
 
 import httpx
@@ -173,7 +174,7 @@ def test_T39_iframe_foreign_ancestor_blocked(service_factory, host, foreign):
         ch.open(url)
         time.sleep(3)
         errs = " ".join(ch.console_errors())
-        assert "frame-ancestors" in errs, f"iframe на чужом origin не заблокирован: {errs[:300]}"
+        assert re.search(r"frame-ancestors|Refused to frame", errs), f"iframe на чужом origin не заблокирован: {errs[:300]}"
         assert not ch.eval("window.__msgs.length"), "iframe на чужом origin прислал сообщения"
 
 
@@ -192,7 +193,7 @@ def test_T40_token_message_extends_session(service_factory, host):
         for ch in (a, b):
             wait_js(ch, "window.__msgs.some(m => m.type === 'ready')", what="ready")
         b.eval(f"send({{type: 'token', payload: {{token: {json.dumps(svc.token(ttl=600))}}}}})")
-        time.sleep(25)                                           # короткий токен истёк
+        time.sleep(85)                                           # короткий токен истёк с учётом допуска часов 60 с (R15)
         runs = runs_count(svc)
         b.eval("send({type: 'refresh', payload: {}})")
         end = time.monotonic() + 30

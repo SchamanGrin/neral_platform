@@ -149,7 +149,7 @@ def test_T17_secrets_not_in_logs_or_trace(svc):
 
 
 def test_T18_source_down_fails_with_trace(svc):
-    svc.env_extra["SRC_MAIN_DSN"] = svc.source_db.dsn.replace(str(svc.pg.port), "1")
+    svc.env_extra["SRC_MAIN_DSN"] = svc.source_dsn.replace(str(svc.pg.port), "1")
     svc.stop()
     svc.workers.clear()
     svc.api_proc = svc._spawn("api", "api", "--host", "127.0.0.1", "--port", str(svc.port))
