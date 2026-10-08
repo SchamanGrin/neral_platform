@@ -49,6 +49,17 @@ class Checker:
                 self.add(part, list(e.absolute_path), "schema", e.message,
                          f"см. схему neral_reports/schemas/{schema}")
 
+    def format_fields(self, fv: str) -> None:
+        """Поля формата 1.1 (`source.name`, `public`) в пакете 1.0 — ошибка: пакет 1.0 читается как прежде."""
+        if fv != "1.0":
+            return
+        rep = self.pkg.report
+        found = [(["source", "name"], "source.name")] if "name" in (rep.get("source") or {}) else []
+        found += [(["public"], "public")] if "public" in rep else []
+        for path, name in found:
+            self.add("report.yaml", path, "format_field", f"поле {name} — с формата 1.1, а пакет объявляет 1.0",
+                     'объявите format_version: "1.1" или уберите поле')
+
     # --- ссылки --------------------------------------------------------------------------------------------
 
     def run(self, show_sql: bool) -> None:
@@ -247,6 +258,7 @@ def validate(path, show_sql: bool = False) -> dict:
         return _result([issue], "unsupported_format", [])
     ch = Checker(pkg)
     ch.schemas()
+    ch.format_fields(fv)
     if not any(i.code in ("parse_error", "extends_cycle", "extends_missing", "extends_depth") for i in ch.issues):
         ch.run(show_sql)
     return _result(ch.issues, None, ch.sql if show_sql else None)

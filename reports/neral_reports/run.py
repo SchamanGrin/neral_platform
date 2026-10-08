@@ -15,14 +15,14 @@ from pathlib import Path
 import jsonschema
 
 from . import adapter, calc, canon, checks as checks_mod, config, document, fmt, sqlbuild, stdtools, writeschema
-from .executor import Runner
+from .executor import Runner, ToolTimeout
 from .llm import Client, LLMError, LLMTruncated, LoopGuard
 from .package import load_package, resolved
 from .validate import validate
 from .yamlio import load
 
 _TPL = re.compile(r"\$\{params\.([A-Za-z_][A-Za-z0-9_]*)\}")
-FATAL = (adapter.SourceError, adapter.ConsistencyLost, adapter.SnapshotMiss)
+FATAL = (adapter.SourceError, adapter.ConsistencyLost, adapter.SnapshotMiss, ToolTimeout)
 SEMCONV = "1.37.0"
 
 
@@ -232,14 +232,24 @@ class Attempt:
                 for f in self.facts if not f.get("table")]
 
 
+class Hooks:
+    """Наблюдатель прогона (сервис): начало шага — событие и точка отмены; исключение из `step` прерывает прогон."""
+
+    tool_timeout: float | None = None
+
+    def step(self, name: str, n: int, total: int) -> None:
+        pass
+
+
 class Context:
-    def __init__(self, pkg, rep, cfg, params, scope, source, run_id, trace, out_dir):
+    def __init__(self, pkg, rep, cfg, params, scope, source, run_id, trace, out_dir, hooks=None):
         self.pkg, self.rep, self.cfg = pkg, rep, cfg
         self.params, self.scope = params, scope
         self.source = source
         self.run_id = run_id
         self.trace = trace
         self.out_dir = out_dir
+        self.hooks = hooks or Hooks()
 
 
 def _tools_for_model(rep, runner) -> list[dict]:
@@ -282,7 +292,10 @@ def _attempt(ctx: Context, att: Attempt):
     steps = []
     trace["steps"] = steps
 
+    plan = ["prepare"] + (["agent"] if "agent" in rep["steps"] else []) + ["write"]
+
     def step(name):
+        ctx.hooks.step(name, plan.index(name) + 1, len(plan))
         s = {"name": name, "attempt": att.n, "started_at": _now(), "ms": 0, "llm_calls": [], "tool_calls": []}
         s["_t0"] = time.monotonic()
         steps.append(s)
@@ -293,7 +306,7 @@ def _attempt(ctx: Context, att: Attempt):
 
     info = ctx.source.open()
     if pkg.tools_py:
-        att.runner = Runner(pkg.dir)
+        att.runner = Runner(pkg.dir, ctx.hooks.tool_timeout)
     try:
         # prepare
         s = step("prepare")
@@ -416,6 +429,48 @@ def _dump(path: Path, obj) -> None:
     path.write_text(json.dumps(obj, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
 
+def perform(pkg, rep, cfg, params, scope, make_source, run_id, trace, out=None, hooks=None) -> dict:
+    """Попытки прогона (повтор при `consistency_lost`, не больше 2) → {snapshot, document, facts, checks, info}.
+
+    `make_source()` — новый переходник на попытку. Ошибки — исключения (`RunError`, `FATAL`, ошибки модели);
+    код и текст для потребителя — `outcome_of`. Трейс пополняется по ходу и при ошибке.
+    """
+    for n in range(1, 4):
+        ctx = Context(pkg, rep, cfg, params, scope, make_source(), run_id, trace, out, hooks)
+        try:
+            result = _attempt(ctx, Attempt(ctx, n))
+            trace["attempts"].append({"n": n, "error": None})
+            return result
+        except adapter.ConsistencyLost as e:
+            trace["attempts"].append({"n": n, "error": str(e)})
+            if n == 3:
+                raise RunError("consistency_lost", f"данные менялись во время прогона 3 раза: {e}", 3) from None
+
+
+ERRORS = (RunError, LLMError, LLMTruncated, LoopGuard) + FATAL
+
+
+def outcome_of(e: Exception) -> tuple[str, str]:
+    return getattr(e, "code", "run_error"), str(e)
+
+
+def new_trace(run_id, rep, pkg_hash, params, scope, replay=False) -> dict:
+    return {"run_id": run_id, "semconv": SEMCONV, "report": {"id": rep["id"], "package_hash": pkg_hash},
+            "params": params, "scope": scope, "replay": replay, "started_at": _now(),
+            "attempts": [], "steps": [], "checks": [], "outcome": None}
+
+
+def finish_trace(trace) -> None:
+    trace["finished_at"] = _now()
+    calls = [c for s in trace["steps"] for c in s.get("llm_calls", [])]
+    trace["totals"] = {"llm_calls": len(calls),
+                       "cost": sum((c.get("cost") or 0) for c in calls),
+                       "input_tokens": sum((c.get("usage") or {}).get("prompt_tokens") or 0 for c in calls),
+                       "output_tokens": sum((c.get("usage") or {}).get("completion_tokens") or 0 for c in calls)}
+    for s in trace["steps"]:
+        s.pop("_t0", None)
+
+
 def execute(package, params=None, scope=None, source_file=None, out_dir=None, case=None, snapshot_file=None) -> dict:
     """→ {ok, code, errors, out, warnings, _exit}."""
     env = config.environ()
@@ -468,27 +523,15 @@ def execute(package, params=None, scope=None, source_file=None, out_dir=None, ca
             return _fail("config_missing", f"переменная {src_conf.get('dsn_env')} с DSN источника не задана", None, 2)
 
     run_id = uuid.uuid4().hex
-    trace = {"run_id": run_id, "semconv": SEMCONV, "report": {"id": rep["id"], "package_hash": pkg.hash()},
-             "params": params, "scope": scope, "replay": bool(snap_in), "started_at": _now(),
-             "attempts": [], "steps": [], "checks": [], "outcome": None}
-    result = None
+    trace = new_trace(run_id, rep, pkg.hash(), params, scope, bool(snap_in))
+
+    def make_source():
+        if snap_in is not None:
+            return adapter.ReplaySource(snap_in)
+        return postgres_source(pkg, rep, dsn, src_conf, scope)
+
     try:
-        for n in range(1, 4):
-            if snap_in is not None:
-                source = adapter.ReplaySource(snap_in)
-            else:
-                version_sql = pkg.queries["version"].text if "version" in pkg.queries else None
-                source = adapter.PostgresSource(dsn, rep["source"].get("consistency", "none"),
-                                                src_conf.get("schemas") or [], scope, src_conf, version_sql)
-            ctx = Context(pkg, rep, cfg, params, scope, source, run_id, trace, out)
-            try:
-                result = _attempt(ctx, Attempt(ctx, n))
-                trace["attempts"].append({"n": n, "error": None})
-                break
-            except adapter.ConsistencyLost as e:
-                trace["attempts"].append({"n": n, "error": str(e)})
-                if n == 3:
-                    raise RunError("consistency_lost", f"данные менялись во время прогона 3 раза: {e}", 3) from None
+        result = perform(pkg, rep, cfg, params, scope, make_source, run_id, trace, out)
         snap, doc = result["snapshot"], result["document"]
         if snap_in is None:
             adapter.write_snapshot(out / "snapshot.json.gz", snap)
@@ -507,7 +550,7 @@ def execute(package, params=None, scope=None, source_file=None, out_dir=None, ca
         return _fail(e.code, str(e), out, e.exit_code)
     except FATAL as e:
         trace["outcome"] = {"status": "failed", "code": e.code, "message": str(e)}
-        return _fail(e.code, str(e), out, 1 if isinstance(e, adapter.SnapshotMiss) else 3)
+        return _fail(e.code, str(e), out, 1 if isinstance(e, (adapter.SnapshotMiss, ToolTimeout)) else 3)
     except (LLMError, LLMTruncated) as e:
         trace["outcome"] = {"status": "failed", "code": e.code, "message": str(e)}
         return _fail(e.code, str(e), out, 3)
@@ -518,15 +561,15 @@ def execute(package, params=None, scope=None, source_file=None, out_dir=None, ca
         trace["outcome"] = {"status": "interrupted", "code": "interrupted"}
         return _fail("interrupted", "прогон прерван", out, 130)
     finally:
-        trace["finished_at"] = _now()
-        calls = [c for s in trace["steps"] for c in s.get("llm_calls", [])]
-        trace["totals"] = {"llm_calls": len(calls),
-                           "cost": sum((c.get("cost") or 0) for c in calls),
-                           "input_tokens": sum((c.get("usage") or {}).get("prompt_tokens") or 0 for c in calls),
-                           "output_tokens": sum((c.get("usage") or {}).get("completion_tokens") or 0 for c in calls)}
-        for s in trace["steps"]:
-            s.pop("_t0", None)
+        finish_trace(trace)
         _dump(out / "trace.json", trace)
+
+
+def postgres_source(pkg, rep, dsn, src_conf, scope):
+    """Переходник Postgres по конфигу источника (`--source` CLI или `sources.<имя>` инсталляции сервиса)."""
+    version_sql = pkg.queries["version"].text if "version" in pkg.queries else None
+    return adapter.PostgresSource(dsn, rep["source"].get("consistency", "none"), src_conf.get("schemas") or [], scope,
+                                  src_conf, version_sql)
 
 
 def _fail(code, message, out, exit_code) -> dict:

@@ -7,8 +7,11 @@
 import importlib.util
 import json
 import os
+import select
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 SAFE_ENV = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR")
@@ -63,31 +66,70 @@ def _schemas(package_dir: Path) -> dict:
     return out
 
 
-class Runner:
-    """Постоянный исполнитель на прогон: `call(tool, args, on_query)` — запросы тула идут в `on_query` (брокер)."""
+class ToolTimeout(Exception):
+    code = "tool_timeout"
 
-    def __init__(self, package_dir: Path):
+
+STDERR_KEEP = 64 * 1024
+
+
+class Runner:
+    """Постоянный исполнитель на прогон: `call(tool, args, on_query)` — запросы тула идут в `on_query` (брокер).
+
+    `timeout` — предел времени одного вызова тула (без времени запросов брокера): превышение — процесс исполнителя
+    завершается, `ToolTimeout`. stderr вычитывается отдельным потоком (последние 64 КиБ — `stderr_tail()`), чтобы
+    вывод кода пакета не блокировал протокол.
+    """
+
+    def __init__(self, package_dir: Path, timeout: float | None = None):
+        self.timeout = timeout
         self.proc = subprocess.Popen([sys.executable, "-B", "-P", "-m", "neral_reports.executor", "--serve"],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                     text=True, env=_env(), cwd=str(package_dir), bufsize=1)
+                                     env=_env(), cwd=str(package_dir))
+        self._buf = b""
+        self._err = bytearray()
+        self._err_thread = threading.Thread(target=self._drain, daemon=True)
+        self._err_thread.start()
         self._send({"op": "load", "package": str(package_dir)})
-        self.loaded = self._recv()
+        self.loaded = self._recv(self.timeout)
+
+    def _drain(self):
+        for chunk in iter(lambda: self.proc.stderr.read1(65536), b""):
+            self._err += chunk
+            if len(self._err) > STDERR_KEEP:
+                del self._err[:-STDERR_KEEP]
+
+    def stderr_tail(self) -> str:
+        return bytes(self._err).decode("utf-8", "replace")
 
     def _send(self, msg):
-        self.proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
+        self.proc.stdin.write((json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8"))
         self.proc.stdin.flush()
 
-    def _recv(self) -> dict:
-        line = self.proc.stdout.readline()
-        if not line:
-            err = self.proc.stderr.read()[-2000:] if self.proc.poll() is not None else ""
-            raise RuntimeError(f"исполнитель кода пакета завершился: {err.strip()}")
+    def _recv(self, timeout: float | None) -> dict:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        fd = self.proc.stdout.fileno()
+        while b"\n" not in self._buf:
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is not None and left <= 0:
+                self.kill()
+                raise ToolTimeout(f"вызов тула дольше {timeout:g} с — исполнитель остановлен")
+            ready, _, _ = select.select([fd], [], [], left)
+            if not ready:
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                self.proc.wait(5)
+                self._err_thread.join(1)
+                raise RuntimeError(f"исполнитель кода пакета завершился: {self.stderr_tail().strip()[-2000:]}")
+            self._buf += chunk
+        line, self._buf = self._buf.split(b"\n", 1)
         return json.loads(line)
 
     def call(self, tool: str, args: dict, on_query) -> dict:
         self._send({"op": "call", "tool": tool, "args": args})
         while True:
-            m = self._recv()
+            m = self._recv(self.timeout)
             if m["op"] == "query":
                 try:
                     self._send({"op": "rows", "rows": on_query(m)})
@@ -96,12 +138,18 @@ class Runner:
             else:
                 return m
 
+    def kill(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(5)
+
     def close(self):
         try:
             self.proc.stdin.close()
             self.proc.wait(5)
         except Exception:  # noqa: BLE001
-            self.proc.kill()
+            self.kill()
+        self._err_thread.join(1)
 
 
 def _serve() -> None:
