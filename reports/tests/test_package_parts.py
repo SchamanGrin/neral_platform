@@ -27,7 +27,7 @@ class ToolSchema(unittest.TestCase):
         self.assertFalse(p["additionalProperties"])
         self.assertEqual(p["properties"]["seg"], {"type": "string", "description": "сегмент."})
         self.assertEqual(p["properties"]["n"]["type"], ["integer", "null"])
-        self.assertEqual(p["properties"]["kind"]["enum"], ["a", "b", None])
+        self.assertEqual(p["properties"]["kind"]["anyOf"], [{"type": "string", "enum": ["a", "b"]}, {"type": "null"}])
         self.assertEqual(p["properties"]["items"]["items"], {"type": "number"})
 
     def test_unsupported(self):

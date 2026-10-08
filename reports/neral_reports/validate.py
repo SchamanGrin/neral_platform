@@ -11,7 +11,7 @@ from pathlib import Path
 
 import jsonschema
 
-from . import defaults, executor, sqlbuild, stdtools, writeschema
+from . import defaults, executor, sqlbuild, stdtools, toolschema, writeschema
 from .package import Issue, Package, load_package, resolved
 
 FORMAT_MAJOR = 1
@@ -95,7 +95,7 @@ class Checker:
                     if a not in sch["properties"]:
                         self.add("report.yaml", base + ["args", a], "unknown_arg", f"тул {tname}: аргумента {a} нет")
                 for a in sch["required"]:
-                    if a not in args and "null" not in str(sch["properties"][a].get("type")):
+                    if a not in args and not toolschema.is_nullable(sch["properties"][a]):
                         self.add("report.yaml", base + ["args"], "missing_arg", f"тул {tname}: нет аргумента {a}")
             elif tname not in known_tools:
                 self.add("report.yaml", base + ["tool"], "unknown_tool", f"расчёт {alias}: тул {tname} не найден")

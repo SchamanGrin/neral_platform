@@ -24,6 +24,7 @@
         "provider": {"type": "object"},
         "temperature": {"type": "number", "minimum": 0},
         "seed": {"type": "integer"},
+        "parallel_tool_calls": {"type": "boolean"},
         "max_tokens": {"type": "integer", "minimum": 1}
       }
     },

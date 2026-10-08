@@ -43,11 +43,16 @@ def _type_schema(tool: str, arg: str, ann) -> dict:
 
 def _nullable(s: dict) -> dict:
     s = dict(s)
+    if "enum" in s:   # перечень — через anyOf: [T, "null"] вместе с enum Anthropic отвергает
+        desc = s.pop("description", None)
+        return {"anyOf": [s, {"type": "null"}], **({"description": desc} if desc else {})}
     t = s["type"]
     s["type"] = (t if isinstance(t, list) else [t]) + (["null"] if "null" not in (t if isinstance(t, list) else [t]) else [])
-    if "enum" in s and None not in s["enum"]:
-        s["enum"] = s["enum"] + [None]
     return s
+
+
+def is_nullable(s: dict) -> bool:
+    return "null" in str(s.get("type")) or any(x.get("type") == "null" for x in s.get("anyOf", []))
 
 
 def parse_docstring(doc: str) -> tuple[str, dict[str, str]]:

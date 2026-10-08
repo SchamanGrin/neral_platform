@@ -36,7 +36,8 @@ model:
   id: <модель>
   provider: {order: [<провайдер>], allow_fallbacks: false, require_parameters: true, data_collection: deny, zdr: true}
   temperature: 0
-  seed: 1
+  seed: 1                       # только если провайдер поддерживает seed (у Claude на ZDR — нет)
+  # parallel_tool_calls: false  # только если провайдер поддерживает; иначе маршрутизация отказывает (404)
 tools: [compare, decompose]
 prepare:
   - {as: total, tool: compare, args: {metric: amount, current: "${params.current}", previous: "${params.previous}"}}

@@ -12,13 +12,18 @@ def claim_field_values(spec: dict) -> list[str]:
     return list((spec.get("buckets") or {}).keys())
 
 
+def nullable_enum(values: list) -> dict:
+    """Перечень или null — через anyOf: `{"type": [T, "null"], "enum": [..., null]}` Anthropic отвергает."""
+    return {"anyOf": [{"type": "string", "enum": list(values)}, {"type": "null"}]}
+
+
 def build(claims: dict, slots: list[str]) -> dict:
     props = {}
     for name, spec in claims.get("fields", {}).items():
-        props[name] = {"type": ["string", "null"], "enum": claim_field_values(spec) + [None]}
+        props[name] = nullable_enum(claim_field_values(spec))
     props["kind"] = {"type": "string", "enum": list(claims.get("kinds", {}))}
     props["fact_ids"] = {"type": "array", "items": {"type": "string"}}
-    props["rule"] = {"type": ["string", "null"], "enum": list(claims.get("rules", {})) + [None]}
+    props["rule"] = nullable_enum(list(claims.get("rules", {})))
     claim = {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
     paragraph = {"type": "object", "additionalProperties": False, "required": ["text", "claims"],
                  "properties": {"text": {"type": "string"}, "claims": {"type": "array", "items": {"type": "integer"}}}}

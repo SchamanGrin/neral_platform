@@ -266,9 +266,12 @@ def _system(pkg, rep) -> str:
 def _base_body(rep, run_id) -> dict:
     m = rep["model"]
     body = {"model": m["id"], "provider": m.get("provider"), "temperature": m.get("temperature", 0),
-            "session_id": run_id, "parallel_tool_calls": False}
-    if "seed" in m:
-        body["seed"] = m["seed"]
+            "session_id": run_id}
+    # Необязательные параметры — только если заданы пакетом: при require_parameters провайдеры без их поддержки
+    # отсекаются маршрутизацией. Несколько вызовов тулов в одном ответе цикл и так выполняет по порядку.
+    for k in ("seed", "parallel_tool_calls"):
+        if k in m:
+            body[k] = m[k]
     if m.get("max_tokens"):
         body["max_tokens"] = m["max_tokens"]
     return body
