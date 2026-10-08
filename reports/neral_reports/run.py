@@ -240,6 +240,9 @@ class Hooks:
     def step(self, name: str, n: int, total: int) -> None:
         pass
 
+    def executor_stderr(self, text: str) -> None:
+        """Последние 64 КиБ stderr исполнителя кода пакета (журнал сервиса)."""
+
 
 class Context:
     def __init__(self, pkg, rep, cfg, params, scope, source, run_id, trace, out_dir, hooks=None):
@@ -422,6 +425,7 @@ def _attempt(ctx: Context, att: Attempt):
     finally:
         if att.runner:
             att.runner.close()
+            ctx.hooks.executor_stderr(att.runner.stderr_tail())
         ctx.source.close()
 
 
