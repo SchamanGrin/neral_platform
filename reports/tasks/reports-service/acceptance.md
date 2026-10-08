@@ -68,7 +68,7 @@ REPORTS_REPO=../reports REPORTS_TAG=<тег> .venv/bin/pytest tests/reports/repo
 | T33 | A20 | R24 | preflight со своего и чужого origin; запрос с `Origin` без токена | CORS только своему; `401` | локально | `test_auth.py::test_T33_…` |
 | T34 | A19 | R19, R22 | заголовки `/embed`, `/r`, `/documents` | `frame-ancestors` — только `origins`; `Referrer-Policy: no-referrer` | локально | `test_auth.py::test_T34_…` |
 | T35 | A18 | R20 | `GET /widget/neral-report.js` | один ES-модуль, проверка `customElements.get` | локально | `test_embed.py::test_T35_…` |
-| T36 | A18 | R20, R21, R19 | голая страница, `mode=button` → клик | прогресс в `[part=status]`, события `started`, `ready`; новая вкладка `/documents/…` с листами, кода в адресе нет | локально, браузер | `test_embed.py::test_T36_…` |
+| T36 | A18 | R20, R21, R19 | голая страница, `mode=button` → клик | прогресс в `[part=status]`, события `started`, `ready`; новая вкладка `/documents/…` того же браузера с листами, кода в адресе нет (решение владельца, этап 4) | локально, браузер | `test_embed.py::test_T36_…` |
 | T37 | A18 | R21 | `mode=inline`, документ в слоте → смена `context` → «Обновить» | документ и метка «Данные…» без вызова модели; история; «Сформировать» без вызова модели; «Обновить» — новый прогон, `refreshed` | локально, браузер | `test_embed.py::test_T37_…` |
 | T38 | A19 | R22 | iframe на своём хосте + фрейм чужого origin шлёт `refresh` / `context` | `ready` хосту; чужие сообщения не запускают прогон; `refresh` хоста — запускает | локально, браузер | `test_embed.py::test_T38_…` |
 | T39 | A19 | R22 | iframe на чужом origin | в консоли — отказ `frame-ancestors`, сообщений нет | локально, браузер | `test_embed.py::test_T39_…` |
