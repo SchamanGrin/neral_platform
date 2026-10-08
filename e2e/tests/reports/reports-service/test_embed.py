@@ -216,3 +216,7 @@ def test_T41_link_read_only_and_code_removed(service_factory):
         assert "code=" not in ch.eval("location.href"), "код остался в адресе"
         assert not ch.eval("document.querySelector('[contenteditable=\"true\"], input, textarea')"), \
             "страница по ссылке позволяет править"
+    with Chrome() as ch:                                         # ссылка живёт, пока жив документ (О3)
+        ch.open(f"{svc.url}/r/{did}?code={code}")
+        assert ch.ready_state == "1" and ch.eval("document.querySelectorAll('.nr-sheet').length") >= 1, \
+            "ссылка на документ не открылась повторно"

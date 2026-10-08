@@ -65,6 +65,9 @@ def test_T50_stand_healthy_only_caddy_outside(stand):
             assert c["HostConfig"]["RestartPolicy"]["Name"] == "unless-stopped", name
             assert c["State"].get("Health"), f"у {name} нет healthcheck"
     assert cs["reports"]["Config"]["User"] not in ("", "0", "root"), "сервис работает от root"
+    probe = "ls /ms-playwright 2>/dev/null; command -v chrome-headless-shell chromium 2>/dev/null; echo"
+    found = stand.compose("exec", "-T", "worker", "sh", "-c", probe + "; env | grep -i chrome || true").stdout
+    assert "chrome" in found.lower(), "в образе исполнителя нет браузера для проверки правки (О1, R30)"
     with stand.client() as c:
         h = c.get("/health")
         assert h.status_code == 200 and h.json()["version"] == stand.tag, h.text
