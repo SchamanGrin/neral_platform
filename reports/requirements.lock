@@ -1,0 +1,5 @@
+# Закреплённые версии с хэшами (R28). Колёса psycopg и PyYAML — локальные; jsonschema и его зависимости
+# (attrs, pyrsistent — для jsonschema 4.10) для поставки нужно скачать по команде владельца и дописать хэши сюда.
+pyyaml==6.0.1 --hash=sha256:6c22bec3fbe2524cde73d7ada88f6566758a8f7227bfbf93a408a9d86bcc12a0
+psycopg==3.2.10 --hash=sha256:ab5caf09a9ec42e314a21f5216dbcceac528e0e05142e42eea83a3b28b320ac3
+psycopg-binary==3.2.10 --hash=sha256:14bcbcac0cab465d88b2581e43ec01af4b01c9833e663f1352e05cb41be19e44

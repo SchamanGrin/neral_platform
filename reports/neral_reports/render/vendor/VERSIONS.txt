@@ -1,0 +1,18 @@
+# Сторонние файлы визуала — скачаны 2026-10-07T18:33:57Z
+package fontsource-golos-text-5.3.0
+package vega-6.4.0
+package vega-embed-7.3.0
+package vega-lite-6.4.3
+
+15a5cbadfc1aa7a541651600b757bf7b67bce4e145b3239de072db5427889605  fonts/golos-text-cyrillic-400-normal.woff2
+22337b726df83521c7f6b2709e4717116eb53106c6140b45d751f36910191ecc  fonts/golos-text-cyrillic-500-normal.woff2
+1df9c46f33069094b4769bd2f5f04c5c37e4ce74c77bf062f3bb476d93cc3c2b  fonts/golos-text-cyrillic-600-normal.woff2
+42db867ddf4b8b025cb2681a796c8c34633e14f77077c5c5ad950383e357a6f5  fonts/golos-text-cyrillic-700-normal.woff2
+c8246f55dbddb17ceab94b8de2dbcf326dc189f3bc5a8c13d7b14ad05d7d1d81  fonts/golos-text-latin-400-normal.woff2
+779e46588bc6f5f18918dcdf87d609a8053e1c925abd9e94d2b46b0254f36b24  fonts/golos-text-latin-500-normal.woff2
+ecd56e7dae8376b32caffd25e5c5e1b37cc400ee6d4d838383cff9454d4e9a48  fonts/golos-text-latin-600-normal.woff2
+1ac7742b82900b38b483fb65691e8fb786ba16f6c5cae677aa63a128286ce853  fonts/golos-text-latin-700-normal.woff2
+54dcae300688bccf111e43c818a6ee2261d10fc8d7eb5b9c9aa2a1e9b03189c9  fonts/OFL-golos-text.txt
+b1455caba2fb1a72fb46025ba0ba1316e2dbc7f0dd40a3f6040172bf9c08ba91  js/vega-embed.min.js
+35a9821df838825b05a6a73e9414b58747a1b18321583858ed903c66393a5c7e  js/vega-lite.min.js
+8f6a3587cf8d4f42c7e08120e3eb05d067e746d554e39d2dcf52acc0bd5ba28f  js/vega.min.js
