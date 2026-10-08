@@ -8,8 +8,11 @@ dependencies = ["pytest", "httpx"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "--import-mode=importlib -ra"
 markers = [
     "local: только локальный стенд",
     "destructive: ломает или пересоздаёт данные — только локально",
     "server: допустим против боевого сервера, данные не меняет",
+    "live: обращается к платной внешней модели — только по команде владельца (E2E_LIVE=1)",
 ]
