@@ -183,6 +183,8 @@ def test_T58_link_scoped_and_revocable(svc):
         r = c.delete(f"/v1/codes/{link['id']}")
         assert r.status_code in (200, 204), r.text
     problem(httpx.post(svc.url + "/v1/codes:exchange", json={"code": link["code"]}), 401, "unauthenticated")
+    with svc.client(ex.json()["token"]) as stale:                # токен, обменянный до отзыва
+        problem(stale.get(f"/v1/documents/{mine}"), 401, "unauthenticated")
 
 
 def test_T33_cors_only_installation_origins(service_factory):

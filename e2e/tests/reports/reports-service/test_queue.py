@@ -119,9 +119,46 @@ def test_T15_executor_has_no_service_secrets(service_factory):
     dump = probe.read_text()
     env = json.loads(dump)
     assert "LLM_API_KEY" not in env and svc.llm_key not in dump, "исполнителю передан ключ модели"
-    assert svc.pg.password not in json.dumps({k: v for k, v in env.items() if k != "SRC_MAIN_DSN"}), \
-        "исполнителю передан пароль базы сервиса"
+    assert svc.pg.password not in dump, "исполнителю передан пароль базы сервиса"
+    assert "SRC_MAIN_DSN" not in env and svc.source_pw not in dump, "исполнителю передан DSN источника (R9: брокер)"
     assert svc.server_key not in dump and "REPORTS_KEY_CI_SHA256" not in env
+
+
+SLEEP_TOOL = '''
+
+@tool
+def sleepy(q: Query, current: str) -> Facts:
+    """Зависший тул.
+
+    Args:
+        current: текущий период.
+    """
+    import sys, time
+    sys.stderr.write("x" * 1_000_000)                          # большой stderr не должен блокировать прогон
+    time.sleep(600)
+    return Facts()
+'''
+
+
+def test_T64_tool_timeout(service_factory):
+    """R9: тул дольше `tool_timeout_s` — прогон `failed` `tool_timeout`, исполнитель свободен для следующего."""
+    svc = service_factory()
+    hang = sales_package().copy()
+    hang.files["report.yaml"]["id"] = "hang"
+    hang.files["tools.py"] += SLEEP_TOOL
+    hang.files["report.yaml"]["tools"].append("sleepy")
+    hang.files["report.yaml"]["prepare"].append({"as": "hang", "tool": "sleepy", "args": {"current": "${params.current}"}})
+    svc.add_package()
+    svc.add_package(hang, "hang")
+    svc.write_installation(limits={"runs_parallel": 2, "public_runs_per_ip_hour": 100, "tool_timeout_s": 3})
+    svc.start()
+    with svc.client(svc.token()) as c:
+        t0 = time.monotonic()
+        st = svc.wait_run(c, svc.start_run(c, report="hang").json()["run_id"], timeout=60)
+        took = time.monotonic() - t0
+        assert st["status"] == "failed" and st["error"]["code"] == "tool_timeout", st
+        assert took < 33, f"зависший тул держал прогон {took:.0f} с при пределе 3 с"
+        svc.run_ok(c)                                            # тот же исполнитель берёт следующий прогон
 
 
 def test_T16_key_limit_is_budget_exhausted(service_factory):

@@ -50,13 +50,44 @@ def service_exe() -> Path:
     return Path(repo) / ".venv" / "bin" / "reports-service"
 
 
-def reader_dsn(db, schemas=("data",)) -> tuple[str, str]:
-    """Роль источника только на чтение (R4): `SELECT` схем данных, не владелец, без `BYPASSRLS`. → (DSN, пароль)."""
+# Политика RLS источника (спецификация 3.7): таблица со столбцом `tenant` видна только в области из
+# `reports.scope`, которую переходник ставит в каждой транзакции; прочие таблицы — целиком.
+RLS_SQL = """
+DO $$ DECLARE t record; BEGIN
+  FOR t IN SELECT c.oid::regclass AS rel, EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid
+             AND a.attname = 'tenant' AND NOT a.attisdropped) AS has_tenant
+           FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE c.relkind = 'r' AND n.nspname = ANY(SCHEMAS) LOOP
+    EXECUTE format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY', t.rel);
+    IF t.has_tenant THEN
+      EXECUTE format('CREATE POLICY scope_rows ON %s FOR SELECT USING (tenant = '
+        '(nullif(current_setting(''reports.scope'', true), '''')::jsonb ->> ''scope_tenant''))', t.rel);
+    ELSE
+      EXECUTE format('CREATE POLICY all_rows ON %s FOR SELECT USING (true)', t.rel);
+    END IF;
+  END LOOP;
+END $$;
+"""
+
+
+def reader_dsn(db, schemas=("data",), rls: bool = True) -> tuple[str, str]:
+    """Роль источника только на чтение (R4): `SELECT` схем данных, не владелец, без `BYPASSRLS`; таблицы под RLS.
+
+    Возвращает (DSN, пароль); повторный вызов для той же базы — та же роль (несколько сервисов на одном источнике)."""
+    if getattr(db, "_reader", None):
+        return db._reader
     role, pw = f"rd_{db.name}", secrets.token_hex(12)
     grants = "".join(f"GRANT USAGE ON SCHEMA {s} TO {role}; GRANT SELECT ON ALL TABLES IN SCHEMA {s} TO {role};"
                      for s in schemas)
     db.sql(f"CREATE ROLE {role} LOGIN PASSWORD '{pw}'; GRANT CONNECT ON DATABASE {db.name} TO {role};" + grants)
-    return f"postgresql://{role}:{pw}@127.0.0.1:{db.server.port}/{db.name}", pw
+    if rls:
+        db.sql(RLS_SQL.replace("SCHEMAS", "ARRAY[" + ",".join(f"'{s}'" for s in schemas) + "]"))
+    db._reader = (f"postgresql://{role}:{pw}@127.0.0.1:{db.server.port}/{db.name}", pw)
+    return db._reader
+
+
+def role_of(dsn: str) -> str:
+    return dsn.split("//", 1)[1].split(":", 1)[0]
 
 
 def public_package(pkg: Package | None = None) -> Package:

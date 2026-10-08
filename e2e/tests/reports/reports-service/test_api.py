@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from report_engine_pkgs import DATA_SQL, SCOPE_T1, sales_package
-from rs_kit import REPORT, Gate, doc_values, document_id, problem, reader_dsn, sse_events
+from rs_kit import REPORT, Gate, doc_values, document_id, problem, reader_dsn, role_of, sse_events
 
 pytestmark = pytest.mark.local
 
@@ -152,9 +152,45 @@ def test_T57_unsafe_source_role_rejected(service_factory, source_db):
                 problem(r, 404, "report_not_found")
         assert not svc.stub.requests, f"{name}: прогон на небезопасном источнике дошёл до модели"
         svc.stop()
-    safe = service_factory().start()                             # роль только на чтение — прогон идёт
+    safe = service_factory().start()                             # роль только на чтение с RLS — прогон идёт
     with safe.client(safe.token()) as c:
         safe.run_ok(c)
+        role = role_of(safe.source_dsn)
+        source_db.sql(f"GRANT UPDATE ON ALL TABLES IN SCHEMA data TO {role}")   # права расширили после sync
+        calls = len(safe.stub.requests)
+        st = safe.wait_run(c, safe.start_run(c, context={"after": "grant"}).json()["run_id"])
+    assert st["status"] == "failed" and st["error"]["code"] == "source_unsafe", f"прогон не перепроверил роль: {st}"
+    assert len(safe.stub.requests) == calls, "прогон на расширенной роли дошёл до модели"
+
+
+def test_T57b_table_without_rls_rejected(service_factory, pg):
+    """R4: `row_security: required` — таблица схем источника без RLS отвергается при `sync`."""
+    plain = pg.create_db()
+    plain.sql(DATA_SQL)
+    svc = service_factory()
+    svc.env_extra["SRC_MAIN_DSN"] = reader_dsn(plain, rls=False)[0]
+    svc.start(sync=False)
+    r = svc.sync()
+    assert "source_unsafe" in r.text, f"таблица без RLS не отвергнута: {r.status_code} {r.text[:300]}"
+
+
+def test_T63_rls_guards_unfiltered_query(service_factory, source_db):
+    """R4, спецификация 3.7: ошибка фильтра в SQL пакета не раскрывает чужую область — строки режет база."""
+    pkg = sales_package().copy()
+    pkg.files["queries.sql"] = pkg.files["queries.sql"].replace(
+        "WHERE tenant = :scope_tenant GROUP BY period ORDER BY period;",
+        "WHERE tenant = :scope_tenant OR true GROUP BY period ORDER BY period;")   # «ошибка автора пакета»
+    assert "OR true" in pkg.files["queries.sql"]
+    svc = service_factory()
+    svc.add_package(pkg)
+    svc.start()
+    with svc.client(svc.token()) as c:
+        values = doc_values(_version(svc, c, svc.run_ok(c)).get("document", {}))
+    assert 400 in values and not {7000, 9000, 7400, 9400} & set(values), f"чужая область в документе: {values[:20]}"
+    role = role_of(svc.source_dsn)
+    assert source_db.server.psql(source_db.name, f"SET ROLE {role}; SELECT count(*) FROM data.sales") == "0", \
+        "прямой SQL под ролью источника без области читает строки"
+
 
 
 def test_T59_package_artifact_survives_catalog_removal(svc):
@@ -163,18 +199,41 @@ def test_T59_package_artifact_survives_catalog_removal(svc):
     with svc.client(svc.token()) as c:
         did = document_id(svc.run_ok(c))
         shutil.rmtree(svc.packages_dir / REPORT)                 # каталог пакета удалён без sync
+        svc.restart_api()                                        # в памяти процессов артефакта нет
+        for w in list(svc.workers):
+            svc.kill_worker(w)
+        svc.start_worker()
         h = c.get(f"/v1/documents/{did}/versions/1/html")
         assert h.status_code == 200 and "nr-doc" in h.text, f"HTML версии зависит от каталога: {h.status_code}"
         svc.run_ok(c)                                            # опубликованная версия исполняется из артефакта
 
 
-def test_T7_double_submit_same_run(svc):
-    with svc.client(svc.token()) as c:
+def test_T7_double_submit_same_run(service_factory):
+    """R6: прогон держит заглушка — повтор подряд и восемь одновременных запросов дают один прогон."""
+    gate = Gate()
+    svc = service_factory(gate).start()
+    tok = svc.token()
+    with svc.client(tok) as c:
         a, b = svc.start_run(c), svc.start_run(c)
         assert a.status_code == 202 and b.status_code == 202, (a.text, b.text)
         assert a.json()["run_id"] == b.json()["run_id"], "двойное нажатие дало два прогона"
+    ids, start = [], threading.Barrier(8)
+
+    def burst():
+        with svc.client(tok) as cc:
+            start.wait()
+            r = svc.start_run(cc, context={"node": "n:9"})
+            ids.append(r.json().get("run_id") if r.status_code == 202 else r.status_code)
+    threads = [threading.Thread(target=burst) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    gate.open()
+    assert len(set(ids)) == 1 and len(ids) == 8, f"одновременные одинаковые запросы дали разные прогоны: {ids}"
+    with svc.client(tok) as c:
         svc.wait_run(c, a.json()["run_id"])
-    assert _queue_rows(svc) == 1
+    assert _queue_rows(svc) == 2
 
 
 def test_T8_scope_from_body_ignored(svc):

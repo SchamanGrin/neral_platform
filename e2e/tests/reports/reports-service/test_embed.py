@@ -12,7 +12,8 @@ import httpx
 import pytest
 
 from lib.chrome import Chrome
-from rs_kit import INSTALLATION, REPORT, Gate, HostServer, document_id, page_targets, runs_count, wait_js
+from rs_kit import (INSTALLATION, REPORT, Gate, HostServer, document_id, page_targets, public_package, runs_count,
+                    wait_js)
 
 pytestmark = pytest.mark.local
 
@@ -115,6 +116,46 @@ def test_T37_inline_slot_refresh_context(service_factory, host):
         ch.eval(part("refresh") + ".click()")
         wait_js(ch, "window.__events.some(e => e.type === 'refreshed')", timeout=120, what="событие refreshed")
         assert runs_count(svc) == runs + 1, "«Обновить» не запустило новый прогон"
+
+
+def public_widget_page(svc, context: dict) -> str:
+    """Виджет инсталляции `public` без `tokenProvider`: токен и метку `sub` виджет берёт сам (R16, R20)."""
+    return f"""<!doctype html><html><head><meta charset="utf-8"></head><body>
+<neral-report id="w" report="sales_public" mode="inline" api="{svc.url}" installation="{INSTALLATION}" slot="personal">
+</neral-report>
+<script type="module">
+window.__events = [];
+const w = document.getElementById("w");
+for (const t of ["started", "ready", "error", "refreshed"])
+  w.addEventListener("neral-report:" + t, (e) => window.__events.push({{type: t, detail: e.detail ?? null}}));
+await import("{svc.url}/widget/neral-report.js");
+await customElements.whenDefined("neral-report");
+w.context = {json.dumps(context)};
+{READY}
+</script></body></html>"""
+
+
+def test_T62_public_widget_keeps_personal_slot(service_factory, host):
+    """R16, R20: аноним сформировал отчёт в личном слоте; после перезагрузки страницы виджет показывает его без модели."""
+    svc = service_factory(origins=(host.origin,))
+    svc.add_package()
+    pub = public_package()
+    pub.files["report.yaml"]["id"] = "sales_public"
+    svc.add_package(pub, "sales_public")
+    svc.write_installation(mode="public", keys={})
+    svc.start()
+    url = host.page("/public.html", public_widget_page(svc, {"node": "n:6"}))
+    with Chrome() as ch:
+        ch.open(url)
+        wait_js(ch, part("generate"), what="«Сформировать» в пустом слоте")
+        ch.eval(part("generate") + ".click()")
+        wait_js(ch, part("document"), timeout=120, what="документ после формирования")
+        calls, runs = len(svc.stub.requests), runs_count(svc)
+        ch.eval("location.reload()")
+        time.sleep(1)
+        wait_js(ch, "document.documentElement.dataset.reportReady === '1'", what="готовность после перезагрузки")
+        wait_js(ch, part("document"), what="документ личного слота после перезагрузки")
+        assert len(svc.stub.requests) == calls and runs_count(svc) == runs, "показ слота после перезагрузки вызвал модель"
 
 
 def embed_page(svc, code: str, foreign_frame: str | None = None) -> str:
