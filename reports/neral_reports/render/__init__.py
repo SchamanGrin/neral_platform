@@ -13,7 +13,7 @@ from importlib import resources
 from pathlib import Path
 
 from .. import __version__
-from ..package import load_package, merge
+from ..package import load_package, merge, resolve_layout
 
 CSP = ("default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; style-src 'unsafe-inline'; "
        "font-src data:; img-src data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none'")
@@ -82,13 +82,36 @@ def _package_assets(pkg_dir: Path) -> dict:
     return {"blocks": blocks, "charts": charts, "assets": assets}
 
 
+EDITS = ("mark", "footnote", "none")
+# Пометка правленых блоков (F6): стиль попадает в страницу только при показе правок — при `none` в HTML нет ни
+# стиля, ни атрибута пометки.
+EDITS_CSS = """.nr-report [data-edited]{position:relative;}
+.nr-report [data-edited="mark"]{box-shadow:-1.6mm 0 0 -0.9mm var(--nr-color-accent);}
+.nr-report [data-edited="footnote"]::after{content:"*";position:absolute;top:0;right:-2.5mm;
+  font-size:var(--nr-size-small);color:var(--nr-color-muted);}
+.nr-edits-note{font-size:var(--nr-size-small);color:var(--nr-color-muted);}"""
+
+
+def edits_mode(pkg_dir: Path) -> str:
+    """`report.yaml → layout.edits` пакета: показ правок в листах и печати; по умолчанию — пометка."""
+    try:
+        rep = load_package(pkg_dir).report or {}
+    except Exception:  # noqa: BLE001
+        rep = {}
+    mode = resolve_layout(rep.get("layout")).get("edits", "mark")
+    return mode if mode in EDITS else "mark"
+
+
 def _json_script(id_: str, obj) -> str:
     text = json.dumps(obj, ensure_ascii=False, sort_keys=True).replace("</", "<\\/")
     return f'<script type="application/json" id="{id_}">{text}</script>'
 
 
-def build_html(doc: dict, pkg_dir: Path) -> str:
+def build_html(doc: dict, pkg_dir: Path, csp: str = CSP, extra: str = "") -> str:
+    """`csp` и `extra` (разметка и скрипты в конце `body`) — для страницы сервиса; файл механизма — без них."""
     pkg_dir = Path(pkg_dir)
+    edits = edits_mode(pkg_dir)
+    shown = edits != "none" and any(b.get("edited") for b in doc.get("blocks", []))
     theme = (doc.get("render") or {}).get("theme") or "default"
     vars_ = theme_vars(pkg_dir, theme)
     theme_css = ".nr-report{" + "".join(f"{k}:{v};" for k, v in sorted(vars_.items())) + "}"
@@ -102,20 +125,22 @@ def build_html(doc: dict, pkg_dir: Path) -> str:
     return "\n".join([
         "<!doctype html>",
         '<html lang="ru"><head><meta charset="utf-8">',
-        f'<meta http-equiv="Content-Security-Policy" content="{CSP}">',
+        f'<meta http-equiv="Content-Security-Policy" content="{csp}">',
         '<meta name="referrer" content="no-referrer">',
         f'<meta name="generator" content="neral-reports {__version__}">',
         f"<title>{title}</title>",
         "<style>", _fonts(pkg_dir), "</style>",
         "<style>", _res("base.css").read_text(encoding="utf-8"), "</style>",
         "<style>", theme_css, "</style>",
+        "<style>", EDITS_CSS if shown else "", "</style>",
         "<style>", own_css, "</style>",
         "</head><body>",
         '<main class="nr-report"></main>',
         _json_script("nr-doc", doc),
-        _json_script("nr-pkg", _package_assets(pkg_dir)),
+        _json_script("nr-pkg", dict(_package_assets(pkg_dir), edits=edits)),
         "<script>", vendor, "</script>",
         "<script>", page_js, "</script>",
+        extra,
         "</body></html>",
     ])
 

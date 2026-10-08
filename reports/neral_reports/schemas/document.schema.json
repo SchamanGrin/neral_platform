@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:neral-reports:document:1",
+  "title": "Документ отчёта — блоки по макету (результат прогона и правленые версии)",
+  "type": "object",
+  "required": ["format_version", "report", "data", "layout", "blocks"],
+  "properties": {
+    "format_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+$"},
+    "report": {
+      "type": "object", "required": ["id", "title"],
+      "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "package_hash": {"type": "string"},
+                     "path": {"type": "string"}}
+    },
+    "data": {"type": "object"},
+    "params": {"type": "object"},
+    "scope": {"type": "object"},
+    "layout": {"type": "object"},
+    "blocks": {"type": "array", "items": {"$ref": "#/$defs/block"}},
+    "claims": {"type": "array"},
+    "checks": {"type": "array"},
+    "status": {"type": "string"},
+    "render": {"type": "object"}
+  },
+  "$defs": {
+    "factIds": {"type": "array", "items": {"type": "string"}},
+    "text": {"type": "string"},
+    "number": {"type": ["number", "string", "boolean", "null"]},
+    "run": {
+      "type": "object", "required": ["text"], "additionalProperties": false,
+      "properties": {"text": {"type": "string"}, "fact_id": {"type": "string"}}
+    },
+    "paragraph": {
+      "type": "object", "required": ["runs"],
+      "properties": {"runs": {"type": "array", "items": {"$ref": "#/$defs/run"}}, "claims": {"type": "array"}}
+    },
+    "cell": {
+      "type": "object", "required": ["col"],
+      "properties": {"col": {"type": "string"}, "text": {"type": ["string", "null"]},
+                     "value": {"$ref": "#/$defs/number"}, "fact_id": {"type": "string"}}
+    },
+    "row": {
+      "type": "object", "required": ["cells"],
+      "properties": {"key": {"type": "array"}, "cells": {"type": "array", "items": {"$ref": "#/$defs/cell"}}}
+    },
+    "block": {
+      "type": "object", "required": ["id", "type"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "type": {"type": "string", "pattern": "^(heading|text|kpi|number|table|chart|methodology|image|page_break|custom:[A-Za-z0-9_-]+)$"},
+        "section": {"type": "string"},
+        "fact_ids": {"$ref": "#/$defs/factIds"},
+        "variant": {"type": "string"},
+        "props": {"type": "object"},
+        "style": {"type": "object"},
+        "error": {"type": "string"},
+        "edited": {"type": "boolean"},
+        "text": {"$ref": "#/$defs/text"},
+        "label": {"type": "string"},
+        "value": {"$ref": "#/$defs/number"},
+        "paragraphs": {"type": "array", "items": {"$ref": "#/$defs/paragraph"}},
+        "columns": {"type": "array", "items": {"type": "string"}},
+        "key": {"type": "array"},
+        "rows": {"type": "array", "items": {"$ref": "#/$defs/row"}},
+        "data": {"type": "object"}
+      }
+    }
+  }
+}

@@ -49,6 +49,18 @@ CREATE TABLE reports.document (
 );
 
 --
+-- Name: document_edit; Type: TABLE; Schema: reports; Owner: -
+--
+
+CREATE TABLE reports.document_edit (
+    document_id text NOT NULL,
+    version integer NOT NULL,
+    author text NOT NULL,
+    changes jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+--
 -- Name: document_version; Type: TABLE; Schema: reports; Owner: -
 --
 
@@ -62,6 +74,25 @@ CREATE TABLE reports.document_version (
     author text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT document_version_status_check CHECK ((status = ANY (ARRAY['generated'::text, 'edited'::text])))
+);
+
+--
+-- Name: layout_check; Type: TABLE; Schema: reports; Owner: -
+--
+
+CREATE TABLE reports.layout_check (
+    id text NOT NULL,
+    package_version_id bigint NOT NULL,
+    document jsonb NOT NULL,
+    blocks jsonb NOT NULL,
+    status text DEFAULT 'queued'::text NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    attempt_id uuid,
+    lease_until timestamp with time zone,
+    result jsonb,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    finished_at timestamp with time zone,
+    CONSTRAINT layout_check_status_check CHECK ((status = ANY (ARRAY['queued'::text, 'running'::text, 'succeeded'::text, 'failed'::text])))
 );
 
 --
@@ -246,6 +277,13 @@ ALTER TABLE ONLY reports.access_code
     ADD CONSTRAINT access_code_pkey PRIMARY KEY (id);
 
 --
+-- Name: document_edit document_edit_pkey; Type: CONSTRAINT; Schema: reports; Owner: -
+--
+
+ALTER TABLE ONLY reports.document_edit
+    ADD CONSTRAINT document_edit_pkey PRIMARY KEY (document_id, version);
+
+--
 -- Name: document document_pkey; Type: CONSTRAINT; Schema: reports; Owner: -
 --
 
@@ -258,6 +296,13 @@ ALTER TABLE ONLY reports.document
 
 ALTER TABLE ONLY reports.document_version
     ADD CONSTRAINT document_version_pkey PRIMARY KEY (document_id, version);
+
+--
+-- Name: layout_check layout_check_pkey; Type: CONSTRAINT; Schema: reports; Owner: -
+--
+
+ALTER TABLE ONLY reports.layout_check
+    ADD CONSTRAINT layout_check_pkey PRIMARY KEY (id);
 
 --
 -- Name: package package_pkey; Type: CONSTRAINT; Schema: reports; Owner: -
@@ -334,6 +379,12 @@ CREATE INDEX document_slot ON reports.document USING btree (slot_key, created_at
 CREATE INDEX document_version_snapshot ON reports.document_version USING btree (snapshot_id);
 
 --
+-- Name: layout_check_active; Type: INDEX; Schema: reports; Owner: -
+--
+
+CREATE INDEX layout_check_active ON reports.layout_check USING btree (created_at) WHERE (status = ANY (ARRAY['queued'::text, 'running'::text]));
+
+--
 -- Name: run_active; Type: INDEX; Schema: reports; Owner: -
 --
 
@@ -383,6 +434,13 @@ ALTER TABLE ONLY reports.access_code
     ADD CONSTRAINT access_code_document_id_fkey FOREIGN KEY (document_id) REFERENCES reports.document(id) ON DELETE CASCADE;
 
 --
+-- Name: document_edit document_edit_document_id_version_fkey; Type: FK CONSTRAINT; Schema: reports; Owner: -
+--
+
+ALTER TABLE ONLY reports.document_edit
+    ADD CONSTRAINT document_edit_document_id_version_fkey FOREIGN KEY (document_id, version) REFERENCES reports.document_version(document_id, version) ON DELETE CASCADE;
+
+--
 -- Name: document_version document_version_document_id_fkey; Type: FK CONSTRAINT; Schema: reports; Owner: -
 --
 
@@ -402,6 +460,13 @@ ALTER TABLE ONLY reports.document_version
 
 ALTER TABLE ONLY reports.document_version
     ADD CONSTRAINT document_version_snapshot_id_fkey FOREIGN KEY (snapshot_id) REFERENCES reports.snapshot(id);
+
+--
+-- Name: layout_check layout_check_package_version_id_fkey; Type: FK CONSTRAINT; Schema: reports; Owner: -
+--
+
+ALTER TABLE ONLY reports.layout_check
+    ADD CONSTRAINT layout_check_package_version_id_fkey FOREIGN KEY (package_version_id) REFERENCES reports.package_version(id);
 
 --
 -- Name: package package_version_id_fkey; Type: FK CONSTRAINT; Schema: reports; Owner: -

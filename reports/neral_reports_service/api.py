@@ -21,7 +21,7 @@ from starlette.routing import Route
 
 from neral_reports import canon
 
-from . import API_VERSION, access, auth, config, db, metrics, version, web
+from . import API_VERSION, access, auth, config, db, edits, metrics, version, web
 from .db import Jsonb
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -459,33 +459,102 @@ async def get_slot(request: Request):
     return ok(await sync(_slot, p, request.query_params))
 
 
-def _put_version(p: auth.Principal, doc_id: str, body: dict) -> dict:
-    """Новая неизменяемая версия `edited` (R26); журнал правок и проверка раскладки — веха М3."""
+def _edit_prepare(p: auth.Principal, doc_id: str, body: dict) -> tuple[dict, dict, list[dict]]:
+    """Проверка правки до раскладки: права, схема, базовая версия → (прежняя версия, новый документ, изменения)."""
     need(p, "editor")
     base, document = body.get("base_version"), body.get("document")
     if not isinstance(base, int) or isinstance(base, bool):
         raise Problem(422, "invalid_document", "нужно base_version — номер версии, от которой правка")
-    if not isinstance(document, dict) or not isinstance(document.get("blocks"), list):
-        raise Problem(422, "invalid_document", "document — документ отчёта с полем blocks")
+    with db.pool().conn() as c:
+        _load_doc(p, doc_id, c)
+        last = db.one(c, "SELECT * FROM reports.document_version WHERE document_id = %s ORDER BY version DESC "
+                         "LIMIT 1", doc_id)
+    _check_base(last, base)
+    try:
+        new_doc, changes = edits.apply(last["document"], document)
+    except edits.InvalidEdit as e:
+        raise Problem(422, "invalid_document", str(e), **({"block_id": e.block_id} if e.block_id else {})) from None
+    return last, new_doc, changes
+
+
+def _check_base(last: dict | None, base: int) -> None:
+    if last is None or last["version"] != base:
+        raise Problem(409, "version_conflict", f"последняя версия — {last['version'] if last else None}, "
+                                               f"правка от {base}", current_version=last and last["version"])
+
+
+def _layout_enqueue(last: dict, new_doc: dict, blocks: list[str]) -> str:
+    lid = "l_" + uuid.uuid4().hex
+    with db.pool().conn() as c:
+        db.run(c, "INSERT INTO reports.layout_check (id, package_version_id, document, blocks) VALUES (%s, %s, %s, %s)",
+               lid, last["package_version_id"], Jsonb(new_doc), Jsonb(blocks))
+    return lid
+
+
+def _layout_take(lid: str, final: bool) -> dict | None:
+    """Результат проверки или None, пока идёт; готовую (и брошенную по сроку) задачу удаляет."""
+    with db.pool().conn() as c:
+        row = db.one(c, "SELECT status, result FROM reports.layout_check WHERE id = %s", lid)
+        if row and (row["status"] in ("succeeded", "failed") or final):
+            db.run(c, "DELETE FROM reports.layout_check WHERE id = %s", lid)
+    if row is None or row["status"] not in ("succeeded", "failed"):
+        return None
+    return row
+
+
+def _edit_commit(p: auth.Principal, doc_id: str, last: dict, new_doc: dict, changes: list[dict]) -> dict:
     with db.pool().conn() as c:
         _load_doc(p, doc_id, c)
         db.one(c, "SELECT id FROM reports.document WHERE id = %s FOR UPDATE", doc_id)
-        last = db.one(c, "SELECT * FROM reports.document_version WHERE document_id = %s ORDER BY version DESC "
-                         "LIMIT 1", doc_id)
-        if last is None or last["version"] != base:
-            raise Problem(409, "version_conflict", f"последняя версия — {last['version'] if last else None}, "
-                                                   f"правка от {base}", current_version=last and last["version"])
+        cur = db.one(c, "SELECT version FROM reports.document_version WHERE document_id = %s ORDER BY version DESC "
+                        "LIMIT 1", doc_id)
+        _check_base(cur, last["version"])
         n = last["version"] + 1
-        db.run(c, "INSERT INTO reports.document_version (document_id, version, status, snapshot_id, "
-                  "package_version_id, document, author) VALUES (%s, %s, 'edited', %s, %s, %s, %s)",
-               doc_id, n, last["snapshot_id"], last["package_version_id"], Jsonb(document), p.sub)
-    return {"document_id": doc_id, "version": n, "status": "edited"}
+        row = db.one(c, "INSERT INTO reports.document_version (document_id, version, status, snapshot_id, "
+                        "package_version_id, document, author) VALUES (%s, %s, 'edited', %s, %s, %s, %s) "
+                        "RETURNING created_at", doc_id, n, last["snapshot_id"], last["package_version_id"],
+                     Jsonb(new_doc), p.sub)
+        db.run(c, "INSERT INTO reports.document_edit (document_id, version, author, changes, created_at) "
+                  "VALUES (%s, %s, %s, %s, %s)", doc_id, n, p.sub, Jsonb(changes), row["created_at"])
+    return {"document_id": doc_id, "version": n, "status": "edited", "snapshot_id": last["snapshot_id"],
+            "author": p.sub, "created_at": _ts(row["created_at"]), "document": new_doc}
 
 
 async def put_version(request: Request):
+    """Правка → новая неизменяемая версия `edited` и запись журнала атомарно (R26, R27). Раскладку листов
+    проверяет исполнитель (браузер — только у `worker`, R30); API ждёт результат до `REPORTS_LAYOUT_WAIT_S`."""
     p = await principal(request)
     body = await body_json(request)
-    return ok(await sync(_put_version, p, request.path_params["doc_id"], body), 201)
+    doc_id = request.path_params["doc_id"]
+    last, new_doc, changes = await sync(_edit_prepare, p, doc_id, body)
+    lid = await sync(_layout_enqueue, last, new_doc, [ch["block_id"] for ch in changes])
+    deadline = time.monotonic() + config.env_float("REPORTS_LAYOUT_WAIT_S", 60)
+    while (row := await sync(_layout_take, lid, time.monotonic() >= deadline)) is None:
+        if time.monotonic() >= deadline:
+            raise Problem(503, "unavailable", "проверка раскладки не успела: исполнитель занят или не запущен")
+        await anyio.sleep(0.2)
+    if row["status"] == "failed":
+        raise Problem(503, "unavailable", (row["result"] or {}).get("error", {}).get("message", "проверка раскладки"))
+    issues = (row["result"] or {}).get("issues") or []
+    if issues:
+        raise Problem(422, "layout_overflow", "правленый блок не помещается в лист: " +
+                      "; ".join(f"{i['block']} — {i['detail']}" for i in issues),
+                      block_id=issues[0]["block"], blocks=issues)
+    return ok(await sync(_edit_commit, p, doc_id, last, new_doc, changes), 201)
+
+
+def _edits(p: auth.Principal, doc_id: str) -> dict:
+    with db.pool().conn() as c:
+        _load_doc(p, doc_id, c)
+        rows = db.all_(c, "SELECT version, author, changes, created_at FROM reports.document_edit "
+                          "WHERE document_id = %s ORDER BY version", doc_id)
+    return {"edits": [{"version": r["version"], "author": r["author"], "at": _ts(r["created_at"]),
+                       "changes": r["changes"]} for r in rows]}
+
+
+async def get_edits(request: Request):
+    p = await principal(request)
+    return ok(await sync(_edits, p, request.path_params["doc_id"]))
 
 
 # --- коды доступа и режим public (R16, R19) --------------------------------------------------------------------
@@ -630,6 +699,7 @@ routes = [
     Route("/v1/documents/{doc_id}/versions/{n}/html", get_version_html),
     Route("/v1/documents/{doc_id}/versions/{n}", get_version),
     Route("/v1/documents/{doc_id}/versions/{n}", delete_version, methods=["DELETE"]),
+    Route("/v1/documents/{doc_id}/edits", get_edits),
     Route("/v1/documents/{doc_id}", get_document),
     Route("/v1/snapshots/{snap_id}", get_snapshot),
     Route("/v1/slots", get_slot),

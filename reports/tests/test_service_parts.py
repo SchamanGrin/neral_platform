@@ -102,10 +102,6 @@ class Artifact(unittest.TestCase):
             self.assertEqual(list(artifacts.read_files(root)), ["report.yaml"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class Embed(unittest.TestCase):
     """М2: параметры по умолчанию (R6), метка анонима (R16), CORS (R24)."""
 
@@ -134,3 +130,79 @@ class Embed(unittest.TestCase):
                 self.assertTrue(web.origin_allowed("https://b.test"))
                 self.assertFalse(web.origin_allowed("https://evil.test"))
                 self.assertEqual(web.all_origins(), ["https://a.test", "https://b.test"])
+
+
+def _doc() -> dict:
+    return {"format_version": "1.0", "report": {"id": "r", "title": "Отчёт"}, "data": {"version": "v1"},
+            "layout": {"page": {}},
+            "blocks": [
+                {"id": "h", "type": "heading", "text": "Итоги", "fact_ids": []},
+                {"id": "t", "type": "text", "fact_ids": ["f1"], "paragraphs": [
+                    {"runs": [{"text": "Выручка "}, {"fact_id": "f1", "text": "400"}, {"text": "."}],
+                     "claims": ["c1"]}]},
+                {"id": "k", "type": "kpi", "fact_ids": ["f1"], "value": 400, "text": "400", "label": "Итог"},
+                {"id": "g", "type": "chart", "fact_ids": ["f1"], "data": {"facts": []}},
+                {"id": "tb", "type": "table", "columns": ["Показатель", "Значение"], "fact_ids": ["f2"],
+                 "rows": [{"key": ["a"], "cells": [{"col": "Показатель", "text": "a"},
+                                                   {"col": "Значение", "text": "50", "value": 50, "fact_id": "f2"}]}]},
+            ]}
+
+
+class Edits(unittest.TestCase):
+    """М3: правка документа — схема, только содержимое блоков, разрыв связи с фактом (R26, R27)."""
+
+    def setUp(self):
+        from neral_reports_service import edits
+        self.edits = edits
+
+    def test_number_edit_breaks_fact_link(self):
+        new = _doc()
+        new["blocks"][2].update(value=12345, text="12 345")
+        doc, changes = self.edits.apply(_doc(), new)
+        self.assertEqual([c["block_id"] for c in changes], ["k"])
+        self.assertTrue(changes[0]["had_fact"] and changes[0]["fact_link_broken"])
+        k = doc["blocks"][2]
+        self.assertEqual((k["value"], k["fact_ids"], k["edited"]), (12345, [], True))
+        self.assertNotIn("edited", doc["blocks"][1])
+
+    def test_text_keeps_untouched_fact_and_drops_forged(self):
+        new = _doc()
+        new["blocks"][1]["paragraphs"] = [{"runs": [{"text": "Итог "}, {"fact_id": "f1", "text": "400"},
+                                                    {"fact_id": "f9", "text": "999"}]}]
+        doc, changes = self.edits.apply(_doc(), new)
+        runs = doc["blocks"][1]["paragraphs"][0]["runs"]
+        self.assertEqual(runs, [{"text": "Итог "}, {"fact_id": "f1", "text": "400"}, {"text": "999"}])
+        self.assertEqual(doc["blocks"][1]["fact_ids"], ["f1"])
+        self.assertTrue(changes[0]["had_fact"])
+        self.assertFalse(changes[0]["fact_link_broken"])
+
+    def test_table_cell_edit(self):
+        new = _doc()
+        new["blocks"][4]["rows"][0]["cells"][1].update(text="60", value=60)
+        doc, changes = self.edits.apply(_doc(), new)
+        cell = doc["blocks"][4]["rows"][0]["cells"][1]
+        self.assertNotIn("fact_id", cell)
+        self.assertEqual(changes[0]["before"][0]["text"], "50")
+        self.assertTrue(changes[0]["fact_link_broken"])
+
+    def test_rejects_shape_schema_and_empty(self):
+        for mutate in (lambda d: d["blocks"].pop(),
+                       lambda d: d["blocks"][3].update(data={"facts": [1]}),
+                       lambda d: d["blocks"][0].update(type=42),
+                       lambda d: d["blocks"][2].update(label="Другая подпись"),
+                       lambda d: None):
+            new = _doc()
+            mutate(new)
+            with self.assertRaises(self.edits.InvalidEdit):
+                self.edits.apply(_doc(), new)
+
+    def test_server_fields_from_base(self):
+        new = _doc()
+        new["data"] = {"version": "подделка"}
+        new["blocks"][0]["text"] = "Итоги квартала"
+        doc, _ = self.edits.apply(_doc(), new)
+        self.assertEqual(doc["data"], {"version": "v1"})
+
+
+if __name__ == "__main__":
+    unittest.main()

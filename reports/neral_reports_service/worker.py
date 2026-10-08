@@ -1,6 +1,6 @@
-"""Исполнитель очереди (`reports-service worker`, R5, R8, R9): задачи `sync` и прогоны отчётов.
+"""Исполнитель очереди (`reports-service worker`, R5, R8, R9, R26): задачи `sync`, проверки раскладки, прогоны.
 
-Очередь — таблицы `reports.sync` и `reports.run`, выборка `FOR UPDATE SKIP LOCKED`, опрос раз в 1 с. Аренда
+Очередь — таблицы `reports.sync`, `reports.layout_check` и `reports.run`, выборка `FOR UPDATE SKIP LOCKED`, опрос раз в 1 с. Аренда
 `lease_until` продлевается каждую треть срока; просроченная аренда — новая попытка с новым `attempt_id` (fencing
 token), не больше 2 повторов. События, трейс, документ и итоговый статус пишет только текущая попытка.
 Процесс `worker` — доверенная часть: держит переходник источника и ключ модели; код пакета исполняется в отдельном
@@ -24,7 +24,7 @@ from neral_reports.run import (ERRORS, Hooks, RunError, finish_trace, new_trace,
                                postgres_source)
 from neral_reports.validate import validate
 
-from . import artifacts, config, db, sources
+from . import artifacts, config, db, layout, sources
 from .db import Jsonb
 
 POLL_S = 1.0
@@ -349,6 +349,34 @@ def process_sync(task: dict) -> None:
     log(f"sync {sid}: {status}")
 
 
+# --- проверка раскладки правки (R26) ---------------------------------------------------------------------------
+
+def claim_layout(c) -> dict | None:
+    return db.one(c, """
+        WITH c AS (SELECT id FROM reports.layout_check
+                   WHERE (status = 'queued' OR (status = 'running' AND lease_until < now())) AND attempts < %s
+                   ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1)
+        UPDATE reports.layout_check l SET status = 'running', attempts = l.attempts + 1,
+               attempt_id = gen_random_uuid(), lease_until = now() + make_interval(secs => %s)
+        FROM c WHERE l.id = c.id RETURNING l.*""", MAX_ATTEMPTS, lease_s())
+
+
+def process_layout(task: dict) -> None:
+    lid, att = task["id"], task["attempt_id"]
+    lease = Lease("layout_check", lid, att)
+    try:
+        pkg_dir = artifacts.extract(task["package_version_id"])
+        result, status = {"issues": layout.check(task["document"], pkg_dir, task["blocks"])}, "succeeded"
+    except Exception as e:  # noqa: BLE001
+        result, status = {"error": {"code": "layout_unavailable", "message": f"{type(e).__name__}: {e}"}}, "failed"
+    finally:
+        lease.stop()
+    with db.pool().conn() as c:
+        db.run(c, "UPDATE reports.layout_check SET status = %s, result = %s, finished_at = now(), lease_until = NULL "
+                  "WHERE id = %s AND attempt_id = %s AND status = 'running'", status, Jsonb(result), lid, att)
+    log(f"раскладка {lid}: {status}, нарушений {len(result.get('issues', []))}")
+
+
 # --- цикл -----------------------------------------------------------------------------------------------------
 
 def loop(stop: threading.Event) -> None:
@@ -359,6 +387,11 @@ def loop(stop: threading.Event) -> None:
                 task = claim_sync(c)
             if task:
                 process_sync(task)
+                continue
+            with db.pool().conn() as c:
+                check = claim_layout(c)
+            if check:
+                process_layout(check)
                 continue
             with db.pool().conn() as c:
                 run = claim_run(c)
