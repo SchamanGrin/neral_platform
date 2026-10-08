@@ -44,10 +44,12 @@ class FakeHost:
         self.network = f"{self.name}-net"
         run(["docker", "network", "create", self.network])
         run(["docker", "run", "-d", "--privileged", "--name", self.name, "--network", self.network,
-             "-e", f"PUBKEY={self.key.with_suffix('.pub').read_text().strip()}", "-e", f"DATA_DIR={data_dir}",
+             "-e", f"PUBKEY={self.key.with_suffix('.pub').read_text().strip()}",
              "-p", "127.0.0.1::22", "-p", "127.0.0.1::443",
              "--mount", f"type=volume,src={self.name}-docker,dst=/var/lib/docker", *mount, IMAGE])
         self._wait_docker()
+        if data != "none":                                       # образ знает только /srv/gateway — права здесь
+            self.sh(f"chown deploy:deploy {data_dir}")
         self.ssh_port = self._port(22)
         self.https_port = self._port(443)
         self.known_hosts = tmp / f"{self.name}-known_hosts"
