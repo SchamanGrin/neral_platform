@@ -1,8 +1,8 @@
 """М4: выкатка `make deploy` на тестовый сервер — дымовые проверки, откат сломанного образа (A28).
 
-Тестовый сервер — `lib/fakehost` из сквозных тестов шлюза (`test/infra-deploy`, Docker-in-Docker с SSH): выкатка
-`reports` — копия схемы шлюза (R35). Тесту нужен сервер с каталогом данных `/srv/reports` — параметр `data_dir`
-у `FakeHost`; до влива `test/infra-deploy` в `main` тест падает с указанием на эту зависимость.
+Тестовый сервер — общий `lib/fakehost` (Docker-in-Docker с SSH, скопирован из `test/infra-deploy` шлюза и обобщён:
+каталог данных `data_dir`, префикс переменных выкатки); выкатка `reports` — копия схемы шлюза (R35). Образ тестового
+сервера собирается по команде владельца.
 """
 
 import os
@@ -13,6 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from lib import fakehost as fh
 from rs_stand import reports_tag, sh
 
 pytestmark = [pytest.mark.local, pytest.mark.destructive]
@@ -20,15 +21,10 @@ pytestmark = [pytest.mark.local, pytest.mark.destructive]
 
 @pytest.fixture
 def fakehost(tmp_path):
-    try:
-        from lib.fakehost import FakeHost
-    except ImportError:
-        pytest.fail("нет lib/fakehost: тестовый сервер приходит с веткой test/infra-deploy neral-e2e — "
-                    "влить её в main до прогона A28", pytrace=False)
-    try:
-        host = FakeHost(tmp_path, "ok", data_dir="/srv/reports")
-    except TypeError:
-        pytest.fail("FakeHost без параметра data_dir: обобщить тестовый сервер под /srv/reports", pytrace=False)
+    if not fh.image_exists():
+        pytest.fail(f"нет образа тестового сервера {fh.IMAGE}: сборка — по команде владельца "
+                    f"(`docker build -t {fh.IMAGE} lib/fakehost`, основа docker:29-dind)", pytrace=False)
+    host = fh.FakeHost(tmp_path, "ok", data_dir="/srv/reports")
     yield host
     host.remove()
 
@@ -36,7 +32,7 @@ def fakehost(tmp_path):
 def _env(host, tag: str) -> dict:
     s3_access, s3_secret = "e2e" + os.urandom(4).hex(), os.urandom(16).hex()
     endpoint = host.start_versity(s3_access, s3_secret)
-    return {**host.deploy_env(), "REPORTS_TAG": tag, "ACME_EMAIL": "e2e@example.org", "S3_ENDPOINT": endpoint,
+    return {**host.deploy_env(service="REPORTS"), "REPORTS_TAG": tag, "ACME_EMAIL": "e2e@example.org", "S3_ENDPOINT": endpoint,
             "S3_REGION": "us-east-1", "S3_ACCESS_KEY": s3_access, "S3_SECRET_KEY": s3_secret,
             "S3_BUCKET_SNAPSHOT": "reports-snapshots", "PGPASSWORD": os.urandom(12).hex(),
             "LLM_API_KEY": "sk-e2e-deploy", "LLM_BASE_URL": "http://127.0.0.1:9/v1"}
