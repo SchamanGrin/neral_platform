@@ -2,6 +2,7 @@
 
 import re
 import threading
+import time
 
 import httpx
 import pytest
@@ -16,7 +17,8 @@ CONTRACT_PATHS = [
     "/health", "/v1/runs", "/v1/runs/{}", "/v1/runs/{}/events", "/v1/runs/{}:cancel", "/v1/runs/{}/trace",
     "/v1/documents/{}", "/v1/documents/{}/versions", "/v1/documents/{}/versions/{}",
     "/v1/documents/{}/versions/{}/html", "/v1/documents/{}/edits", "/v1/snapshots/{}", "/v1/slots",
-    "/v1/public/token", "/v1/codes", "/v1/codes:exchange", "/v1/admin/packages:sync",
+    "/v1/public/token", "/v1/codes", "/v1/codes/{}", "/v1/codes:exchange", "/v1/admin/packages:sync",
+    "/v1/admin/syncs/{}",
 ]
 
 
@@ -172,6 +174,40 @@ def test_T57b_table_without_rls_rejected(service_factory, pg):
     svc.start(sync=False)
     r = svc.sync()
     assert "source_unsafe" in r.text, f"таблица без RLS не отвергнута: {r.status_code} {r.text[:300]}"
+
+
+def test_T57c_matview_rejected(service_factory, source_db):
+    """R4: материализованное представление обходит RLS — доступ к нему у роли источника — `source_unsafe`."""
+    svc = service_factory()
+    role = role_of(svc.source_dsn)
+    source_db.sql("CREATE MATERIALIZED VIEW data.sales_mv AS SELECT * FROM data.sales;"
+                  f"GRANT SELECT ON data.sales_mv TO {role};")
+    svc.start(sync=False)
+    r = svc.sync()
+    assert "source_unsafe" in r.text, f"доступное роли материализованное представление не отвергнуто: {r.text[:300]}"
+
+
+def test_T65_sync_outlives_wait(service_factory):
+    """R5: `sync` без свободного исполнителя — `202 {sync_id}`; задача доходит до конца, пакет публикуется."""
+    svc = service_factory()
+    svc.env_extra["REPORTS_SYNC_WAIT_S"] = "2"
+    svc.start(workers=0, sync=False)
+    r = svc.sync()
+    assert r.status_code == 202 and r.json().get("sync_id"), f"ожидался 202 с sync_id: {r.status_code} {r.text}"
+    sid = r.json()["sync_id"]
+    again = svc.sync()
+    assert again.json().get("sync_id") == sid, "повторный sync в полёте создал вторую задачу"
+    svc.start_worker()
+    with svc.client(server_key=True) as admin:
+        end, st = time.monotonic() + 60, None
+        while time.monotonic() < end:
+            st = admin.get(f"/v1/admin/syncs/{sid}")
+            if st.status_code == 200 and st.json().get("status") in ("succeeded", "failed"):
+                break
+            time.sleep(0.5)
+    assert st is not None and st.json().get("status") == "succeeded", f"задача sync не завершилась: {st and st.text}"
+    with svc.client(svc.token()) as c:
+        svc.run_ok(c)
 
 
 def test_T63_rls_guards_unfiltered_query(service_factory, source_db):
