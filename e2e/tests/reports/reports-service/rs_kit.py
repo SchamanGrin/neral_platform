@@ -90,8 +90,16 @@ def role_of(dsn: str) -> str:
     return dsn.split("//", 1)[1].split(":", 1)[0]
 
 
+def service_package() -> Package:
+    """Пакет набора с `default` параметров: виджет и iframe запускают отчёт без `params` (спека 0.7, R6)."""
+    p = sales_package().copy()
+    props = p.files["report.yaml"]["params"]["properties"]
+    props["current"]["default"], props["previous"]["default"] = T1["current"], T1["previous"]
+    return p
+
+
 def public_package(pkg: Package | None = None) -> Package:
-    p = (pkg or sales_package()).copy()
+    p = (pkg or service_package()).copy()
     p.files["report.yaml"]["format_version"] = "1.1"            # поле public — с формата 1.1 (R38)
     p.files["report.yaml"]["public"] = True
     return p
@@ -144,7 +152,7 @@ class Service:
         path.write_text(json.dumps(inst, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def add_package(self, pkg: Package | None = None, name: str = REPORT) -> Path:
-        return (pkg or sales_package()).write(self.packages_dir / name)
+        return (pkg or service_package()).write(self.packages_dir / name)
 
     def env(self) -> dict[str, str]:
         e = {k: os.environ[k] for k in PASS_ENV if k in os.environ}
@@ -432,6 +440,35 @@ def wait_js(ch, expr: str, timeout: float = 60, what: str = "") -> object:
 def page_targets(ch) -> list[str]:
     """Адреса всех открытых вкладок браузера (CDP `Target.getTargets`)."""
     return [t["url"] for t in ch.call("Target.getTargets", session=False)["targetInfos"] if t["type"] == "page"]
+
+
+def page_target(ch, prefix: str, timeout: float = 15) -> str | None:
+    """id вкладки, адрес которой начинается с `prefix` (вкладка, открытая страницей)."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        for t in ch.call("Target.getTargets", session=False)["targetInfos"]:
+            if t["type"] == "page" and t["url"].startswith(prefix):
+                return t["targetId"]
+        time.sleep(0.3)
+    return None
+
+
+def attach_page(ch, target_id: str, wait_ready: float = 60) -> None:
+    """Переключить `ch` на вкладку `target_id` и дождаться признака готовности страницы (R37)."""
+    ch.session = ch.call("Target.attachToTarget", {"targetId": target_id, "flatten": True}, session=False)["sessionId"]
+    for domain in ("Runtime", "Log"):
+        ch.call(f"{domain}.enable")
+    end = time.monotonic() + wait_ready
+    while time.monotonic() < end:
+        try:
+            state = ch.eval("document.documentElement.dataset.reportReady || ''")
+        except RuntimeError:
+            state = ""
+        if state in ("1", "error"):
+            ch.ready_state = state
+            return
+        time.sleep(0.2)
+    raise AssertionError("вкладка отчёта не поставила reportReady")
 
 
 def runs_count(svc) -> int:

@@ -12,8 +12,8 @@ import httpx
 import pytest
 
 from lib.chrome import Chrome
-from rs_kit import (INSTALLATION, REPORT, Gate, HostServer, document_id, page_targets, public_package, runs_count,
-                    wait_js)
+from rs_kit import (INSTALLATION, REPORT, Gate, HostServer, attach_page, document_id, page_target, page_targets,
+                    public_package, runs_count, wait_js)
 
 pytestmark = pytest.mark.local
 
@@ -80,14 +80,9 @@ def test_T36_button_runs_and_opens_report(service_factory, host):
         gate.open()
         wait_js(ch, "window.__events.some(e => e.type === 'ready')", timeout=120, what="событие ready")
         assert "started" in events(ch) and "error" not in events(ch), ch.eval("window.__events")
-        end = time.monotonic() + 15
-        opened = []
-        while time.monotonic() < end and not opened:
-            opened = [u for u in page_targets(ch) if f"{svc.url}/documents/" in u]
-            time.sleep(0.3)
-        assert opened, f"страница отчёта не открылась в новой вкладке: {page_targets(ch)}"
-    with Chrome() as ch:
-        ch.open(opened[0])
+        tab = page_target(ch, f"{svc.url}/documents/")           # вкладка, открытая кнопкой, в том же браузере
+        assert tab, f"страница отчёта не открылась в новой вкладке: {page_targets(ch)}"
+        attach_page(ch, tab)
         assert ch.ready_state == "1"
         assert ch.eval("document.querySelectorAll('.nr-sheet').length") >= 1
         assert "code=" not in ch.eval("location.href"), "одноразовый код остался в адресе страницы отчёта"
