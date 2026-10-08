@@ -109,3 +109,15 @@
 - **Дальше:** по команде владельца — T16 с живой моделью (ключ в `reports/.env`, `E2E_LIVE_MODEL`,
   `E2E_LIVE_PROVIDER`); для поставки — скачать колёса jsonschema и зависимостей и дописать хэши в `requirements.lock`;
   этап 7 — PR `feature/report-engine` → `main` и `test/report-engine` → `main` в `neral-e2e`.
+
+## 2026-10-08 · Этап 5. Живой прогон T16 · ветка `feature/report-engine`
+
+- **Сделано:** ключ OpenRouter владельца — в `reports/.env`. T16 зелёный: `deepseek/deepseek-v4-flash-0731` через
+  Cohere (ZDR), 2 вызова, 3,5 тыс. входных и 2,7 тыс. выходных токенов, $0,0012; стоимость в трейсе есть, ключа в
+  артефактах нет. Добавлен `.env.example` (R29 требовал, в дереве не было).
+- **Проблемы:** **`parallel_tool_calls: false` (R22) при `require_parameters: true` отсекает почти всех провайдеров:**
+  из 951 ZDR-эндпоинта OpenRouter с тулами и strict-схемой проходят 8, все нишевые; Claude (Bedrock, Vertex),
+  DeepSeek v3.2 (Vertex) — отказ маршрутизации 404 `Filter by Parameters`. У Claude на ZDR нет и `seed`. Отказ
+  маршрутизации не тарифицируется. Сквозные тесты не менялись.
+- **Решения:** — (вопрос владельцу: отправлять ли `parallel_tool_calls` и `seed` только если их поддерживает модель)
+- **Дальше:** решение владельца по R22 → при необходимости круг `fix/report-engine-1`; этап 7 — PR по команде.
