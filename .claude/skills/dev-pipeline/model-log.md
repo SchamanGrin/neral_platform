@@ -5,20 +5,26 @@
 
 ## Где брать числа
 
-**Claude Code — основная сессия.** Транскрипт `~/.claude/projects/<путь проекта через дефисы>/<id сессии>.jsonl`:
-в каждой записи ответа модели — `message.model`, `message.usage` (`input_tokens`, `cache_read_input_tokens`,
-`cache_creation_input_tokens`, `output_tokens`, `output_tokens_details.thinking_tokens`), `timestamp`,
-`gitBranch`, `cwd`. Суммируй записи этапа: окно времени этапа и ветки задачи. Сессия шла по нескольким задачам —
-бери только окно этой задачи и укажи это в примечании. Id текущей сессии — `${CLAUDE_SESSION_ID}`.
+**Скрипт — основной путь:** `python3 .claude/skills/dev-pipeline/tokens.py` печатает готовые строки таблицы
+«Вызовы»; агент только ставит этап и примечание.
 
-**Claude Code — субагент** (в т. ч. `dev-research` в отдельном контексте): итог по токенам — в уведомлении о
-завершении субагента; разбивка — в транскриптах субагентов рядом с транскриптом сессии. Отдельная строка лога.
+```
+tokens.py claude <id сессии> [--since <начало этапа>] [--until <конец>]   # сессия + каждый её субагент
+tokens.py codex <id сессии Codex>                                          # строка на итерацию ревью
+```
 
-**Codex.** Сессии — `~/.codex/sessions/<ГГГГ>/<ММ>/<ДД>/*.jsonl`, событие `token_count`:
-`info.total_token_usage` (`input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_output_tokens`,
-`total_tokens`) — **накопительный итог сессии**. Ревью идёт итерациями в одной сессии (`resume`), поэтому токены
-итерации = итог после неё минус итог после предыдущей. У Codex `input_tokens` уже включает кэш: в лог — вход без
-кэша = `input_tokens − cached_input_tokens`.
+Id текущей сессии — `${CLAUDE_SESSION_ID}`; окно этапа — по времени коммитов этапа (UTC, как в транскрипте).
+Пик контекста выше 250 тыс. скрипт помечает — это аномалия, строка в «Проблемах» журнала.
+
+Откуда скрипт берёт числа (на случай ручной проверки):
+- **Claude Code** — `~/.claude/projects/<путь проекта через дефисы>/<id>.jsonl`, записи ответа модели:
+  `message.usage` (`input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens`); один
+  ответ пишется несколькими записями — считать по уникальному `message.id`. Субагенты, включая вложенных агентов
+  ресерча, — `<id>/subagents/agent-*.jsonl`. **Итог из уведомления о завершении субагента неполон** (в
+  `infra-deploy` записано 0,7 млн вместо 15 млн) — в лог его не брать.
+- **Codex** — `~/.codex/sessions/<ГГГГ>/<ММ>/<ДД>/*<id>.jsonl`, событие `token_count`, `info.total_token_usage` —
+  **накопительный итог сессии**; итерация = итог на её `task_complete` минус итог на предыдущем. Вход без кэша =
+  `input_tokens − cached_input_tokens`.
 
 ## Правила
 
