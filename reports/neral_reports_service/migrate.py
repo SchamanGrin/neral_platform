@@ -128,8 +128,23 @@ def _apply_one(conn, m: Migration) -> None:
             raise MigrateError(f"{m.file}: {type(e).__name__}: {str(e).strip().splitlines()[0]}") from None
 
 
-def main() -> int:
+def pending() -> int:
+    """Число неприменённых миграций (без изменений в базе) — для снимка перед выкаткой (`scripts/migrate.sh`)."""
+    ms = load()
     try:
+        conn = psycopg.connect("", connect_timeout=10, autocommit=True)
+    except psycopg.Error as e:
+        raise MigrateError(f"база сервиса недоступна: {type(e).__name__}") from None
+    with conn:
+        done = _applied(conn.cursor())
+    return sum(1 for m in ms if m.version not in done)
+
+
+def main(only_pending: bool = False) -> int:
+    try:
+        if only_pending:
+            print(pending())
+            return 0
         apply()
     except MigrateError as e:
         print(f"migrate: {e}", file=sys.stderr)

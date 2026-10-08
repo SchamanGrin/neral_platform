@@ -9,6 +9,7 @@ token), не больше 2 повторов. События, трейс, док
 
 import gzip
 import os
+import signal
 import threading
 import time
 import traceback
@@ -412,8 +413,12 @@ def main() -> int:
     for t in threads:
         t.start()
     log(f"запущено исполнителей: {n}, аренда {lease_s():g} с")
+    # docker stop шлёт SIGTERM: новые задачи не берутся; незавершённые вернутся в очередь по истечении аренды
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    from .cli import HEARTBEAT
     try:
-        while any(t.is_alive() for t in threads):
+        while not stop.is_set() and any(t.is_alive() for t in threads):
+            Path(HEARTBEAT).touch()
             time.sleep(1)
     except KeyboardInterrupt:
         stop.set()

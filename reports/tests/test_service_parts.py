@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 try:
-    from neral_reports_service import artifacts, auth, migrate
+    from neral_reports_service import artifacts, auth, cli, migrate
 except ImportError as e:                                    # окружение без пакетов сервиса (make venv)
     raise unittest.SkipTest(f"пакеты сервиса не установлены: {e}") from None
 
@@ -88,6 +88,22 @@ class Migrations(unittest.TestCase):
                 migrate.load(Path(d))
             Path(d, "0001_x.sql").write_text("-- CONCURRENTLY в комментарии\nSELECT 1;", encoding="utf-8")
             self.assertEqual(len(migrate.load(Path(d))), 1)
+
+
+class Healthcheck(unittest.TestCase):
+    """Проверка здоровья контейнера (R30, R31): исполнитель — по свежести файла пульса, API — по /health."""
+
+    def test_worker_heartbeat_fresh_and_stale(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(cli, "HEARTBEAT", str(Path(d, "alive"))):
+            self.assertEqual(cli.healthcheck(worker=True, port=0), 1)            # пульса ещё нет
+            Path(d, "alive").touch()
+            self.assertEqual(cli.healthcheck(worker=True, port=0), 0)
+            old = time.time() - cli.HEARTBEAT_STALE_S - 5
+            os.utime(Path(d, "alive"), (old, old))
+            self.assertEqual(cli.healthcheck(worker=True, port=0), 1)            # исполнитель завис
+
+    def test_api_unreachable(self):
+        self.assertEqual(cli.healthcheck(worker=False, port=9), 1)
 
 
 class Artifact(unittest.TestCase):

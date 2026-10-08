@@ -9,16 +9,21 @@ dependencies = ["PyYAML==6.0.1", "jsonschema==4.10.3"]
 [project.optional-dependencies]
 postgres = ["psycopg[binary]==3.2.10"]
 
+service = ["starlette==1.7.0", "uvicorn==0.54.0", "cryptography>=41"]
+
 [project.scripts]
 report = "neral_reports.cli:main"
+reports-service = "neral_reports_service.cli:main"
 
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["neral_reports", "neral_reports.render"]
+packages = ["neral_reports", "neral_reports.render", "neral_reports_service"]
 
 [tool.setuptools.package-data]
 neral_reports = ["schemas/*.json"]
 "neral_reports.render" = ["*.css", "*.js", "*.json", "vendor/js/*.js", "vendor/fonts/*", "vendor/VERSIONS.txt"]
+# Образ сервиса копирует исходники (Dockerfile); migrations/ и service/openapi.yaml лежат рядом с пакетами
+neral_reports_service = ["web/*.js", "web/*.css"]
