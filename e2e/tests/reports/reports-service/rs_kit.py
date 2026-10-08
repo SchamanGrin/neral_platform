@@ -52,6 +52,7 @@ def service_exe() -> Path:
 
 def public_package(pkg: Package | None = None) -> Package:
     p = (pkg or sales_package()).copy()
+    p.files["report.yaml"]["format_version"] = "1.1"            # поле public — с формата 1.1 (R38)
     p.files["report.yaml"]["public"] = True
     return p
 

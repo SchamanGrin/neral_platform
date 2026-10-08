@@ -6,7 +6,7 @@ import threading
 import httpx
 import pytest
 
-from report_engine_pkgs import SCOPE_T1, sales_package
+from report_engine_pkgs import DATA_SQL, SCOPE_T1, sales_package
 from rs_kit import REPORT, Gate, doc_values, document_id, problem, sse_events
 
 pytestmark = pytest.mark.local
@@ -168,3 +168,48 @@ def test_T10_api_restart_sse_resumes(service_factory):
         tail = sse_events(url, auth, last_event_id=head[-1]["id"])
         assert tail and tail[-1]["event"] == "done", tail
         assert svc.wait_run(c, run_id)["status"] == "succeeded"
+
+
+def _v11(pkg_id: str, source_name: str | None = None):
+    p = sales_package().copy()
+    rep = p.files["report.yaml"]
+    rep["format_version"], rep["id"] = "1.1", pkg_id
+    if source_name:
+        rep["source"]["name"] = source_name
+    return p
+
+
+def test_T54_format_11_named_source(service_factory, pg):
+    alt = pg.create_db()
+    alt.sql(DATA_SQL + "UPDATE data.sales SET amount = amount * 2;")    # второй источник: итог t1 — 800
+    svc = service_factory()
+    sources = dict(svc.installation["sources"])
+    sources["alt"] = dict(sources["main"], dsn_env="SRC_ALT_DSN")
+    svc.write_installation(sources=sources)
+    svc.env_extra["SRC_ALT_DSN"] = alt.dsn
+    svc.add_package(_v11("named", "alt"), "named")
+    svc.add_package(_v11("noname"), "noname")
+    svc.start(sync=False)
+    r = svc.sync()
+    assert r.status_code == 200, r.text
+    assert "noname" in r.text and re.search(r"error", r.text, re.I), \
+        f"пакет без source.name при двух источниках опубликован: {r.text}"
+    with svc.client(svc.token()) as c:
+        values = doc_values(_version(svc, c, svc.run_ok(c, report="named"))["document"])
+        problem(svc.start_run(c, report="noname"), 404, "report_not_found")
+    assert 800 in values and 400 not in values, f"пакет 1.1 пошёл не на названный источник: {values[:20]}"
+
+
+def test_T55_format_10_compatible_new_fields_rejected(service_factory):
+    svc = service_factory()
+    svc.add_package()                                            # пакет 1.0 без правок
+    bad = sales_package().copy()
+    bad.files["report.yaml"]["id"] = "old_public"
+    bad.files["report.yaml"]["public"] = True                    # поле 1.1 в пакете 1.0
+    svc.add_package(bad, "old_public")
+    svc.start(sync=False)
+    r = svc.sync()
+    assert "old_public" in r.text and re.search(r"error", r.text, re.I), r.text
+    with svc.client(svc.token()) as c:
+        svc.run_ok(c)
+        problem(svc.start_run(c, report="old_public"), 404, "report_not_found")
