@@ -55,6 +55,11 @@ def part(name: str) -> str:
     return f"document.getElementById('w').shadowRoot?.querySelector('[part~=\"{name}\"]')"
 
 
+def has(name: str) -> str:
+    """Есть ли часть виджета: true / false (найденный элемент CDP отдаёт пустым объектом `{}`)."""
+    return f"!!{part(name)}"
+
+
 def events(ch) -> list[str]:
     return [e["type"] for e in ch.eval("window.__events")]
 
@@ -73,7 +78,7 @@ def test_T36_button_runs_and_opens_report(service_factory, host):
     with Chrome() as ch:
         ch.call("Target.setDiscoverTargets", {"discover": True}, session=False)
         ch.open(url)
-        wait_js(ch, part("run"), what="кнопка [part=run]")
+        wait_js(ch, has("run"), what="кнопка [part=run]")
         ch.eval(part("run") + ".click()")
         assert gate.entered.wait(60), "кнопка не запустила прогон"
         wait_js(ch, part("status") + "?.textContent.trim()", what="прогресс в кнопке")
@@ -97,17 +102,17 @@ def test_T37_inline_slot_refresh_context(service_factory, host):
     url = host.page("/inline.html", widget_page(svc, tok, "inline", {"node": "n:6"}))
     with Chrome() as ch:
         ch.open(url)
-        wait_js(ch, part("document"), what="документ слота")
+        wait_js(ch, has("document"), what="документ слота")
         label = wait_js(ch, part("data-label") + "?.textContent", what="метка данных")
         assert "Данные" in label, label
-        assert ch.eval(part("history")), "нет ссылки на прежние документы слота"
+        assert ch.eval(has("history")), "нет ссылки на прежние документы слота"
         assert len(svc.stub.requests) == calls and runs_count(svc) == runs, "показ слота вызвал модель"
         ch.eval(f"document.getElementById('w').context = {json.dumps({'node': 'n:7'})}")
-        wait_js(ch, part("generate"), what="«Сформировать» для нового контекста")
+        wait_js(ch, has("generate"), what="«Сформировать» для нового контекста")
         time.sleep(2)
         assert len(svc.stub.requests) == calls and runs_count(svc) == runs, "смена контекста вызвала модель"
         ch.eval(f"document.getElementById('w').context = {json.dumps({'node': 'n:6'})}")
-        wait_js(ch, part("refresh"), what="кнопка «Обновить»")
+        wait_js(ch, has("refresh"), what="кнопка «Обновить»")
         ch.eval(part("refresh") + ".click()")
         wait_js(ch, "window.__events.some(e => e.type === 'refreshed')", timeout=120, what="событие refreshed")
         assert runs_count(svc) == runs + 1, "«Обновить» не запустило новый прогон"
@@ -142,14 +147,14 @@ def test_T62_public_widget_keeps_personal_slot(service_factory, host):
     url = host.page("/public.html", public_widget_page(svc, {"node": "n:6"}))
     with Chrome() as ch:
         ch.open(url)
-        wait_js(ch, part("generate"), what="«Сформировать» в пустом слоте")
+        wait_js(ch, has("generate"), what="«Сформировать» в пустом слоте")
         ch.eval(part("generate") + ".click()")
-        wait_js(ch, part("document"), timeout=120, what="документ после формирования")
+        wait_js(ch, has("document"), timeout=120, what="документ после формирования")
         calls, runs = len(svc.stub.requests), runs_count(svc)
         ch.eval("location.reload()")
         time.sleep(1)
         wait_js(ch, "document.documentElement.dataset.reportReady === '1'", what="готовность после перезагрузки")
-        wait_js(ch, part("document"), what="документ личного слота после перезагрузки")
+        wait_js(ch, has("document"), what="документ личного слота после перезагрузки")
         assert len(svc.stub.requests) == calls and runs_count(svc) == runs, "показ слота после перезагрузки вызвал модель"
 
 
