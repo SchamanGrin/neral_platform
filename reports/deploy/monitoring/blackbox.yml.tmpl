@@ -1,0 +1,13 @@
+# __DOMAIN__ подставляется при старте контейнера. Проверка доверия не нужна — меряется только срок сертификата.
+modules:
+  https_cert:
+    prober: http
+    timeout: 5s
+    http:
+      method: GET
+      fail_if_not_ssl: true
+      headers:
+        Host: __DOMAIN__
+      tls_config:
+        insecure_skip_verify: true
+        server_name: __DOMAIN__

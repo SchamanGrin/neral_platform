@@ -1,0 +1,7 @@
+# Канал оповещений отложен (спецификация, раздел 9): получатель пустой. Канал — правкой блока receivers.
+route:
+  receiver: none
+  group_by: [alertname]
+
+receivers:
+  - name: none

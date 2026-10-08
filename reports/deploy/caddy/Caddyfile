@@ -1,0 +1,18 @@
+# Вход сервиса отчётов. Наружу — /health, API и страницы (спека reports-service R31); прочие пути, в т. ч.
+# /metrics, — 404. CADDY_TLS: "internal" (локально, тестовый сервер) или e-mail для Let's Encrypt (сервер).
+# Потоки SSE (/v1/runs/{id}/events) — без буферизации; X-Forwarded-For Caddy ставит сам (адрес клиента для лимита
+# режима public).
+{$REPORTS_DOMAIN} {
+	tls {$CADDY_TLS}
+
+	@public path /health /v1/* /widget/* /embed/* /r/* /documents/* /static/*
+	handle @public {
+		reverse_proxy {$REPORTS_UPSTREAM} {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		respond 404
+	}
+}
