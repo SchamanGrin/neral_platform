@@ -40,6 +40,7 @@ def test_T16_live_model_run(runner):
     p = sales_package().copy()
     p.files["report.yaml"]["model"]["id"] = model
     p.files["report.yaml"]["model"]["provider"]["order"] = [provider]
+    p.files["report.yaml"]["model"].pop("seed", None)   # необязателен (R22); многие ZDR-провайдеры его не принимают
     runner.key = key
     runner.stub = None
     env = runner.env(LLM_TIMEOUT_S=conf.get("LLM_TIMEOUT_S", "180"), LLM_BASE_URL=conf.get("LLM_BASE_URL"))

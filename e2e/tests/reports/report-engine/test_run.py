@@ -173,7 +173,7 @@ def test_T11_model_requests_and_no_key_leak(runner):
         assert b.get("temperature") == 0 and b.get("seed") == 7
         assert b.get("session_id") == run_id, "session_id ≠ id прогона"
         assert b.get("tools"), "нет tools в запросе"
-        assert b.get("parallel_tool_calls") is False
+        assert "parallel_tool_calls" not in b, "запрет параллельных вызовов не задан пакетом — не посылается"
     w = runner.stub.by_step("write")[-1].body
     rf = w.get("response_format") or {}
     assert rf.get("type") == "json_schema" and rf.get("json_schema", {}).get("strict") is True, rf
@@ -181,6 +181,36 @@ def test_T11_model_requests_and_no_key_leak(runner):
     assert not leaks, f"ключ модели в артефактах: {leaks}"
     assert runner.key not in r.out + r.err, "ключ модели в выводе CLI"
 
+
+
+def test_T11b_parallel_tool_calls_opt_in(runner):
+    """A11: `model.parallel_tool_calls` задан в пакете → передаётся модели как есть."""
+    p = sales_package().copy()
+    p.files["report.yaml"]["model"]["parallel_tool_calls"] = False
+    r = runner.run(runner.package(p))
+    assert r.code == 0, r.describe()
+    assert runner.stub.requests and all(q.body.get("parallel_tool_calls") is False for q in runner.stub.requests)
+
+
+def test_T11c_several_tool_calls_in_one_reply_run_in_order(runner, llm):
+    """A11: несколько вызовов тулов в одном ответе модели выполняются по очереди, в порядке ответа."""
+    from report_engine_kit import default_scenario
+
+    def scenario(req):
+        if req.step == "agent" and len(stub.by_step("agent")) == 1:
+            a, b = ls.tool_call("boom", {"reason": "e2e-first"}), ls.tool_call("boom", {"reason": "e2e-second"})
+            a.tool_calls = a.tool_calls + b.tool_calls
+            return a
+        return default_scenario(req)
+    stub = llm(scenario)
+    runner.stub = stub
+    r = runner.run(runner.package())
+    assert r.code == 0, r.describe()
+    second = stub.by_step("agent")[1].text()
+    assert "e2e-first" in second and "e2e-second" in second, "ответы на оба вызова не дошли до модели"
+    assert second.index("e2e-first") < second.index("e2e-second"), "ответы тулов не в порядке вызовов"
+    calls = [c for s in trace_of(r)["steps"] for c in s.get("tool_calls", []) if c.get("tool") == "boom"]
+    assert len(calls) == 2, calls
 
 ENV_IMPORT = '''
 import json as _json, os as _os, pathlib as _pl
