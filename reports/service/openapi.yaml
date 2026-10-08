@@ -160,6 +160,11 @@ paths:
     put:
       tags: [documents]
       summary: Сохранение правки — новая неизменяемая версия `edited` (роль editor)
+      description: |
+        Документ проверяется по схеме (`invalid_document`); правится только содержимое блоков — состав, порядок, типы
+        и прочие поля берутся из `base_version`. Журнал правок пишется в одной транзакции с версией. Листы
+        раскладывает заново исполнитель (API ждёт до `REPORTS_LAYOUT_WAIT_S`, по умолчанию 60 с, иначе 503); блок,
+        не помещающийся в лист, — `layout_overflow` с `block_id`.
       parameters: [{$ref: "#/components/parameters/DocumentId"}]
       requestBody:
         required: true
@@ -177,6 +182,7 @@ paths:
         "404": {$ref: "#/components/responses/NotFound"}
         "409": {$ref: "#/components/responses/Conflict"}
         "422": {$ref: "#/components/responses/Invalid"}
+        "503": {$ref: "#/components/responses/Unavailable"}
   /v1/documents/{document_id}/versions/{version}:
     get:
       tags: [documents]
@@ -463,7 +469,7 @@ components:
         application/problem+json:
           schema: {$ref: "#/components/schemas/Problem"}
     Unavailable:
-      description: База сервиса недоступна (code unavailable)
+      description: База сервиса недоступна или проверка раскладки не успела (code unavailable)
       content:
         application/problem+json:
           schema: {$ref: "#/components/schemas/Problem"}
@@ -483,6 +489,10 @@ components:
             unauthenticated, forbidden, not_found, report_not_found, invalid_params, invalid_document,
             layout_overflow, version_conflict, code_used, rate_limited, unavailable, config_error, bad_request
         block_id: {type: string, description: "для layout_overflow — блок, не влезающий в лист"}
+        blocks:
+          type: array
+          description: "для layout_overflow — все нарушения: [{rule, block, page, detail}]"
+          items: {type: object}
     Health:
       type: object
       required: [status, version, db]
@@ -594,7 +604,7 @@ components:
       required: [base_version, document]
       properties:
         base_version: {type: integer}
-        document: {type: object}
+        document: {type: object, description: "документ по схеме neral_reports/schemas/document.schema.json"}
     Edits:
       type: object
       required: [edits]

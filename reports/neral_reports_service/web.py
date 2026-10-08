@@ -7,6 +7,7 @@
 
 import html
 import json
+import time
 from pathlib import Path
 
 import anyio
@@ -54,49 +55,128 @@ async def widget(request: Request):
 
 # --- ссылка и страница отчёта ---------------------------------------------------------------------------------
 
-def _render_by_code(doc_id: str, code: str | None, kinds: tuple[str, ...]) -> tuple[int, str]:
-    if not code:
-        return 401, "Нужна ссылка с кодом доступа."
-    try:
-        res = access.exchange(code)
-    except access.CodeUsed:
-        return 401, "Ссылка уже использована — откройте отчёт заново из дашборда."
-    p = access.verify_token(res["token"]) if res else None
-    if p is None or p.kind not in kinds or (p.document_id and p.document_id != doc_id):
-        return 401, "Ссылка недействительна или отозвана."
-    from neral_reports.render import build_html
+SESSION_COOKIE = "nr_doc_session"
+# CSP листов механизма + запросы страницы к API своего адреса (сохранение правки)
+PAGE_CSP = ("default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; style-src 'unsafe-inline'; "
+            "font-src data:; img-src data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'")
 
-    from .api import Problem, _load_doc
+
+def _session(doc_id: str, code: str | None, cookie: str | None, kinds: tuple[str, ...]):
+    """Код из адреса (обмен на сервере) или токен сеанса из cookie страницы → (principal, токен) или (None, текст)."""
+    token = None
+    if code:
+        try:
+            res = access.exchange(code)
+        except access.CodeUsed:
+            return None, "Ссылка уже использована — откройте отчёт заново из дашборда."
+        token = res["token"] if res else None
+    elif cookie:
+        token = cookie
+    else:
+        return None, "Нужна ссылка с кодом доступа."
+    p = access.verify_token(token) if token else None
+    if p is None or p.kind not in kinds or (p.document_id and p.document_id != doc_id):
+        return None, ("Ссылка недействительна или отозвана." if code else
+                      "Сеанс истёк — откройте отчёт заново из дашборда.")
+    return p, token
+
+
+def _page_data(p: auth.Principal, doc_id: str, want: str | None):
+    """Версия к показу, список версий и журнал правок; None — документа или версии нет."""
+    from .api import Problem, _load_doc, _ts
     with db.pool().conn() as c:
         try:
             _load_doc(p, doc_id, c)
         except Problem:
-            return 404, "Документа нет."
-        v = db.one(c, "SELECT document, package_version_id FROM reports.document_version WHERE document_id = %s "
-                      "ORDER BY version DESC LIMIT 1", doc_id)
+            return None
+        vs = db.all_(c, "SELECT version, status, author, created_at FROM reports.document_version "
+                        "WHERE document_id = %s ORDER BY version", doc_id)
+        if not vs:
+            return None
+        n = vs[-1]["version"]
+        if want is not None:
+            try:
+                n = int(want)
+            except ValueError:
+                return None
+        v = db.one(c, "SELECT document, package_version_id, status FROM reports.document_version "
+                      "WHERE document_id = %s AND version = %s", doc_id, n)
+        ed = db.all_(c, "SELECT version, author, changes, created_at FROM reports.document_edit "
+                        "WHERE document_id = %s ORDER BY version", doc_id)
     if v is None:
+        return None
+    meta = {"document_id": doc_id, "version": n, "latest": vs[-1]["version"], "status": v["status"],
+            "versions": [{"version": r["version"], "status": r["status"], "author": r["author"],
+                          "created_at": _ts(r["created_at"])} for r in vs],
+            "edits": [{"version": r["version"], "author": r["author"], "at": _ts(r["created_at"]),
+                       "changes": r["changes"]} for r in ed]}
+    return v, meta
+
+
+def _render_link(doc_id: str, code: str | None) -> tuple[int, str]:
+    """`/r/{id}` — листы одного документа только на чтение (R23)."""
+    from neral_reports.render import build_html
+    p, token = _session(doc_id, code, None, ("link",))
+    if p is None:
+        return 401, token
+    got = _page_data(p, doc_id, None)
+    if got is None:
         return 404, "Документа нет."
-    page = build_html(v["document"], artifacts.extract(v["package_version_id"]))
+    page = build_html(got[0]["document"], artifacts.extract(got[0]["package_version_id"]))
     return 200, page.replace('<meta charset="utf-8">', '<meta charset="utf-8">' + STRIP_CODE, 1)
 
 
-async def _doc_page(request: Request, kinds: tuple[str, ...]):
-    status, body = await anyio.to_thread.run_sync(_render_by_code, request.path_params["doc_id"],
-                                                  request.query_params.get("code"), kinds)
-    headers = {**PAGE_HEADERS, "Content-Security-Policy": "frame-ancestors 'none'"}
-    if status != 200:
-        return _error_page(status, body, headers)
-    return HTMLResponse(body, headers=headers)
+def _render_page(doc_id: str, code: str | None, cookie: str | None, want: str | None):
+    """`/documents/{id}` — листы, версии, журнал правок, правка у `editor`, печать (R25–R29)."""
+    from neral_reports.render import build_html
+    p, token = _session(doc_id, code, cookie, ("session", "link"))
+    if p is None:
+        return 401, token, None
+    got = _page_data(p, doc_id, want)
+    if got is None:
+        return 404, "Документа или версии нет.", None
+    v, meta = got
+    meta.update(token=token, can_edit=p.has("editor") and p.kind == "session" and meta["version"] == meta["latest"])
+    extra = "\n".join([_json_script("nrs-page", meta),
+                       "<style>", (WEB / "report-page.css").read_text(encoding="utf-8"), "</style>",
+                       "<script>", (WEB / "report-page.js").read_text(encoding="utf-8"), "</script>"])
+    page = build_html(v["document"], artifacts.extract(v["package_version_id"]), csp=PAGE_CSP, extra=extra)
+    page = page.replace('<meta charset="utf-8">', '<meta charset="utf-8">' + STRIP_CODE, 1)
+    return 200, page, (token, p.exp)
+
+
+def _page_headers() -> dict:
+    return {**PAGE_HEADERS, "Content-Security-Policy": "frame-ancestors 'none'"}
 
 
 async def link_page(request: Request):
     """`/r/{id}?code=` — ссылка на чтение одного документа (R23)."""
-    return await _doc_page(request, ("link",))
+    status, body = await anyio.to_thread.run_sync(_render_link, request.path_params["doc_id"],
+                                                  request.query_params.get("code"))
+    if status != 200:
+        return _error_page(status, body, _page_headers())
+    return HTMLResponse(body, headers=_page_headers())
 
 
 async def document_page(request: Request):
-    """`/documents/{id}?code=` — страница отчёта по коду `session` (R25; правка, версии и журнал — веха М3)."""
-    return await _doc_page(request, ("session", "link"))
+    """`/documents/{id}?code=` — страница отчёта (R25). Код меняется на токен сеанса; токен кладётся в cookie на
+    путь страницы (`HttpOnly`, `SameSite=Lax`) — перезагрузка вкладки и переход по версиям работают без нового кода."""
+    doc_id = request.path_params["doc_id"]
+    q = request.query_params
+    status, body, sess = await anyio.to_thread.run_sync(_render_page, doc_id, q.get("code"),
+                                                        request.cookies.get(SESSION_COOKIE), q.get("v"))
+    if status != 200:
+        resp = _error_page(status, body, _page_headers())
+        if status == 401 and not q.get("code"):
+            resp.delete_cookie(SESSION_COOKIE, path=f"/documents/{doc_id}")
+        return resp
+    resp = HTMLResponse(body, headers=_page_headers())
+    if q.get("code"):
+        token, exp = sess
+        resp.set_cookie(SESSION_COOKIE, token, max_age=max(int((exp or 0) - time.time()), 0),
+                        path=f"/documents/{doc_id}", httponly=True, samesite="lax",
+                        secure=request.url.scheme == "https")
+    return resp
 
 
 # --- iframe ---------------------------------------------------------------------------------------------------
