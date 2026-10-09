@@ -1,0 +1,7 @@
+#!/bin/sh
+# Прямые коммиты в main запрещены: изменения делаются в ветке и попадают в main только слиянием
+# (AGENTS.md, «Ветки»). Коммит, завершающий слияние с конфликтами, пропускается.
+[ "$(git symbolic-ref --short -q HEAD)" = main ] || exit 0
+git rev-parse -q --verify MERGE_HEAD >/dev/null && exit 0
+echo "pre-commit: коммит прямо в main запрещён. Перенесите правки в ветку: git switch -c feature/<тема>" >&2
+exit 1
