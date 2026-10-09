@@ -46,7 +46,11 @@ case $cmd in
     for f in sources.env keys.env; do
       [[ -f $DATA/config/$f ]] || install -m 600 /dev/null "$DATA/config/$f"
     done
-    chmod 0777 "$DATA/prometheus" "$DATA/alertmanager" # процессы мониторинга работают как nobody
+    # процессы мониторинга работают как nobody; после первого запуска Docker передаёт каталог тома владельцу из
+    # образа (nobody) — права меняем, только пока каталог наш, иначе повторная выкатка падает на chmod
+    for d in "$DATA/prometheus" "$DATA/alertmanager"; do
+      if [[ -O $d ]]; then chmod 0777 "$d"; fi
+    done
     tmp="$D/releases/.incoming-$tag"
     rm -rf "$tmp"
     mkdir -p "$tmp"
