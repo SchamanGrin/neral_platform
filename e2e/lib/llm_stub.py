@@ -78,8 +78,9 @@ def truncated() -> Reply:
 class LLMStub:
     """Заглушка в потоке теста; `base_url` — для `LLM_BASE_URL` (с `/v1`; механизм добавляет `/chat/completions`)."""
 
-    def __init__(self, scenario: Callable[[Request], Reply]):
+    def __init__(self, scenario: Callable[[Request], Reply], host: str = "127.0.0.1"):
         self.scenario = scenario
+        self.host = host
         self.requests: list[Request] = []
         self._lock = threading.Lock()
         stub = self
@@ -144,12 +145,12 @@ class LLMStub:
             def log_message(self, *a):
                 pass
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server = ThreadingHTTPServer((host, 0), Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
     @property
     def base_url(self) -> str:
-        return f"http://127.0.0.1:{self._server.server_address[1]}/v1"
+        return f"http://{self.host}:{self._server.server_address[1]}/v1"
 
     def start(self) -> "LLMStub":
         self._thread.start()
