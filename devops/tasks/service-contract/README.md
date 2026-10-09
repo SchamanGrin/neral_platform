@@ -3,12 +3,12 @@
 | | |
 | --- | --- |
 | Репозитории | ведущий: `devops`; затронуты: `reports` (приведение к контракту), `neral-e2e` (приёмка) |
-| Этап | 1, спека — готова |
+| Этап | 2, приёмка — готова |
 | Статус | в работе |
-| Следующий шаг | каталог приёмки и красные тесты — `dev-acceptance-tests` |
-| Ветки | `devops`: `docs/service-contract`; `reports`: `feature/service-contract` (впереди); `neral-e2e`: `test/service-contract` (впереди) |
+| Следующий шаг | ревью Codex спеки и сквозных тестов — `dev-codex-review` |
+| Ветки | `devops`: `docs/service-contract`; `reports`: `feature/service-contract` (впереди); `neral-e2e`: `test/service-contract` |
 | PR | — |
-| Токены всего | 4 800 895 (см. `model-log.md`) |
+| Токены всего | 10 697 815 (см. `model-log.md`) |
 
 ## Цель
 Письменный контракт между площадкой (демо-машина A2, `neral-devops`) и сервисом: что площадка даёт (порт на
@@ -21,7 +21,7 @@
 ## Чек-лист
 - [x] 1. Ресерч `research.md`
 - [x] 1. Спека `spec.md` 0.2 (R1–R14, A1–A11)
-- [ ] 2. Каталог `acceptance.md` + сквозные тесты в `neral-e2e` красные
+- [x] 2. Каталог `acceptance.md` (T1–T15) + сквозные тесты в `neral-e2e` красные (`0ff9a5d`)
 - [ ] 3. Ревью Codex (итераций: ), журнал `reviews/README.md`
 - [ ] 3. ВОРОТА: владелец утвердил спеку и тесты
 - [ ] 4. Реализация
