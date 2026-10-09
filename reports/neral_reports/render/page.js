@@ -29,6 +29,7 @@
     e.classList.add("nr-block");
     const st = b.style || {};
     if (st.class) String(st.class).split(/\s+/).filter(Boolean).forEach((c) => e.classList.add(c));
+    if (b.edited && (PKG.edits === "mark" || PKG.edits === "footnote")) e.dataset.edited = PKG.edits; // F6
     return e;
   }
 
@@ -229,6 +230,9 @@
       place(r.e, state);
     }
     sheets.forEach((s, i) => { s.querySelector(".nr-page-no").textContent = "стр. " + (i + 1) + " из " + sheets.length; });
+    if (PKG.edits === "footnote") sheets.forEach((s) => {
+      if ([...s.querySelectorAll("[data-block-id]")].some((c) => c.dataset.edited)) s.querySelector(".nr-sheet__footer").prepend(el("span", "nr-edits-note", "* правлено вручную"));
+    });
     await document.fonts.ready;
     document.documentElement.dataset.reportReady = "1";
   }

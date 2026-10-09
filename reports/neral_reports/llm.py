@@ -1,7 +1,7 @@
 """LLM-клиент на стандартной библиотеке (В3): OpenAI Chat Completions к шлюзу или, временно, к OpenRouter.
 
 Повторы — только 408 / 429 / 502 / 503, не больше 2, с паузой по `Retry-After`; прочие ошибки, ошибка в теле
-ответа и обрыв — без повтора. Поток не используется: отчёту нужен целый ответ. Ключ — только в заголовке запроса.
+ответа и обрыв — без повтора; 402 с `openrouter_key_limit` — код `model_budget_exhausted`. Поток не используется: отчёту нужен целый ответ. Ключ — только в заголовке запроса.
 """
 
 import http.client
@@ -15,6 +15,11 @@ MAX_RETRIES = 2
 
 class LLMError(Exception):
     code = "llm_error"
+
+
+class BudgetExhausted(LLMError):
+    """402 с `limit_source: openrouter_key_limit` — исчерпан лимит трат ключа; повтор бессмыслен."""
+    code = "model_budget_exhausted"
 
 
 class LLMTruncated(Exception):
@@ -89,6 +94,8 @@ class Client:
             if status in RETRY and attempt <= MAX_RETRIES:
                 time.sleep(_retry_after(resp_headers.get("retry-after"), attempt))
                 continue
+            if status == 402 and "openrouter_key_limit" in (rec.get("error") or ""):
+                raise BudgetExhausted(f"модель: 402: лимит трат ключа исчерпан: {rec['error']}")
             if status == 200:
                 raise LLMError(f"модель вернула ошибку в теле ответа: {rec['error']}")
             raise LLMError(f"модель: {status or 'нет ответа'}: {rec.get('error') or ''}".strip())

@@ -1,0 +1,13 @@
+# Пример конфига инсталляции для локального стенда (make up без REPORTS_CONFIG_PATH): только серверный ключ «ci»
+# для дымовых проверок, без источников и пакетов. Формат — спека reports-service, раздел 3; на сервере конфиги
+# лежат в /srv/reports/config/installations (deploy/README.md).
+id: stand
+mode: signed
+origins: []
+keys: {}
+server_keys:
+  ci:
+    sha256_env: REPORTS_KEY_CI_SHA256
+    roles: [viewer, editor, debugger]
+sources: {}
+packages_dir: /config/packages/stand
