@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from lib.sh import run
+from lib.sh import run, step
 from sc_kit import INSTALLATION, PER_IP, PUBLIC_REPORT, REQUIRED, derived_image
 
 pytestmark = [pytest.mark.local, pytest.mark.destructive]
@@ -32,10 +32,12 @@ def test_T1_only_service_port_no_infra(deployed):
     """A1 (R6, R8): выкатка по полям контракта; наружу — только 127.0.0.1:SERVICE_PORT; без Caddy и экспортёров хоста."""
     p, r = deployed
     _ok(r)
+    step("T1: контейнеры проекта %s — без Caddy и экспортёров хоста", p.project)
     cs = p.project_containers()
     assert cs, f"нет контейнеров проекта compose {p.project}: имя проекта не из COMPOSE_PROJECT"
     assert not BANNED & set(cs), f"в рабочей схеме инфраструктура площадки: {sorted(BANNED & set(cs))}"
     assert not [n for n, c in cs.items() if c["Config"]["Image"].startswith("caddy")], "в схеме сервиса есть Caddy"
+    step("T1: опубликованные порты, монтирования, сети, секреты в выводе выкатки")
     binds = sorted({(b["HostIp"], b["HostPort"]) for c in p.all_compose_containers().values()
                     for bs in (c["NetworkSettings"]["Ports"] or {}).values() if bs for b in bs})
     assert binds == [("127.0.0.1", str(p.port))], f"опубликованные порты хоста: {binds}, ждали 127.0.0.1:{p.port}"
@@ -54,6 +56,7 @@ def test_T1_only_service_port_no_infra(deployed):
 def test_T4_data_dir_plain_dir_holds_data(deployed):
     """A4 (R9): DATA_DIR — обычный каталог, выкатка проходит; постоянные данные — в DATA_DIR."""
     p, r = deployed
+    step("T4: DATA_DIR — не точка монтирования, данные Postgres и тома — в DATA_DIR")
     assert p.host.sh(f"mountpoint -q {p.data_dir}", check=False).code != 0, "предусловие: DATA_DIR — не точка монтирования"
     _ok(r)
     assert p.host.sh(f"find {p.data_dir} -name PG_VERSION").out.strip(), "данных Postgres нет в DATA_DIR"
@@ -69,7 +72,9 @@ def test_T6_smoke_through_edge(deployed, tag):
     """A5 (R10, R3): через вход — версия тега, API и виджет доходят до сервиса, /metrics — 404; на хосте — тот же тег."""
     p, r = deployed
     _ok(r)
+    step("T6: /health на хосте 127.0.0.1:%d", p.port)
     assert p.local_health()["version"] == tag
+    step("T6: через вход — /health, POST /v1/runs, виджет, /metrics")
     with p.client() as c:
         h = c.get("/health")
         assert h.status_code == 200 and h.json()["version"] == tag, h.text
@@ -86,9 +91,11 @@ def test_T10_forged_xff_does_not_split_limit(deployed):
     """
     p, r = deployed
     _ok(r)
+    step("T10: публикация пакетов инсталляции (packages:sync)")
     with p.client(Authorization=f"Bearer {p.server_key}") as c:
         s = c.post("/v1/admin/packages:sync")
         assert s.status_code == 200 and s.json().get("status") == "succeeded", s.text
+    step("T10: %d запусков public с машины прогона, у каждого свой поддельный X-Forwarded-For", PER_IP + 1)
     codes = []
     with p.client() as c:
         for i in range(PER_IP + 1):
@@ -98,7 +105,9 @@ def test_T10_forged_xff_does_not_split_limit(deployed):
                           headers={"Authorization": f"Bearer {t.json()['token']}",
                                    "X-Forwarded-For": f"203.0.113.{10 + i}"})
             codes.append(run_.status_code)
+            step("T10: запуск %d — %d", i + 1, run_.status_code)
     assert codes == [202] * PER_IP + [429], f"лимит {PER_IP}/ч с одного клиента обойдён подделкой адреса: {codes}"
+    step("T10: второй клиент — запуск через вход с самого тестового сервера")
     other = p.edge_from_host("/v1/public/token", {"installation": INSTALLATION})
     assert other["code"] == 200, other
     other = p.edge_from_host("/v1/runs", {"report": PUBLIC_REPORT}, token=json.loads(other["body"])["token"])
@@ -112,6 +121,7 @@ def test_T2_missing_contract_field_stops_before_ssh(platform_factory, tag):
     p = platform_factory(edge=False)
     bad = []
     for mapped in REQUIRED.values():
+        step("T2: выкатка без %s — отказ до входа на сервер", mapped)
         before = p.ssh_logins()
         r = p.deploy(tag, drop=(mapped,))
         if r.code == 0:
@@ -127,6 +137,7 @@ def test_T2_missing_contract_field_stops_before_ssh(platform_factory, tag):
 def test_T5_host_not_ready(platform_factory, tag, data):
     """R9, «Поведение при сбоях»: нет DATA_DIR / нет записи / мало места — «машина не готова», машина не тронута."""
     p = platform_factory(data, edge=False)
+    step("T5: DATA_DIR %s — ждём «машина не готова»", data)
     r = p.deploy(tag)
     assert r.code != 0, f"выкатка на непригодный DATA_DIR ({data}) прошла"
     assert "не готова" in r.text and p.data_dir in r.text, f"нет причины отказа с DATA_DIR ({data}):\n{r.describe()}"
@@ -139,9 +150,12 @@ def test_T5_host_not_ready(platform_factory, tag, data):
 def test_T7_broken_image_rolls_back(platform_factory, tag, tmp_path):
     """A6 (R10 а): сломанный образ — откат; через вход отвечает прежний тег."""
     p = platform_factory()
+    step("T7: базовая выкатка %s", tag)
     _ok(p.deploy(tag))
+    step("T7: выкатка сломанного образа — ждём откат")
     r = p.deploy(derived_image(tag, "broken", tmp_path, broken=True))
     assert r.code != 0, "выкатка сломанного образа завершилась успехом"
+    step("T7: после отката — прежний тег на хосте и через вход")
     assert p.local_health()["version"] == tag
     with p.client() as c:
         assert c.get("/health").json()["version"] == tag, "после отката через вход отвечает не прежний тег"
@@ -150,16 +164,20 @@ def test_T7_broken_image_rolls_back(platform_factory, tag, tmp_path):
 def test_T8_edge_failure_no_rollback(platform_factory, tag, tmp_path):
     """A7 (R10 б): вход не пропускает сервис — ошибка без отката, новый тег подтверждён."""
     p = platform_factory()
+    step("T8: базовая выкатка %s", tag)
     _ok(p.deploy(tag))
     nxt = derived_image(tag, "next", tmp_path)
+    step("T8: маршрут сервиса снят во входе; выкатка %s — ждём ошибку без отката", nxt)
     p.host.edge_route(False)
     r = p.deploy(nxt)
     assert r.code != 0, "выкатка при неисправном входе завершилась успехом"
     assert p.local_health()["version"] == nxt, "сервис откачен из-за неисправного входа"
+    step("T8: маршрут возвращён — через вход %s", nxt)
     p.host.edge_route(True)
     with p.client() as c:
         assert c.get("/health").json()["version"] == nxt
     # подтверждён — значит, следующий сбой откатывает на него, а не на базовый тег
+    step("T8: сломанный образ — откат должен вернуть %s (подтверждён)", nxt)
     r = p.deploy(derived_image(tag, "broken", tmp_path, broken=True))
     assert r.code != 0
     assert p.local_health()["version"] == nxt, "новый тег не подтверждён: откат ушёл на прежний"
@@ -168,8 +186,10 @@ def test_T8_edge_failure_no_rollback(platform_factory, tag, tmp_path):
 def test_T9_busy_port_rolls_back(platform_factory, tag, tmp_path):
     """«Поведение при сбоях»: SERVICE_PORT занят другим процессом — up не проходит, откат на подтверждённый релиз."""
     p = platform_factory()
+    step("T9: базовая выкатка %s", tag)
     _ok(p.deploy(tag))
     busy = p.port + 1
+    step("T9: порт 127.0.0.1:%d занят другим процессом; выкатка на него — ждём откат", busy)
     run(["docker", "exec", "-d", p.host.name, "nc", "-lk", "-s", "127.0.0.1", "-p", str(busy)])
     assert p.host.sh(f"nc -z 127.0.0.1 {busy}", check=False).code == 0, "предусловие: порт не занят"
     r = p.deploy(derived_image(tag, "next", tmp_path), REPORTS_PORT=str(busy))

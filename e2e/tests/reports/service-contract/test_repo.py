@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from lib.fakehost import EDGE_IMAGE
-from lib.sh import run
+from lib.sh import run, step
 from sc_kit import PUBLIC_PATHS, repo
 
 pytestmark = [pytest.mark.local]
@@ -76,6 +76,7 @@ def _edge_site(caddyfile: Path, domain: str) -> dict:
 
 def test_T3_no_platform_values_in_service():
     """A3 (R8): в отслеживаемых файлах reports вне tasks/ и docs/ нет значений площадки и своего TLS."""
+    step("T3: git grep значений площадки в reports: %s", ", ".join(PLATFORM_VALUES))
     found = {v: _grep(repo(), "-F", "-e", v).splitlines() for v in PLATFORM_VALUES}
     found = {k: v[:5] for k, v in found.items() if v}
     assert not found, "значения площадки в сервисе:\n" + "\n".join(f"{k}: {v}" for k, v in found.items())
@@ -83,6 +84,7 @@ def test_T3_no_platform_values_in_service():
 
 def test_T11_alerts_service_only():
     """A10 (R12): правила мониторинга — только о сервисе; хост и сертификат — забота площадки."""
+    step("T11: правила мониторинга reports")
     rules = _grep(repo(), "-F", "-e", "alert:")
     host = HOST_ALERTS.findall(rules)
     assert not host, f"правила площадки в сервисе: {sorted(set(host))}"
@@ -93,6 +95,7 @@ def test_T11_alerts_service_only():
 def test_T13_contract_documents():
     """A11 (R1–R5), автоматическая часть: контракт 1.0.0, таблица значений, паспорт, настоящий вход, внесение в CI."""
     d = devops()
+    step("T13: contract.md, таблица значений, паспорт A2 в %s", d)
     contract = d / "contract.md"
     assert contract.exists(), "нет contract.md в корне neral-devops (R1)"
     text = contract.read_text(encoding="utf-8")
@@ -108,6 +111,7 @@ def test_T13_contract_documents():
     passport = (d / "servers" / "a2-demo" / "README.md").read_text(encoding="utf-8")
     for v in ("29.9.0", "5.6.0", "userland-proxy"):
         assert v in passport, f"в паспорте A2 нет {v} (R5)"
+    step("T13: настоящий edge/Caddyfile через caddy adapt")
     site = _edge_site(d / "servers" / "a2-demo" / "edge" / "Caddyfile", "reports.neral.tech")
     assert site["paths"] == sorted(PUBLIC_PATHS), f"вход пропускает не публичные пути reports: {site['paths']} (R3)"
     assert site["upstreams"] == [f"127.0.0.1:{port}"], f"вход ведёт reports не на порт таблицы {port}: {site} (R3)"
@@ -164,11 +168,13 @@ exit 0
         return run(["python3", "-I", str(work / "set-gh-secrets.py")], cwd=work, check=False,
                    env={"PATH": f"{bin_}:{os.environ['PATH']}", "HOME": str(tmp_path), "GH_FAIL": fail})
 
+    step("T16: set-gh-secrets.py на подменённом gh — запись без ошибок")
     ok = sgs()
     calls = log.read_text() if log.exists() else ""
     assert ok.code == 0, f"запись без ошибок не прошла\n{ok.describe()}"
     for f in ("SERVICE_URL", "SERVICE_PORT", "DATA_DIR", "COMPOSE_PROJECT"):
         assert re.search(rf"^variable set {f}\b", calls, re.M), f"{f} не вносится переменной (gh variable set):\n{calls}"
+    step("T16: gh отказывает на S3_SECRET_KEY — ждём ненулевой код без значений в выводе")
     bad = sgs("S3_SECRET_KEY")
     assert bad.code != 0, f"ошибка записи gh не дала ненулевой код выхода (R4)\n{bad.describe()}"
     leaked = [v for v in fakes if v in ok.text + bad.text]

@@ -10,6 +10,11 @@ dependencies = ["pytest", "httpx"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "--import-mode=importlib -ra"
+# ход прогона — в терминале сразу: шаги тестов («── …»), команды и вывод долгих (lib/sh.py)
+log_cli = true
+log_cli_level = "INFO"
+log_cli_format = "%(asctime)s %(message)s"
+log_cli_date_format = "%H:%M:%S"
 markers = [
     "local: только локальный стенд",
     "destructive: ломает или пересоздаёт данные — только локально",

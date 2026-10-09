@@ -15,7 +15,7 @@ sys.path.insert(0, str(HERE.parent / "reports-service"))
 sys.path.insert(0, str(HERE.parent / "report-engine"))
 
 from lib.pg import PgServer  # noqa: E402
-from lib.sh import run  # noqa: E402
+from lib.sh import run, step  # noqa: E402
 from report_engine_pkgs import DATA_SQL  # noqa: E402
 from rs_kit import reader_dsn  # noqa: E402
 from sc_kit import Platform, reports_tag  # noqa: E402
@@ -42,6 +42,7 @@ def platform_factory(tmp_path):
 
 def _source_for(p: Platform, pg: PgServer) -> str:
     """База-источник с данными набора и ролью только на чтение; адрес — в сети тестового сервера (как Versity)."""
+    step("источник: база с данными набора и ролью только на чтение, в сети тестового сервера")
     db = pg.create_db()
     db.sql(DATA_SQL)
     dsn, _ = reader_dsn(db)

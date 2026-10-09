@@ -22,7 +22,7 @@ from pathlib import Path
 import httpx
 
 from lib import fakehost as fh
-from lib.sh import register_secret, run
+from lib.sh import register_secret, run, step
 
 # публичные пути reports — таблица R2 devops (сервис объявляет, площадка вносит во вход)
 PUBLIC_PATHS = ["/health", "/v1/*", "/widget/*", "/embed/*", "/r/*", "/documents/*", "/static/*"]
@@ -54,6 +54,7 @@ def reports_tag() -> str:
 def derived_image(tag: str, suffix: str, tmp: Path, broken: bool = False) -> str:
     """Образ-наследник локального тега, без скачивания: `-broken` падает при старте, иначе — другая версия /health."""
     new = f"{tag}-{suffix}"
+    step("образ-наследник %s (%s, без скачивания)", new, "падает при старте" if broken else "другая версия /health")
     d = tmp / f"img-{suffix}"
     d.mkdir(exist_ok=True)
     tail = 'ENTRYPOINT ["false"]' if broken else f"ENV REPORTS_VERSION={new}"
@@ -75,9 +76,12 @@ class Platform:
         self.port = 18000 + int(sid[:4], 16) % 1000
         self.tmp = tmp
         tmp.mkdir(parents=True, exist_ok=True)
+        step("площадка: тестовый сервер, DATA_DIR=%s (%s), проект %s, порт %d", self.data_dir, data, self.project,
+             self.port)
         self.host = fh.FakeHost(tmp, data, data_dir=self.data_dir)
         self.ca: Path | None = None
         if edge:
+            step("площадка: вход Caddy на 443 → 127.0.0.1:%d, пути %s", self.port, " ".join(PUBLIC_PATHS))
             self.host.start_edge(self.port, PUBLIC_PATHS)
             self.ca = self.host.edge_ca()
         self.server_key = "rk-e2e-" + secrets.token_hex(16)
@@ -113,12 +117,15 @@ class Platform:
         env = {k: v for k, v in os.environ.items() if k not in drop and not k.startswith(skip)}
         env |= {k: v for k, v in self.env(tag, **over).items() if k not in drop}
         env["REPORTS_TAG"] = tag
+        changed = ", ".join([f"без {d}" for d in drop] + [f"{k}={v}" for k, v in over.items()])
+        step("make deploy %s%s", tag, f" ({changed})" if changed else "")
         return run(["make", "deploy"], cwd=repo(), env=env, check=False, timeout=2400)
 
     # --- конфиг инсталляции в DATA_DIR (раскладка сервиса — deploy/README.md reports) --------------------------
 
     def write_config(self, source_dsn: str) -> None:
         """Инсталляция режима public с пакетом `sales_public` и ключом ci; кладётся до выкатки, как владелец."""
+        step("конфиг инсталляции %s (public, лимит %d/ч) в %s/config", INSTALLATION, PER_IP, self.data_dir)
         import rs_kit  # noqa: PLC0415 — набор reports-service: пакеты и область
         from report_engine_pkgs import SCOPE_T1  # noqa: PLC0415
 
