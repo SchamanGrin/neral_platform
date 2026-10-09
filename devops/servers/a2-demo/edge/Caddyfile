@@ -1,0 +1,33 @@
+# Вход демо-машины. Порты сервисов на 127.0.0.1: demo 8080, reports 8090, шлюз 8100.
+# Пока сервис не поднят — 502; сертификаты выдаются независимо от него.
+# Потоки SSE — без буферизации (flush_interval -1); таймаутов чтения у прокси нет.
+
+demo.neral.tech {
+	reverse_proxy 127.0.0.1:8080
+}
+
+# reports: наружу — пути спеки reports-service R31; прочее (в т. ч. /metrics) — 404
+reports.neral.tech {
+	@public path /health /v1/* /widget/* /embed/* /r/* /documents/* /static/*
+	handle @public {
+		reverse_proxy 127.0.0.1:8090 {
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 404
+	}
+}
+
+# шлюз: наружу — только /health и /v1/* (спека infra-deploy R5)
+gw.neral.tech {
+	@public path /health /v1/*
+	handle @public {
+		reverse_proxy 127.0.0.1:8100 {
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 404
+	}
+}
