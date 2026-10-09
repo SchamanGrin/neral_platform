@@ -1,6 +1,6 @@
 # Пример конфига инсталляции для локального стенда (make up без REPORTS_CONFIG_PATH): только серверный ключ «ci»
 # для дымовых проверок, без источников и пакетов. Формат — спека reports-service, раздел 3; на сервере конфиги
-# лежат в /srv/reports/config/installations (deploy/README.md).
+# лежат в ${DATA_DIR}/config/installations (deploy/README.md).
 id: stand
 mode: signed
 origins: []

@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
-# Операции выкатки на сервере (ssh … bash -s -- <команда> [тег] < deploy/remote.sh). Каталог — /srv/reports/deploy:
+# Операции выкатки на сервере (ssh … DATA_DIR=… bash -c <сценарий> remote.sh <команда> [тег]). Каталог —
+# ${DATA_DIR}/deploy (DATA_DIR — поле контракта площадки):
 #   releases/<тег>/  compose-файлы, конфиги, .env (0600) — после записи не меняются
 #   current          ссылка на работающий релиз (переключается атомарно)
 #   confirmed        тег последнего релиза, прошедшего дымовую проверку
-# Проект compose — всегда neral-reports; команды выполняются из current (или из каталога релиза для миграций).
+# Проект compose — COMPOSE_PROJECT из .env релиза; команды выполняются из current (или из каталога релиза для миграций).
 set -Eeuo pipefail
-D=/srv/reports/deploy
-DATA=/srv/reports
+DATA=${DATA_DIR:?не задан DATA_DIR}
+D=$DATA/deploy
 cmd=${1:?команда}
 tag=${2:-}
 
-dc() { docker compose -p neral-reports -f compose.yaml -f compose.prod.yaml --env-file .env "$@"; }
+dc() {
+  local project
+  project=$(sed -n 's/^COMPOSE_PROJECT=//p' .env)
+  docker compose -p "${project:?нет COMPOSE_PROJECT в .env релиза}" -f compose.yaml -f compose.prod.yaml --env-file .env "$@"
+}
 
 switch_to() { # атомарная замена ссылки current
   ln -sfn "releases/$1" "$D/current.tmp"
@@ -36,7 +41,7 @@ case $cmd in
     echo "RECOVERED $cur -> $conf"
     ;;
   prepare) # распаковать релиз из stdin (tar.gz) во временный каталог; тот же тег с тем же содержимым — оставить
-    mkdir -p "$D/releases" "$DATA"/{postgres,caddy,caddy-config,prometheus,alertmanager} "$DATA"/config/{installations,packages}
+    mkdir -p "$D/releases" "$DATA"/{postgres,prometheus,alertmanager} "$DATA"/config/{installations,packages}
     # секреты источников и SHA-256 серверных ключей инсталляций — заполняет владелец (deploy/README.md)
     for f in sources.env keys.env; do
       [[ -f $DATA/config/$f ]] || install -m 600 /dev/null "$DATA/config/$f"
@@ -69,9 +74,27 @@ case $cmd in
   up)
     up_current
     ;;
-  ca) # корень внутреннего CA Caddy (TLS_MODE=internal)
-    cd "$D/current"
-    dc exec -T caddy cat /data/caddy/pki/authorities/local/root.crt
+  smoke) # R10 (а): сервис на хосте, мимо входа — /health с версией тега, POST /v1/runs без ключа — 401, виджет — 200
+    port=$(sed -n 's/^REPORTS_PORT=//p' "$D/current/.env")
+    url=http://127.0.0.1:$port
+    for ((i = 0; i < 20; i++)); do
+      curl -fsS -m 10 "$url/health" 2>/dev/null | grep -q "\"version\": *\"$tag\"" && break
+      sleep 3
+    done
+    ((i < 20)) || {
+      echo "$url/health не отдаёт версию $tag" >&2
+      exit 1
+    }
+    code=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST "$url/v1/runs")
+    [[ $code == 401 ]] || {
+      echo "POST $url/v1/runs без ключа: $code, ожидался 401" >&2
+      exit 1
+    }
+    code=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "$url/widget/neral-report.js")
+    [[ $code == 200 ]] || {
+      echo "$url/widget/neral-report.js: $code, ожидался 200" >&2
+      exit 1
+    }
     ;;
   confirm) # атомарная запись подтверждённого релиза; уборка старых релизов и образов (последние 3)
     printf '%s\n' "$tag" >"$D/confirmed.tmp"

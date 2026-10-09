@@ -54,7 +54,7 @@ dockerfile_check() { docker run --rm -i "$IMG_HADOLINT" hadolint - <Dockerfile; 
 
 compose_checks() {
   local env=(REPORTS_TAG=check PGPASSWORD=x LLM_API_KEY=x S3_ENDPOINT=http://s3 S3_ACCESS_KEY=x S3_SECRET_KEY=x
-    REPORTS_DOMAIN=reports.example ACME_EMAIL=x@example.org DATA_DIR=/srv/reports)
+    REPORTS_PORT=8090 DATA_DIR=/srv/data-check)
   env "${env[@]}" docker compose -f compose.yaml -f compose.local.yaml config -q &&
     env "${env[@]}" docker compose -f compose.yaml -f compose.prod.yaml config -q
 }
