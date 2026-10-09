@@ -191,8 +191,12 @@ def test_T9_busy_port_rolls_back(platform_factory, tag, tmp_path):
     busy = p.port + 1
     step("T9: порт 127.0.0.1:%d занят другим процессом; выкатка на него — ждём откат", busy)
     run(["docker", "exec", "-d", p.host.name, "nc", "-lk", "-s", "127.0.0.1", "-p", str(busy)])
-    assert p.host.sh(f"nc -z 127.0.0.1 {busy}", check=False).code == 0, "предусловие: порт не занят"
+    # занятость — по списку слушающих сокетов, без подключения: nc busybox завершается после первого соединения
+    held = f"netstat -ltnp | grep -q '127.0.0.1:{busy} .*LISTEN .*/nc'"
+    assert p.host.sh(f"for i in 1 2 3 4 5; do {held} && exit 0; sleep 1; done; exit 1", check=False).code == 0, \
+        "предусловие: порт не занят"
     r = p.deploy(derived_image(tag, "next", tmp_path), REPORTS_PORT=str(busy))
+    assert p.host.sh(held, check=False).code == 0, "порт освободился до конца выкатки — проверка ничего не доказала"
     assert r.code != 0, "выкатка на занятый порт завершилась успехом"
     assert p.local_health()["version"] == tag
     with p.client() as c:
