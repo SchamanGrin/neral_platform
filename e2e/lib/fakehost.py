@@ -2,7 +2,12 @@
 
 Общий для сервисов с выкаткой по схеме шлюза (`reports-llm`, `reports`): каталог данных сервиса — `data_dir`
 (`/srv/<сервис>`, по умолчанию — шлюза), имена переменных выкатки — префикс `service` в `deploy_env`.
-Варианты диска данных: `ok` — отдельный том, `small` — tmpfs 10 МБ, `none` — каталога нет.
+Варианты диска данных: `ok` — отдельный том, `small` — tmpfs 10 МБ, `none` — каталога нет, `dir` — обычный каталог
+(не точка монтирования), `readonly` — каталог есть, но принадлежит root (нет записи у deploy).
+
+Площадка по контракту `neral-devops` (`contract.md`, задача service-contract): `start_edge` поднимает внутри сервера
+общий вход — Caddy с внутренним CA на 443 перед `127.0.0.1:<порт сервиса>`, по гарантиям входа контракта (только
+публичные пути, прочее — 404; `X-Forwarded-For` заменяется адресом клиента; потоки без буферизации).
 """
 
 import json
@@ -15,6 +20,8 @@ from lib.sh import run
 HERE = Path(__file__).parent
 IMAGE = "neral-e2e/fakehost:local"
 VERSITY_IMAGE = "versity/versitygw:v1.8.0"
+# образ входа — тот же, что у neral-edge и локального стенда reports; переносится с хоста по тегу (без скачивания)
+EDGE_IMAGE = "caddy:2.11.7-alpine"
 
 
 def short_id() -> str:
@@ -39,7 +46,7 @@ class FakeHost:
         mount = {
             "ok": ["--mount", f"type=volume,src={self.name}-data,dst={data_dir}"],
             "small": ["--mount", f"type=tmpfs,dst={data_dir},tmpfs-size=10m"],
-            "none": [],
+            "none": [], "dir": [], "readonly": [],
         }[data]
         self.network = f"{self.name}-net"
         run(["docker", "network", "create", self.network])
@@ -48,8 +55,11 @@ class FakeHost:
              "-p", "127.0.0.1::22", "-p", "127.0.0.1::443",
              "--mount", f"type=volume,src={self.name}-docker,dst=/var/lib/docker", *mount, IMAGE])
         self._wait_docker()
-        if data != "none":                                       # образ знает только /srv/gateway — права здесь
+        if data in ("dir", "readonly"):
+            self.sh(f"mkdir -p {data_dir}")
+        if data not in ("none", "readonly"):                     # образ знает только /srv/gateway — права здесь
             self.sh(f"chown deploy:deploy {data_dir}")
+        self.data_dir = data_dir
         self.ssh_port = self._port(22)
         self.https_port = self._port(443)
         self.known_hosts = tmp / f"{self.name}-known_hosts"
@@ -124,6 +134,60 @@ class FakeHost:
         cid = self.sh("docker ps -q --filter label=com.docker.compose.service=caddy").out.strip()
         pem = self.sh(f"docker exec {cid} cat /data/caddy/pki/authorities/local/root.crt").out
         p = self.tmp / f"{self.name}-root.crt"
+        p.write_text(pem)
+        return p
+
+    # --- общий вход площадки (контракт service-contract, раздел 3.2) -----------------------------------------
+
+    def start_edge(self, upstream_port: int, paths: list[str], domain: str = "localhost") -> None:
+        """Caddy входа в сети хоста тестового сервера: 443 → `127.0.0.1:upstream_port` только для `paths`."""
+        self.edge = {"port": upstream_port, "paths": paths, "domain": domain}
+        if not self.sh(f"docker image inspect {EDGE_IMAGE} >/dev/null 2>&1", check=False).code == 0:
+            save = run(["sh", "-c", f"docker save {EDGE_IMAGE} | docker exec -i {self.name} docker load -q"],
+                       check=False, timeout=600)
+            assert save.code == 0, f"образ входа {EDGE_IMAGE} не перенесён (нужен на хосте)\n{save.describe()}"
+        self._write_edge(routed=True)
+        self.sh(f"docker run -d --name edge --network host --restart unless-stopped "
+                f"-v /etc/edge:/etc/caddy:ro -v edge-data:/data {EDGE_IMAGE}")
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            if self.sh("docker exec edge test -f /data/caddy/pki/authorities/local/root.crt", check=False).code == 0:
+                return
+            time.sleep(1)
+        raise AssertionError("вход тестового сервера не выпустил внутренний CA за 60 с")
+
+    def _write_edge(self, routed: bool) -> None:
+        e = self.edge
+        route = (f"""	@svc path {' '.join(e['paths'])}
+	handle @svc {{
+		reverse_proxy 127.0.0.1:{e['port']} {{
+			header_up X-Forwarded-For {{remote_host}}
+			header_up X-Forwarded-Proto https
+			flush_interval -1
+		}}
+	}}
+""" if routed else "")
+        conf = f"""{{
+	auto_https disable_redirects
+}}
+{e['domain']} {{
+	tls internal
+{route}	handle {{
+		respond 404
+	}}
+}}
+"""
+        self.sh("mkdir -p /etc/edge && cat > /etc/edge/Caddyfile <<'EOF'\n" + conf + "EOF")
+
+    def edge_route(self, routed: bool) -> None:
+        """Снять (`False`) или вернуть (`True`) маршрут сервиса во входе — без перезапуска входа."""
+        self._write_edge(routed)
+        self.sh("docker exec edge caddy reload --config /etc/caddy/Caddyfile")
+
+    def edge_ca(self) -> Path:
+        """Корень внутреннего CA входа — для клиента теста и для дымовой проверки выкатки через SERVICE_URL."""
+        pem = self.sh("docker exec edge cat /data/caddy/pki/authorities/local/root.crt").out
+        p = self.tmp / f"{self.name}-edge-root.crt"
         p.write_text(pem)
         return p
 
