@@ -1,0 +1,6 @@
+# Список разрешённого dev-pr-check (спека tasks/git-guard/spec.md, раздел 2). Запись — только с согласия владельца.
+# <репозиторий> <проверка> <путь-шаблон | sha256:<отпечаток значения>>  # причина, дата, кто решил
+# Репозиторий — каталог относительно рабочего каталога (demo, reports, …) или root; * — любой.
+# Значения (IP, id) — только отпечатком: python3 -c "import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())" <значение>
+demo П3 scenarios/aurevia/cache/osm/*.json  # кэш OSM сценария «Ауревия», в git с начала проекта; 2026-10-09, предложено агентом (git-guard) — ждёт владельца
+reports П3 neral_reports/render/vendor/js/*.min.js  # vendor-библиотеки страницы отчёта (vega); 2026-10-09, предложено агентом (git-guard) — ждёт владельца

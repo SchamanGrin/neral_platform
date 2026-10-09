@@ -36,6 +36,8 @@ disable-model-invocation: true
 
 `git fetch` и проверка, что `main` не ушёл вперёд; ушёл — `git merge main` в `feature/<задача>` и повторный прогон
 с новым файлом `runs/<n>.md`.
+Затем — скилл `dev-pr-check` по `feature/<задача>` и по `test/<задача>` в `neral-e2e`: `ПОДТВЕРДИТЬ` и `БЛОК` —
+остановка и доклад владельцу; результат (вердикт, SHA) — в описание PR.
 Затем `git push -u origin feature/<задача>` и `gh pr create --base main --head feature/<задача>`.
 
 Слияние PR, push в `main`, удаление веток `docs/`, `test/`, `fix/` задачи — только по отдельной команде владельца.
