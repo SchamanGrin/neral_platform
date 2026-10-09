@@ -37,11 +37,13 @@ def _grep(root: Path, *args: str) -> str:
 
 def _edge_site(caddyfile: Path, domain: str) -> dict:
     """Маршрут сайта во входе по разобранному конфигу (`caddy adapt` образа входа): пути, апстримы, ответ прочему."""
-    r = run(["docker", "run", "--rm", "-v", f"{caddyfile}:/etc/caddy/Caddyfile:ro", EDGE_IMAGE,
+    assert run(["docker", "image", "inspect", EDGE_IMAGE], check=False).code == 0, \
+        f"нет образа входа {EDGE_IMAGE}: первичное скачивание — по команде владельца (docker pull {EDGE_IMAGE})"
+    r = run(["docker", "run", "--rm", "--pull", "never", "-v", f"{caddyfile}:/etc/caddy/Caddyfile:ro", EDGE_IMAGE,
              "caddy", "adapt", "--config", "/etc/caddy/Caddyfile"], check=False)
     assert r.code == 0, f"caddy adapt не разобрал {caddyfile}\n{r.describe()}"
     servers = json.loads(r.out)["apps"]["http"]["servers"]
-    site = {"paths": [], "upstreams": [], "fallback": None,
+    site = {"paths": [], "upstreams": [], "fallback": None, "forwarded_headers": [],
             "trusted_proxies": [s.get("trusted_proxies") for s in servers.values() if s.get("trusted_proxies")]}
 
     def walk(routes: list, paths: list | None) -> None:
@@ -53,6 +55,11 @@ def _edge_site(caddyfile: Path, domain: str) -> dict:
                 elif h["handler"] == "reverse_proxy":
                     site["paths"] = sorted(set(site["paths"]) | set(m or ["*"]))
                     site["upstreams"] += [u["dial"] for u in h.get("upstreams", [])]
+                    if h.get("trusted_proxies"):
+                        site["trusted_proxies"].append(h["trusted_proxies"])
+                    req = h.get("headers", {}).get("request", {})
+                    forged = [k for op in ("set", "add") for k in req.get(op, {}) if k.lower().startswith("x-forwarded")]
+                    site["forwarded_headers"] += forged
                 elif h["handler"] == "static_response" and not m:
                     site["fallback"] = int(h.get("status_code", 200))
 
@@ -91,9 +98,10 @@ def test_T13_contract_documents():
     assert not missing, f"в контракте нет полей: {missing}"
     readme = (d / "README.md").read_text(encoding="utf-8")
     row = next((ln for ln in readme.splitlines() if "reports.neral.tech" in ln), "")
-    for v in ("8090", "/srv/reports", "neral-reports", "1.0.0", *PUBLIC_PATHS):
+    for v in ("/srv/reports", "neral-reports", "1.0.0", *PUBLIC_PATHS):
         assert v in row, f"в строке reports таблицы R2 нет {v}: {row!r}"
-    port = re.search(r"\b(\d{4,5})\b", row).group(1)
+    port = next((c.strip(" `") for c in row.split("|") if re.fullmatch(r"\s*`?\d{4,5}`?\s*", c)), None)
+    assert port, f"в строке reports таблицы R2 нет порта: {row!r}"
     passport = (d / "servers" / "a2-demo" / "README.md").read_text(encoding="utf-8")
     for v in ("29.9.0", "5.6.0", "userland-proxy"):
         assert v in passport, f"в паспорте A2 нет {v} (R5)"
@@ -102,6 +110,7 @@ def test_T13_contract_documents():
     assert site["upstreams"] == [f"127.0.0.1:{port}"], f"вход ведёт reports не на порт таблицы {port}: {site} (R3)"
     assert site["fallback"] == 404, f"прочие пути reports — не 404: {site} (R3)"
     assert not site["trusted_proxies"], "вход доверяет присланному X-Forwarded-For (trusted_proxies, гарантия 3.2)"
+    assert not site["forwarded_headers"], f"вход переопределяет X-Forwarded-*: {site['forwarded_headers']} (гарантия 3.2)"
     gh = (d / "servers" / "a2-demo" / "set-gh-secrets.py").read_text(encoding="utf-8")
     assert all(f in gh for f in ("SERVICE_URL", "SERVICE_PORT", "DATA_DIR", "COMPOSE_PROJECT")), \
         "set-gh-secrets.py не вносит переменные контракта (R4)"
