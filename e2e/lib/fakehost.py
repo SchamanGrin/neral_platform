@@ -7,7 +7,8 @@
 
 Площадка по контракту `neral-devops` (`contract.md`, задача service-contract): `start_edge` поднимает внутри сервера
 общий вход — Caddy с внутренним CA на 443 перед `127.0.0.1:<порт сервиса>`, по гарантиям входа контракта (только
-публичные пути, прочее — 404; `X-Forwarded-For` заменяется адресом клиента; потоки без буферизации).
+публичные пути, прочее — 404; `X-Forwarded-For` заменяется адресом клиента — поведение Caddy по умолчанию без
+`trusted_proxies`, как у `neral-edge`; потоки без буферизации).
 """
 
 import json
@@ -161,8 +162,6 @@ class FakeHost:
         route = (f"""	@svc path {' '.join(e['paths'])}
 	handle @svc {{
 		reverse_proxy 127.0.0.1:{e['port']} {{
-			header_up X-Forwarded-For {{remote_host}}
-			header_up X-Forwarded-Proto https
 			flush_interval -1
 		}}
 	}}

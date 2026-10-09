@@ -156,6 +156,17 @@ class Platform:
         out = self.host.sh(f"curl -fsS -m 10 http://127.0.0.1:{self.port}/health").out
         return json.loads(out)
 
+    def edge_from_host(self, path: str, body: dict, token: str | None = None) -> dict:
+        """POST ко входу с самого тестового сервера (источник 127.0.0.1) — второй клиент для A8."""
+        if self.host.sh("test -f /tmp/edge-root.crt", check=False).code != 0:
+            self.host.sh("docker exec edge cat /data/caddy/pki/authorities/local/root.crt > /tmp/edge-root.crt")
+        auth = f"-H 'Authorization: Bearer {token}' " if token else ""
+        out = self.host.sh(f"curl -sS -m 30 --cacert /tmp/edge-root.crt --resolve localhost:443:127.0.0.1 "
+                           f"-o /tmp/edge-body -w '%{{http_code}}' -X POST -H 'Content-Type: application/json' {auth}"
+                           f"-d '{json.dumps(body)}' https://localhost{path}; echo; cat /tmp/edge-body").out
+        code, _, rest = out.partition("\n")
+        return {"code": int(code), "body": rest}
+
     def project_containers(self) -> dict[str, dict]:
         return {k: c for k, c in self.host.inner().items()
                 if c["Config"]["Labels"].get("com.docker.compose.project") == self.project}

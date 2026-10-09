@@ -79,7 +79,11 @@ def test_T6_smoke_through_edge(deployed, tag):
 
 
 def test_T10_forged_xff_does_not_split_limit(deployed):
-    """A8 (R11): подделанный клиентом X-Forwarded-For не меняет адрес для лимита режима public."""
+    """A8 (R11): подделанный X-Forwarded-For не меняет адрес для лимита public; другой клиент считается отдельно.
+
+    Два настоящих источника: машина прогона и сам тестовый сервер (запрос ко входу с 127.0.0.1). Сервис, который
+    не читает X-Forwarded-For, видит у обоих один адрес сети Docker — и отказывает второму клиенту.
+    """
     p, r = deployed
     _ok(r)
     with p.client(Authorization=f"Bearer {p.server_key}") as c:
@@ -95,21 +99,25 @@ def test_T10_forged_xff_does_not_split_limit(deployed):
                                    "X-Forwarded-For": f"203.0.113.{10 + i}"})
             codes.append(run_.status_code)
     assert codes == [202] * PER_IP + [429], f"лимит {PER_IP}/ч с одного клиента обойдён подделкой адреса: {codes}"
+    other = p.edge_from_host("/v1/public/token", {"installation": INSTALLATION})
+    assert other["code"] == 200, other
+    other = p.edge_from_host("/v1/runs", {"report": PUBLIC_REPORT}, token=json.loads(other["body"])["token"])
+    assert other["code"] == 202, f"второй клиент упёрся в лимит первого — адрес клиента не различается: {other}"
 
 
 # --- отказы до обращения к машине ----------------------------------------------------------------------------
 
 def test_T2_missing_contract_field_stops_before_ssh(platform_factory, tag):
-    """A2 (R8): без поля контракта — ошибка с именем поля, на сервер не заходит."""
+    """A2 (R8, 3.4): без входа make deploy (отображение поля контракта) — ошибка с его именем, на сервер не заходит."""
     p = platform_factory(edge=False)
     bad = []
-    for field, mapped in REQUIRED.items():
+    for mapped in REQUIRED.values():
         before = p.ssh_logins()
         r = p.deploy(tag, drop=(mapped,))
         if r.code == 0:
             bad.append(f"{mapped}: выкатка прошла")
-        elif field not in r.text and mapped not in r.text:
-            bad.append(f"{mapped}: в сообщении нет имени поля — {r.text.strip()[-200:]}")
+        elif mapped not in r.text:
+            bad.append(f"{mapped}: в сообщении нет имени входа — {r.text.strip()[-200:]}")
         if p.ssh_logins() != before:
             bad.append(f"{mapped}: выкатка зашла на сервер")
     assert not bad, "\n".join(bad)
