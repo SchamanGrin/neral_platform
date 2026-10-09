@@ -3,6 +3,7 @@
 /reports/
 /reports-llm/
 /e2e/
+/devops/
 .env
 *.log
 review.md
