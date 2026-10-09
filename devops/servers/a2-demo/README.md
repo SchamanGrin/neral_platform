@@ -70,6 +70,27 @@ scp edge/Caddyfile "$ADMIN_USER@$HOST_PUBLIC_IP:/tmp/" && ssh "$ADMIN_USER@$HOST
 Секреты приложений (`PGPASSWORD`, `LLM_API_KEY`, `ACME_EMAIL`, `GATEWAY_BOOTSTRAP_KEY`) и конфиг инсталляций
 `/srv/reports/config` — забота сервисов, не этого репозитория.
 
+## demo (`neral-demo`)
+
+Выкатка — сборка на месте из GitHub, образы на сервер не возят (решение владельца 2026-10-09). Работает с 2026-10-09:
+`https://demo.neral.tech/` — список стендов, `/aurevia/` — Ауревия.
+
+| Что | Как |
+| --- | --- |
+| Код | `/srv/demo/app` — клон `SchamanGrin/neral-demo` от `deploy`; ключ `~deploy/.ssh/github_neral_demo` — ключ развёртывания GitHub только на чтение этого репозитория; ключ хоста `github.com` сверен с опубликованным отпечатком |
+| Настройки | `/srv/demo/app/.env` (0600, пароли сгенерированы на сервере): `WEB_PORT=127.0.0.1:8080` (за `neral-edge`), `PGPORT=<HOST_PRIVATE_IP>:5433` (источник для reports; снаружи закрыт облачной группой) |
+| Развёртывание | штатный `./deploy.sh aurevia` проекта: сборка `gen` и `web` на сервере, Postgres, данные Ауревии (≈15 мин на этой машине), права `neral_web`, `web`, дымовая проверка; журнал — `/srv/demo/deploy.log` |
+| Данные | тома Docker `neral-demo_pgdata`, `neral-demo_geodata` (системный диск) |
+
+Обновить до свежего `main` (данные не пересобираются, если сценарий уже построен):
+
+```bash
+ssh "$ADMIN_USER@$HOST_PUBLIC_IP" 'sudo -u deploy bash -c "cd /srv/demo/app && git fetch -q && git checkout -q --detach origin/main &&
+  nohup ./deploy.sh aurevia > /srv/demo/deploy.log 2>&1 &"'
+```
+
+Пересобрать данные — `./deploy.sh aurevia --regen`.
+
 ## Сервисы между собой на машине
 
 Сервис не входит в сети compose другого проекта. Источник на той же машине — по адресу ВМ в облачной сети
