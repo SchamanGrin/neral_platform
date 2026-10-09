@@ -5,3 +5,6 @@ node_modules/
 dist/
 .venv/
 /vendor/
+wheels/
+/build/
+.env.stand

@@ -1,0 +1,9 @@
+*
+!requirements.lock
+!build/chrome-headless-shell-linux64/
+!neral_reports/
+!neral_reports_service/
+!migrations/
+!service/
+**/__pycache__
+**/*.pyc

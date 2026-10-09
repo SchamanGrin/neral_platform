@@ -12,7 +12,7 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 pkgs=("vega@${VEGA:-latest}" "vega-lite@${VEGA_LITE:-latest}" "vega-embed@${VEGA_EMBED:-latest}"
-      "@fontsource/golos-text@${GOLOS:-latest}")
+  "@fontsource/golos-text@${GOLOS:-latest}")
 
 echo "▶ npm pack: ${pkgs[*]}"
 (cd "$TMP" && npm pack --silent "${pkgs[@]}" >/dev/null)
@@ -38,7 +38,7 @@ cp "$TMP"/fontsource-golos-text-*/package/LICENSE "$OUT/fonts/OFL-golos-text.txt
   for t in "$TMP"/*.tgz; do echo "package $(basename "$t" .tgz)"; done
   echo
   (cd "$OUT" && find js fonts -type f | sort | xargs sha256sum)
-} > "$OUT/VERSIONS.txt"
+} >"$OUT/VERSIONS.txt"
 
 du -sh "$OUT"
 cat "$OUT/VERSIONS.txt"
