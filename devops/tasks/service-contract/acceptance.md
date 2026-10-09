@@ -1,6 +1,6 @@
 # service-contract — каталог приёмки
 
-Спека 0.4 (`spec.md`). Сквозные тесты — `neral-e2e`, ветка `test/service-contract`, каталог
+Спека 0.5 (`spec.md`). Сквозные тесты — `neral-e2e`, ветка `test/service-contract`, каталог
 `tests/reports/service-contract/`. Окружение прогона: `REPORTS_REPO` (рабочее дерево `neral-reports`), `REPORTS_TAG`
 (собранный образ `neral-reports/service`), `DEVOPS_REPO` (рабочее дерево `neral-devops`).
 
@@ -27,7 +27,8 @@
 | T10 | A8 | R11, 3.2 | выкатка T1, инсталляция `public` с `public_runs_per_ip_hour: 3`, пакет опубликован (`packages:sync`) | 4 запуска через вход с машины прогона, каждый с новым публичным токеном и своим поддельным `X-Forwarded-For`; затем запуск через вход с самого сервера (источник `127.0.0.1`) | `202, 202, 202, 429` — лимит как для одного клиента; второй клиент — `202` (адреса различаются; сервис, не читающий `X-Forwarded-For`, видит у обоих адрес сети Docker и отказывает) | тестовый сервер | `local`, `destructive` | `test_deploy.py::test_T10_forged_xff_does_not_split_limit` |
 | T11 | A10 | R12 | рабочее дерево reports | `git grep 'alert:'` вне `tasks/`, `docs/` | есть `ReportsDown`, `PostgresDown`, `RunsFailingHigh`, `RunQueueStuck`; нет `DiskUsage*`, `CertExpiringSoon` | проверка репозитория | `local` | `test_repo.py::test_T11_alerts_service_only` |
 | T12 | A10 | R12 | — | `make check` (в т. ч. `promtool test rules`) | проходит | проверка репозитория | — | `make check` в `reports` (как T53 `reports-service`) |
-| T13 | A11 | R1–R5, R3 | рабочее дерево devops | чтение документов | `contract.md` с версией `1.0.0` и полями 3.1; в `README.md` строка reports: порт, `/srv/reports`, `neral-reports`, все публичные пути, версия `1.0.0`; в паспорте A2 `29.9.0`, `5.6.0`, `userland-proxy`; настоящий `edge/Caddyfile`, разобранный `caddy adapt` образа входа: домен reports → `127.0.0.1:<порт строки>` ровно по публичным путям, прочее — `404`, без `trusted_proxies` и переопределения `X-Forwarded-*` (образ входа — локальный, без скачивания); `set-gh-secrets.py` вносит `SERVICE_URL`, `SERVICE_PORT`, `DATA_DIR`, `COMPOSE_PROJECT` | проверка репозитория | `local` | `test_repo.py::test_T13_contract_documents` |
+| T13 | A11 | R1–R5, R3 | рабочее дерево devops | чтение документов | `contract.md` с версией `1.0.0` и полями 3.1; в `README.md` строка reports: порт, `/srv/reports`, `neral-reports`, все публичные пути, версия `1.0.0`; в паспорте A2 `29.9.0`, `5.6.0`, `userland-proxy`; настоящий `edge/Caddyfile`, разобранный `caddy adapt` образа входа: домен reports → `127.0.0.1:<порт строки>` ровно по публичным путям, прокси — первым маршрутом, прочее — `404`, без `trusted_proxies` и переопределения `X-Forwarded-*` (образ входа — локальный, без скачивания); `set-gh-secrets.py` вносит `SERVICE_URL`, `SERVICE_PORT`, `DATA_DIR`, `COMPOSE_PROJECT` | проверка репозитория | `local` | `test_repo.py::test_T13_contract_documents` |
+| T16 | A11 | R4 | копия `set-gh-secrets.py`, `inventory.env` по шаблону `inventory.env.example` с выдуманными значениями, подменённый `gh` | запуск без ошибок; запуск, где `gh` отказывает на `S3_SECRET_KEY` и печатает значение в ошибке | `SERVICE_URL`, `SERVICE_PORT`, `DATA_DIR`, `COMPOSE_PROJECT` — `gh variable set`; при отказе — ненулевой код; ни в одном выводе нет выдуманных ключей, адресов, секрета | проверка репозитория | `local` | `test_repo.py::test_T16_set_gh_secrets_fails_loud_without_values` |
 | T14 | A9 | R7 | локальный стенд reports | T49–T51 `reports-service` без правки | зелёные | локальный стенд | `local`, `destructive` | `reports-service/test_stand.py::test_T49…T51` (регрессия) |
 | T15 | A11 | R1, R4, R11, R13, R14 | — | ревью Codex и владельца | `contract.md` разделы 3.1–3.4 и правило версий; `set-gh-secrets.py` не печатает значений; комментарий-ссылка на контракт у `FORWARDED_ALLOW_IPS`; `deploy/README.md` reports без разделов «Машина», «DNS»; пометки в спеке `reports-service` R31, R33, R35, R36 | документы | — | ручной — содержательная проверка текста, автоматом проверяется только наличие (T13) |
 
@@ -38,14 +39,14 @@
 | A1 | T1 | | R1 | T13, T15 |
 | A2 | T2 | | R2 | T13 |
 | A3 | T3 | | R3 | T6 (вход-имитация), T13 (настоящий `Caddyfile`, `caddy adapt`) |
-| A4 | T4 | | R4 | T13, T15 |
+| A4 | T4 | | R4 | T13, T15, T16 |
 | A5 | T6 | | R5 | T13, T4 (класс сохранности — каталог, не диск) |
 | A6 | T7 | | R6 | T1 |
 | A7 | T8 | | R7 | T14 |
 | A8 | T10 | | R8 | T1, T2, T3 |
 | A9 | T14 | | R9 | T4, T5 |
 | A10 | T11, T12 | | R10 | T6, T7, T8, T9 |
-| A11 | T13, T15 | | R11 | T10, T15 |
+| A11 | T13, T15, T16 | | R11 | T10, T15 |
 | | | | R12 | T11, T12 |
 | | | | R13, R14 | T15 |
 
@@ -58,7 +59,7 @@
 ## Краснота против `main`
 
 Прогон 2026-10-09: `neral-e2e` `test/service-contract` `0ff9a5d5b738738239707c2ff34f17dd342ce248`, `neral-reports` `main` `308ecbd8060881daa9572621f044d56cd0993bf4`, образ `neral-reports/service:869e5113c697`, `neral-devops` `main`.
-Новых тестов 14 (T1–T11, T13; T5 — три случая) — все красные по ожидаемой причине:
+Новых тестов 14 (T1–T11, T13; T5 — три случая) — все красные по ожидаемой причине (после ревью добавлен T16 — красный: скрипт вносит только `secret set`, переменных `SERVICE_*` нет):
 - T1, T4, T6–T10 — `make deploy` по полям контракта не проходит: `deploy.sh` требует `ACME_EMAIL` (`TLS_MODE=acme`);
 - T2 — сообщение об отказе называет `ACME_EMAIL`, а не недостающее поле;
 - T5 — отказ до проверки машины, без «машина не готова» и пути `DATA_DIR`;
