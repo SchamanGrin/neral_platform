@@ -15,6 +15,7 @@
 | ОС | Ubuntu 24.04, часовой пояс Europe/Moscow |
 | Сеть | публичный IP — NAT облака; на интерфейсе ВМ только адрес облачной сети `<HOST_PRIVATE_IP>` |
 | Облачная группа | `<A2_SECURITY_GROUP_ID>`: входящие 22, 80, 443, ping |
+| Docker | 29.9.0, compose 5.6.0, `userland-proxy` включён (по умолчанию; замер 2026-10-09) — на это опирается контракт (`contract.md`): порт на `127.0.0.1` из контейнеров недостижим, источник по адресу облачной сети — достижим |
 | `ufw` | включён: 22, 80, 443. Docker обходит `ufw` для опубликованных портов — защищает облачная группа и публикация только на `127.0.0.1` |
 
 ## Что настроено (`setup.sh`, под root)
@@ -24,8 +25,11 @@
 - swap 4 ГБ (`/swapfile`), `vm.swappiness=10`.
 - Пользователь `deploy` (группа `docker`) — для выкатки из CI; открытая часть ключа выкатки — в
   `/home/deploy/.ssh/authorized_keys`. `<ADMIN_USER>` — тоже в группе `docker`.
-- `/srv/demo`, `/srv/reports`, `/srv/gateway` (владелец `deploy`) — на системном диске, каждый привязан к себе
-  (`bind` в `/etc/fstab`): отдельная точка монтирования, которой требует `check-host.sh` шлюза и reports.
+- `/srv/demo`, `/srv/reports`, `/srv/gateway` (владелец `deploy`) — каталоги данных (`DATA_DIR` контракта) на
+  системном диске, каждый привязан к себе (`bind` в `/etc/fstab`): отдельной точки монтирования требует
+  `check-host.sh` шлюза до его приведения к контракту; reports по контракту её не требует.
+- **Класс сохранности `DATA_DIR`:** переживает пересоздание контейнеров и перезагрузку, не переживает пересоздание
+  ВМ (демо-стенд, без бэкапов и снимков диска).
 
 Запуск: `ssh <ADMIN_USER>@<HOST_PUBLIC_IP> "sudo ADMIN_USER=<ADMIN_USER> bash -s" < setup.sh`. Проверка:
 `ssh deploy@<HOST_PUBLIC_IP> bash -s < deploy/check-host.sh` из репозитория сервиса (2026-10-09 — «машина готова» для
@@ -34,12 +38,13 @@
 ## Общий вход `neral-edge` (`edge/`)
 
 Caddy `2.11.7-alpine` (тот же digest, что у шлюза), сеть хоста, данные — `/srv/edge/{data,config}`. Держит 80/443,
-получает и продлевает сертификаты Let's Encrypt (HTTP-01), маршрутизирует по домену:
+получает и продлевает сертификаты Let's Encrypt (HTTP-01), маршрутизирует по домену. Гарантии входа — `contract.md`,
+раздел 2; маршруты — по таблице «Договорённости» (`README.md` репозитория):
 
 | Домен | Куда | Наружу |
 | --- | --- | --- |
 | `demo.neral.tech` | `127.0.0.1:8080` | всё |
-| `reports.neral.tech` | `127.0.0.1:8090` | пути спеки `reports-service` R31; прочее, в т. ч. `/metrics`, — 404 |
+| `reports.neral.tech` | `127.0.0.1:8090` | публичные пути из таблицы; прочее, в т. ч. `/metrics`, — 404 |
 | `gw.neral.tech` | `127.0.0.1:8100` | `/health`, `/v1/*` (спека `infra-deploy` R5); прочее — 404 |
 
 Применить правку (файлы владельца `deploy` в `/srv/edge`):
@@ -55,10 +60,15 @@ scp edge/Caddyfile "$ADMIN_USER@$HOST_PUBLIC_IP:/tmp/" && ssh "$ADMIN_USER@$HOST
 
 ## Доступ для выкатки (CI)
 
-Инфраструктурные секреты GitHub `neral-reports` и `neral-reports-llm` вносит владелец: `python3 -I set-gh-secrets.py`
-(читает `inventory.env` и ключи из `KEYS_DIR`, значения не печатает).
+Поля контракта (`contract.md`, раздел 1) в GitHub `neral-reports` и `neral-reports-llm` вносит владелец:
+`python3 -I set-gh-secrets.py` (читает `inventory.env`, ключи из `KEYS_DIR` и таблицу «Договорённости»; печатает только
+имя и статус, при любой неуспешной записи завершается ненулевым кодом). Повторный запуск перезаписывает значения.
 
-| Секрет | Откуда |
+| Переменная (`vars`) | Откуда |
+| --- | --- |
+| `SERVICE_DOMAIN`, `SERVICE_URL`, `SERVICE_PORT`, `DATA_DIR`, `COMPOSE_PROJECT` | таблица «Договорённости», строка сервиса (в скрипте — `SERVICES`) |
+
+| Секрет (`secrets`) | Откуда |
 | --- | --- |
 | `DEPLOY_HOST` | `HOST_PUBLIC_IP` |
 | `DEPLOY_SSH_KEY` | `KEYS_DIR/DEPLOY_KEY_FILE` (ed25519); открытая часть — у `deploy` |
@@ -67,7 +77,7 @@ scp edge/Caddyfile "$ADMIN_USER@$HOST_PUBLIC_IP:/tmp/" && ssh "$ADMIN_USER@$HOST
 | `S3_REGION` | **`us-east-1`**, не регион из кабинета: с ним rclone сервисов (`provider: Other`) при записи получает `InvalidLocationConstraint` (проверено 2026-10-09) |
 | `S3_BUCKET_SNAPSHOT` | `S3_BUCKET_REPORTS` / `S3_BUCKET_GATEWAY` — приватные, 5 ГБ, ≈36 ₽/мес каждый |
 
-Секреты приложений (`PGPASSWORD`, `LLM_API_KEY`, `ACME_EMAIL`, `GATEWAY_BOOTSTRAP_KEY`) и конфиг инсталляций
+Секреты приложений (`PGPASSWORD`, `LLM_API_KEY`, `GATEWAY_BOOTSTRAP_KEY` и т. п.) и конфиг инсталляций
 `/srv/reports/config` — забота сервисов, не этого репозитория.
 
 ## demo (`neral-demo`)
