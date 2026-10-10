@@ -3,6 +3,8 @@
 # Функции вызываются в рабочем дереве проекта на ВМ; нет функции — шаг пропускается (skip).
 
 prepare() {
+  # PyYAML, jsonschema и cryptography venv берёт из системного Python (--system-site-packages)
+  "${APT[@]}" install python3-yaml python3-jsonschema python3-cryptography
   make venv WHEELS=
 }
 

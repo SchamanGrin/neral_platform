@@ -77,7 +77,7 @@ ssh_init() {
   local keys key
   keys=$(sed -n 's/^KEYS_DIR=//p' "$(inventory_file)")
   key=$(sed -n 's/^VM_KEY_FILE=//p' "$(inventory_file)")
-  SSH_OPTS=(-i "$keys/$key" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10
+  SSH_OPTS=(-i "$keys/$key" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 -o ConnectionAttempts=6
     -o UserKnownHostsFile="$STATE/known_hosts" -o GlobalKnownHostsFile="$STATE/known_hosts"
     -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o LogLevel=ERROR)
 }
@@ -157,31 +157,54 @@ on_exit() {
   [[ -n $OUT ]] && sl "итог: код $code; итоги — $OUT"
   exit "$code"
 }
+# во время `read -t` выход из ловушки роняет bash (longjmp): там выход откладывается до возврата read
+STREAMING=''
 on_signal() {
   SIG_CODE=$1
   sl "прерывание (сигнал, код $1): сбор итогов и удаление ВМ"
+  [[ -n $STREAMING ]] && return
   exit "$1"
 }
 
 # ---------- поток наборов с переподключением (R6)
 DONE=''
 stream_sets() {
-  local seen=0 n=0 line fd spid rc
+  local seen=0 n=0 idle=0 line fd spid rc
+  STREAMING=1
   while :; do
     exec {fd}< <(ssh "${SSH_OPTS[@]}" "e2e@$IP" "tail -n +$((seen + 1)) -F run/live.log 2>/dev/null")
     spid=$!
     while :; do
-      if IFS= read -r -t 15 -u "$fd" line; then
+      [[ -z $SIG_CODE ]] && IFS= read -r -t 15 -u "$fd" line
+      rc=$?
+      if [[ -n $SIG_CODE ]]; then
+        STREAMING=''
+        exec {fd}<&-
+        kill "$spid" 2>/dev/null
+        exit "$SIG_CODE"
+      fi
+      if ((rc == 0)); then
+        idle=0
         seen=$((seen + 1))
         on_line "$line"
         [[ -n $DONE ]] && break
       else
-        rc=$?
         ((rc > 128)) || break # EOF: соединение оборвано
+        # запасной признак конца: юнит наборов завершился, а строки конца нет (раз в минуту тишины)
+        idle=$((idle + 1))
+        if ((idle % 4 == 0)); then
+          timeout --foreground 30 ssh "${SSH_OPTS[@]}" "e2e@$IP" 'systemctl is-active --quiet e2e-sets' >/dev/null 2>&1
+          if (($? == 3)); then
+            sl "юнит наборов завершился без строки конца"
+            DONE=1
+            break
+          fi
+        fi
         if (($(left) <= 120)); then
           exec {fd}<&-
           kill "$spid" 2>/dev/null
           sl "срок жизни ВМ истекает через 2 мин — тесты прерваны"
+          STREAMING=''
           return 2
         fi
       fi
@@ -189,14 +212,16 @@ stream_sets() {
     exec {fd}<&-
     kill "$spid" 2>/dev/null
     wait "$spid" 2>/dev/null
-    [[ -n $DONE ]] && return 0
+    [[ -n $DONE ]] && { STREAMING=''; return 0; }
     n=$((n + 1))
     if ((n > RECONNECTS)); then
       sl "связь с ВМ потеряна: переподключений $RECONNECTS исчерпано"
+      STREAMING=''
       return 2
     fi
     sl "== $(ts) reconnect $n"
     sleep 5
+    [[ -n $SIG_CODE ]] && { STREAMING=''; exit "$SIG_CODE"; }
   done
 }
 on_line() {
@@ -346,9 +371,18 @@ cmd_run() {
     return 2
   fi
   sl "таймер выключения ВМ: через $mins мин"
-  if (($(rem) <= 0)) || ! timeout --foreground "$(rem)" ssh "${SSH_OPTS[@]}" "e2e@$IP" 'cloud-init status --wait >/dev/null'; then
-    sl "cloud-init не завершился успешно; хвост cloud-init.log:"
-    timeout --foreground 30 ssh "${SSH_OPTS[@]}" "e2e@$IP" 'sudo tail -n 20 /var/log/cloud-init.log' 2>&1 | mask | sed 's/^/  | /' >&2
+  # cloud-init: код ≠ 0 — ошибка шага; обрыв ssh (255: cloud-init перезапускает sshd) — повтор
+  while :; do
+    (($(rem) > 0)) || { sl "cloud-init не завершился за $READY_TIMEOUT с"; step ready end 2; return 2; }
+    timeout --foreground "$(rem)" ssh "${SSH_OPTS[@]}" "e2e@$IP" 'cloud-init status --wait >/dev/null'
+    rc=$?
+    ((rc == 255)) || break
+    sleep 5
+  done
+  if ((rc != 0)); then
+    sl "cloud-init: код $rc; состояние и хвост cloud-init.log:"
+    timeout --foreground 30 ssh "${SSH_OPTS[@]}" "e2e@$IP" \
+      'cloud-init status --long; sudo grep -E "WARNING|ERROR" /var/log/cloud-init.log | tail -n 15' 2>&1 | mask | sed 's/^/  | /' >&2
     step ready end 2
     return 2
   fi

@@ -72,8 +72,9 @@ Signed-By: /etc/apt/keyrings/docker.asc
 SRC
     "${APT[@]}" update
     local v
-    v=$(apt-cache madison docker-ce | awk -v want="$DOCKER_VERSION" '$3 ~ ("^5:" want "-") {print $3; exit}')
-    [[ -n $v ]] || { info "нет docker-ce $DOCKER_VERSION в репозитории Docker"; apt-cache madison docker-ce | head -5; exit 1; }
+    # без раннего exit в awk: при pipefail он обрывает madison (SIGPIPE, код 141)
+    v=$(apt-cache madison docker-ce | awk -v want="$DOCKER_VERSION" '!v && $3 ~ ("^5:" want "-") {v = $3} END {print v}')
+    [[ -n $v ]] || { info "нет docker-ce $DOCKER_VERSION в репозитории Docker; есть: $(apt-cache madison docker-ce | awk 'NR<=5 {printf "%s ", $3}')"; exit 1; }
     "${APT[@]}" install "docker-ce=$v" "docker-ce-cli=$v" containerd.io docker-buildx-plugin docker-compose-plugin
     sudo usermod -aG docker "$USER"
   fi
@@ -109,7 +110,10 @@ step_pull() {
   info "Docker Hub: остаток анонимного лимита до pull — $(hub_remaining)"
   local dirs=("$(tree "$PROJECT")" "$(tree "$TASK_TREE")/lib" "$(tree "$TASK_TREE")/$TASK_TESTS")
   for p in "${REGRESSION[@]}"; do dirs+=("$(tree e2e-main)/tests/$p"); done
-  mapfile -t images < <(python3 -I "$RUN/stand/images.py" "${dirs[@]}")
+  local list
+  list=$(python3 -I "$RUN/stand/remote/images.py" "${dirs[@]}")
+  mapfile -t images <<<"$list"
+  [[ -n ${images[0]:-} ]] || images=()
   local n=0
   for img in "${images[@]}"; do
     if docker image inspect "$img" >/dev/null 2>&1; then continue; fi
@@ -136,7 +140,8 @@ test_env() {
 step_sets() {
   local live=$RUN/live.log
   : >"$OUT/codes"
-  trap 'echo "== EVENT all done" >>"$live"' EXIT
+  # конец наборов — и при обрыве скрипта (путь подставлен сразу: локальная переменная к выходу уже не видна)
+  trap "echo '== EVENT all done' >>'$live'" EXIT
   test_env
   one() {
     local name=$1 dir=$2
@@ -165,6 +170,8 @@ step_sets() {
     pids+=($!)
   fi
   for p in "${pids[@]}"; do wait "$p" || true; done
+  trap - EXIT
+  echo "== EVENT all done" >>"$live"
 }
 
 step_recipe_check() {
