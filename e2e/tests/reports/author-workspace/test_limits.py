@@ -33,9 +33,8 @@ def test_T19_draft_ttl(author_service, tmp_path):
     p.write_text(p.read_text() + "\nЧерновик, который истечёт.\n")
     d2 = w.draft().json
     assert d2["version"] == 2
-    step("состарить обе версии на 31 день и перезапустить исполнитель")
-    svc.db.sql("UPDATE reports.package_version SET created_at = now() - interval '31 days' "
-               "WHERE author IS NOT NULL")
+    step("состарить оба черновика на 31 день и перезапустить исполнитель")
+    svc.db.sql("UPDATE reports.author_draft SET created_at = now() - interval '31 days'")
     for proc in list(svc.workers):
         svc.kill_worker(proc)
     svc.start_worker()
@@ -111,8 +110,7 @@ def test_T43_cleanup_on_schedule(author_service, tmp_path):
     d = w.draft().json
     pids = [p.pid for p in svc.workers]
     step("состарить черновик на 31 день; исполнитель не трогаем")
-    svc.db.sql("UPDATE reports.package_version SET created_at = now() - interval '31 days' "
-               "WHERE author IS NOT NULL")
+    svc.db.sql("UPDATE reports.author_draft SET created_at = now() - interval '31 days'")
     t0 = time.monotonic()
     with svc.author_client() as c:
         wait_until(lambda: c.get(f"/v1/author/drafts/{d['draft_id']}").status_code == 410, 30,

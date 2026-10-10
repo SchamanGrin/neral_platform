@@ -19,7 +19,7 @@ from lib.chrome import Chrome
 from lib.reports_cli import cli_path
 from lib.sh import step
 from report_engine_pkgs import SCOPE_T1
-from rs_kit import INSTALLATION, Gate, document_id, problem
+from rs_kit import INSTALLATION, Gate, document_id, problem, sse_events
 
 pytestmark = pytest.mark.local
 
@@ -64,9 +64,14 @@ def test_T6_draft_sample(ws):
         for name in ("document", "facts", "trace"):
             a = c.get(f"/v1/author/drafts/{j['draft_id']}/artifacts/{name}")
             assert a.status_code == 200 and a.json(), f"артефакт {name}: {a.status_code}"
-        with c.stream("GET", f"/v1/author/drafts/{j['draft_id']}/events") as ev:
-            assert ev.status_code == 200 and "text/event-stream" in ev.headers.get("content-type", ""), \
-                ev.status_code
+    step("SSE черновика: поток доходит до done; возобновление по Last-Event-ID не повторяет прочитанное")
+    url, auth = f"{ws.svc.url}/v1/author/drafts/{j['draft_id']}/events", {"Authorization": f"Bearer {ws.key}"}
+    events = sse_events(url, headers=auth, timeout=60)
+    assert events and events[-1]["event"] == "done", f"поток без done: {[e.get('event') for e in events]}"
+    first = events[0].get("id")
+    assert first, "у событий нет id — возобновление невозможно"
+    rest = sse_events(url, headers=auth, last_event_id=first, timeout=60)
+    assert first not in [e.get("id") for e in rest] and rest[-1]["event"] == "done", rest
     assert ws.svc.run_of(j["run_id"])["status"] == "succeeded"
 
 

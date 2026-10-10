@@ -112,16 +112,25 @@ def test_T33_sources_by_key(author_service, tmp_path):
 
 
 def test_T44_profile_small_area_suppressed(author_service, tmp_path):
-    """A37 (R29): строк в области ключа меньше `profile_min_rows` → min / max, даты и число различных скрыты
-    (`too_few_rows`); одна строка не раскрывает значений."""
+    """A37 (R29): порог `profile_min_rows` по умолчанию (5): в области 1 и 4 строки min / max, даты и число различных
+    скрыты (`too_few_rows`), в области 5 строк — отданы."""
     svc = author_service()
-    svc.installation["limits"] = dict(svc.installation["limits"], profile_min_rows=8)   # в области t1 — 7 строк
+    rows = {"t9": 1, "t4": 4, "t5": 5}
+    for tenant, n in rows.items():
+        svc.source_db.sql("INSERT INTO data.sales VALUES " + ", ".join(
+            f"('2031-0{k + 1}','{tenant}','Z','z{k}',{77701 + k},{k + 1})" for k in range(n)))
+        svc.add_author(tenant, scope={"scope_tenant": tenant})
     svc.start()
-    w = Workspace(svc, tmp_path)
-    w.init()
-    r = w.cli("profile", "main", "data.sales", "--json")
-    assert r.code == 0, svc.masked(r.describe())
-    assert "too_few_rows" in r.out, f"сводка малой области не скрыта: {r.out[:800]}"
-    assert "230" not in r.out, "max малой области отдан"
-    assert not [v for k, v in _walk(r.json) if "distinct" in k.lower() and isinstance(v, int)], \
-        "число различных малой области отдано"
+    for tenant, n in rows.items():
+        w = Workspace(svc, tmp_path, key_name=tenant, name=f"ws-{tenant}")
+        w.init()
+        r = w.cli("profile", "main", "data.sales", "--json")
+        assert r.code == 0, svc.masked(r.describe())
+        distinct = [v for k, v in _walk(r.json) if "distinct" in k.lower() and isinstance(v, int)]
+        if n < 5:
+            assert "too_few_rows" in r.out, f"{tenant} ({n} стр.): сводка не скрыта: {r.out[:800]}"
+            for leak in ("777", "2031-0"):
+                assert leak not in r.out, f"{tenant} ({n} стр.): значение {leak}… отдано"
+            assert not distinct, f"{tenant}: число различных отдано"
+        else:
+            assert "too_few_rows" not in r.out and "777" in r.out, f"{tenant} ({n} стр.): сводка скрыта: {r.out[:800]}"

@@ -1,5 +1,6 @@
-"""Ключ автора: права, отчёты по префиксу, срок, отзыв без рестарта (A14, A15, A33, A36)."""
+"""Ключ автора: права, отчёты по префиксу, срок, отзыв без рестарта (A14, A15, A33, A36, A39)."""
 
+import json
 import time
 from datetime import date, timedelta
 
@@ -82,13 +83,14 @@ def test_T16_expired_and_revoked_key(author_service, tmp_path):
 
 
 def test_T40_foreign_drafts_and_versions(author_service, tmp_path):
-    """A33 (R9a): итог, события, PNG, артефакты и страница черновика — только его автору (другому — 404); версии и
-    `publish` — только автору с источником версии в `sources` (иначе 403)."""
+    """A33 (R9a): итог, события, PNG, артефакты и страница черновика — только его автору и при текущих правах (другому
+    и после сужения `sources` — 404); версии фильтруются по источнику, файлы версии и `publish` — 403."""
     svc = author_service()
     svc.installation["sources"]["other"] = dict(svc.installation["sources"]["main"], dsn_env="SRC_OTHER_DSN")
     svc.env_extra["SRC_OTHER_DSN"] = svc.source_dsn
     svc.add_author("peer")
     svc.add_author("elsewhere", sources=("other",))
+    svc.add_author("shrink")
     svc.start()
     w = Workspace(svc, tmp_path)
     w.init()
@@ -108,9 +110,47 @@ def test_T40_foreign_drafts_and_versions(author_service, tmp_path):
     o = p.cli("open", "--version", str(j["version"]))
     if o.code == 0 and p.opened_urls():
         assert httpx.get(p.opened_urls()[-1], follow_redirects=True).status_code == 404, "чужая страница черновика"
-    step("автор без источника версии: versions, файлы версии, publish — 403")
+    step("автор без источника версии: в versions её нет; файлы версии, publish — 403")
     with svc.author_client("elsewhere") as c:
-        assert c.get(f"/v1/author/reports/{AUTHOR_REPORT}/versions").status_code == 403
+        vs = c.get(f"/v1/author/reports/{AUTHOR_REPORT}/versions")
+        assert vs.status_code in (200, 403), vs.text
+        if vs.status_code == 200:
+            assert j["version"] not in [v["version"] for v in vs.json()], f"версия чужого источника в списке: {vs.text}"
         assert c.get(f"/v1/author/reports/{AUTHOR_REPORT}/versions/{j['version']}/files").status_code == 403
         r = c.post(f"/v1/author/reports/{AUTHOR_REPORT}:publish", json={"version": j["version"]})
         assert r.status_code == 403, r.text
+
+    step("сужение sources автора shrink после черновика → его черновик 404")
+    sh = Workspace(svc, tmp_path, key_name="shrink", name="wss")
+    sh.init()
+    sh.put_package()
+    sd = sh.draft().json["draft_id"]
+    with svc.author_client("shrink") as c:
+        assert c.get(f"/v1/author/drafts/{sd}").status_code == 200
+        authors = json.loads(json.dumps(svc.installation["authors"]))
+        authors["shrink"]["sources"] = ["other"]
+        svc.write_installation(authors=authors)
+        svc.hup()
+        wait_until(lambda: c.get(f"/v1/author/drafts/{sd}/artifacts/facts").status_code == 404, 5,
+                   "404 на свой черновик после сужения sources", every=0.3)
+        assert c.get(f"/v1/author/drafts/{sd}").status_code == 404
+
+
+def test_T45_same_files_other_author(author_service, tmp_path):
+    """A39 (R10): второй автор с теми же файлами — та же версия, но свой `draft_id` и свой прогон; итог читается."""
+    svc = author_service()
+    svc.add_author("peer")
+    svc.start()
+    a = Workspace(svc, tmp_path)
+    a.init()
+    a.put_package()
+    ja = a.draft().json
+    b = Workspace(svc, tmp_path, key_name="peer", name="wsb")
+    b.init()
+    b.put_package()
+    jb = b.draft().json
+    assert jb["version"] == ja["version"], "те же файлы — другая версия"
+    assert jb["draft_id"] != ja["draft_id"] and jb["run_id"] != ja["run_id"], "второй автор получил чужой черновик"
+    with svc.author_client("peer") as c:
+        st = c.get(f"/v1/author/drafts/{jb['draft_id']}")
+        assert st.status_code == 200 and st.json()["status"] == "ready", st.text
