@@ -1,5 +1,38 @@
 {
   "env": {
     "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "300000"
+  },
+  "permissions": {
+    "deny": [
+      "AskUserQuestion",
+      "Read(**/.env)",
+      "Read(**/.env.*)"
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/tasks_index.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/guard_env.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
   }
 }
