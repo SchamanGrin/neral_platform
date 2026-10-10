@@ -99,3 +99,110 @@ def check_role(name: str, conf: dict) -> list[str]:
     if rls == "off":
         return [f"источник {name}: row_security: off — защита области только фильтрами запросов пакета"]
     return []
+
+
+# --- описание источника для автора (author-workspace R3, R29) ---------------------------------------------------
+#
+# Строк данных автор не получает: таблицы и столбцы — из каталога Postgres; сводка — агрегаты под ролью источника и
+# областью ключа автора (`reports.scope` в политике RLS, как у переходника механизма), с `statement_timeout`.
+
+TABLES_SQL = """
+SELECT n.nspname AS schema, c.relname AS name,
+       CASE WHEN c.relkind IN ('v', 'm') THEN 'view' ELSE 'table' END AS kind
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = ANY(%(schemas)s) AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+  AND has_table_privilege(c.oid, 'SELECT')
+ORDER BY 1, 2
+"""
+
+COLUMNS_SQL = """
+SELECT a.attname AS name, format_type(a.atttypid, a.atttypmod) AS type, NOT a.attnotnull AS nullable,
+       t.typcategory AS cat
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+JOIN pg_type t ON t.oid = a.atttypid
+WHERE n.nspname = %(schema)s AND c.relname = %(table)s AND n.nspname = ANY(%(schemas)s)
+  AND has_table_privilege(c.oid, 'SELECT')
+ORDER BY a.attnum
+"""
+
+
+class NotFound(Exception):
+    code = "not_found"
+
+
+def _kind(cat: str) -> str:
+    return {"N": "number", "D": "date"}.get(cat, "text")
+
+
+def _num(v):
+    import datetime as dt
+    from decimal import Decimal
+    if isinstance(v, Decimal):
+        return int(v) if v == v.to_integral_value() else float(v)
+    if isinstance(v, (dt.date, dt.datetime)):
+        return v.isoformat()
+    return v
+
+
+def describe(name: str, conf: dict, kind: str, args: dict, scope: dict) -> dict:
+    """Задача `source_query`: `tables` | `columns` | `profile` → результат для автора (без значений строк)."""
+    import json
+
+    from psycopg import sql
+    dsn = dsn_of(name, conf)
+    schemas = list(conf.get("schemas") or [])
+    timeout = int(conf.get("statement_timeout_ms") or 60000)
+    with psycopg.connect(dsn, connect_timeout=10) as c:
+        c.read_only = True
+        with c.cursor() as cur:
+            cur.execute(f"SET LOCAL statement_timeout = {timeout}")
+            cur.execute("SET LOCAL lock_timeout = '2s'")
+            if kind == "tables":
+                cur.execute(TABLES_SQL, {"schemas": schemas})
+                return {"source": name, "tables": [{"schema": s, "name": t, "kind": k} for s, t, k in cur.fetchall()]}
+            cur.execute(COLUMNS_SQL, {"schema": args["schema"], "table": args["table"], "schemas": schemas})
+            cols = [{"name": n, "type": t, "nullable": nl, "kind": _kind(cat)} for n, t, nl, cat in cur.fetchall()]
+            if not cols:
+                raise NotFound(f"таблицы {args['schema']}.{args['table']} нет в схемах источника {name}")
+            if kind == "columns":
+                return {"source": name, "schema": args["schema"], "name": args["table"],
+                        "columns": [{k: c_[k] for k in ("name", "type", "nullable")} for c_ in cols]}
+            if args.get("column") is not None:
+                cols = [c_ for c_ in cols if c_["name"] == args["column"]]
+                if not cols:
+                    raise NotFound(f"столбца {args['column']} нет в {args['schema']}.{args['table']}")
+            cur.execute("SELECT set_config('reports.scope', %s, true)", (json.dumps(scope or {}, sort_keys=True,
+                                                                                      separators=(",", ":")),))
+            parts = [sql.SQL("count(*)")]
+            for c_ in cols:
+                col = sql.Identifier(c_["name"])
+                parts += [sql.SQL("count({})").format(col), sql.SQL("count(DISTINCT {})").format(col)]
+                if c_["kind"] in ("number", "date"):
+                    parts += [sql.SQL("min({})").format(col), sql.SQL("max({})").format(col)]
+            q = sql.SQL("SELECT {} FROM {}.{}").format(sql.SQL(", ").join(parts), sql.Identifier(args["schema"]),
+                                                       sql.Identifier(args["table"]))
+            cur.execute(q)
+            row = list(cur.fetchone())
+    rows = row.pop(0)
+    small = rows < int(args.get("min_rows") or 5)
+    out_cols = []
+    for c_ in cols:
+        nn, distinct = row.pop(0), row.pop(0)
+        mn = mx = None
+        if c_["kind"] in ("number", "date"):
+            mn, mx = row.pop(0), row.pop(0)
+        item = {"name": c_["name"], "type": c_["type"], "kind": c_["kind"],
+                "null_share": round(1 - nn / rows, 4) if rows else None}
+        if not small:
+            item["distinct"] = distinct
+            if c_["kind"] == "number":
+                item.update(min=_num(mn), max=_num(mx))
+            elif c_["kind"] == "date":
+                item.update(first=_num(mn), last=_num(mx))
+                if mn is not None and mx is not None and not hasattr(mn, "hour") and c_["type"] == "date":
+                    item["gaps_days"] = (mx - mn).days + 1 - distinct
+        out_cols.append(item)
+    return {"source": name, "table": f"{args['schema']}.{args['table']}", "rows": rows,
+            "suppressed": "too_few_rows" if small else None, "min_rows": int(args.get("min_rows") or 5),
+            "columns": out_cols}

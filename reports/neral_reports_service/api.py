@@ -1,4 +1,4 @@
-"""HTTP API сервиса (`reports-service api`): контракт — `service/openapi.yaml` 1.0.0.
+"""HTTP API сервиса (`reports-service api`): контракт — `service/openapi.yaml` 1.1.0.
 
 Ошибки — `application/problem+json` с полем `code`; область данных — только из токена; права — на каждом чтении и
 записи (R17). Обработчики синхронные по сути (psycopg) и идут в потоках `anyio`.
@@ -21,7 +21,7 @@ from starlette.routing import Route
 
 from neral_reports import canon
 
-from . import API_VERSION, access, auth, config, db, edits, metrics, version, web
+from . import API_VERSION, ENGINE_VERSION, access, auth, config, db, edits, metrics, version, web
 from .db import Jsonb
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -36,7 +36,8 @@ class Problem(Exception):
 
 
 TITLES = {400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 409: "Conflict",
-          422: "Unprocessable Content", 429: "Too Many Requests", 503: "Service Unavailable"}
+          410: "Gone", 413: "Content Too Large", 422: "Unprocessable Content", 429: "Too Many Requests",
+          503: "Service Unavailable", 507: "Insufficient Storage"}
 
 
 def problem_response(p: Problem) -> JSONResponse:
@@ -109,7 +110,7 @@ def _db_ok() -> bool:
 async def health(request: Request):
     up = await sync(_db_ok)
     return ok({"status": "ok" if up else "degraded", "version": version(), "api": API_VERSION,
-               "db": "ok" if up else "down"}, 200 if up else 503)
+               "engine_version": ENGINE_VERSION, "db": "ok" if up else "down"}, 200 if up else 503)
 
 
 async def metrics_view(request: Request):
@@ -229,8 +230,8 @@ async def create_run(request: Request):
 def _load_run(p: auth.Principal, run_id: str) -> dict:
     with db.pool().conn() as c:
         row = db.one(c, "SELECT * FROM reports.run WHERE id = %s", run_id)
-    if row is None or not same_area(p, row) or p.document_id:
-        raise Problem(404, "not_found", "прогона нет")
+    if row is None or not same_area(p, row) or p.document_id or (row["draft"] and p.kind != "server"):
+        raise Problem(404, "not_found", "прогона нет")          # прогон черновика автора хосту не виден (R11)
     return row
 
 
@@ -333,7 +334,8 @@ async def run_events(request: Request):
 
 def _load_doc(p: auth.Principal, doc_id: str, c) -> dict:
     row = db.one(c, "SELECT * FROM reports.document WHERE id = %s", doc_id)
-    if row is None or not same_area(p, row) or (p.document_id and p.document_id != doc_id):
+    if (row is None or not same_area(p, row) or (p.document_id and p.document_id != doc_id)
+            or (row["draft"] and p.kind != "server")):
         raise Problem(404, "not_found", "документа нет")
     return row
 
@@ -561,8 +563,13 @@ async def get_edits(request: Request):
 
 def _create_code(p: auth.Principal, body: dict) -> dict:
     kind, doc_id = body.get("kind"), body.get("document_id")
+    if kind == "author" or p.kind == "author":          # код страницы черновика — только ключом автора (R15)
+        if kind != "author" or p.kind != "author":
+            raise Problem(403, "forbidden", "код вида author — только ключом автора")
+        from .author_web import create_author_code
+        return create_author_code(p, body.get("report"))
     if kind not in ("session", "link"):
-        raise Problem(422, "invalid_params", "kind — session или link")
+        raise Problem(422, "invalid_params", "kind — session, link или author")
     need(p, "viewer")
     if p.document_id or p.kind == "public":
         raise Problem(403, "forbidden", "этот токен не выдаёт коды")
@@ -718,6 +725,7 @@ routes = [
 
 
 def create_app() -> Starlette:
-    return Starlette(routes=routes, middleware=[Middleware(web.Cors)],
+    from . import author, author_web
+    return Starlette(routes=[*routes, *author.routes, *author_web.routes], middleware=[Middleware(web.Cors)],
                      exception_handlers={Problem: on_problem, db.DbUnavailable: on_db_down,
                                          config.ConfigError: on_config})
