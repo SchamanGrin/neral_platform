@@ -341,15 +341,15 @@ def draft_view(c, d: dict, base: str) -> dict:
     st = (run or {}).get("status", "failed")
     status = {"queued": "queued", "running": "running"}.get(st) or (
         ("ready" if d["rendered_at"] else "running") if st == "succeeded" else "failed")
-    errors = []
+    error = None                       # сбой прогона; `errors` — только ошибки проверки пакета (они — 422 при создании)
     if status == "failed":
         code = (run or {}).get("error_code") or "internal_error"
-        errors = [{"code": code, "message": (run or {}).get("error_message") or "", "hint": codes.hint(code)}]
+        error = {"code": code, "message": (run or {}).get("error_message") or "", "hint": codes.hint(code)}
     pages = [f"{base}/v1/author/drafts/{d['id']}/pages/{n}.png" for n in range(1, (d["pages"] or 0) + 1)] \
         if status == "ready" else []
     return {"draft_id": d["id"], "report": d["report_id"], "status": status, "version": d["version"],
             "run_id": d["run_id"], "params": d["params"], "scope": d["scope"], "author": d["author"],
-            "key_id": d["key_id"], "errors": errors, "checks": d["checks"],
+            "key_id": d["key_id"], "errors": [], "error": error, "checks": d["checks"],
             "lint": d["lint"] if status == "ready" else None, "pages": pages,
             "url": draft_url(base, d["installation"], d["report_id"], d["id"]), "created_at": _ts(d["created_at"])}
 
