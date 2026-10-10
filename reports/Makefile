@@ -10,10 +10,10 @@ SERVICE_PKGS = starlette==1.7.0 uvicorn==0.54.0 anyio==4.15.1 h11==0.16.0 typing
 export COMPOSE_PROJECT_NAME ?= neral-reports
 export REPORTS_TAG ?= $(shell scripts/tag.sh)
 
-.PHONY: help venv test check up down clean logs smoke migrate restore publish build deploy pin
+.PHONY: help venv test check up down clean logs smoke migrate restore publish build deploy pin author-wheel
 
 help: ## перечислить цели
-	@awk 'BEGIN {FS = ":.*## "} /^[a-z]+:.*## / {printf "  %-8s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-12s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 venv: ## окружение .venv: CLI .venv/bin/report и сервис .venv/bin/reports-service (WHEELS=<каталог колёс>)
 	$(PY) -m venv --system-site-packages .venv
@@ -27,6 +27,9 @@ venv: ## окружение .venv: CLI .venv/bin/report и сервис .venv/bi
 	chmod +x .venv/bin/reports-service
 	.venv/bin/report --help > /dev/null && .venv/bin/reports-service --help > /dev/null && \
 	  echo "готово: .venv/bin/report, .venv/bin/reports-service"
+
+author-wheel: ## колесо CLI автора и архив скилла в dist/ (то же, что раздаёт сервис на /author/)
+	$(if $(wildcard .venv/bin/reports-service),.venv/bin/reports-service,$(PY) -m neral_reports_service.cli) author-wheel --out dist
 
 test: ## модульные тесты (в .venv, если он есть)
 	$(if $(wildcard .venv/bin/python),.venv/bin/python,$(PY)) -m unittest discover -s tests -t . -q
