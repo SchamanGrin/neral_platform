@@ -17,8 +17,8 @@ scope:
   properties:
     scope_tenant: {type: string}
 model:
-  id: anthropic/claude-sonnet-4.5
-  provider: {order: [anthropic], allow_fallbacks: false, require_parameters: true, data_collection: deny, zdr: true}
+  id: xiaomi/mimo-v2.6-pro
+  provider: {order: [deepinfra], allow_fallbacks: false, require_parameters: true, data_collection: deny, zdr: true}
   temperature: 0
 gateway_key: reports/sales_by_region
 tools: [compare, decompose, top_contributors]
