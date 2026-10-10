@@ -3,11 +3,11 @@
 | | |
 | --- | --- |
 | Репозитории | ведущий: `devops`; затронуты: `reports` (приведение к контракту), `neral-e2e` (приёмка) |
-| Этап | 5–6 — прогон 2 зелёный (A2): задача 15/15, регрессия без новых падений, `make check` |
-| Статус | в работе: ждёт команды владельца на PR |
-| Следующий шаг | ворота этапа 7: команда владельца → `dev-pr-check`, влив `fix/service-contract-1` в `feature/service-contract` reports, PR в reports, devops и `neral-e2e` (`dev-pr`) |
+| Этап | 7 — влита |
+| Статус | влита (2026-10-10, по команде владельца) |
+| Следующий шаг | — задача закрыта; дальше — мониторинг хоста и сертификатов A2 (devops), контракт для demo и шлюза, стенд `e2e-stand-a2` |
 | Ветки | `devops`: `docs/service-contract`; `reports`: `feature/service-contract` (впереди); `neral-e2e`: `test/service-contract`; круг исправления — `reports` `fix/service-contract-1` |
-| PR | — |
+| PR | devops [#1](https://github.com/SchamanGrin/neral-devops/pull/1) · reports [#3](https://github.com/SchamanGrin/neral-reports/pull/3) · neral-e2e [#3](https://github.com/SchamanGrin/neral-e2e/pull/3) — влиты вместе; отчёт по PR — https://claude.ai/artifact/Warh7qMyAVZH5uHGFx7f4C |
 | Токены всего | 48 707 483 (см. `model-log.md`) |
 
 ## Цель
