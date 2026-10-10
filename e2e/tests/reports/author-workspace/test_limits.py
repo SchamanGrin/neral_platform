@@ -1,4 +1,4 @@
-"""Срок черновиков, предел слепка на прогон, квота хранения инсталляции (A18, A29, A30, A38)."""
+"""Срок черновиков, предел слепка на прогон, квота хранения инсталляции (A18, A29, A30, A38, A41, A42)."""
 
 import re
 import time
@@ -117,3 +117,33 @@ def test_T43_cleanup_on_schedule(author_service, tmp_path):
                    "410 по плановой уборке", every=1)
     step("уборка по расписанию за %.0f с", time.monotonic() - t0)
     assert [p.pid for p in svc.workers] == pids, "исполнитель перезапускался"
+    step("A42: отчёт не публиковался, черновиков не осталось → строки package нет, id свободен")
+    left = svc.db.sql(f"SELECT count(*) FROM reports.package WHERE report_id = '{AUTHOR_REPORT}'").strip()
+    assert left == "0", "после уборки единственного черновика id отчёта остался занят"
+
+
+def test_T47_rollback_after_cleanup(author_service, tmp_path):
+    """A41 (R17): версии 1 и 2 были боевыми, их черновики убраны по сроку → откат `publish --version 1` проходит по
+    допуску версии; `versions` показывает итог проверок."""
+    svc = author_service()
+    svc.start()
+    w = _ws(svc, tmp_path)
+    assert w.draft().json["version"] == 1
+    assert w.cli("publish", "--json").code == 0
+    p = w.root / "methodology.md"
+    p.write_text(p.read_text() + "\nВторая версия.\n")
+    d2 = w.draft().json
+    assert d2["version"] == 2 and w.cli("publish", "--json").code == 0
+    step("убрать черновики обеих версий по сроку")
+    svc.db.sql("UPDATE reports.author_draft SET created_at = now() - interval '31 days'")
+    for proc in list(svc.workers):
+        svc.kill_worker(proc)
+    svc.start_worker()
+    with svc.author_client() as c:
+        wait_until(lambda: c.get(f"/v1/author/drafts/{d2['draft_id']}").status_code == 410, 90,
+                   "черновик версии 2 убран", every=2)
+    r = w.cli("publish", "--version", "1", "--json")
+    assert r.code == 0 and r.json["version"] == 1, svc.masked(r.describe())
+    vs = w.cli("versions", "--json").json
+    vs = vs if isinstance(vs, list) else vs["versions"]
+    assert all(v.get("checks") for v in vs if v["version"] in (1, 2)), f"итог проверок потерян: {vs}"

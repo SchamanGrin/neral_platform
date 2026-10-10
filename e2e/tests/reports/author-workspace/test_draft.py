@@ -1,5 +1,5 @@
 """Черновик: версия и прогон в сервисе, итог агенту, страница черновика по коду, невидимость для хоста, область ключа,
-задержка, сбои (A5–A11, A16, A21, A34; раздел 4 спеки)."""
+задержка, сбои (A5–A11, A16, A21, A34, A40; раздел 4 спеки)."""
 
 import json
 import math
@@ -322,3 +322,17 @@ def test_T41_page_session_dies_with_key(author_service, tmp_path):
         svc.hup()
         wait_until(lambda: c.get(f"{svc.url}{path}").status_code == 404, 5, "404 сессии после отзыва ключа",
                    every=0.3)
+
+
+def test_T46_two_drafts_same_version(ws):
+    """A40 (R13, R14): два черновика одной версии с разными параметрами — разные `draft_id`; `.report/drafts/<n>/` —
+    последний; первый доступен по `draft_id` и странице `/d/{draft_id}`."""
+    a = ws.draft("--params", json.dumps({"current": "2026-02", "previous": "2026-01"}), ok=False).json
+    b = ws.draft("--params", json.dumps({"current": "2026-01", "previous": "2026-02"}), ok=False).json
+    assert a["version"] == b["version"] and a["draft_id"] != b["draft_id"], (a, b)
+    res = json.loads((ws.drafts_dir(a["version"]) / "result.json").read_text())
+    assert res.get("draft_id") == b["draft_id"], f"локальный каталог версии — не последний черновик: {res}"
+    with ws.svc.author_client() as c:
+        assert c.get(f"/v1/author/drafts/{a['draft_id']}").status_code == 200, "первый черновик потерян"
+    url = _open_url(ws, "--draft", a["draft_id"])
+    assert urlsplit(url).path == f"/author/{INSTALLATION}/{AUTHOR_REPORT}/d/{a['draft_id']}", url

@@ -1,6 +1,7 @@
 """Публикация, встраивание, откат, один владелец отчёта, версии и аудит (A12, A13, A17, A19, A35; раздел 4)."""
 
 import re
+import shutil
 import threading
 
 import httpx
@@ -164,7 +165,9 @@ def test_T38_author_routes_reject_other_credentials(ws):
 
 def _sync_result(svc) -> str:
     """`sync` — синхронно (200) или задачей (202 → опрос `/v1/admin/syncs/{id}`, R5 `reports-service`)."""
-    r = svc.sync()
+    with svc.client(server_key=True) as admin:
+        admin.timeout = httpx.Timeout(180)                       # сервис вправе ждать sync до 120 с (R5)
+        r = admin.post("/v1/admin/packages:sync")
     if r.status_code == 200:
         return r.text
     assert r.status_code == 202 and r.json().get("sync_id"), r.text
@@ -182,6 +185,8 @@ def test_T42_first_draft_vs_sync_single_owner(ws):
     проверяет модульный тест."""
     for i in range(5):
         rid = f"race_sales_{i}"
+        for old in ws.svc.packages_dir.glob("race_sales_*"):     # итог sync — только про отчёт этого раунда
+            shutil.rmtree(old)
         ws.svc.add_package(author_package(rid), rid)
         ws.put_package(author_package(rid))
         files = pack_files(ws.root)
