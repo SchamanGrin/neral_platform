@@ -351,6 +351,11 @@ adapters/postgres                 переходник данных: имено�
 
 Скилл `create-ai-report` (`.claude/skills/`, формат `SKILL.md` — работает и в Codex):
 
+> Путь автора уточнён задачей `author-workspace` (`tasks/author-workspace/spec.md`): автор работает в рабочем
+> пространстве (`report init`) без доступа к базе — данные (`sources`, `tables`, `profile`), черновик с PNG листов и
+> `lint` (`report draft`), страница черновика (`report open`) и публикация (`report publish`) идут через сервис по
+> ключу автора. Комплект знаний — `neral_reports/kit/` (скилл, справки, образцы); таблица ниже — исходная прикидка.
+
 | Шаг | Команда / действие | Время (прикидка) |
 | --- | --- | --- |
 | 1. Заготовка | `report new <rid> --scenario <id> [--from <пакет>]` | 1 мин |
