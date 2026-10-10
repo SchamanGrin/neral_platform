@@ -1,15 +1,27 @@
-# Локальный стенд (make up): Caddy с внутренним CA на localhost, данные — в именованных томах, S3 — Versity.
+# Локальный стенд (make up): свой Caddy с внутренним CA на localhost (на сервере вход — площадки), данные — в
+# именованных томах, S3 — Versity.
 # Модель и источники тестов — на машине: host.docker.internal. Серверный ключ стенда «ci» — его SHA-256 в
 # REPORTS_KEY_CI_SHA256 (make up создаёт ключ в .env.stand). Ключи Versity — только для стенда, наружу он не виден.
 # Опасные команды — только профиль tools: docker compose -f compose.yaml -f compose.local.yaml run --rm db-reset
 services:
+  # Вход стенда: наружу только публичные пути сервиса, прочее — 404 (как вход площадки, deploy/caddy/Caddyfile)
   caddy:
+    image: caddy:2.11.7-alpine@sha256:d8542f48d34a9cf4e4c11a478865229840e87e4c96ea3f439101f31a5d35f75f
+    restart: unless-stopped
     ports:
       - "${REPORTS_HTTPS_PORT:-8444}:443"
       - "${REPORTS_HTTP_PORT:-8082}:80"
-    environment:
-      REPORTS_DOMAIN: localhost
-      CADDY_TLS: internal
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - reports
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2019/config/"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
 
   reports:
     extra_hosts:
@@ -20,10 +32,6 @@ services:
   worker:
     extra_hosts:
       - "host.docker.internal:host-gateway"
-
-  blackbox-exporter:
-    environment:
-      REPORTS_DOMAIN: localhost
 
   versity:
     image: versity/versitygw:v1.8.0@sha256:30292fc2eeacc67a36993b01f7a7a5e3361a19cced0e80c1d71cfa2a4b0a2499
@@ -59,3 +67,5 @@ services:
 
 volumes:
   s3data:
+  caddy_data:
+  caddy_config:

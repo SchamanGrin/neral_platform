@@ -37,48 +37,6 @@ tests:
           - exp_labels: {severity: critical, job: postgres, instance: "postgres-exporter:9187"}
             exp_annotations: {summary: Postgres сервиса отчётов недоступен больше минуты}
 
-  - interval: 1m
-    input_series:
-      - series: 'node_filesystem_size_bytes{mountpoint="/srv/reports", fstype="ext4", instance="n"}'
-        values: "100x10"
-      - series: 'node_filesystem_avail_bytes{mountpoint="/srv/reports", fstype="ext4", instance="n"}'
-        values: "50x10"
-      - series: 'node_filesystem_size_bytes{mountpoint="/", fstype="ext4", instance="n"}'
-        values: "100x10"
-      - series: 'node_filesystem_avail_bytes{mountpoint="/", fstype="ext4", instance="n"}'
-        values: "20x10"
-      - series: 'node_filesystem_size_bytes{mountpoint="/data", fstype="ext4", instance="n"}'
-        values: "100x10"
-      - series: 'node_filesystem_avail_bytes{mountpoint="/data", fstype="ext4", instance="n"}'
-        values: "5x10"
-    alert_rule_test:
-      - eval_time: 6m
-        alertname: DiskUsageWarning
-        exp_alerts:
-          - exp_labels: {severity: warning, mountpoint: "/", fstype: ext4, instance: n}
-            exp_annotations: {summary: "Диск / заполнен больше чем на 70%"}
-          - exp_labels: {severity: warning, mountpoint: "/data", fstype: ext4, instance: n}
-            exp_annotations: {summary: "Диск /data заполнен больше чем на 70%"}
-      - eval_time: 6m
-        alertname: DiskUsageCritical
-        exp_alerts:
-          - exp_labels: {severity: critical, mountpoint: "/data", fstype: ext4, instance: n}
-            exp_annotations: {summary: "Диск /data заполнен больше чем на 90%"}
-
-  - interval: 1m
-    input_series:
-      # срок сертификата: 30 дней (молчит) и 10 дней (срабатывает), отсчёт от времени теста (0)
-      - series: 'probe_ssl_earliest_cert_expiry{instance="ok"}'
-        values: "2592000x20"
-      - series: 'probe_ssl_earliest_cert_expiry{instance="soon"}'
-        values: "864000x20"
-    alert_rule_test:
-      - eval_time: 15m
-        alertname: CertExpiringSoon
-        exp_alerts:
-          - exp_labels: {severity: warning, instance: soon}
-            exp_annotations: {summary: Сертификат сервиса отчётов истекает меньше чем через 14 дней}
-
   # доля неудачных: 50% при 24 завершённых за час — срабатывает
   - interval: 5m
     input_series:

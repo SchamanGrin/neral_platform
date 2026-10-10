@@ -1,6 +1,8 @@
 # Влив в stage: сборка образа на раннере и выкатка на сервер (docker save | ssh), дымовые проверки, откат
 # (схема шлюза, infra-deploy R15–R17; спека reports-service R35). Одна выкатка за раз; ожидающая заменяется более
-# новой — уходит последняя голова stage.
+# новой — уходит последняя голова stage. Значения площадки — поля контракта neral-devops (contract.md): несекретные —
+# переменные репозитория (vars), доступ и S3 — секреты; вносит владелец скриптом паспорта площадки. Здесь — только
+# отображение полей на входы make deploy.
 name: stage-deploy
 
 on:
@@ -30,14 +32,16 @@ jobs:
       - name: Выкатка
         env:
           REPORTS_TAG: ${{ github.sha }}
-          REPORTS_DOMAIN: reports.neral.tech
-          TLS_MODE: acme
+          REPORTS_DOMAIN: ${{ vars.SERVICE_DOMAIN }}
+          REPORTS_URL: ${{ vars.SERVICE_URL }}
+          REPORTS_PORT: ${{ vars.SERVICE_PORT }}
+          DATA_DIR: ${{ vars.DATA_DIR }}
+          COMPOSE_PROJECT: ${{ vars.COMPOSE_PROJECT }}
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
           PGPASSWORD: ${{ secrets.PGPASSWORD }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-          ACME_EMAIL: ${{ secrets.ACME_EMAIL }}
           S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
           S3_REGION: ${{ secrets.S3_REGION }}
           S3_BUCKET_SNAPSHOT: ${{ secrets.S3_BUCKET_SNAPSHOT }}

@@ -92,12 +92,25 @@ API; режим `proxy`; печать PNG (бэклог); конкретные �
 | ID | Требование | Источник |
 | --- | --- | --- |
 | R30 | Образ: `python:3.14-slim` (по digest), установка из колёс `--require-hashes`, пользователь не root, healthcheck по `/health`, тег — git SHA, версия — в `/health`; `chrome-headless-shell` (закреплённая сборка) — запускает только `worker`: проверка раскладки после правки (R26) — задача очереди, API ждёт её результат (решение владельца О1) | В9; `infra-deploy` R6 |
-| R31 | `compose.yaml` + `compose.local.yaml` / `compose.prod.yaml` по схеме шлюза: `caddy` (TLS для домена `REPORTS_DOMAIN` = `reports.neral.tech` (Let's Encrypt, HTTP-01), запись A добавляет владелец; наружу только 80 / 443; публикует `/health`, `/v1/*`, `/widget/*`, `/embed/*`, `/r/*`, `/documents/*`, `/static/*`), `reports` (API), `worker` (исполнители очереди), `migrate`, `postgres` (18), мониторинг; у каждого — `restart: unless-stopped` и healthcheck; сторонние образы — по digest | `infra-deploy` R4, R5, R9; В6 владельца |
+| R31 | **Изменено задачей `service-contract` (R6, R7), см. «Изменения после утверждения» ниже.** `compose.yaml` + `compose.local.yaml` / `compose.prod.yaml` по схеме шлюза: `caddy` (TLS для домена `REPORTS_DOMAIN` = `reports.neral.tech` (Let's Encrypt, HTTP-01), запись A добавляет владелец; наружу только 80 / 443; публикует `/health`, `/v1/*`, `/widget/*`, `/embed/*`, `/r/*`, `/documents/*`, `/static/*`), `reports` (API), `worker` (исполнители очереди), `migrate`, `postgres` (18), мониторинг; у каждого — `restart: unless-stopped` и healthcheck; сторонние образы — по digest | `infra-deploy` R4, R5, R9; В6 владельца |
 | R32 | Сеть к источникам: источник — адрес и порт в DSN конфига инсталляции, в том числе на той же машине; сервис не входит в сети compose других проектов | C1, C8; решение владельца |
-| R33 | Данные (Postgres сервиса, хранилище Caddy, Prometheus) — в `/srv/reports` на отдельном диске; каталог пакетов и конфиг инсталляций — `/srv/reports/config`, монтируются только на чтение | `infra-deploy` R3 |
+| R33 | **Изменено задачей `service-contract` (R9), см. «Изменения после утверждения» ниже.** Данные (Postgres сервиса, хранилище Caddy, Prometheus) — в `/srv/reports` на отдельном диске; каталог пакетов и конфиг инсталляций — `/srv/reports/config`, монтируются только на чтение | `infra-deploy` R3 |
 | R34 | `Makefile` — точка входа: `help`, `up`, `down`, `logs`, `test`, `check`, `migrate`, `build`, `deploy`, `publish`; логика — в `scripts/*.sh`, `deploy/*.sh` | `infra-deploy` R27 |
-| R35 | Выкатка — та же схема, что у шлюза; скрипты шлюза копируются в `reports` с той же структурой (`deploy/`, `scripts/`, workflow), общий шаблон для всех сервисов — отдельная задача (решение владельца) (`infra-deploy` R14–R19): PR в `stage` → проверки без секретов; влив в `stage` → сборка на раннере → проверка машины → релиз в `/srv/reports/deploy/releases/<тег>/` → миграции со снимком базы в S3 → атомарное переключение `current` → `compose up --wait` → дымовые проверки → `confirmed`; сбой после переключения — откат; одна выкатка за раз. Ветки `stage` в `reports` пока нет — создаётся в вехе М4 (push — по команде владельца) | `infra-deploy` R14–R19 |
-| R36 | Мониторинг: `/health` сервиса и Postgres недоступны 1 мин; диск 70 / 90%; сертификат < 14 дней; доля `failed` прогонов > 20% за час при ≥ 5 прогонах (порог выбран агентом, решение владельца); очередь `queued` старше 5 мин | `infra-deploy` R11–R13; новое |
+| R35 | **Изменено задачей `service-contract` (R8, R10), см. «Изменения после утверждения» ниже.** Выкатка — та же схема, что у шлюза; скрипты шлюза копируются в `reports` с той же структурой (`deploy/`, `scripts/`, workflow), общий шаблон для всех сервисов — отдельная задача (решение владельца) (`infra-deploy` R14–R19): PR в `stage` → проверки без секретов; влив в `stage` → сборка на раннере → проверка машины → релиз в `/srv/reports/deploy/releases/<тег>/` → миграции со снимком базы в S3 → атомарное переключение `current` → `compose up --wait` → дымовые проверки → `confirmed`; сбой после переключения — откат; одна выкатка за раз. Ветки `stage` в `reports` пока нет — создаётся в вехе М4 (push — по команде владельца) | `infra-deploy` R14–R19 |
+| R36 | **Изменено задачей `service-contract` (R12), см. «Изменения после утверждения» ниже.** Мониторинг: `/health` сервиса и Postgres недоступны 1 мин; диск 70 / 90%; сертификат < 14 дней; доля `failed` прогонов > 20% за час при ≥ 5 прогонах (порог выбран агентом, решение владельца); очередь `queued` старше 5 мин | `infra-deploy` R11–R13; новое |
+
+**Изменения после утверждения.** Задача `service-contract` (спека — `neral-devops`,
+`tasks/service-contract/spec.md`, 0.5; контракт площадки — `neral-devops` `contract.md` 1.0.0) меняет требования М4;
+текст выше не переписывается, при расхождении права спека `service-contract`:
+- R31 — рабочая схема на сервере без Caddy, `node-exporter`, `blackbox-exporter`: API публикуется только на
+  `127.0.0.1:${REPORTS_PORT}`, TLS, домен и 80/443 — у общего входа площадки; свой Caddy с внутренним CA — только на
+  локальном стенде (`compose.local.yaml`); T52 заменён T1, T6, T7 `service-contract`;
+- R33 — данные в `DATA_DIR` (поле контракта), отдельный диск и точку монтирования сервис не требует и не проверяет;
+- R35 — входы выкатки — поля контракта (`REPORTS_URL`, `REPORTS_PORT`, `DATA_DIR`, `COMPOSE_PROJECT`) без значений
+  площадки по умолчанию; `TLS_MODE`, `ACME_EMAIL` удалены; дымовая проверка в два шага — на хосте (сбой — откат) и
+  через вход (сбой — ошибка без отката);
+- R36 — `DiskUsage*` и `CertExpiringSoon` удалены (забота площадки); остаются `ReportsDown`, `PostgresDown`,
+  `RunsFailingHigh`, `RunQueueStuck`.
 
 ## 3. Контракты
 

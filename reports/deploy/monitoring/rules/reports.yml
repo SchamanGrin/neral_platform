@@ -1,5 +1,6 @@
-# Оповещения сервиса отчётов (спека reports-service R36): инфраструктура — как у шлюза (infra-deploy R12),
-# прогоны — доля неудачных и очередь. Порог доли неудачных выбран агентом (решение владельца 2026-10-08).
+# Оповещения сервиса отчётов (спека reports-service R36; service-contract R12): доступность сервиса и его базы,
+# прогоны — доля неудачных и очередь. Диск хоста и срок сертификата — забота площадки (neral-devops contract.md).
+# Порог доли неудачных выбран агентом (решение владельца 2026-10-08).
 groups:
   - name: reports-infra
     rules:
@@ -18,34 +19,6 @@ groups:
           severity: critical
         annotations:
           summary: Postgres сервиса отчётов недоступен больше минуты
-
-      - alert: DiskUsageWarning
-        expr: |
-          1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs"}
-            / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs"} > 0.70
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "Диск {{ $labels.mountpoint }} заполнен больше чем на 70%"
-
-      - alert: DiskUsageCritical
-        expr: |
-          1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs"}
-            / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs"} > 0.90
-        for: 5m
-        labels:
-          severity: critical
-        annotations:
-          summary: "Диск {{ $labels.mountpoint }} заполнен больше чем на 90%"
-
-      - alert: CertExpiringSoon
-        expr: probe_ssl_earliest_cert_expiry - time() < 14 * 86400
-        for: 10m
-        labels:
-          severity: warning
-        annotations:
-          summary: Сертификат сервиса отчётов истекает меньше чем через 14 дней
 
   - name: reports-runs
     rules:
