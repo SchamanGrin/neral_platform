@@ -58,17 +58,25 @@ def test_T6_sigint_deletes_vm(stand, clean_cloud, tmp_path):
     assert "delete" in names, "в stand.log нет шага delete после прерывания"
 
 
+def _ready(out: Path):
+    return lambda: (out / "stand.log").exists() and any(
+        n == "ready" and e == "end" and c in ("", "0") for _, n, e, c in stand_log_steps(out))
+
+
 def test_T7_kill9_then_reap(stand, a2, clean_cloud, tmp_path):
-    ttl = 180
+    ttl = 15 * 60
     task = clean_cloud.own("e2e-stand-a2-kill")
-    r = StandRun(stand, probe_args(task, "probe_slow.py", tmp_path, "--ttl", "3m"), tmp_path, env=repos_env())
+    r = StandRun(stand, probe_args(task, "probe_slow.py", tmp_path, "--ttl", "15m"), tmp_path, env=repos_env())
     r.wait_for(lambda: bool(clean_cloud.own_vms()), timeout=600, what="ВМ прогона в тестовом проекте")
-    t_vm = time.monotonic()
+    t_vm = time.monotonic()                            # создание ВМ — не позже первого её появления в опросе
+    r.wait_for(_ready(tmp_path), timeout=ttl - 120, what="ready end 0 (таймер выключения назначен)")
     r.signal(signal.SIGKILL)
     r.wait(timeout=60)
     assert clean_cloud.own_vms(), "ВМ исчезла сразу после kill -9 — некому было её удалять, тест не проверяет уборщик"
-    step("ждём срок жизни ВМ (%d с) и запускаем reap", ttl)
-    time.sleep(max(0, ttl + 30 - (time.monotonic() - t_vm)))
+    step("ждём срок жизни ВМ (%d с) + 2 мин: ВМ должна выключиться своим таймером", ttl)
+    time.sleep(max(0, ttl + 120 - (time.monotonic() - t_vm)))
+    states = [s.get("power_state") for s in clean_cloud.own_vms()]
+    assert states and all(st != "on" for st in states), f"к концу срока ВМ не выключена таймером: power_state {states}"
     run(["bash", stand, "reap"], timeout=900, stream=True)
     st = run(["bash", stand, "status"], timeout=120)
     assert not clean_cloud.own_vms(), f"после reap ВМ осталась; status:\n{st.text[-2000:]}"

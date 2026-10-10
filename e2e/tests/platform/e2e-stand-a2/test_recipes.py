@@ -24,7 +24,10 @@ def test_T11_demo_recipe(stand, clean_cloud, tmp_path):
     codes = dict(line.split("=", 1) for line in (tmp_path / "codes").read_text().split() if "=" in line)
     assert codes.get("check") == "0", f"проверки demo (pytest, Playwright): {codes}"
     check = (tmp_path / "check.log").read_text(encoding="utf-8", errors="replace")
-    assert re.search(r"\d+ passed", check), "в check.log нет итога pytest"
-    texts = [r.text] + [p.read_text(encoding="utf-8", errors="replace") for p in tmp_path.rglob("*") if p.is_file()]
-    leaked = [t for t in texts if re.search(r"(WEB_)?PGPASSWORD=\S", t)]
+    assert re.search(r"\d+ passed in ", check), "в check.log нет итога pytest"
+    assert re.search(r"\d+ passed \(", check), "в check.log нет итога Playwright — браузерные тесты не шли"
+    assert (tmp_path / "check" / "playwright-report" / "index.html").exists(), "отчёт Playwright не привезён"
+    texts = [r.text] + [p.read_text(encoding="utf-8", errors="replace") for p in tmp_path.rglob("*")
+                        if p.is_file() and p.suffix in ("", ".log", ".xml", ".txt")]
+    leaked = [t for t in texts if re.search(r"(WEB_PG|PG|POSTGRES_)PASSWORD\s*[=:]\s*\S", t)]
     assert not leaked, "пароли одноразового .env ВМ — в выводе или итогах"
