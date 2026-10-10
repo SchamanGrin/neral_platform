@@ -8,3 +8,6 @@
 *.log
 review.md
 prompt.md
+
+# Рабочие копии веток (git worktree) — правило в AGENTS.md
+/wt/
