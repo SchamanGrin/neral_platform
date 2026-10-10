@@ -104,7 +104,7 @@ class Platform:
             "DEPLOY_SSH_KEY_FILE": str(h.key), "DEPLOY_KNOWN_HOSTS_FILE": str(h.known_hosts),
             "REPORTS_DOMAIN": "localhost", "REPORTS_URL": self.url, "REPORTS_PORT": str(self.port),
             "DATA_DIR": self.data_dir, "COMPOSE_PROJECT": self.project, "REPORTS_TAG": tag,
-            "S3_ENDPOINT": self.s3_endpoint, "S3_REGION": "us-east-1", "S3_BUCKET_SNAPSHOT": "reports-snapshots",
+            "S3_ENDPOINT": self.s3_endpoint, "S3_REGION": "us-east-1", "S3_BUCKET_SNAPSHOT": "e2e-snapshots",
             "LLM_BASE_URL": "http://127.0.0.1:9/v1", **self.secrets,
         }
         if self.ca:
