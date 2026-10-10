@@ -62,3 +62,19 @@
   250 тыс.).
 - **Решения:** см. карточку.
 - **Дальше:** этап 2 в новой сессии — `dev-acceptance-tests` с карточки.
+
+## 2026-10-10 · Этап 2. Приёмка — этап завершён · ветки `docs/author-workspace`, `neral-e2e` `test/author-workspace`
+
+- **Сделано:** в `docs/author-workspace` влит свежий `main` (`service-contract`, О5). Каталог `acceptance.md`: T1–T39
+  на A1–A31, сбои раздела 4 и R24; A27 — сквозной T30 + `make check` (этап 4), A28 — ручной (репетиция). Тесты —
+  `neral-e2e` `tests/reports/author-workspace/` (39, из них T29 — `live`), коммит `211f6e4`: сервис набора
+  `reports-service` с разделом `authors`, автор — CLI `report` со своим `HOME`, модель — заглушка.
+- **Краснота:** прогон на A2 против `reports` `5a75a58` (= `main`), `-m "not live"`: 18 failed, 20 errors за 2 мин;
+  причина у всех — функции нет: `report init` — `invalid choice` (35), `/author/*`, `/v1/author/*` — 404, ручек нет
+  в `openapi.yaml`. Ошибок теста и окружения нет. Глубже `init` тесты пока не дошли — проверятся на этапе 5.
+- **Проблемы:** спека не задаёт ряд деталей, тесты приняли вариант — вопросы В1–В11 в `acceptance.md`; главный — В1:
+  зависимости колеса автора (PyYAML, jsonschema → rpds-py, бинарный) без PyPI, T1 без `E2E_WHEELHOUSE` красный и
+  после реализации. На A2 нет `chrome-headless-shell` — T10, T11 потребуют его к этапу 5 (по команде владельца).
+- **Дальше:** этап 3 — `dev-codex-review` в новой сессии: спека 0.4 + `acceptance.md` + тесты; В1–В11 — на ревью и
+  владельцу.
+
