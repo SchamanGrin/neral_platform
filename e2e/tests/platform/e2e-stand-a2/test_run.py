@@ -12,7 +12,9 @@ from pathlib import Path
 import pytest
 
 from lib.sh import step
-from st_kit import StandRun, Watch, repos_env, stand_log_steps
+from st_kit import StandRun, Watch, repos_env, stand_log_steps, vm_prefix
+
+TASK = "service-contract"
 
 pytestmark = pytest.mark.cloud
 
@@ -27,13 +29,13 @@ def _known_hosts_digest() -> str:
 @pytest.fixture(scope="module")
 def full_run(stand, a2, tmp_path_factory):
     """Один полный прогон: код, вывод, итоги, ВМ, увиденные в облаке, и сверка облака после."""
-    assert not a2.servers(), "в тестовом проекте уже есть ВМ — `stand.sh reap` или чужой прогон"
+    assert not a2.servers(), "в тестовом проекте уже есть ВМ — `stand.sh reap` или чужой прогон (T2 сверяет адреса)"
     ips_before = a2.floating_ips_used()
     kh_before = _known_hosts_digest()
     out = tmp_path_factory.mktemp("full-run")
     step("полный прогон service-contract на временной ВМ → %s", out)
     with Watch(a2) as watch:
-        r = StandRun(stand, ["run", "--task", "service-contract", "--repo", "reports=main", "--repo", "devops=main",
+        r = StandRun(stand, ["run", "--task", TASK, "--repo", "reports=main", "--repo", "devops=main",
                              "--tests", "main", "--task-tests", "tests/reports/service-contract",
                              "--regression", "reports", "--out", str(out)], out, env=repos_env())
         code = r.wait(timeout=3 * 3600)
@@ -69,13 +71,15 @@ def test_T2_full_run_green(full_run):
 
     step("SHA в итогах — те же, что у локальных веток")
     env = repos_env()
-    paths = {"reports": env["REPORTS_REPO"], "devops": env["DEVOPS_REPO"], "e2e": env["E2E_REPO"]}
+    paths = {"reports": env["REPORTS_REPO"], "devops": env["DEVOPS_REPO"], "demo": env["DEMO_REPO"],
+             "e2e": env["E2E_REPO"]}
     shas = {}
     for line in (out / "shas").read_text().splitlines():
         repo, branch, sha = line.split()
         shas[(repo, branch)] = sha
         assert len(sha) == 40, f"не полный SHA: {line}"
-    for repo, branch in (("reports", "main"), ("devops", "main"), ("e2e", "main")):
+    # все доставленные ветки: проект задачи, devops, demo (нужны тестам), e2e — ветка тестов (здесь main) и main
+    for repo, branch in (("reports", "main"), ("devops", "main"), ("demo", "main"), ("e2e", "main")):
         assert (repo, branch) in shas, f"в shas нет {repo} {branch}"
         local = subprocess.run(["git", "-C", paths[repo], "rev-parse", branch], capture_output=True, text=True).stdout.strip()
         assert shas[(repo, branch)] == local, f"{repo} {branch}: в итогах {shas[(repo, branch)]}, локально {local}"
@@ -83,7 +87,9 @@ def test_T2_full_run_green(full_run):
     step("облако после прогона: ВМ нет, адресов — как до")
     a2 = full_run["a2"]
     assert full_run["watch"].seen, "во время прогона ВМ в проекте не появлялась — прогон шёл не на временной ВМ?"
-    assert not a2.servers(), "после прогона в проекте осталась ВМ — `stand.sh reap`"
+    assert full_run["watch"].max_together == 1, "во время прогона в проекте была чужая ВМ — сверка адресов неточна"
+    left = [s["name"] for s in a2.servers() if str(s.get("name", "")).startswith(vm_prefix(TASK))]
+    assert not left, f"после прогона в проекте осталась ВМ {left} — `stand.sh reap`"
     assert a2.floating_ips_used() == full_run["ips_before"], "публичных адресов больше, чем до прогона"
 
 
