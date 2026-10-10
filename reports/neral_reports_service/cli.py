@@ -42,7 +42,11 @@ def main(argv=None) -> int:
         from .migrate import main as migrate
         return migrate(args.pending)
     if args.cmd == "api":
+        import signal
+
         import uvicorn
+        # Конфиг инсталляций читается на каждом запросе: SIGHUP («перечитать конфиг», R7) не завершает процесс
+        signal.signal(signal.SIGHUP, lambda *_: None)
 
         from .api import create_app
         # Журнал доступа выключен: в адресах страниц бывают одноразовые коды (R19). Адрес клиента за прокси —

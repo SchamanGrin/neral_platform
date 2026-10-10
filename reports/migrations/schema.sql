@@ -27,9 +27,77 @@ CREATE TABLE reports.access_code (
     expires_at timestamp with time zone,
     used_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT access_code_check CHECK (((kind = 'session'::text) OR (document_id IS NOT NULL))),
-    CONSTRAINT access_code_kind_check CHECK ((kind = ANY (ARRAY['session'::text, 'link'::text])))
+    CONSTRAINT access_code_check CHECK (((kind = ANY (ARRAY['session'::text, 'author'::text])) OR (document_id IS NOT NULL))),
+    CONSTRAINT access_code_kind_check CHECK ((kind = ANY (ARRAY['session'::text, 'link'::text, 'author'::text])))
 );
+
+--
+-- Name: author_draft; Type: TABLE; Schema: reports; Owner: -
+--
+
+CREATE TABLE reports.author_draft (
+    id text NOT NULL,
+    installation text NOT NULL,
+    report_id text NOT NULL,
+    version_id bigint,
+    version integer NOT NULL,
+    author text NOT NULL,
+    key_id text NOT NULL,
+    scope jsonb NOT NULL,
+    params jsonb NOT NULL,
+    dedup_key text NOT NULL,
+    run_id text,
+    checks jsonb,
+    facts jsonb,
+    lint jsonb,
+    pages integer,
+    rendered_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    deleted_at timestamp with time zone
+);
+
+--
+-- Name: author_draft_page; Type: TABLE; Schema: reports; Owner: -
+--
+
+CREATE TABLE reports.author_draft_page (
+    draft_id text NOT NULL,
+    n integer NOT NULL,
+    png bytea NOT NULL
+);
+
+--
+-- Name: author_event; Type: TABLE; Schema: reports; Owner: -
+--
+
+CREATE TABLE reports.author_event (
+    id bigint NOT NULL,
+    installation text NOT NULL,
+    report text NOT NULL,
+    version integer,
+    author text NOT NULL,
+    key_id text,
+    draft_id text,
+    action text NOT NULL,
+    at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+--
+-- Name: author_event_id_seq; Type: SEQUENCE; Schema: reports; Owner: -
+--
+
+CREATE SEQUENCE reports.author_event_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+--
+-- Name: author_event_id_seq; Type: SEQUENCE OWNED BY; Schema: reports; Owner: -
+--
+
+ALTER SEQUENCE reports.author_event_id_seq OWNED BY reports.author_event.id;
 
 --
 -- Name: document; Type: TABLE; Schema: reports; Owner: -
@@ -45,7 +113,8 @@ CREATE TABLE reports.document (
     scope jsonb NOT NULL,
     context jsonb NOT NULL,
     run_id text,
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    draft boolean DEFAULT false NOT NULL
 );
 
 --
@@ -102,8 +171,11 @@ CREATE TABLE reports.layout_check (
 CREATE TABLE reports.package (
     installation text NOT NULL,
     report_id text NOT NULL,
-    version_id bigint NOT NULL,
-    published_at timestamp with time zone DEFAULT now() NOT NULL
+    version_id bigint,
+    published_at timestamp with time zone DEFAULT now(),
+    owner text DEFAULT 'directory'::text NOT NULL,
+    next_number integer DEFAULT 1 NOT NULL,
+    CONSTRAINT package_owner_check CHECK ((owner = ANY (ARRAY['directory'::text, 'author'::text])))
 );
 
 --
@@ -117,7 +189,13 @@ CREATE TABLE reports.package_version (
     hash text NOT NULL,
     meta jsonb NOT NULL,
     files jsonb NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    number integer NOT NULL,
+    source text,
+    author text,
+    key_id text,
+    published_at timestamp with time zone,
+    admission jsonb
 );
 
 --
@@ -169,6 +247,8 @@ CREATE TABLE reports.run (
     started_at timestamp with time zone,
     finished_at timestamp with time zone,
     client_ip text,
+    draft boolean DEFAULT false NOT NULL,
+    snapshot_bytes bigint,
     CONSTRAINT run_status_check CHECK ((status = ANY (ARRAY['queued'::text, 'running'::text, 'succeeded'::text, 'failed'::text, 'cancelled'::text])))
 );
 
@@ -217,7 +297,7 @@ CREATE TABLE reports.session_token (
     code_id text,
     expires_at timestamp with time zone NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT session_token_kind_check CHECK ((kind = ANY (ARRAY['public'::text, 'session'::text, 'link'::text])))
+    CONSTRAINT session_token_kind_check CHECK ((kind = ANY (ARRAY['public'::text, 'session'::text, 'link'::text, 'author'::text])))
 );
 
 --
@@ -230,6 +310,28 @@ CREATE TABLE reports.snapshot (
     content_hash text NOT NULL,
     data bytea NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+--
+-- Name: source_query; Type: TABLE; Schema: reports; Owner: -
+--
+
+CREATE TABLE reports.source_query (
+    id text NOT NULL,
+    installation text NOT NULL,
+    source text NOT NULL,
+    kind text NOT NULL,
+    args jsonb NOT NULL,
+    scope jsonb NOT NULL,
+    status text DEFAULT 'queued'::text NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    attempt_id uuid,
+    lease_until timestamp with time zone,
+    result jsonb,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    finished_at timestamp with time zone,
+    CONSTRAINT source_query_kind_check CHECK ((kind = ANY (ARRAY['tables'::text, 'columns'::text, 'profile'::text]))),
+    CONSTRAINT source_query_status_check CHECK ((status = ANY (ARRAY['queued'::text, 'running'::text, 'succeeded'::text, 'failed'::text])))
 );
 
 --
@@ -249,6 +351,12 @@ CREATE TABLE reports.sync (
     finished_at timestamp with time zone,
     CONSTRAINT sync_status_check CHECK ((status = ANY (ARRAY['queued'::text, 'running'::text, 'succeeded'::text, 'failed'::text])))
 );
+
+--
+-- Name: author_event id; Type: DEFAULT; Schema: reports; Owner: -
+--
+
+ALTER TABLE ONLY reports.author_event ALTER COLUMN id SET DEFAULT nextval('reports.author_event_id_seq'::regclass);
 
 --
 -- Name: package_version id; Type: DEFAULT; Schema: reports; Owner: -
@@ -275,6 +383,27 @@ ALTER TABLE ONLY reports.access_code
 
 ALTER TABLE ONLY reports.access_code
     ADD CONSTRAINT access_code_pkey PRIMARY KEY (id);
+
+--
+-- Name: author_draft_page author_draft_page_pkey; Type: CONSTRAINT; Schema: reports; Owner: -
+--
+
+ALTER TABLE ONLY reports.author_draft_page
+    ADD CONSTRAINT author_draft_page_pkey PRIMARY KEY (draft_id, n);
+
+--
+-- Name: author_draft author_draft_pkey; Type: CONSTRAINT; Schema: reports; Owner: -
+--
+
+ALTER TABLE ONLY reports.author_draft
+    ADD CONSTRAINT author_draft_pkey PRIMARY KEY (id);
+
+--
+-- Name: author_event author_event_pkey; Type: CONSTRAINT; Schema: reports; Owner: -
+--
+
+ALTER TABLE ONLY reports.author_event
+    ADD CONSTRAINT author_event_pkey PRIMARY KEY (id);
 
 --
 -- Name: document_edit document_edit_pkey; Type: CONSTRAINT; Schema: reports; Owner: -
@@ -354,6 +483,13 @@ ALTER TABLE ONLY reports.snapshot
     ADD CONSTRAINT snapshot_pkey PRIMARY KEY (id);
 
 --
+-- Name: source_query source_query_pkey; Type: CONSTRAINT; Schema: reports; Owner: -
+--
+
+ALTER TABLE ONLY reports.source_query
+    ADD CONSTRAINT source_query_pkey PRIMARY KEY (id);
+
+--
 -- Name: sync sync_pkey; Type: CONSTRAINT; Schema: reports; Owner: -
 --
 
@@ -365,6 +501,30 @@ ALTER TABLE ONLY reports.sync
 --
 
 CREATE INDEX access_code_document ON reports.access_code USING btree (document_id);
+
+--
+-- Name: author_draft_live; Type: INDEX; Schema: reports; Owner: -
+--
+
+CREATE UNIQUE INDEX author_draft_live ON reports.author_draft USING btree (dedup_key) WHERE (deleted_at IS NULL);
+
+--
+-- Name: author_draft_report; Type: INDEX; Schema: reports; Owner: -
+--
+
+CREATE INDEX author_draft_report ON reports.author_draft USING btree (installation, report_id, author, created_at DESC);
+
+--
+-- Name: author_draft_run; Type: INDEX; Schema: reports; Owner: -
+--
+
+CREATE INDEX author_draft_run ON reports.author_draft USING btree (run_id);
+
+--
+-- Name: author_event_report; Type: INDEX; Schema: reports; Owner: -
+--
+
+CREATE INDEX author_event_report ON reports.author_event USING btree (installation, report, id);
 
 --
 -- Name: document_slot; Type: INDEX; Schema: reports; Owner: -
@@ -383,6 +543,12 @@ CREATE INDEX document_version_snapshot ON reports.document_version USING btree (
 --
 
 CREATE INDEX layout_check_active ON reports.layout_check USING btree (created_at) WHERE (status = ANY (ARRAY['queued'::text, 'running'::text]));
+
+--
+-- Name: package_version_number; Type: INDEX; Schema: reports; Owner: -
+--
+
+CREATE UNIQUE INDEX package_version_number ON reports.package_version USING btree (installation, report_id, number);
 
 --
 -- Name: run_active; Type: INDEX; Schema: reports; Owner: -
@@ -421,6 +587,12 @@ CREATE INDEX session_token_expires ON reports.session_token USING btree (expires
 CREATE INDEX snapshot_document ON reports.snapshot USING btree (document_id);
 
 --
+-- Name: source_query_active; Type: INDEX; Schema: reports; Owner: -
+--
+
+CREATE INDEX source_query_active ON reports.source_query USING btree (created_at) WHERE (status = ANY (ARRAY['queued'::text, 'running'::text]));
+
+--
 -- Name: sync_active; Type: INDEX; Schema: reports; Owner: -
 --
 
@@ -432,6 +604,27 @@ CREATE UNIQUE INDEX sync_active ON reports.sync USING btree (installation) WHERE
 
 ALTER TABLE ONLY reports.access_code
     ADD CONSTRAINT access_code_document_id_fkey FOREIGN KEY (document_id) REFERENCES reports.document(id) ON DELETE CASCADE;
+
+--
+-- Name: author_draft_page author_draft_page_draft_id_fkey; Type: FK CONSTRAINT; Schema: reports; Owner: -
+--
+
+ALTER TABLE ONLY reports.author_draft_page
+    ADD CONSTRAINT author_draft_page_draft_id_fkey FOREIGN KEY (draft_id) REFERENCES reports.author_draft(id) ON DELETE CASCADE;
+
+--
+-- Name: author_draft author_draft_run_id_fkey; Type: FK CONSTRAINT; Schema: reports; Owner: -
+--
+
+ALTER TABLE ONLY reports.author_draft
+    ADD CONSTRAINT author_draft_run_id_fkey FOREIGN KEY (run_id) REFERENCES reports.run(id) ON DELETE SET NULL;
+
+--
+-- Name: author_draft author_draft_version_id_fkey; Type: FK CONSTRAINT; Schema: reports; Owner: -
+--
+
+ALTER TABLE ONLY reports.author_draft
+    ADD CONSTRAINT author_draft_version_id_fkey FOREIGN KEY (version_id) REFERENCES reports.package_version(id) ON DELETE SET NULL;
 
 --
 -- Name: document_edit document_edit_document_id_version_fkey; Type: FK CONSTRAINT; Schema: reports; Owner: -

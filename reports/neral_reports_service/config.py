@@ -29,10 +29,18 @@ class Installation:
     packages_dir: str = ""
     limits: dict = field(default_factory=dict)
     public_scope: dict = field(default_factory=dict)    # область данных анонимов режима public (R16)
+    authors: dict = field(default_factory=dict)         # автор → {rights, reports, sources, scope, keys} (author-workspace R6)
+    drafts_ttl_days: float = 30                         # срок черновиков автора (R16)
+    drafts_cleanup_interval_s: float = 3600             # период уборки черновиков (R16)
 
     @property
     def tool_timeout_s(self) -> float:
         return float(self.limits.get("tool_timeout_s") or 60)
+
+    def limit(self, name: str, default=None):
+        """Предел `limits.<name>` (R33, R34, R29); не задан — `default` (по умолчанию — без предела)."""
+        v = (self.limits or {}).get(name)
+        return default if v is None else v
 
 
 def config_dir() -> Path:

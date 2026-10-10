@@ -18,6 +18,8 @@ from .db import Jsonb
 
 TOKEN_PREFIX = "st_"
 SESSION_CODE_TTL_S = 120
+AUTHOR_SESSION_TTL_S = 8 * 3600         # сеанс страницы черновика автора (author-workspace R15)
+ONE_TIME = ("session", "author")
 PUBLIC_SUB = re.compile(r"pub_[A-Za-z0-9_-]{22,}")
 
 
@@ -75,8 +77,8 @@ def create_code(p: Principal, kind: str, document_id: str | None) -> dict:
     code = secrets.token_urlsafe(32)
     cid = "c_" + uuid.uuid4().hex
     now = time.time()
-    expires = now + SESSION_CODE_TTL_S if kind == "session" else None
-    token_exp = p.exp if p.kind in ("token", "session") and p.exp else None
+    expires = now + SESSION_CODE_TTL_S if kind in ONE_TIME else None
+    token_exp = p.exp if p.kind in ("token", "session", "author") and p.exp else None
     with db.pool().conn() as c:
         db.run(c, "INSERT INTO reports.access_code (id, installation, kind, code_hash, document_id, sub, roles, scope, "
                   "reports, token_exp, expires_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
@@ -98,11 +100,11 @@ def exchange(code: str) -> dict | None:
                         "WHERE code_hash = %s FOR UPDATE", h)
         if row is None or (row["expires_at"] and row["expires_at"] <= datetime.now(timezone.utc)):
             return None
-        if row["kind"] == "session":
+        if row["kind"] in ONE_TIME:
             if row["used_at"] is not None:
                 raise CodeUsed()
             db.run(c, "UPDATE reports.access_code SET used_at = now() WHERE id = %s", row["id"])
-        exp = time.time() + MAX_TTL_S
+        exp = time.time() + (AUTHOR_SESSION_TTL_S if row["kind"] == "author" else MAX_TTL_S)
         if row["texp"] is not None:                          # сеанс не переживает токен, которым создан код
             exp = min(exp, float(row["texp"]))
         tok = issue_token(c, row["installation"], row["kind"], row["sub"], list(row["roles"]), dict(row["scope"]),
