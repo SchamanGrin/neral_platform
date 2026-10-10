@@ -3,12 +3,12 @@
 | | |
 | --- | --- |
 | Репозитории | ведущий: `reports`; затронуты: `neral-e2e` (приёмка) |
-| Этап | 3 — завершён: ревью Codex, 3 итерации (2,6 → 2,9 → 3,3, «с правками» — внесены) |
-| Статус | спека 0.8 и тесты T1–T47 утверждены владельцем (2026-10-10) |
-| Следующий шаг | этап 4 — `dev-implement` в новой сессии, ветка `feature/author-workspace` от `docs/author-workspace` (от `main` после влива `service-contract`) |
-| Ветки | `docs/author-workspace`; `neral-e2e`: `test/author-workspace` (`49435eb`) |
+| Этап | 4 — завершён: код и модульные тесты написаны, сквозные не гонялись (только на A2) |
+| Статус | ждёт прогона на A2 |
+| Следующий шаг | этап 5 — `dev-test-fix` в новой сессии: T1–T47 и регрессия против `feature/author-workspace` на A2 |
+| Ветки | `docs/author-workspace`, `feature/author-workspace` (`c23b933`, копия `wt/reports-author-workspace`); `neral-e2e`: `test/author-workspace` (`49435eb`) |
 | PR | — |
-| Токены всего | 31 542 131 (см. `model-log.md`) |
+| Токены всего | 60 729 597 (см. `model-log.md`) |
 
 ## Цель
 Автор отчёта (на MVP — только владелец) с агентом Claude Code / Codex собирает отчёт, **не имея доступа к коду
@@ -36,7 +36,7 @@
 - [x] 2. Каталог `acceptance.md` + сквозные тесты в `neral-e2e` (`test/author-workspace`), красные — T1–T39, прогон на A2
 - [x] 3. Ревью Codex (3 итерации; `reviews/`)
 - [x] 3. ВОРОТА: владелец утверждает спеку и тесты (2026-10-10)
-- [ ] 4. Реализация (`feature/author-workspace`)
+- [x] 4. Реализация (`feature/author-workspace`)
 - [ ] 5. Прогон тестов
 - [ ] 6. Круги исправлений (n ≤ 3)
 - [ ] 7. ВОРОТА: команда владельца → PR и влив
