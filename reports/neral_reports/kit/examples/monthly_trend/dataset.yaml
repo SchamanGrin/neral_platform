@@ -1,0 +1,14 @@
+datasets:
+  - name: sales
+    source: ex_trend.sales
+    primary_key: [period, tenant, product]
+    fields:
+      - {name: period, expression: period, datatype: string, label: Месяц, dimension: {is_time: true}}
+      - {name: tenant, expression: tenant, datatype: string}
+      - {name: product, expression: product, datatype: string, label: Товар}
+metrics:
+  - {name: amount, expression: sum(amount), label: Продажи, unit: rub, format: {decimals: 0}, additive: true}
+period: period
+scope: {scope_tenant: tenant}
+ai_context: >-
+  Продажи по месяцам (YYYY-MM) и товарам, руб. Ряд — полгода; товаров несколько, вклады неравные.

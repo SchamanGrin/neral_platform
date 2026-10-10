@@ -1,0 +1,38 @@
+format_version: "1.0"
+id: sales_by_region
+title: Выручка по регионам
+locale: ru-RU
+source: {adapter: postgres, consistency: none}
+params:
+  type: object
+  additionalProperties: false
+  required: [current, previous]
+  properties:
+    current: {type: string, title: Текущий месяц, examples: ["2026-03"]}
+    previous: {type: string, title: Базовый месяц, examples: ["2026-02"]}
+scope:
+  type: object
+  additionalProperties: false
+  required: [scope_tenant]
+  properties:
+    scope_tenant: {type: string}
+model:
+  id: anthropic/claude-sonnet-4.5
+  provider: {order: [anthropic], allow_fallbacks: false, require_parameters: true, data_collection: deny, zdr: true}
+  temperature: 0
+gateway_key: reports/sales_by_region
+tools: [compare, decompose, top_contributors]
+prepare:
+  - {as: total, tool: compare,
+     args: {metric: revenue, current: "${params.current}", previous: "${params.previous}"}}
+  - {as: by_region, tool: decompose,
+     args: {metric: revenue, by: [region], method: additive, current: "${params.current}",
+            previous: "${params.previous}"}}
+claims:
+  kinds:
+    change: {$preset: change}
+    driver: {$preset: driver}
+  rules:
+    grow_region: {predicates: [{sign: {fact: 0, equals: up}}]}
+cases:
+  - {name: base, params: {current: "2026-03", previous: "2026-02"}}
