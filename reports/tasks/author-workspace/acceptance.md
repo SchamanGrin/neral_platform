@@ -1,6 +1,6 @@
 # author-workspace — приёмка
 
-Каталог критериев спеки 0.7 (раздел 5, A1–A39; раздел 4 — сбои) → сквозные тесты `neral-e2e`, ветка
+Каталог критериев спеки 0.8 (раздел 5, A1–A42; раздел 4 — сбои) → сквозные тесты `neral-e2e`, ветка
 `test/author-workspace`, каталог `tests/reports/author-workspace/`. Проверяемая система — чёрный ящик: процессы
 `reports-service migrate | api | worker` и CLI `report` из рабочего дерева `REPORTS_REPO`, HTTP, страница черновика в
 `chrome-headless-shell`, база. Модель — управляемая заглушка (`lib/llm_stub.py`), база сервиса и источник — Postgres
@@ -75,14 +75,16 @@ E2E_LIVE=1 LLM_API_KEY=… .venv/bin/pytest tests/reports/author-workspace -m li
 | T39 | A32 | R24 | `GET /openapi.yaml` | все ручки раздела 3 спеки (с `events`, `artifacts`); версия контракта 1.x, x ≥ 1 | локально | `test_examples.py::test_T39_openapi_author_paths` |
 | T40 | A33 | R9a | черновик `owner`; автор `peer` (тот же источник) — итог, PNG, артефакты, события, страница `/v/1`; автор `elsewhere` (`sources: [other]`) — версии, файлы версии, `publish` | `peer`: 404 на всё по черновику, `versions` — 200; `elsewhere`: версии нет в списке, файлы и `publish` — 403; автор `shrink` после сужения `sources` + `SIGHUP` — 404 на свой черновик | локально | `test_keys.py::test_T40_foreign_drafts_and_versions` |
 | T41 | A34 | R15 | автор `temp`: черновик → `open` → сессия в `httpx`; отзыв ключа + `SIGHUP` | до отзыва — 200 без кода; после — 404 за ≤ 5 с; `Secure` на `https` — модульный тест (стенд — `http` на loopback) | локально | `test_draft.py::test_T41_page_session_dies_with_key` |
-| T42 | A35 | R19a | 5 раундов: в `packages_dir` — `race_sales_<i>`; `sync` (200 или 202 с опросом) и первый `POST /v1/author/drafts` того же `id` стартуют с барьера | ровно один владелец: черновик 202 и `sync` — `report_owned_by_author`, либо черновик `409 report_owned_by_directory`; `package.owner` в базе совпадает; пересечение не гарантировано — блокировку проверяет модульный тест | локально | `test_publish.py::test_T42_first_draft_vs_sync_single_owner` |
-| T43 | A38 | R16 | `drafts_cleanup_interval_s: 2`; черновик (`author_draft`) состарен в базе, исполнитель не перезапускается | 410 ≤ 30 с; pid исполнителей те же | локально | `test_limits.py::test_T43_cleanup_on_schedule` |
+| T42 | A35 | R19a | 5 раундов: в `packages_dir` — `race_sales_<i>`; `sync` (200 или 202 с опросом) и первый `POST /v1/author/drafts` того же `id` стартуют с барьера; каталог — только пакет раунда | ровно один владелец: черновик 202 и `sync` — `report_owned_by_author`, либо черновик `409 report_owned_by_directory`; `package.owner` в базе совпадает; пересечение не гарантировано — блокировку проверяет модульный тест | локально | `test_publish.py::test_T42_first_draft_vs_sync_single_owner` |
+| T43 | A38, A42 | R16 | `drafts_cleanup_interval_s: 2`; черновик (`author_draft`) состарен в базе, исполнитель не перезапускается | 410 ≤ 30 с; pid исполнителей те же; A42 — строки `package` отчёта нет (не публиковался) | локально | `test_limits.py::test_T43_cleanup_on_schedule` |
 | T44 | A37 | R29 | порог по умолчанию 5; области `t9` (1 строка), `t4` (4), `t5` (5) → `profile` | 1 и 4: `too_few_rows`, нет значений `777…`, дат `2031-…` и числа различных; 5: сводки отданы | локально | `test_data.py::test_T44_profile_small_area_suppressed` |
 | T45 | A39 | R10 | `owner` и `peer` отправляют одни файлы | та же версия; разные `draft_id` и `run_id`; итог `peer` — `ready` | локально | `test_keys.py::test_T45_same_files_other_author` |
+| T46 | A40 | R13, R14 | два `draft` одной версии с разными `--params`; `open --draft <первый>` | разные `draft_id`; `.report/drafts/<n>/result.json` — второй; первый — 200 по `draft_id`; путь `/d/{draft_id}` | локально | `test_draft.py::test_T46_two_drafts_same_version` |
+| T47 | A41 | R17 | версии 1, 2 опубликованы по очереди; черновики состарены, исполнитель перезапущен (уборка) → `publish --version 1` | код 0, версия 1 боевая; `versions` — `checks` у обеих (допуск версии) | локально | `test_limits.py::test_T47_rollback_after_cleanup` |
 
 ## Покрытие
 
-- **A:** A1–A39 — все; A26 — обязательно T28 (пакет принят), закрывается T29 (`live`) до этапа 7; A27 — сквозной (T30) + проверка репозитория; A28 — ручной.
+- **A:** A1–A42 — все; A26 — обязательно T28 (пакет принят), закрывается T29 (`live`) до этапа 7; A27 — сквозной (T30) + проверка репозитория; A28 — ручной.
 - **R:** R1–R35 и R23a — все через A; R24 — A32, T39.
 - **Сбои раздела 4:** `validate` — T8; прогон упал — T31; PNG / `lint` не построены — T37; обрыв CLI — T34; два
   `draft` — T35; два `publish` — T36; первый `draft` и `sync` — T42; уборка по расписанию — T43; ключ истёк / отозван — T16; отчёт каталога — T18; слепок — T31; квота — T32;
