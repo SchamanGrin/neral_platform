@@ -30,17 +30,20 @@ def _skill_dirs(root: Path) -> list[Path]:
 # --- A1: поставка ---------------------------------------------------------------------------------------------
 
 def test_T1_wheel_and_skill_from_service(asvc, tmp_path):
-    """A1 (R4): колесо и скилл скачиваются с сервиса без ключа; установка в чистое окружение без PyPI;
-    `report --help` работает; тяжёлых зависимостей сервиса нет."""
-    step("список поставки: имя колеса — из ссылки на странице /author/ или из openapi")
+    """A1 (R4): страница поставки `/author/` называет колесо и команду установки; колесо и скилл скачиваются с
+    сервиса без ключа; установка скачанного колеса в чистое окружение, зависимости — обычным путём из интернета
+    (PyPI; без сети — `E2E_WHEELHOUSE`); `report --help` работает; тяжёлых зависимостей сервиса нет."""
+    step("страница поставки /author/: ссылка на колесо и команда установки")
+    page = httpx.get(asvc.url + "/author/")
+    assert page.status_code == 200, f"/author/: {page.status_code}"
+    assert re.search(r"(uv tool install|pip install)", page.text), "на /author/ нет команды установки"
     index = httpx.get(asvc.url + "/author/skill.tar.gz")
     assert index.status_code == 200 and index.content[:2] == b"\x1f\x8b", f"скилл: {index.status_code}"
     dl = tmp_path / "dl"
     dl.mkdir()
     (dl / "skill.tar.gz").write_bytes(index.content)
-    wheels = re.findall(r"neral_reports-[\w.+]+-py3-none-any\.whl", httpx.get(asvc.url + "/openapi.yaml").text
-                        + httpx.get(asvc.url + "/author/").text)
-    assert wheels, "сервис не называет колесо автора (ни /author/, ни openapi)"
+    wheels = re.findall(r"neral_reports-[\w.+]+-py3-none-any\.whl", page.text)
+    assert wheels, "страница /author/ не называет колесо автора"
     r = httpx.get(f"{asvc.url}/author/{wheels[0]}")
     assert r.status_code == 200 and r.content[:2] == b"PK", f"колесо: {r.status_code}"
     whl = dl / wheels[0]
@@ -53,16 +56,16 @@ def test_T1_wheel_and_skill_from_service(asvc, tmp_path):
     names = {re.split(r"[ <>=!~;\[]", x, 1)[0].lower().replace("_", "-") for x in requires}
     assert names <= {"pyyaml", "jsonschema"}, f"зависимости колеса шире PyYAML и jsonschema: {requires}"
 
-    step("чистое окружение, pip без индекса: колесо + зависимости из локального каталога (E2E_WHEELHOUSE)")
+    step("чистое окружение: скачанное колесо, зависимости — из PyPI (или E2E_WHEELHOUSE без сети)")
     venv = tmp_path / "venv"
     subprocess.run([python_exe(), "-m", "venv", str(venv)], check=True, capture_output=True)
-    links = ["--find-links", str(dl)]
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "PIP_CONFIG_FILE": os.devnull}
+    source = ["--find-links", str(dl)]
     if os.environ.get("E2E_WHEELHOUSE"):
-        links += ["--find-links", os.environ["E2E_WHEELHOUSE"]]
-    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "PIP_NO_INDEX": "1", "PIP_CONFIG_FILE": os.devnull}
-    pip = subprocess.run([str(venv / "bin" / "pip"), "install", "--no-index", *links, str(whl)], env=env,
+        source += ["--no-index", "--find-links", os.environ["E2E_WHEELHOUSE"]]
+    pip = subprocess.run([str(venv / "bin" / "pip"), "install", *source, str(whl)], env=env,
                          capture_output=True, text=True)
-    assert pip.returncode == 0, f"установка без PyPI не прошла:\n{pip.stdout[-2000:]}\n{pip.stderr[-2000:]}"
+    assert pip.returncode == 0, f"установка колеса не прошла:\n{pip.stdout[-2000:]}\n{pip.stderr[-2000:]}"
     h = subprocess.run([str(venv / "bin" / "report"), "--help"], env=env, capture_output=True, text=True)
     assert h.returncode == 0 and "draft" in h.stdout and "publish" in h.stdout, h.stdout + h.stderr
     listed = subprocess.run([str(venv / "bin" / "python"), "-m", "pip", "list", "--format=json"], env=env,

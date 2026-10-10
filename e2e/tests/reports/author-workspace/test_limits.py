@@ -1,5 +1,7 @@
 """Срок черновиков, предел слепка на прогон, квота хранения инсталляции (A18, A29, A30)."""
 
+import re
+
 import httpx
 import pytest
 
@@ -59,7 +61,7 @@ def test_T31_snapshot_limit(author_service, tmp_path):
     w = _ws(svc, tmp_path)
     ok = w.draft().json
     m = httpx.get(svc.url + "/metrics").text
-    assert "snapshot" in m and "bytes" in m, "нет метрики размера слепка"
+    assert re.search(r"^reports_snapshot_bytes", m, re.M), "нет метрики reports_snapshot_bytes"
     svc.stop()
 
     tight = author_service()
@@ -95,4 +97,5 @@ def test_T32_storage_quota(author_service, tmp_path):
     r = w.cli("draft", "--json")
     assert r.code == 2 and "storage_quota_exceeded" in r.out + r.err, svc.masked(r.describe())
     assert package_hash_of_host_run(svc), "опубликованный отчёт не запускается при заполненной квоте"
-    assert "quota" in httpx.get(svc.url + "/metrics").text, "нет метрики заполнения квоты"
+    assert re.search(r"^reports_storage_quota_ratio", httpx.get(svc.url + "/metrics").text, re.M), \
+        "нет метрики reports_storage_quota_ratio"
