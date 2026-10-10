@@ -60,6 +60,11 @@ class Guard:
     def mine(self, s: dict) -> bool:
         return any(str(s.get("name", "")).startswith(vm_prefix(t)) for t in self.tasks)
 
+    def own_together(self) -> int:
+        """Больше всего своих ВМ в одном снимке облака (чужие не в счёт)."""
+        return max((sum(any(n.startswith(vm_prefix(t)) for t in self.tasks) for n in snap)
+                    for snap in self.watch.snapshots), default=0)
+
     def own_vms(self) -> list[dict]:
         return [s for s in self.a2.servers() if self.mine(s)]
 
@@ -92,6 +97,7 @@ class Watch:
         self.a2, self.every = a2, every
         self.seen: dict[str, dict] = {}
         self.max_together = 0                         # больше всего ВМ в проекте за один опрос
+        self.snapshots: list[set[str]] = []           # имена ВМ проекта в каждом опросе
         self._stop = threading.Event()
         self._t = threading.Thread(target=self._loop, daemon=True)
 
@@ -100,6 +106,7 @@ class Watch:
             try:
                 now = self.a2.servers()
                 self.max_together = max(self.max_together, len(now))
+                self.snapshots.append({str(s.get("name", "")) for s in now})
                 for s in now:
                     self.seen[str(s["id"])] = s
             except Exception as e:  # опрос — наблюдение, его сбой не судит прогон

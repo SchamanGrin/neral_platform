@@ -25,6 +25,12 @@ def _task_started(out: Path):
         n == "task" and e == "start" for _, n, e, _ in stand_log_steps(out))
 
 
+def _step_names(out: Path) -> list[str]:
+    """Имена шагов `stand.log`, включая строки без start/end (`== <время> reconnect <n>`)."""
+    return [ln.split()[2] for ln in (out / "stand.log").read_text(encoding="utf-8").splitlines()
+            if ln.startswith("== ") and len(ln.split()) >= 3]
+
+
 def _failures(xml: Path) -> int:
     root = ET.parse(xml).getroot()
     return sum(int(s.get("failures", 0)) for s in ([root] if root.tag == "testsuite" else root.iter("testsuite")))
@@ -103,7 +109,7 @@ def test_T12_two_runs_at_once(stand, clean_cloud, tmp_path):
     assert codes == [1, 1], f"коды прогонов {codes}, ожидались [1, 1] (у каждого — свой красный пробник)"
     names = {str(s.get("name")) for s in clean_cloud.watch.seen.values() if clean_cloud.mine(s)}
     assert len(names) == 2, f"ВМ прогонов в облаке: {sorted(names)}, ожидались две с разными именами"
-    assert clean_cloud.watch.max_together >= 2, "две ВМ не были в облаке одновременно — прогоны шли не параллельно"
+    assert clean_cloud.own_together() >= 2, "ВМ двух прогонов не были в облаке одновременно — прогоны шли не параллельно"
     for r in runs:
         assert _failures(r.out / "task.xml") == 1, f"{r.out}: в task.xml не один упавший тест"
 
@@ -122,6 +128,7 @@ def test_T13_ssh_drop_reconnects(stand, clean_cloud, tmp_path):
         except ProcessLookupError:
             pass
     code = r.wait(timeout=3600)
+    assert any(n == "reconnect" for n in _step_names(tmp_path)), "в stand.log нет строки reconnect после обрыва ssh"
     assert code == 0, f"код {code} после обрыва ssh, ожидался 0 (стенд переподключается, пробник зелёный)"
     root = ET.parse(tmp_path / "task.xml").getroot()
     passed = sum(int(s.get("tests", 0)) - int(s.get("failures", 0)) - int(s.get("errors", 0))

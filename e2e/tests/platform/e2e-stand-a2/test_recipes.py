@@ -1,9 +1,12 @@
 """T11 (A11): рецепт проекта — задача `demo` (своего `Makefile` нет) проходит стенд по рецепту `recipes/demo.sh`.
 
-Вместо тестов задачи — красный пробник: код `1` доказывает, что стенд дошёл до тестов после сборки по рецепту.
+Вместо тестов задачи — красный пробник (код `1`); проверки проекта (`check`: pytest и браузерные тесты `demo` `main`)
+идут по рецепту и должны быть зелёными. Пароли одноразового `.env` ВМ не выходят в вывод и итоги.
 """
 
 import pytest
+
+import re
 
 from st_kit import StandRun, probe_args, repos_env, stand_log_steps
 
@@ -18,4 +21,10 @@ def test_T11_demo_recipe(stand, clean_cloud, tmp_path):
     steps = stand_log_steps(tmp_path)
     build = [c for _, n, e, c in steps if n == "build" and e == "end"]
     assert build and build[0] in ("", "0"), f"сборка demo по рецепту: {build}"
-    assert any(n == "check" and e == "skip" for _, n, e, _ in steps), "шаг check не помечен skip (у demo нет check)"
+    codes = dict(line.split("=", 1) for line in (tmp_path / "codes").read_text().split() if "=" in line)
+    assert codes.get("check") == "0", f"проверки demo (pytest, Playwright): {codes}"
+    check = (tmp_path / "check.log").read_text(encoding="utf-8", errors="replace")
+    assert re.search(r"\d+ passed", check), "в check.log нет итога pytest"
+    texts = [r.text] + [p.read_text(encoding="utf-8", errors="replace") for p in tmp_path.rglob("*") if p.is_file()]
+    leaked = [t for t in texts if re.search(r"(WEB_)?PGPASSWORD=\S", t)]
+    assert not leaked, "пароли одноразового .env ВМ — в выводе или итогах"
