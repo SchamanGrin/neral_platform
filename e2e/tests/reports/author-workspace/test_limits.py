@@ -1,6 +1,7 @@
-"""Срок черновиков, предел слепка на прогон, квота хранения инсталляции (A18, A29, A30)."""
+"""Срок черновиков, предел слепка на прогон, квота хранения инсталляции (A18, A29, A30, A38)."""
 
 import re
+import time
 
 import httpx
 import pytest
@@ -34,7 +35,7 @@ def test_T19_draft_ttl(author_service, tmp_path):
     assert d2["version"] == 2
     step("состарить обе версии на 31 день и перезапустить исполнитель")
     svc.db.sql("UPDATE reports.package_version SET created_at = now() - interval '31 days' "
-               "WHERE key_name IS NOT NULL")
+               "WHERE author IS NOT NULL")
     for proc in list(svc.workers):
         svc.kill_worker(proc)
     svc.start_worker()
@@ -99,3 +100,22 @@ def test_T32_storage_quota(author_service, tmp_path):
     assert package_hash_of_host_run(svc), "опубликованный отчёт не запускается при заполненной квоте"
     assert re.search(r"^reports_storage_quota_ratio", httpx.get(svc.url + "/metrics").text, re.M), \
         "нет метрики reports_storage_quota_ratio"
+
+
+def test_T43_cleanup_on_schedule(author_service, tmp_path):
+    """A38 (R16): уборка идёт по расписанию `drafts_cleanup_interval_s` без перезапуска исполнителя."""
+    svc = author_service()
+    svc.installation["drafts_cleanup_interval_s"] = 2
+    svc.start()
+    w = _ws(svc, tmp_path)
+    d = w.draft().json
+    pids = [p.pid for p in svc.workers]
+    step("состарить черновик на 31 день; исполнитель не трогаем")
+    svc.db.sql("UPDATE reports.package_version SET created_at = now() - interval '31 days' "
+               "WHERE author IS NOT NULL")
+    t0 = time.monotonic()
+    with svc.author_client() as c:
+        wait_until(lambda: c.get(f"/v1/author/drafts/{d['draft_id']}").status_code == 410, 30,
+                   "410 по плановой уборке", every=1)
+    step("уборка по расписанию за %.0f с", time.monotonic() - t0)
+    assert [p.pid for p in svc.workers] == pids, "исполнитель перезапускался"

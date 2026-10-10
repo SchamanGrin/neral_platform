@@ -48,8 +48,12 @@ def test_T1_wheel_and_skill_from_service(asvc, tmp_path):
     assert r.status_code == 200 and r.content[:2] == b"PK", f"колесо: {r.status_code}"
     whl = dl / wheels[0]
     whl.write_bytes(r.content)
+    assert hashlib.sha256(r.content).hexdigest() in page.text, "на /author/ нет SHA-256 колеса"
     assert whl.stat().st_size <= 2 * 1024 * 1024, f"колесо {whl.stat().st_size} байт > 2 МБ"
     with zipfile.ZipFile(whl) as z:
+        inside = z.namelist()
+        assert not [n for n in inside if n.startswith(("neral_reports_service/", "migrations/"))
+                    or n.endswith("openapi.yaml")], "в колесе автора код сервиса"
         meta = next(n for n in z.namelist() if n.endswith(".dist-info/METADATA"))
         requires = [l.split(":", 1)[1].strip() for l in z.read(meta).decode().splitlines()
                     if l.startswith("Requires-Dist:") and "extra ==" not in l]
@@ -63,6 +67,11 @@ def test_T1_wheel_and_skill_from_service(asvc, tmp_path):
     source = ["--find-links", str(dl)]
     if os.environ.get("E2E_WHEELHOUSE"):
         source += ["--no-index", "--find-links", os.environ["E2E_WHEELHOUSE"]]
+    else:
+        try:
+            httpx.head("https://pypi.org/simple/pyyaml/", timeout=10)
+        except httpx.HTTPError as e:
+            raise AssertionError(f"окружение: PyPI недоступен ({e}) — задайте E2E_WHEELHOUSE") from e
     pip = subprocess.run([str(venv / "bin" / "pip"), "install", *source, str(whl)], env=env,
                          capture_output=True, text=True)
     assert pip.returncode == 0, f"установка колеса не прошла:\n{pip.stdout[-2000:]}\n{pip.stderr[-2000:]}"

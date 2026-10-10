@@ -1,5 +1,5 @@
 """Черновик: версия и прогон в сервисе, итог агенту, страница черновика по коду, невидимость для хоста, область ключа,
-задержка, сбои (A5–A11, A16, A21; раздел 4 спеки)."""
+задержка, сбои (A5–A11, A16, A21, A34; раздел 4 спеки)."""
 
 import json
 import math
@@ -60,6 +60,13 @@ def test_T6_draft_sample(ws):
         assert st.status_code == 200 and st.json()["status"] == "ready", st.text
         png = c.get(f"/v1/author/drafts/{j['draft_id']}/pages/1.png")
         assert png.status_code == 200 and png.content[:8] == PNG, png.status_code
+        step("артефакты черновика ключом автора (R13): то же, что CLI положил в .report/drafts/1/")
+        for name in ("document", "facts", "trace"):
+            a = c.get(f"/v1/author/drafts/{j['draft_id']}/artifacts/{name}")
+            assert a.status_code == 200 and a.json(), f"артефакт {name}: {a.status_code}"
+        with c.stream("GET", f"/v1/author/drafts/{j['draft_id']}/events") as ev:
+            assert ev.status_code == 200 and "text/event-stream" in ev.headers.get("content-type", ""), \
+                ev.status_code
     assert ws.svc.run_of(j["run_id"])["status"] == "succeeded"
 
 
@@ -134,7 +141,7 @@ def test_T10_draft_page_by_code(ws):
         assert "code=" not in ch.eval("location.href"), "код остался в адресе"
         text = ch.eval("document.body.innerText")
         assert "Черновик" in text and "версия 1" in text, f"шапка черновика: {text[:300]}"
-        assert ch.eval("document.querySelectorAll('.nr-sheet').length") >= 1, "нет листов"
+        assert ch.eval("!!document.querySelector('[data-report-ready]')"), "нет признака готовности листов (R14)"
         assert not ch.eval("!!document.querySelector('[contenteditable=\"true\"]')"), "у черновика есть правка"
     step("повторный обмен того же кода и вход без сессии")
     again = httpx.get(url, follow_redirects=True)
@@ -288,3 +295,25 @@ def test_T37_no_browser_in_worker(author_service, tmp_path):
     assert r.code == 1, "черновик без lint — не готов (R13)"
     p = w.cli("publish", "--json")
     assert p.code != 0 and "draft_not_ready" in p.out + p.err, p.describe()
+
+
+def test_T41_page_session_dies_with_key(author_service, tmp_path):
+    """A34 (R15): сессия страницы черновика перепроверяет ключ на каждом запросе — после отзыва ключа `404`.
+    `Secure` у cookie на `https` — модульный тест (стенд теста — `http` на loopback)."""
+    svc = author_service()
+    svc.add_author("temp")
+    svc.start()
+    w = Workspace(svc, tmp_path, key_name="temp")
+    w.init()
+    w.put_package()
+    w.draft()
+    url = _open_url(w)
+    path = urlsplit(url).path
+    with httpx.Client(follow_redirects=True) as c:
+        assert c.get(url).status_code == 200, "страница по коду не открылась"
+        assert c.get(f"{svc.url}{path}").status_code == 200, "сессия не действует без кода"
+        step("отзыв ключа temp → та же сессия")
+        svc.remove_author("temp")
+        svc.hup()
+        wait_until(lambda: c.get(f"{svc.url}{path}").status_code == 404, 5, "404 сессии после отзыва ключа",
+                   every=0.3)

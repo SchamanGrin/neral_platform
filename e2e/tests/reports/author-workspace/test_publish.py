@@ -1,4 +1,4 @@
-"""Публикация, встраивание, откат, один владелец отчёта, версии и аудит (A12, A13, A17, A19; раздел 4)."""
+"""Публикация, встраивание, откат, один владелец отчёта, версии и аудит (A12, A13, A17, A19, A35; раздел 4)."""
 
 import re
 import threading
@@ -6,7 +6,7 @@ import threading
 import httpx
 import pytest
 
-from aw_kit import AUTHOR_REPORT, author_package, package_hash_of_host_run, runs_total
+from aw_kit import AUTHOR_REPORT, author_package, pack_files, package_hash_of_host_run, runs_total
 from lib.sh import step
 from rs_kit import problem
 
@@ -105,16 +105,18 @@ def test_T20_versions_and_audit(author_service, tmp_path):
     assert other.cli("publish", "--version", "2", "--json").code == 0
     rows = {v["version"]: v for v in _versions(ws)}
     assert rows[2]["status"] == "published" and rows[1]["status"] == "previous", rows
-    assert rows[1]["key_name"] == "owner" and rows[1]["hash"] and rows[1].get("created_at"), rows[1]
+    assert rows[1]["author"] == "owner" and rows[1]["key_id"] == "k1" and rows[1]["source"] == "main", rows[1]
+    assert rows[1]["hash"] and rows[1].get("created_at"), rows[1]
     assert rows[1].get("checks") is not None, "в списке версий нет итога проверок"
-    audit = svc.db.sql("SELECT key_name || ':' || action || ':' || version FROM reports.author_event "
+    audit = svc.db.sql("SELECT author || ':' || action || ':' || version FROM reports.author_event "
                        "WHERE report = 'author_sales' ORDER BY at").split()
     for need in ("owner:draft:1", "owner:draft:2", "owner:publish:1", "second:publish:2"):
         assert need in audit, f"нет записи аудита {need}: {audit}"
 
 
 def test_T36_concurrent_publish(ws):
-    """Раздел 4: два `publish` одновременно → последний побеждает, оба получают итоговую версию; два события аудита."""
+    """Раздел 4, A35 (R19a): два `publish` одновременно выполняются по очереди: каждый отвечает своей версией, боевая —
+    версия последнего события аудита; два события."""
     _two_versions(ws)
     out: list[httpx.Response] = []
 
@@ -128,8 +130,12 @@ def test_T36_concurrent_publish(ws):
     for t in ts:
         t.join(60)
     assert all(r.status_code == 200 for r in out), [r.text for r in out]
+    assert sorted(r.json()["version"] for r in out) == [1, 2], [r.text for r in out]
     published = [v["version"] for v in _versions(ws) if v["status"] == "published"]
     assert len(published) == 1, f"боевых версий: {published}"
+    last = ws.svc.db.sql("SELECT version FROM reports.author_event WHERE action = 'publish' "
+                         "ORDER BY at DESC LIMIT 1")
+    assert int(last) == published[0], f"боевая {published[0]}, последнее событие publish — {last}"
     assert package_hash_of_host_run(ws.svc) == _hash_of(ws, published[0])
     n = int(ws.svc.db.sql("SELECT count(*) FROM reports.author_event WHERE action = 'publish'"))
     assert n == 2, f"событий publish: {n}"
@@ -150,5 +156,36 @@ def test_T38_author_routes_reject_other_credentials(ws):
     with ws.svc.author_client() as c:
         who = c.get("/v1/author/whoami")
         assert who.status_code == 200, who.text
-        assert {"installation", "key_name", "rights", "reports", "expires"} <= set(who.json()), who.json()
+        assert {"installation", "author", "key_id", "rights", "reports", "sources", "expires"} <= set(who.json()), \
+            who.json()
         problem(c.post("/v1/admin/packages:sync"), 403, "forbidden")
+
+
+def test_T42_first_draft_vs_sync_single_owner(ws):
+    """A35 (R19a): первый `draft` нового отчёта и `sync` каталога с тем же `id` одновременно → ровно один владелец:
+    либо черновик принят и `sync` даёт `report_owned_by_author`, либо `sync` опубликовал и черновик — 409."""
+    rid = "race_sales"
+    ws.svc.add_package(author_package(rid), rid)
+    ws.put_package(author_package(rid))
+    files = pack_files(ws.root)
+    out: dict[str, httpx.Response] = {}
+
+    def do_sync():
+        out["sync"] = ws.svc.sync()
+
+    def do_draft():
+        with ws.svc.author_client() as c:
+            out["draft"] = c.post("/v1/author/drafts", json={"report": rid, "files": files})
+
+    ts = [threading.Thread(target=do_sync), threading.Thread(target=do_draft)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(120)
+    d, s = out["draft"], out["sync"]
+    assert s.status_code == 200, s.text
+    author_won = d.status_code == 202
+    directory_won = d.status_code == 409 and d.json().get("code") == "report_owned_by_directory"
+    assert author_won or directory_won, f"черновик: {d.status_code} {d.text[:300]}"
+    owned = "report_owned_by_author" in s.text and rid in s.text
+    assert owned == author_won, f"два владельца или ни одного: draft {d.status_code}, sync {s.text[:500]}"

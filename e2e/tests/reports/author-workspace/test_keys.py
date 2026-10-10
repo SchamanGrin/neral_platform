@@ -1,8 +1,9 @@
-"""Ключ автора: права, отчёты по префиксу, срок, отзыв без рестарта (A14, A15)."""
+"""Ключ автора: права, отчёты по префиксу, срок, отзыв без рестарта (A14, A15, A33, A36)."""
 
 import time
 from datetime import date, timedelta
 
+import httpx
 import pytest
 
 from aw_kit import AUTHOR_REPORT, Workspace, author_package, pack_files, wait_until
@@ -39,12 +40,14 @@ def test_T15_rights_and_report_prefix(author_service, tmp_path):
 
 
 def test_T16_expired_and_revoked_key(author_service, tmp_path):
-    """A15 (R6, R7): истёкший ключ → 401; удалённый из конфига → 401 не позже 60 с без рестарта; SIGHUP — сразу;
+    """A15, A36 (R6, R7): истёкший ключ → 401; удалённый из конфига → 401 не позже 60 с без рестарта; SIGHUP — сразу;
     CLI говорит «ключ недействителен»."""
     svc = author_service()
     svc.add_author("old", expires=(date.today() - timedelta(days=1)).isoformat())
     svc.add_author("gone")
     svc.add_author("hup")
+    svc.add_author("rot")
+    svc.add_key("rot", "k2")
     svc.start()
     with svc.author_client("old") as c:
         problem(c.get("/v1/author/whoami"), 401, "unauthenticated")
@@ -61,6 +64,14 @@ def test_T16_expired_and_revoked_key(author_service, tmp_path):
         svc.remove_author("hup")
         svc.hup()
         wait_until(lambda: h.get("/v1/author/whoami").status_code == 401, 5, "401 после SIGHUP", every=0.3)
+        step("ротация (A36): у автора rot ключи k1, k2; отзыв k1 — k2 работает, whoami называет key_id")
+        with svc.author_client("rot/k1") as k1, svc.author_client("rot/k2") as k2:
+            assert k1.get("/v1/author/whoami").status_code == 200
+            svc.remove_key("rot", "k1")
+            svc.hup()
+            wait_until(lambda: k1.get("/v1/author/whoami").status_code == 401, 5, "401 старого ключа", every=0.3)
+            who = k2.get("/v1/author/whoami")
+            assert who.status_code == 200 and who.json().get("key_id") == "k2", who.text
         step("отзыв без сигнала — не позже 60 с")
         svc.remove_author("gone")
         t0 = time.monotonic()
@@ -68,3 +79,38 @@ def test_T16_expired_and_revoked_key(author_service, tmp_path):
         step("ключ отозван за %.0f с", time.monotonic() - t0)
         assert (svc.api_proc.pid, [p.pid for p in svc.workers]) == pids, "сервис перезапускался"
         assert svc.api_proc.poll() is None, "api завершился от SIGHUP"
+
+
+def test_T40_foreign_drafts_and_versions(author_service, tmp_path):
+    """A33 (R9a): итог, события, PNG, артефакты и страница черновика — только его автору (другому — 404); версии и
+    `publish` — только автору с источником версии в `sources` (иначе 403)."""
+    svc = author_service()
+    svc.installation["sources"]["other"] = dict(svc.installation["sources"]["main"], dsn_env="SRC_OTHER_DSN")
+    svc.env_extra["SRC_OTHER_DSN"] = svc.source_dsn
+    svc.add_author("peer")
+    svc.add_author("elsewhere", sources=("other",))
+    svc.start()
+    w = Workspace(svc, tmp_path)
+    w.init()
+    w.put_package()
+    j = w.draft().json
+    d = j["draft_id"]
+    step("другой автор с тем же источником: черновик owner не виден, версии (без данных) — видны")
+    with svc.author_client("peer") as c:
+        for path in (f"/v1/author/drafts/{d}", f"/v1/author/drafts/{d}/pages/1.png",
+                     f"/v1/author/drafts/{d}/artifacts/facts", f"/v1/author/drafts/{d}/artifacts/document",
+                     f"/v1/author/drafts/{d}/events"):
+            assert c.get(path).status_code == 404, f"чужой черновик открыт: {path}"
+        assert c.get(f"/v1/author/reports/{AUTHOR_REPORT}/versions").status_code == 200
+    p = Workspace(svc, tmp_path, key_name="peer", name="wsp")
+    p.init()
+    p.put_package()
+    o = p.cli("open", "--version", str(j["version"]))
+    if o.code == 0 and p.opened_urls():
+        assert httpx.get(p.opened_urls()[-1], follow_redirects=True).status_code == 404, "чужая страница черновика"
+    step("автор без источника версии: versions, файлы версии, publish — 403")
+    with svc.author_client("elsewhere") as c:
+        assert c.get(f"/v1/author/reports/{AUTHOR_REPORT}/versions").status_code == 403
+        assert c.get(f"/v1/author/reports/{AUTHOR_REPORT}/versions/{j['version']}/files").status_code == 403
+        r = c.post(f"/v1/author/reports/{AUTHOR_REPORT}:publish", json={"version": j["version"]})
+        assert r.status_code == 403, r.text

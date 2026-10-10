@@ -92,21 +92,34 @@ class AuthorService(Service):
 
     def add_author(self, name: str, rights=("draft", "publish"), reports=("*",), sources=("main",),
                    scope: dict | None = None, expires: str | None = None) -> str:
-        key = new_key()
-        env = f"REPORTS_AUTHOR_{name.upper()}_SHA256"
-        self.env_extra[env] = hashlib.sha256(key.encode()).hexdigest()
+        """Автор с одним ключом `k1` (R6: права — у автора, срок — у ключа). Ключ — в `author_keys[name]`."""
         self.installation["authors"][name] = {
-            "sha256_env": env, "rights": list(rights), "reports": list(reports), "sources": list(sources),
-            "scope": SCOPE_T1 if scope is None else scope,
-            "expires": expires or (date.today() + timedelta(days=90)).isoformat(),
+            "rights": list(rights), "reports": list(reports), "sources": list(sources),
+            "scope": SCOPE_T1 if scope is None else scope, "keys": {},
         }
-        self.author_keys[name] = key
+        return self.add_key(name, "k1", expires)
+
+    def add_key(self, author: str, key_id: str, expires: str | None = None) -> str:
+        """Ещё один ключ автора (ротация); до `start()` — в конфиг, после — `write_installation` + `hup`."""
+        key = new_key()
+        env = f"REPORTS_AUTHOR_{author.upper()}_{key_id.upper()}_SHA256"
+        self.env_extra[env] = hashlib.sha256(key.encode()).hexdigest()
+        self.installation["authors"][author]["keys"][key_id] = {
+            "sha256_env": env, "expires": expires or (date.today() + timedelta(days=90)).isoformat()}
+        self.author_keys.setdefault(author, key)
+        self.author_keys[f"{author}/{key_id}"] = key
         return key
 
     def remove_author(self, name: str) -> None:
-        """Отзыв — удаление записи из конфига (R6); процессы не перезапускаются."""
+        """Отзыв автора — удаление записи из конфига (R6); процессы не перезапускаются."""
         authors = dict(self.installation["authors"])
         authors.pop(name)
+        self.write_installation(authors=authors)
+
+    def remove_key(self, author: str, key_id: str) -> None:
+        """Отзыв одного ключа автора (ротация, R6)."""
+        authors = json.loads(json.dumps(self.installation["authors"]))
+        authors[author]["keys"].pop(key_id)
         self.write_installation(authors=authors)
 
     def hup(self) -> None:

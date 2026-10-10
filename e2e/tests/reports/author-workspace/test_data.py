@@ -1,4 +1,4 @@
-"""Данные глазами автора: источники и таблицы без DSN, сводки без значений, источники по ключу (A4, A25, A31)."""
+"""Данные глазами автора: источники и таблицы без DSN, сводки без значений, источники по ключу (A4, A25, A31, A37)."""
 
 import pytest
 
@@ -109,3 +109,19 @@ def test_T33_sources_by_key(author_service, tmp_path):
         problem(r, 403, "source_forbidden")
         v = c.get("/v1/author/reports/author_sales/versions")
         assert v.status_code in (200, 404) and (v.status_code == 404 or v.json() == []), f"версия создана: {v.text}"
+
+
+def test_T44_profile_small_area_suppressed(author_service, tmp_path):
+    """A37 (R29): строк в области ключа меньше `profile_min_rows` → min / max, даты и число различных скрыты
+    (`too_few_rows`); одна строка не раскрывает значений."""
+    svc = author_service()
+    svc.installation["limits"] = dict(svc.installation["limits"], profile_min_rows=8)   # в области t1 — 7 строк
+    svc.start()
+    w = Workspace(svc, tmp_path)
+    w.init()
+    r = w.cli("profile", "main", "data.sales", "--json")
+    assert r.code == 0, svc.masked(r.describe())
+    assert "too_few_rows" in r.out, f"сводка малой области не скрыта: {r.out[:800]}"
+    assert "230" not in r.out, "max малой области отдан"
+    assert not [v for k, v in _walk(r.json) if "distinct" in k.lower() and isinstance(v, int)], \
+        "число различных малой области отдано"

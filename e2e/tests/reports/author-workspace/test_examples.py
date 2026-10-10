@@ -21,6 +21,7 @@ pytestmark = pytest.mark.local
 
 AUTHOR_PATHS = ("/v1/author/whoami", "/v1/author/sources", "/v1/author/sources/{name}/tables",
                 "/v1/author/sources/{name}/tables/{table}", "/v1/author/drafts", "/v1/author/drafts/{draft_id}",
+                "/v1/author/drafts/{draft_id}/events", "/v1/author/drafts/{draft_id}/artifacts/{name}",
                 "/v1/author/drafts/{draft_id}/pages/{n}.png", "/v1/author/reports/{report}/versions",
                 "/v1/author/reports/{report}/versions/{n}/files", "/v1/author/reports/{report}:publish")
 
