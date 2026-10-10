@@ -1,6 +1,6 @@
 # author-workspace — приёмка
 
-Каталог критериев спеки 0.4 (раздел 5, A1–A31; раздел 4 — сбои) → сквозные тесты `neral-e2e`, ветка
+Каталог критериев спеки 0.5 (раздел 5, A1–A32; раздел 4 — сбои) → сквозные тесты `neral-e2e`, ветка
 `test/author-workspace`, каталог `tests/reports/author-workspace/`. Проверяемая система — чёрный ящик: процессы
 `reports-service migrate | api | worker` и CLI `report` из рабочего дерева `REPORTS_REPO`, HTTP, страница черновика в
 `chrome-headless-shell`, база. Модель — управляемая заглушка (`lib/llm_stub.py`), база сервиса и источник — Postgres
@@ -20,7 +20,7 @@
 ```bash
 cd e2e
 REPORTS_REPO=../reports .venv/bin/pytest tests/reports/author-workspace -v -s -m "not live"
-E2E_WHEELHOUSE=<каталог колёс PyYAML, jsonschema и их зависимостей> …   # T1, см. вопрос В1
+E2E_WHEELHOUSE=<каталог колёс PyYAML, jsonschema и их зависимостей> …   # T1 без сети к PyPI; по умолчанию — PyPI (В1)
 E2E_LIVE=1 LLM_API_KEY=… .venv/bin/pytest tests/reports/author-workspace -m live    # T29, платный
 ```
 
@@ -32,7 +32,7 @@ E2E_LIVE=1 LLM_API_KEY=… .venv/bin/pytest tests/reports/author-workspace -m li
 
 | T | A | R | Условие → действие | Ожидаемо | Где | Тест |
 | --- | --- | --- | --- | --- | --- | --- |
-| T1 | A1 | R4 | сервис поднят → скачать `skill.tar.gz` и колесо (`/author/…`); чистый venv, `pip --no-index` | скилл — gzip; колесо ≤ 2 МБ, `Requires-Dist` ⊆ {PyYAML, jsonschema}; установка без PyPI; `report --help` с `draft`, `publish`; нет `psycopg`, `starlette`, `cryptography` | локально | `test_workspace.py::test_T1_wheel_and_skill_from_service` |
+| T1 | A1 | R4 | сервис поднят → страница `/author/`; скачать `skill.tar.gz` и колесо по ссылке страницы; чистый venv, `pip install <колесо>` (зависимости — PyPI) | на `/author/` — колесо и команда установки; скилл — gzip; колесо ≤ 2 МБ, `Requires-Dist` ⊆ {PyYAML, jsonschema}; установка проходит; `report --help` с `draft`, `publish`; нет `psycopg`, `starlette`, `cryptography` | локально | `test_workspace.py::test_T1_wheel_and_skill_from_service` |
 | T2 | A2 | R1, R2 | `report init <каталог> --api --installation`; `report new` | `AGENTS.md`, `CLAUDE.md` → `AGENTS.md`, `SKILL.md` в `.claude/skills/` и `.agents/skills/`, `.report` в `.gitignore`; заготовка пакета; ключа в каталоге нет | локально | `test_workspace.py::test_T2_init_creates_workspace_without_key` |
 | T3 | A3 | R8 | `report login` с неверным, затем верным ключом из stdin; `REPORT_TOKEN` с неверным ключом; `logout` | неверный — код 2, файла нет; верный — `~/.config/neral-reports/credentials.json` `0600` вне каталога; `REPORT_TOKEN` сильнее файла; `logout` удаляет | локально | `test_workspace.py::test_T3_login_stores_key_outside_workspace` |
 | T4 | A3 | R8 | `login` → `draft` → `versions`, `sources` | ключа нет в выводе CLI, `.report/`, трейсе черновика, журналах `api` и `worker` | локально | `test_workspace.py::test_T4_key_never_leaks` |
@@ -64,20 +64,20 @@ E2E_LIVE=1 LLM_API_KEY=… .venv/bin/pytest tests/reports/author-workspace -m li
 | T30 | A27 | R31 | все `report <команда> --флаг` из `AGENTS.md`, `CLAUDE.md`, `SKILL.md`, справок | каждая команда и флаг есть в `report <команда> --help` | локально | `test_workspace.py::test_T30_kit_commands_exist_in_cli` |
 | — | A27 | R31 | модульный тест согласованности; удаление флага из CLI ломает его; коды `errors.md` = коды механизма и сервиса | `make check` зелёный; мутация — красный | проверка репозитория | `make check` в `reports` (этап 4) |
 | — | A28 | R32 | репетиция: агент в чистом рабочем пространстве, только комплект и ключ, методика вне образцов | `publish` ≤ 30 мин; агент не выходил за каталог; протокол — `runs/` | ручной — участвует агент и человек-наблюдатель, сквозным тестом не воспроизводится | `tasks/author-workspace/runs/` (до этапа 7) |
-| T31 | A29 | R33 | без предела → `draft`; другой сервис с `snapshot_max_bytes: 64` → `draft` | без предела — `ready`, метрика размера слепка в `/metrics`; с пределом — `failed`, `snapshot_too_large` с подсказкой про витрину, код 1, слепков не прибавилось | локально | `test_limits.py::test_T31_snapshot_limit` |
-| T32 | A30 | R34 | отчёт опубликован; сервис перезапущен с `storage_quota_bytes: 1` → `draft`; прогон хоста | `507 storage_quota_exceeded`, код 2; хост запускает опубликованный отчёт; метрика заполнения квоты | локально | `test_limits.py::test_T32_storage_quota` |
+| T31 | A29 | R33 | без предела → `draft`; другой сервис с `snapshot_max_bytes: 64` → `draft` | без предела — `ready`, метрика размера слепка в `/metrics`; метрика `reports_snapshot_bytes`; с пределом — `failed`, `snapshot_too_large` с подсказкой про витрину, код 1, слепков не прибавилось | локально | `test_limits.py::test_T31_snapshot_limit` |
+| T32 | A30 | R34 | отчёт опубликован; сервис перезапущен с `storage_quota_bytes: 1` → `draft`; прогон хоста | `507 storage_quota_exceeded`, код 2; хост запускает опубликованный отчёт; метрика `reports_storage_quota_ratio` | локально | `test_limits.py::test_T32_storage_quota` |
 | T33 | A31 | R35 | источники `main`, `other`; ключ `sources: [main]` → `sources`, `tables other`, `profile other`; пакет с `source.name: other` → `draft` и `POST` | только `main`; `tables` и `profile` — код 2; `403 source_forbidden`, прогонов и версий нет | локально | `test_data.py::test_T33_sources_by_key` |
 | T34 | — | R13; разд. 4 | заглушка держит прогон; CLI `draft` убит → заглушка отпущена → `report status` | прогон дошёл; `status` — `ready`, файлы итога в `.report/drafts/<n>/` | локально | `test_draft.py::test_T34_resume_after_cli_drop` |
 | T35 | — | R10; разд. 4 | 4 одновременных `POST /v1/author/drafts` одних файлов | все 202, одна версия | локально | `test_draft.py::test_T35_concurrent_identical_drafts` |
 | T36 | — | R17, R21; разд. 4 | версии 1 и 2; два `publish` одновременно | оба 200; одна боевая, хост на ней; два события `publish` | локально | `test_publish.py::test_T36_concurrent_publish` |
 | T37 | — | R12, R17; разд. 4 | у `worker` нет браузера (`REPORTS_CHROME` — несуществующий путь) → `draft`, `publish` | `ready` без `pages`, `lint.error`, код 1; `publish` — `draft_not_ready` | локально | `test_draft.py::test_T37_no_browser_in_worker` |
 | T38 | — | R6, R9; разд. 3 | ручки `/v1/author/*` токеном встраивания, ключом CI, без ключа, чужим ключом; ключ автора → `whoami`, `packages:sync` | 403 / 403 / 401 / 401; `whoami` — `installation, key_name, rights, reports, expires`; `sync` ключом автора — 403 | локально | `test_publish.py::test_T38_author_routes_reject_other_credentials` |
-| T39 | — | R24 | `GET /openapi.yaml` | все ручки раздела 3 спеки; версия контракта 1.x, x ≥ 1 | локально | `test_examples.py::test_T39_openapi_author_paths` |
+| T39 | A32 | R24 | `GET /openapi.yaml` | все ручки раздела 3 спеки; версия контракта 1.x, x ≥ 1 | локально | `test_examples.py::test_T39_openapi_author_paths` |
 
 ## Покрытие
 
-- **A:** A1–A31 — все; A27 — сквозной (T30) + проверка репозитория; A28 — ручной.
-- **R:** R1–R35 и R23a — все через A; R24 — без A в спеке, покрыт T39 (вопрос В6).
+- **A:** A1–A32 — все; A27 — сквозной (T30) + проверка репозитория; A28 — ручной.
+- **R:** R1–R35 и R23a — все через A; R24 — A32, T39.
 - **Сбои раздела 4:** `validate` — T8; прогон упал — T31; PNG / `lint` не построены — T37; обрыв CLI — T34; два
   `draft` — T35; два `publish` — T36; ключ истёк / отозван — T16; отчёт каталога — T18; слепок — T31; квота — T32;
   источник — T33.
@@ -86,20 +86,20 @@ E2E_LIVE=1 LLM_API_KEY=… .venv/bin/pytest tests/reports/author-workspace -m li
   значения данных не уходят автору — T5, T27; DSN — T5.
 - **Замер:** R23 — T22 (порог 20 с, p95 по 10).
 
-## Допущения тестов и вопросы к ревью (этап 3)
+## Вопросы приёмки — решены (2026-10-10)
 
-Спека не задаёт эти детали; тесты приняли вариант ниже. Ревью Codex и владелец подтверждают или правят спеку.
+Спека 0.4 не задавала ряд деталей; владелец решил В1–В11, решения внесены в спеку 0.5 и тесты.
 
-| # | Вопрос | Как в тестах | Рекомендация |
+| # | Вопрос | Решение | Где |
 | --- | --- | --- | --- |
-| В1 | Откуда автору зависимости колеса (PyYAML, jsonschema → attrs, referencing, rpds-py — бинарный) без PyPI (R4, A1) | `pip --no-index`, колёса зависимостей — из `E2E_WHEELHOUSE`; без него T1 красный | сервис раздаёт и колёса зависимостей под платформу автора (`/author/wheels/`), либо R4 разрешает PyPI для двух зависимостей — решить в спеке |
-| В2 | Как автор узнаёт имя колеса (версия в имени) | ссылка на колесо есть в `GET /author/` или `openapi.yaml` | `GET /author/` — страница поставки со ссылками и командой установки |
-| В3 | Когда идёт уборка черновиков (R16) | после рестарта исполнителя — в пределах 90 с | при старте `worker` и раз в час |
-| В4 | Как `report open` открывает браузер | стандартно (`webbrowser`, учитывает `BROWSER`); тест подставляет `BROWSER` | так и записать в R15 |
-| В5 | Как данные образцов попадают в источник (R30 «на тестовых данных модуля») | `examples/<образец>/data.sql`, тест грузит его и расширяет `schemas` источника | `data.sql` в образце — записать в R30 |
-| В6 | R24 без критерия | T39: все ручки раздела 3 в `openapi.yaml`, версия 1.x (x ≥ 1) | добавить A32 в спеку |
-| В7 | Страница черновика ставит признак готовности | `data-report-ready` как страница документа (`reports-service` R37) | записать в R14 |
-| В8 | Команда дочитывания итога (раздел 4: `draft --resume` / `status`) | `report status --json` | оставить одну — `report status` |
-| В9 | Имена метрик слепка и квоты (R33, R34) | подстроки `snapshot`+`bytes` и `quota` в `/metrics` | задать имена в спеке: `reports_snapshot_bytes`, `reports_storage_quota_ratio` |
-| В10 | Хранилище «уже заполнено» для R34 | квота 1 байт после публикации, сервис перезапущен | — |
-| В11 | Код выхода CLI на `403` / `409` / `507` | 2 («ошибка вызова: права») | так и записать в R13 |
+| В1 | Откуда автору зависимости колеса | обычное скачивание из интернета: колесо — с сервиса, зависимости — PyPI; раскладка под Ubuntu, macOS, Windows, на MVP реализуется и проверяется Linux | R4, R4a; T1 (`E2E_WHEELHOUSE` — только без сети) |
+| В2 | Как автор узнаёт имя колеса | страница поставки `GET /author/` со ссылками и командой установки | R4, раздел 3; T1 |
+| В3 | Когда уборка черновиков | `worker` — при запуске и раз в час | R16; T19 (перезапуск исполнителя) |
+| В4 | Как `report open` открывает браузер | `webbrowser`, учитывает `BROWSER` | R15; T10 |
+| В5 | Данные образцов | `examples/<образец>/data.sql` | R30; T28 |
+| В6 | R24 без критерия | A32 | T39 |
+| В7 | Признак готовности страницы черновика | `data-report-ready` | R14; T10 |
+| В8 | Команда дочитывания итога | одна — `report status` | R13, раздел 4; T34 |
+| В9 | Имена метрик | `reports_snapshot_bytes`, `reports_storage_quota_ratio` | R33, R34; T31, T32 |
+| В10 | Хранилище «уже заполнено» | квота 1 байт после публикации, сервис перезапущен | T32 |
+| В11 | Код выхода CLI на `403` / `409` / `507` | 2 | R13; T15, T18, T32 |
