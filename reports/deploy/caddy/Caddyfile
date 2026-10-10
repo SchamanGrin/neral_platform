@@ -1,13 +1,13 @@
-# Вход сервиса отчётов. Наружу — /health, API и страницы (спека reports-service R31); прочие пути, в т. ч.
-# /metrics, — 404. CADDY_TLS: "internal" (локально, тестовый сервер) или e-mail для Let's Encrypt (сервер).
-# Потоки SSE (/v1/runs/{id}/events) — без буферизации; X-Forwarded-For Caddy ставит сам (адрес клиента для лимита
-# режима public).
-{$REPORTS_DOMAIN} {
-	tls {$CADDY_TLS}
+# Вход локального стенда (compose.local.yaml, make up): внутренний CA на localhost. На сервере вход держит площадка
+# (neral-devops, contract.md) — этот файл туда не выкатывается. Наружу — публичные пути сервиса (deploy/README.md);
+# прочие пути, в т. ч. /metrics, — 404. Потоки SSE (/v1/runs/{id}/events) — без буферизации; X-Forwarded-For Caddy
+# ставит сам (адрес клиента для лимита режима public).
+localhost {
+	tls internal
 
 	@public path /health /v1/* /widget/* /embed/* /r/* /documents/* /static/*
 	handle @public {
-		reverse_proxy {$REPORTS_UPSTREAM} {
+		reverse_proxy reports:8080 {
 			flush_interval -1
 		}
 	}

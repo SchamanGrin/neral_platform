@@ -16,11 +16,12 @@ case ${1:-} in
     dc() { docker compose -f "$ROOT/compose.yaml" -f "$ROOT/compose.local.yaml" "$@"; }
     ;;
   server)
-    dc() { docker compose -p neral-reports -f compose.yaml -f compose.prod.yaml --env-file .env "$@"; }
+    dc() { docker compose -p "$COMPOSE_PROJECT" -f compose.yaml -f compose.prod.yaml --env-file .env "$@"; }
     set -a
     # shellcheck source=/dev/null
     . ./.env
     set +a
+    : "${COMPOSE_PROJECT:?нет COMPOSE_PROJECT в .env релиза}"
     ;;
   *) die "использование: $0 local|server" ;;
 esac

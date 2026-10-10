@@ -1,16 +1,11 @@
-# Сервер (make deploy): Caddy на 80/443 с сертификатом Let's Encrypt для REPORTS_DOMAIN, данные — в ${DATA_DIR}
-# (/srv/reports, отдельный диск); конфиг инсталляций, пакеты и файл секретов источников — ${DATA_DIR}/config
-# (готовит владелец, deploy/README.md). Проект compose на сервере — всегда neral-reports.
+# Сервер (make deploy) по контракту площадки (neral-devops contract.md): API — только на 127.0.0.1:${REPORTS_PORT}
+# (туда шлёт запросы общий вход площадки; TLS, домен и 80/443 — его забота), постоянные данные — только в ${DATA_DIR}.
+# Конфиг инсталляций, пакеты и файлы секретов — ${DATA_DIR}/config (готовит владелец, deploy/README.md). Проект
+# compose — COMPOSE_PROJECT (deploy/remote.sh).
 services:
-  caddy:
-    ports:
-      - "80:80"
-      - "443:443"
-    environment:
-      REPORTS_DOMAIN: ${REPORTS_DOMAIN:?не задан REPORTS_DOMAIN}
-      CADDY_TLS: ${CADDY_TLS:-${ACME_EMAIL:?не задан ACME_EMAIL}}
-
   reports:
+    ports:
+      - "127.0.0.1:${REPORTS_PORT:?не задан REPORTS_PORT}:8080"
     volumes:
       - ${DATA_DIR:?не задан DATA_DIR}/config:/config:ro
 
@@ -18,17 +13,9 @@ services:
     volumes:
       - ${DATA_DIR:?не задан DATA_DIR}/config:/config:ro
 
-  blackbox-exporter:
-    environment:
-      REPORTS_DOMAIN: ${REPORTS_DOMAIN:?не задан REPORTS_DOMAIN}
-
 volumes:
   pgdata:
     driver_opts: {type: none, o: bind, device: "${DATA_DIR:?не задан DATA_DIR}/postgres"}
-  caddy_data:
-    driver_opts: {type: none, o: bind, device: "${DATA_DIR:?не задан DATA_DIR}/caddy"}
-  caddy_config:
-    driver_opts: {type: none, o: bind, device: "${DATA_DIR:?не задан DATA_DIR}/caddy-config"}
   prom_data:
     driver_opts: {type: none, o: bind, device: "${DATA_DIR:?не задан DATA_DIR}/prometheus"}
   am_data:
