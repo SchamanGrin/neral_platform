@@ -54,6 +54,8 @@ def _broken_image(tag: str, tmp: Path) -> str:
     return bad
 
 
+@pytest.mark.skip(reason="заменён задачей service-contract (T1, T6, T7 tests/reports/service-contract): reports не держит "
+                         "свой Caddy и TLS — изменение требования reports-service R31/R35")
 def test_T52_deploy_smoke_and_rollback(fakehost, tmp_path):
     repo = Path(os.environ["REPORTS_REPO"]).resolve()
     tag = reports_tag()
