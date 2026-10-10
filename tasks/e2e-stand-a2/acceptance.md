@@ -1,6 +1,6 @@
 # e2e-stand-a2 — каталог приёмки
 
-Спека 0.4. Тесты — `neral-e2e`, ветка `test/e2e-stand-a2`, `tests/platform/e2e-stand-a2/`. Проверяемая система —
+Спека 0.5. Тесты — `neral-e2e`, ветка `test/e2e-stand-a2`, `tests/platform/e2e-stand-a2/`. Проверяемая система —
 команда `stand/a2/stand.sh` из рабочего дерева `E2E_REPO` (по умолчанию — само дерево тестов; до влива — копия ветки
 `feature/e2e-stand-a2`) и облако A2: результат читается через API A2 (ключ тестового проекта, только чтение) и по
 итогам прогона в `--out`. Код стенда не импортируется.
@@ -24,9 +24,9 @@
 | T8 | A8 | R3 | — | `run --ready-timeout 1` | код `2`; `stand.log` — `ready` с кодом ≠ 0, затем `delete`; ВМ нет, адресов — как до | облако | `cloud` | `test_failures.py::test_T8_ready_timeout_exit2` |
 | T9 | A10 | R13; раздел 4 | копия `inventory.env` с `A2_API_KEY_VAR`, которого нет в файле ключей | `run` с `A2_TEST_INVENTORY` на копию | код `2`; вывод называет имя переменной; ВМ в проекте не появлялась (число ВМ до и после — 0) | облако (только чтение) | `cloud` | `test_failures.py::test_T9_no_api_key_exit2` |
 | T10 | A9 | R12 | корневой репозиторий (`ROOT_REPO`) | чтение документов | корневой `AGENTS.md` и `dev-test-fix` содержат `stand/a2/stand.sh` | документы | — | `test_docs.py::test_T10_process_uses_stand` |
-| T11 | A11 | R15 | `demo` `main`, пробник `probe_red.py` | `run --repo demo=main --task-tests …/probes/probe_red.py --regression ''` (`check` включён) | код `1`; `stand.log`: `build end 0`, `check skip`; ВМ нет | облако | `cloud` | `test_recipes.py::test_T11_demo_recipe` |
-| T12 | A12 | R5, раздел 4 | пробник `probe_red.py` | два `run` одновременно (разные задачи) | оба кода `1`; в облаке одновременно видны две ВМ с разными именами; обе удалены; адресов — как до | облако | `cloud` | `test_failures.py::test_T12_two_runs_at_once` |
-| T13 | A13 | R6 | пробник `probe_slow.py` (спит 15 мин, зелёный) | после `task start` — `SIGKILL` процессам `ssh` из группы стенда (не самому стенду) | стенд переподключается: код `0`, `task.xml` 1 passed; ВМ нет | облако | `cloud` | `test_failures.py::test_T13_ssh_drop_reconnects` |
+| T11 | A11 | R15 | `demo` `main`, пробник `probe_red.py` | `run --repo demo=main --task-tests …/probes/probe_red.py --regression ''` (`check` включён) | код `1`; `codes` `check=0`; `check.log` с итогами pytest и Playwright; паролей одноразового `.env` нет ни в выводе, ни в итогах (тест ищет строки `PGPASSWORD=`); ВМ нет | облако | `cloud` | `test_recipes.py::test_T11_demo_recipe` |
+| T12 | A12 | R5, раздел 4 | пробник `probe_red.py` | два `run` одновременно (разные задачи) | оба кода `1`; в одном снимке облака — обе ВМ прогонов (чужие не в счёт); обе удалены; адресов — как до | облако | `cloud` | `test_failures.py::test_T12_two_runs_at_once` |
+| T13 | A13 | R6 | пробник `probe_slow.py` (спит 15 мин, зелёный) | после `task start` — `SIGKILL` процессам `ssh` из группы стенда (не самому стенду) | `stand.log` — строка `reconnect`; код `0`, `task.xml` 1 passed; ВМ нет | облако | `cloud` | `test_failures.py::test_T13_ssh_drop_reconnects` |
 
 **Покрытие.** A1–A13 — каждый одним тестом. R1 — T1; R2, R3 — T2, T8; R4 — T4; R5 — T2, T5–T8, T12; R6 — T13;
 R7, R8 — T2; R9, R10 — T2, T3; R11 — T2, T5; R12 — T10 и ручная (ниже); R13 — T4, T9; R14 — ручной (ниже); R15 — T2, T11.
