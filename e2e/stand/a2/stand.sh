@@ -66,7 +66,7 @@ build_mask() {
   [[ -s $STATE/mask ]] || return 0
   while IFS= read -r v; do
     v=$(printf '%s' "$v" | sed 's/[.[\*^$/]/\\&/g')
-    s+="s/$v/<vm>/g;"
+    s+="s/$v/[vm]/g;" # без угловых скобок: маска попадает и в task.xml
   done <"$STATE/mask"
   MASK_SED=$s
 }
