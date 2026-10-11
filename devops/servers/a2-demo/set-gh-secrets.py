@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Поля контракта (contract.md, раздел 1) демо-машины в GitHub neral-reports и neral-reports-llm.
+"""Поля контракта (contract.md, раздел 1) демо-машины в GitHub neral-reports и neral-gw.
 
 Несекретные значения — переменные репозитория (gh variable set): строка сервиса таблицы «Договорённости» README.md,
 только для сервисов, принявших контракт. Доступ к машине и S3 — секреты репозитория (gh secret set). Данные окружения —
@@ -55,7 +55,7 @@ def put(kind, repo, name, val):
     print(repo, kind, name, "ok" if p.returncode == 0 else f"ОШИБКА (код gh {p.returncode})", flush=True)
 
 
-for repo, bucket in (("neral-reports", inv["S3_BUCKET_REPORTS"]), ("neral-reports-llm", inv["S3_BUCKET_GATEWAY"])):
+for repo, bucket in (("neral-reports", inv["S3_BUCKET_REPORTS"]), ("neral-gw", inv["S3_BUCKET_GATEWAY"])):
     svc = SERVICES.get(repo)
     if svc:
         for name, val in {"SERVICE_DOMAIN": svc["domain"], "SERVICE_URL": "https://" + svc["domain"],
