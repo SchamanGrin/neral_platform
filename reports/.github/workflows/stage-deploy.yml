@@ -42,6 +42,8 @@ jobs:
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
           PGPASSWORD: ${{ secrets.PGPASSWORD }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
+          LLM_TIMEOUT_S: ${{ secrets.LLM_TIMEOUT_S }}
           S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
           S3_REGION: ${{ secrets.S3_REGION }}
           S3_BUCKET_SNAPSHOT: ${{ secrets.S3_BUCKET_SNAPSHOT }}
