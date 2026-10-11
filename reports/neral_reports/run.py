@@ -273,7 +273,9 @@ def _system(pkg, rep) -> str:
             "- Все числа посчитаны кодом и даны тебе как факты с id. Числа в тексте пиши только ссылками {{fact_id}}; "
             "своих чисел не придумывай и не пересчитывай.\n"
             "- SQL не пишешь: дополнительные срезы — только вызовами разрешённых тулов.\n"
-            "- Причинные формулировки — только для утверждений причинного типа.")
+            "- Причинные формулировки — только для утверждений причинного типа.\n"
+            "- Подписи корзин и перечней (например, «>=50%») — значения полей таблицы утверждений; в текст их не "
+            "переносить, долю в тексте — только ссылкой на её факт.")
 
 
 def _base_body(rep, run_id) -> dict:
@@ -376,7 +378,8 @@ def _attempt(ctx: Context, att: Attempt):
         required = [sec["slot"] for sec in rep["layout"]["sections"] if sec.get("required") and sec["slot"] in text_slots]
         wschema = writeschema.build(claims_def, text_slots)
         guide = {"claims": {"fields": claims_def.get("fields"),
-                            "kinds": {k: {"causal": v.get("causal", False)} for k, v in claims_def.get("kinds", {}).items()},
+                            "kinds": {k: {"causal": v.get("causal", False), "needs": checks_mod.needs(v)}
+                                      for k, v in claims_def.get("kinds", {}).items()},
                             "rules": {k: v.get("description", "") for k, v in claims_def.get("rules", {}).items()},
                             "causal_lexicon": claims_def.get("causal_lexicon")},
                  "sections": text_slots}

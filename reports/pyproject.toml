@@ -23,7 +23,8 @@ build-backend = "setuptools.build_meta"
 packages = ["neral_reports", "neral_reports.render", "neral_reports_service"]
 
 [tool.setuptools.package-data]
-neral_reports = ["schemas/*.json"]
+neral_reports = ["schemas/*.json", "kit/*.md", "kit/skill/create-ai-report/*.md",
+                 "kit/skill/create-ai-report/references/*.md", "kit/examples/*/*"]
 "neral_reports.render" = ["*.css", "*.js", "*.json", "vendor/js/*.js", "vendor/fonts/*", "vendor/VERSIONS.txt"]
 # Образ сервиса копирует исходники (Dockerfile); migrations/ и service/openapi.yaml лежат рядом с пакетами
 neral_reports_service = ["web/*.js", "web/*.css"]

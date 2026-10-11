@@ -1,4 +1,6 @@
-"""Личность запроса (R15, R18): токен встраивания (JWS compact, Ed25519) или ключ инсталляции «сервер — сервер».
+"""Личность запроса (R15, R18): токен встраивания (JWS compact, Ed25519), ключ инсталляции «сервер — сервер» или
+ключ автора (author-workspace R6): ключ — случайная строка, в конфиге — только её SHA-256, права — у автора, срок — у
+ключа.
 
 Проверка JWS — своя, без библиотеки JWT: алгоритм фиксирован (`Ed25519` или устаревший синоним `EdDSA`, RFC 9864),
 ключ — только по `kid` из конфига инсталляции, без JWK и HMAC; claims проверяются с допуском часов 60 с.
@@ -12,6 +14,7 @@ import json
 import os
 import time
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -35,15 +38,24 @@ class Principal:
     roles: list
     scope: dict = field(default_factory=dict)
     reports: list = field(default_factory=lambda: ["*"])
-    kind: str = "token"                 # token | server | public | session | link
+    kind: str = "token"                 # token | server | public | session | link | author
     exp: int | None = None
     document_id: str | None = None      # токен по ссылке — только этот документ (R19)
+    author: dict | None = None          # ключ автора: {name, key_id, rights, sources, expires}
 
     def has(self, role: str) -> bool:
         return role in self.roles
 
     def may_report(self, report_id: str) -> bool:
-        return "*" in self.reports or report_id in self.reports
+        return any(r == "*" or r == report_id or (r.endswith("*") and report_id.startswith(r[:-1]))
+                   for r in self.reports if isinstance(r, str))
+
+    def may_source(self, source: str | None) -> bool:
+        """Источник открыт ключу автора (R35); прочим личностям источники не ограничиваются."""
+        if self.author is None:
+            return True
+        allowed = self.author.get("sources") or []
+        return source is not None and ("*" in allowed or source in allowed)
 
 
 def _b64url(s: str) -> bytes:
@@ -120,6 +132,56 @@ def verify_server_key(key: str) -> Principal | None:
     return None
 
 
+def _key_expiry(v) -> float | None:
+    """`expires` ключа автора — дата (YAML) или строка ISO; ключ действует до конца этого дня (UTC)."""
+    if isinstance(v, datetime):
+        v = v.date()
+    if isinstance(v, str):
+        try:
+            v = date.fromisoformat(v[:10])
+        except ValueError:
+            return None
+    if not isinstance(v, date):
+        return None
+    return datetime(v.year, v.month, v.day, tzinfo=timezone.utc).timestamp() + timedelta(days=1).total_seconds()
+
+
+def author_principal(inst, name: str, key_id: str) -> Principal | None:
+    """Личность ключа `key_id` автора `name` по текущему конфигу; ключа нет или срок истёк — None."""
+    a = (inst.authors or {}).get(name)
+    if not isinstance(a, dict):
+        return None
+    k = (a.get("keys") or {}).get(key_id)
+    if not isinstance(k, dict):
+        return None
+    exp = _key_expiry(k.get("expires"))
+    if exp is None or exp <= time.time():
+        return None
+    rights = [r for r in a.get("rights") or [] if r in ("draft", "publish")]
+    if "publish" in rights and "draft" not in rights:
+        rights.append("draft")
+    return Principal(inst.id, f"author:{name}", [], dict(a.get("scope") or {}),
+                     [r for r in a.get("reports") or [] if isinstance(r, str)], "author", int(exp), None,
+                     {"name": name, "key_id": key_id, "rights": rights,
+                      "sources": [s for s in a.get("sources") or [] if isinstance(s, str)],
+                      "expires": datetime.fromtimestamp(exp - 1, timezone.utc).date().isoformat()})
+
+
+def verify_author_key(key: str) -> Principal | None:
+    """Ключ автора: SHA-256 сравнивается с `authors.<автор>.keys.<key_id>.sha256_env`; истёкший — Unauthenticated."""
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    for inst in config.installations():
+        for name, a in (inst.authors or {}).items():
+            for key_id, k in ((a or {}).get("keys") or {}).items() if isinstance(a, dict) else ():
+                want = os.environ.get((k or {}).get("sha256_env") or "", "").strip().lower()
+                if want and hmac.compare_digest(want, digest):
+                    p = author_principal(inst, name, key_id)
+                    if p is None:
+                        raise Unauthenticated("ключ автора истёк или неверно описан")
+                    return p
+    return None
+
+
 def authenticate(header: str | None) -> Principal:
     if not header or not header.startswith("Bearer "):
         raise Unauthenticated("нет Bearer")
@@ -127,12 +189,12 @@ def authenticate(header: str | None) -> Principal:
     if cred.startswith("st_"):
         from . import access
         p = access.verify_token(cred)
-        if p is None:
+        if p is None or p.kind == "author":         # сеанс страницы черновика — только cookie страницы
             raise Unauthenticated("токен сеанса неизвестен, истёк или отозван")
         return p
     if cred.count(".") == 2:
         return verify_jws(cred)
-    p = verify_server_key(cred)
+    p = verify_server_key(cred) or verify_author_key(cred)
     if p is None:
         raise Unauthenticated("ключ неизвестен")
     return p

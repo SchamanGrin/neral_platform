@@ -37,12 +37,18 @@ def main(argv=None) -> int:
     h = sub.add_parser("healthcheck", help="проверка здоровья контейнера: API (по умолчанию) или исполнителя")
     h.add_argument("--worker", action="store_true")
     h.add_argument("--port", type=int, default=8080)
+    w = sub.add_parser("author-wheel", help="колесо CLI автора и архив скилла (то, что раздаёт /author/)")
+    w.add_argument("--out", default="dist", help="каталог результата")
     args = ap.parse_args(argv)
     if args.cmd == "migrate":
         from .migrate import main as migrate
         return migrate(args.pending)
     if args.cmd == "api":
+        import signal
+
         import uvicorn
+        # Конфиг инсталляций читается на каждом запросе: SIGHUP («перечитать конфиг», R7) не завершает процесс
+        signal.signal(signal.SIGHUP, lambda *_: None)
 
         from .api import create_app
         # Журнал доступа выключен: в адресах страниц бывают одноразовые коды (R19). Адрес клиента за прокси —
@@ -55,6 +61,13 @@ def main(argv=None) -> int:
         return worker()
     if args.cmd == "healthcheck":
         return healthcheck(args.worker, args.port)
+    if args.cmd == "author-wheel":
+        from pathlib import Path
+
+        from . import delivery
+        for f in delivery.write(Path(args.out)):
+            print(f"{f}  sha256 {delivery.sha256(f.read_bytes())}")
+        return 0
     return 2
 
 

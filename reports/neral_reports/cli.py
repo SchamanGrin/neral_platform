@@ -1,4 +1,5 @@
-"""CLI `report`: new / validate / run / replay / render / lint. `--json` — один объект в stdout, журнал — в stderr.
+"""CLI `report`: new / validate / run / replay / render / lint; команды автора (init, login, draft, open, publish, …)
+— `workspace.py`. `--json` — один объект в stdout, журнал — в stderr.
 
 Коды выхода (R6): 0 — успех; 1 — пакет не прошёл проверку или прогон провалил проверки; 2 — ошибка использования
 или конфигурации; 3 — сбой зависимости (источник, модель).
@@ -22,7 +23,10 @@ def _emit(args, result: dict, text: str) -> int:
 
 
 def cmd_new(args) -> int:
-    from . import newpkg
+    from . import newpkg, workspace
+    ws = workspace.find_workspace(required=False)
+    if ws is not None and args.dir == ".":            # рабочее пространство автора: файлы в корень, данные — сервис
+        return workspace.guarded(lambda a: workspace.new_in_workspace(a, ws))(args)
     try:
         root = newpkg.create(args.rid, Path(args.dir), Path(args.source) if args.source else None, args.table,
                              Path(args.from_pkg) if args.from_pkg else None)
@@ -117,14 +121,16 @@ def cmd_pending(args) -> int:
 
 
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="report", description="Механизм AI-отчётов: пакет → расчёты → выводы → документ")
+    p = argparse.ArgumentParser(prog="report", description="AI-отчёты: пакет → расчёты → выводы → документ. Автор: "
+                                "report init → login → new → draft → open → publish")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("new", help="создать пакет отчёта")
     s.add_argument("rid", help="id отчёта: строчная латиница, цифры, _")
     s.add_argument("--dir", default=".", help="где создать каталог пакета")
     s.add_argument("--from", dest="from_pkg", help="унаследовать готовый пакет (extends)")
-    s.add_argument("--source", help="конфиг источника (dsn_env, …) для черновика по таблице")
+    s.add_argument("--source", help="конфиг источника (dsn_env, …) для черновика по таблице; в рабочем пространстве "
+                                    "автора — имя источника из report sources")
     s.add_argument("--table", help="схема.таблица для черновика dataset.yaml")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_new)
@@ -165,6 +171,9 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("run_dir", help="каталог прогона с report.html")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_lint)
+
+    from .workspace import add_commands
+    add_commands(sub)
     return p
 
 

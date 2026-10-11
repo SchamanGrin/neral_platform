@@ -147,6 +147,8 @@ class StrictLimits(unittest.TestCase):
         claim = s["properties"]["claims"]["items"]
         self.assertEqual(set(claim["required"]), {"direction", "kind", "fact_ids", "rule"})
         self.assertFalse(claim["additionalProperties"])
+        # у пакета нет правил: пустой enum strict-режим провайдера отвергает — поле только null
+        self.assertEqual(claim["properties"]["rule"], {"type": "null"})
 
 
 if __name__ == "__main__":

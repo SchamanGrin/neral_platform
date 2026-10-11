@@ -48,13 +48,16 @@ def _sample(rid: str, title: str) -> tuple[dict, dict]:
     return rep, ds
 
 
+TABLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$")
+
+
 def _from_table(source_file: Path, table: str) -> dict:
     import psycopg
     conf = load(source_file) or {}
     dsn = os.environ.get(conf.get("dsn_env", ""), "")
     if not dsn:
         raise ValueError(f"переменная {conf.get('dsn_env')} с DSN источника не задана")
-    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$", table):
+    if not TABLE_RE.match(table):
         raise ValueError("таблица — в виде схема.таблица")
     schema, name = table.split(".")
     with psycopg.connect(dsn) as conn:
@@ -62,16 +65,23 @@ def _from_table(source_file: Path, table: str) -> dict:
         rows = conn.execute("SELECT column_name, data_type FROM information_schema.columns "
                             "WHERE table_schema = %s AND table_name = %s ORDER BY ordinal_position",
                             (schema, name)).fetchall()
-    if not rows:
+    return dataset_from_columns(table, rows)
+
+
+def dataset_from_columns(table: str, columns) -> dict:
+    """Черновик `dataset.yaml` по столбцам таблицы `[(имя, тип)]`: из каталога базы или из описания сервиса."""
+    if not columns:
         raise ValueError(f"таблица {table} не найдена или нет прав на чтение")
+    name = table.split(".")[1]
     fields, metrics, period = [], [], None
-    for col, typ in rows:
+    for col, typ in columns:
+        base = typ.split("(")[0].strip()
         f = {"name": col, "expression": col, "datatype": typ}
-        if period is None and (col.lower() in TIME_NAMES or typ in TIME_TYPES):
+        if period is None and (col.lower() in TIME_NAMES or base in TIME_TYPES):
             period = col
             f["dimension"] = {"is_time": True}
         fields.append(f)
-        if typ in NUMERIC:
+        if base in NUMERIC:
             metrics.append({"name": col, "expression": f"sum({col})", "additive": True,
                             "description": "черновик: проверьте агрегат и единицы"})
     ds = {"datasets": [{"name": name, "source": table, "fields": fields}], "metrics": metrics,
@@ -82,11 +92,16 @@ def _from_table(source_file: Path, table: str) -> dict:
 
 
 def create(rid: str, directory: Path, source: Path | None = None, table: str | None = None,
-           from_pkg: Path | None = None) -> Path:
+           from_pkg: Path | None = None, columns=None, source_name: str | None = None, here: bool = False) -> Path:
+    """Заготовка пакета. `here` — файлы прямо в `directory` (корень рабочего пространства автора); `columns` —
+    столбцы таблицы из сервиса (без DSN), `source_name` — имя источника инсталляции (`source.name`, формат 1.1)."""
     if not re.match(r"^[a-z][a-z0-9_]*$", rid):
         raise ValueError("id отчёта — строчная латиница, цифры и _ (с буквы)")
-    root = Path(directory) / rid
-    if root.exists():
+    root = Path(directory) if here else Path(directory) / rid
+    if here:
+        if (root / "report.yaml").exists():
+            raise ValueError(f"в {root} уже есть report.yaml — один отчёт на рабочее пространство")
+    elif root.exists():
         raise ValueError(f"каталог {root} уже есть")
     title = "Новый отчёт"
     if from_pkg:
@@ -95,13 +110,19 @@ def create(rid: str, directory: Path, source: Path | None = None, table: str | N
         rep = {"extends": f"{rel}/report.yaml", "id": rid, "title": title}
         ds = {"extends": f"{rel}/dataset.yaml"}
         method = (base / "methodology.md").read_text(encoding="utf-8")
+    elif columns is not None and table:
+        rep, ds = _report(rid, title), dataset_from_columns(table, columns)
+        method = None
     elif source and table:
         rep, ds = _report(rid, title), _from_table(source, table)
         method = None
     else:
         rep, ds = _sample(rid, title)
         method = None
-    root.mkdir(parents=True)
+    if source_name and not from_pkg:
+        rep["format_version"] = "1.1"
+        rep["source"]["name"] = source_name
+    root.mkdir(parents=True, exist_ok=here)
     (root / "report.yaml").write_text(dump_yaml(rep), encoding="utf-8")
     (root / "dataset.yaml").write_text(dump_yaml(ds), encoding="utf-8")
     (root / "methodology.md").write_text(method or (

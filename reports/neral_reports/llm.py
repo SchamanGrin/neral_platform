@@ -89,6 +89,11 @@ class Client:
                 choice = (data.get("choices") or [{}])[0]
                 if choice.get("finish_reason") == "length":
                     raise LLMTruncated("ответ модели обрезан по длине (finish_reason: length)")
+                if choice.get("finish_reason") == "error":
+                    # OpenRouter: провайдер не смог ответить (например, отверг схему) — статус 200, текста нет
+                    rec["error"] = f"finish_reason: error ({choice.get('native_finish_reason')})"
+                    raise LLMError(f"провайдер модели вернул ошибку без ответа (finish_reason: error, "
+                                   f"{data.get('provider')}); проверьте схему ответа и провайдера")
                 return {"message": choice.get("message") or {}, "finish_reason": choice.get("finish_reason"),
                         "usage": data.get("usage") or {}, "id": data.get("id")}
             if status in RETRY and attempt <= MAX_RETRIES:

@@ -1,0 +1,17 @@
+datasets:
+  - name: sales
+    source: ex_regions.sales
+    primary_key: [period, tenant, region, channel]
+    fields:
+      - {name: period, expression: period, datatype: string, label: Месяц, dimension: {is_time: true}}
+      - {name: tenant, expression: tenant, datatype: string}
+      - {name: region, expression: region, datatype: string, label: Регион}
+      - {name: channel, expression: channel, datatype: string, label: Канал}
+metrics:
+  - {name: revenue, expression: sum(revenue), label: Выручка, unit: rub, format: {decimals: 0}, additive: true}
+  - {name: orders, expression: sum(orders), label: Заказы, format: {decimals: 0}, additive: true}
+period: period
+scope: {scope_tenant: tenant}
+ai_context: >-
+  Выручка и число заказов магазина по месяцам (YYYY-MM), регионам и каналам продаж. Выручка в рублях, без НДС.
+  Строка — месяц × регион × канал.

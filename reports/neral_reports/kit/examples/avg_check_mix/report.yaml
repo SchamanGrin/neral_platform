@@ -1,0 +1,38 @@
+format_version: "1.0"
+id: avg_check_mix
+title: Средний чек по каналам
+locale: ru-RU
+source: {adapter: postgres, consistency: none}
+params:
+  type: object
+  additionalProperties: false
+  required: [current, previous]
+  properties:
+    current: {type: string, title: Текущий месяц, examples: ["2026-03"]}
+    previous: {type: string, title: Базовый месяц, examples: ["2026-02"]}
+scope:
+  type: object
+  additionalProperties: false
+  required: [scope_tenant]
+  properties:
+    scope_tenant: {type: string}
+model:
+  id: xiaomi/mimo-v2.6-pro
+  provider: {order: [deepinfra], allow_fallbacks: false, require_parameters: true, data_collection: deny, zdr: true}
+  temperature: 0
+gateway_key: reports/avg_check_mix
+tools: [compare, decompose]
+prepare:
+  - {as: check, tool: compare,
+     args: {query: totals, args: {}, period_col: period, value_col: avg_check,
+            current: "${params.current}", previous: "${params.previous}"}}
+  - {as: by_channel, tool: decompose,
+     args: {query: by_channel, args: {}, method: kitagawa, by: channel, period_col: period, value_col: revenue,
+            weight_col: orders, current: "${params.current}", previous: "${params.previous}"}}
+claims:
+  kinds:
+    change: {$preset: change}
+    mix: {$preset: mix}
+    rate: {$preset: rate}
+cases:
+  - {name: base, params: {current: "2026-03", previous: "2026-02"}}

@@ -6,3 +6,18 @@
 Статус: спецификация 1.3 утверждена (2026-10-07) — `docs/spec.md`. Кода пока нет.
 
 Связанные репозитории: `neral-demo` (первый хост), `neral-gw` (LLM-шлюз).
+
+## Автор отчёта
+
+Отчёт собирает автор (аналитик с агентом) в своём рабочем пространстве — без доступа к базе: данные, черновик,
+проверка вёрстки и публикация идут через сервис по ключу автора.
+
+1. CLI и скилл — со страницы сервиса `/author/` (колесо `neral_reports-<версия>-py3-none-any.whl`, `uv tool install`
+   или `pip install`; зависимости — только PyYAML и jsonschema).
+2. `report init <каталог> --api <адрес> --installation <id>` — рабочее пространство и комплект знаний агента
+   (`AGENTS.md`, скилл `create-ai-report`, образцы); `report login` — ключ автора из stdin.
+3. `report sources` / `tables` / `profile` → `report new <id> --table <схема.таблица>` → правка пакета →
+   `report draft` (итог и PNG листов — `.report/drafts/<n>/`) → `report open` → `report publish`.
+
+Ключи авторов — раздел `authors` конфига инсталляции; колесо для раздачи вне сервиса — `make author-wheel`.
+Спецификация — `tasks/author-workspace/spec.md`; контракт сервиса — `service/openapi.yaml` (1.1.0).
