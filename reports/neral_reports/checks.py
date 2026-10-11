@@ -21,6 +21,23 @@ def _sign(v) -> str:
     return "up" if v > 0 else "down" if v < 0 else "flat"
 
 
+def needs(kind: dict) -> list[str]:
+    """Что тип утверждения требует от строки — по его предикатам; подсказка модели на шаге write."""
+    out = []
+    for p in kind.get("predicates", []):
+        for name, arg in p.items():
+            i = int(arg.get("fact", 0))
+            if name == "sign" and "equals" in arg:
+                out.append(f"fact_ids[{i}] — факт со знаком {arg['equals']}")
+            elif name == "sign":
+                out.append(f"fact_ids[{i}] — факт, его знак — в поле {arg.get('field')}")
+            elif name == "share_bucket":
+                out.append(f"fact_ids[{i}] — доля, её корзина — в поле {arg.get('field')}")
+            elif name == "top_n":
+                out.append(f"fact_ids[{i}] — ранг не больше {arg.get('n', 3)}")
+    return out
+
+
 def predicate(name: str, arg: dict, claim: dict, facts: list, fields: dict) -> tuple[bool, str]:
     i = int(arg.get("fact", 0))
     if i >= len(facts) or facts[i] is None:
@@ -30,10 +47,14 @@ def predicate(name: str, arg: dict, claim: dict, facts: list, fields: dict) -> t
         return False, f"факт {facts[i]['id']} не число"
     if name == "sign":
         want = arg["equals"] if "equals" in arg else claim.get(arg.get("field"))
+        if want is None:
+            return False, f"поле {arg.get('field')} не заполнено: нужен знак факта fact_ids[{i}] (up, down, flat)"
         got = _sign(v)
         return got == want, f"знак факта {facts[i]['id']} = {got}, строка утверждает {want}"
     if name == "share_bucket":
         label = claim.get(arg.get("field"))
+        if label is None:
+            return False, f"поле {arg.get('field')} не заполнено: нужна корзина доли факта fact_ids[{i}]"
         rng = ((fields.get(arg.get("field")) or {}).get("buckets") or {}).get(label)
         if rng is None:
             return False, f"корзина {label!r} не объявлена"

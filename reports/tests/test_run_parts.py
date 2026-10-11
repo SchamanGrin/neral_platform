@@ -95,6 +95,22 @@ class Checks(unittest.TestCase):
         self.assertIn("causal_lexicon", self.run_checks(answer("Рост из-за сезона {{f_a}}.")))
         self.assertIn("form", self.run_checks({"claims": []}))
 
+    def test_empty_field_message_and_needs(self):
+        # пустое поле, которого требует тип, — понятная причина для повтора модели, не «корзина None»
+        kind = {"predicates": [{"sign": {"fact": 0, "field": "direction"}}, {"share_bucket": {"fact": 1, "field": "share"}}]}
+        claim = {"direction": None, "share": None}
+        facts = [{"id": "f_a", "value": 5}, {"id": "f_b", "value": 0.3}]
+        ok, why = checks.predicate("sign", kind["predicates"][0]["sign"], claim, facts, CLAIMS["fields"])
+        self.assertFalse(ok)
+        self.assertIn("поле direction не заполнено", why)
+        ok, why = checks.predicate("share_bucket", kind["predicates"][1]["share_bucket"], claim, facts, CLAIMS["fields"])
+        self.assertFalse(ok)
+        self.assertIn("поле share не заполнено", why)
+        needs = checks.needs(kind)
+        self.assertEqual(len(needs), 2)
+        self.assertIn("fact_ids[1]", needs[1])
+        self.assertIn("share", needs[1])
+
 
 class Format(unittest.TestCase):
     def test_numbers(self):
