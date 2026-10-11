@@ -162,8 +162,8 @@ class Workspace:
         if not browser.exists():
             browser.write_text(f"#!/bin/sh\necho \"$1\" >> '{self.browser_log}'\n")
             browser.chmod(0o755)
-        return base_env(HOME=str(self.home), BROWSER=str(browser),
-                        REPORT_TOKEN=self.key if token else None, **extra)
+        extra = {"REPORT_TOKEN": self.key if token else None, **extra}     # свой REPORT_TOKEN вызова сильнее
+        return base_env(HOME=str(self.home), BROWSER=str(browser), **extra)
 
     def cli(self, *args: str, token: bool = True, cwd: Path | None = None, input: str | None = None,
             timeout: int = 300, env: dict | None = None) -> CliResult:
