@@ -22,15 +22,16 @@ pytestmark = pytest.mark.cloud
 
 def test_T11_regression_touched_projects_only(stand, a2, tmp_path):
     task = "stand-speed-reg"
-    reports = clone(repos_env()["REPORTS_REPO"], tmp_path / "reports", "ss-tasks")
-    commit(reports, "tasks/stand-speed-probe/README.md", "только документы задачи")
-    gw = clone(os.environ.get("GW_REPO", e2e_repo().parent / "gw"), tmp_path / "gw", "ss-code")
-    commit(gw, "stand-speed-probe.txt", "код gw")
+    # код меняется в reports — у него есть каталог регрессии (`tests/reports`); у gw — только документы задачи
+    reports = clone(repos_env()["REPORTS_REPO"], tmp_path / "reports", "ss-code")
+    commit(reports, "stand-speed-probe.txt", "код reports")
+    gw = clone(os.environ.get("GW_REPO", e2e_repo().parent / "gw"), tmp_path / "gw", "ss-tasks")
+    commit(gw, "tasks/stand-speed-probe/README.md", "только документы задачи")
     st = Stand(stand, task, env={"REPORTS_REPO": str(reports), "GW_REPO": str(gw)})
     out = tmp_path / "out"
     with guarded(a2) as g:
         g.own(task)
-        r = st.start("run", out, "--repo", "reports=ss-tasks", "--repo", "gw=ss-code", "--tests", TESTS_BRANCH,
+        r = st.start("run", out, "--repo", "reports=ss-code", "--repo", "gw=ss-tasks", "--tests", TESTS_BRANCH,
                      "--no-check", *probe("probe_ok.py"))
         r.wait_for(lambda: step_times(out).get("vm", {}).get("code") == "0", timeout=1200, what="vm end 0")
         r.signal(signal.SIGINT)
@@ -38,8 +39,9 @@ def test_T11_regression_touched_projects_only(stand, a2, tmp_path):
     log = stand_log(out)
     head = re.search(r"регрессия ([^,]+),", log)
     assert head, "в stand.log нет заголовка прогона с составом регрессии"
-    assert head.group(1).split() == ["gw"], f"регрессия: {head.group(1)!r}, ожидался только gw (код изменён в нём)"
-    assert "regression skip reports: код = main" in log, "в stand.log нет пропуска регрессии reports"
+    assert head.group(1).split() == ["reports"], \
+        f"регрессия: {head.group(1)!r}, ожидался только reports (код изменён в нём)"
+    assert "regression skip gw: код = main" in log, "в stand.log нет пропуска регрессии gw"
 
 
 def test_T13_connection_loss_retry_and_collect(stand, a2, tmp_path):
@@ -78,7 +80,10 @@ def test_T13_connection_loss_retry_and_collect(stand, a2, tmp_path):
 
 def _drop_ssh(r, where: str):
     r.wait_for(lambda: bool(r.ssh_pids()), timeout=120, what=f"процесс ssh стенда ({where})")
-    pids = r.ssh_pids()
+    # только установленные сеансы: ssh, получивший SIGTERM до соединения, выходит 143, а не 255
+    first = set(r.ssh_pids())
+    time.sleep(3)
+    pids = sorted(first & set(r.ssh_pids())) or r.ssh_pids()
     step("обрыв ssh на %s: SIGTERM процессам ssh стенда (%d шт.)", where, len(pids))
     for pid in pids:
         try:
