@@ -127,7 +127,7 @@ step_pull() {
 
 # окружение тестов: пути репозиториев на ВМ и переменные рецепта
 test_env() {
-  REPORTS_REPO=$RUN/reports DEVOPS_REPO=$RUN/devops DEMO_REPO=$RUN/demo GATEWAY_REPO=$RUN/reports-llm
+  REPORTS_REPO=$RUN/reports DEVOPS_REPO=$RUN/devops DEMO_REPO=$RUN/demo GATEWAY_REPO=$RUN/gw
   E2E_REPO=$RUN/$TASK_TREE
   export REPORTS_REPO DEVOPS_REPO DEMO_REPO GATEWAY_REPO E2E_REPO
   load_recipe
