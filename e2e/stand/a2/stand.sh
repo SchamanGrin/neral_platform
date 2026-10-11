@@ -4,7 +4,7 @@
 #
 #   stand.sh run --task <задача> --repo <репо>=<ветка> [--repo …] --tests <ветка neral-e2e>
 #                [--task-tests <путь>] [--regression <проект>,…|''] [--no-check] [--flavor m1.2medium] [--ttl 3h]
-#                [--ready-timeout 600] [--reconnects 5] [--out <каталог>] [-- <аргументы pytest задачи>]
+#                [--ready-timeout 600] [--reconnects 5] [--out <каталог>] [--live-env <файл>] [-- <аргументы pytest задачи>]
 #   stand.sh infra | reap | status
 #
 # Коды: 0 — всё зелёное; 1 — красные тесты или проверки; 2 — ошибка стенда; 3 — ВМ не удалена; 130/143 — прерван.
@@ -69,6 +69,12 @@ build_mask() {
     s+="s/$v/[vm]/g;" # без угловых скобок: маска попадает и в task.xml
   done <"$STATE/mask"
   MASK_SED=$s
+}
+
+# платный прогон (--live-env): из файла берутся только LLM_* и E2E_LIVE_*, на ВМ — с правами 600; ключи и адреса
+# (*KEY, *TOKEN, *SECRET, *PASSWORD, *URL) — в маску вывода
+live_env_lines() {
+  sed -n -E "s/^(export +)?((LLM|E2E_LIVE)_[A-Z0-9_]*)=([\"']?)(.*)\\4[[:space:]]*\$/\\2=\\5/p" "$LIVE_ENV"
 }
 
 # ---------- ssh к ВМ: свой known_hosts прогона, accept-new (R4)
@@ -237,7 +243,7 @@ on_line() {
 
 # ---------- run
 cmd_run() {
-  local TASK='' TESTS='' TASK_TESTS='' REGRESSION_ARG='' REG_SET='' CHECK=1 TTL=3h READY_TIMEOUT=600
+  local TASK='' TESTS='' TASK_TESTS='' REGRESSION_ARG='' REG_SET='' CHECK=1 TTL=3h READY_TIMEOUT=600 LIVE_ENV=''
   FLAVOR=m1.2medium RECONNECTS=5
   local -a REPO_ARGS=() PYTEST_ARGS=()
   while (($#)); do
@@ -253,11 +259,13 @@ cmd_run() {
       --ready-timeout) READY_TIMEOUT=$2; shift 2 ;;
       --reconnects) RECONNECTS=$2; shift 2 ;;
       --out) OUT=$2; shift 2 ;;
+      --live-env) LIVE_ENV=$2; shift 2 ;;
       --) shift; PYTEST_ARGS=("$@"); break ;;
       *) die "неизвестный аргумент $1" ;;
     esac
   done
   [[ -n $TASK && -n $TESTS && ${#REPO_ARGS[@]} -gt 0 ]] || die "нужны --task, --repo <репо>=<ветка> и --tests <ветка>"
+  [[ -z $LIVE_ENV || -r $LIVE_ENV ]] || die "--live-env: файл $LIVE_ENV не читается"
   [[ $TASK =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "имя задачи — строчные буквы, цифры, дефис: $TASK"
   local ttl_min
   ttl_min=$(ttl_minutes "$TTL") || die "--ttl: 3h, 90m или минуты"
@@ -354,6 +362,8 @@ cmd_run() {
     return 2
   fi
   IP=$(<"$STATE/ip")
+  [[ -n $LIVE_ENV ]] && live_env_lines | sed -n -E 's/^[A-Z0-9_]*(KEY|TOKEN|SECRET|PASSWORD|URL)=//p' |
+    awk 'length >= 3' >>"$STATE/mask"
   build_mask
   until timeout --foreground 15 ssh "${SSH_OPTS[@]}" "e2e@$IP" true >/dev/null 2>&1; do
     if (($(rem) <= 0)); then
@@ -419,6 +429,10 @@ cmd_run() {
       "$PROJECT" "$TESTS" "$task_tree" "$TASK_TESTS" "$CHECK" "$FLAVOR"
     declare -p REGRESSION PYTEST_ARGS | sed 's/^declare -a/declare -ga/'
   } | vm 'cat > run/env' || { step code end 2; return 2; }
+  if [[ -n $LIVE_ENV ]]; then
+    live_env_lines | vm 'umask 077; cat > run/live.env' || { sl "live.env не доставлен"; step code end 2; return 2; }
+    sl "== $(ts) live: платные тесты включены (E2E_LIVE=1), переменных $(live_env_lines | wc -l)"
+  fi
   remote_step code bash run/stand/remote/remote.sh code
   rc=$?
   step code end "$rc"
