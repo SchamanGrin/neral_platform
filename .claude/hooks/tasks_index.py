@@ -12,7 +12,7 @@ import os
 import subprocess
 import sys
 
-REPOS = ['.', 'demo', 'reports', 'reports-llm', 'e2e', 'devops']
+REPOS = ['.', 'demo', 'reports', 'gw', 'e2e', 'devops']
 CLOSED = ('влита', 'закрыта', 'остановлена')
 CELL = 110
 LIMIT = 10_000
