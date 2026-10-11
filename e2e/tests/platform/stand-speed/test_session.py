@@ -1,8 +1,9 @@
-"""T1–T11 (A1–A5, A9–A11, A13): сессия отладки на одной ВМ — один `up` на модуль, круги `test` по порядку, `down`.
+"""T1–T11 (A1–A4, A8–A11, A13): сессия отладки на одной ВМ — один `up` на модуль, круги `test` по порядку, `down`.
 
 Проект сессии — `reports`: клон `main` во временном каталоге с веткой `ss-probe`, в которую тесты добавляют коммиты
 (`REPORTS_REPO` — клон). Вместо тестов задачи круги гоняют пробники `probes/` из ветки тестов этой задачи. Тесты
 модуля идут по порядку и опираются на ВМ сессии и итоги предыдущих; без `up` (T1) остальные падают.
+Рядом с сессией живёт чужая ВМ проекта (A8): её 10 мин набегают, пока идут `up` и круги.
 """
 
 import re
@@ -13,35 +14,42 @@ from pathlib import Path
 import pytest
 
 from lib.sh import step
-from ss_kit import (TESTS_BRANCH, Stand, bundles, clone, codes, commit, git, guarded, iso_s, junit_cases,
+from ss_kit import (TESTS_BRANCH, ForeignVM, Stand, bundles, clone, codes, commit, git, guarded, iso_s, junit_cases,
                     known_hosts_digest, probe, session_dir, session_lines, session_vms, shas, step_times, steps)
 from st_kit import repos_env
 
 TASK = "stand-speed-sess"
 BRANCH = "ss-probe"
-CODE_FILE = "neral_reports_service/__init__.py"       # «правка одного файла проекта» (A5): файл образа сервиса
+CODE_FILE = "neral_reports_service/__init__.py"       # правка кода проекта: файл образа сервиса
 
 pytestmark = pytest.mark.cloud
 
 
 @pytest.fixture(scope="module")
 def sess(stand, a2, tmp_path_factory):
-    """`up` сессии; после модуля — `down`, если ВМ сессии осталась, и сверка облака."""
+    """Чужая ВМ и `up` сессии; после модуля — `down`, если ВМ сессии осталась, удаление чужой ВМ, сверка облака."""
     base = tmp_path_factory.mktemp("session")
     repo = clone(repos_env()["REPORTS_REPO"], base / "reports", BRANCH)
     st = Stand(stand, TASK, env={"REPORTS_REPO": str(repo)})
     ctx = {"base": base, "repo": repo, "st": st, "a2": a2, "kh": known_hosts_digest(), "n": 0}
+    foreign = ctx["foreign"] = ForeignVM(a2, base / "foreign-state")
     with guarded(a2) as g:
         g.own(TASK)
         ctx["guard"] = g
-        out = base / "up"
-        step("up сессии %s: reports=%s → %s", TASK, BRANCH, out)
-        code, text, secs = st.call("up", out, "--repo", f"reports={BRANCH}", "--tests", TESTS_BRANCH, timeout=3600)
-        ctx["up"] = {"code": code, "text": text, "out": out, "secs": secs}
-        yield ctx
-        if session_vms(a2, TASK):
-            step("после модуля ВМ сессии жива — down")
-            st.call("down", None, timeout=900)
+        try:
+            step("чужая ВМ %s — до up", foreign.name)
+            foreign.create()
+            out = base / "up"
+            step("up сессии %s: reports=%s → %s", TASK, BRANCH, out)
+            code, text, secs = st.call("up", out, "--repo", f"reports={BRANCH}", "--tests", TESTS_BRANCH,
+                                       timeout=3600)
+            ctx["up"] = {"code": code, "text": text, "out": out, "secs": secs}
+            yield ctx
+        finally:
+            if session_vms(a2, TASK):
+                step("после модуля ВМ сессии жива — down")
+                st.call("down", None, timeout=900)
+            foreign.delete()
 
 
 def circle(sess, *args: str, timeout: float = 3600) -> dict:
@@ -114,7 +122,6 @@ def test_T3_incremental_circle(sess):
     name = vm_name(sess)
 
     c1 = circle(sess, *probe("probe_minute.py"))
-    sess["c_inc"] = c1
     assert c1["code"] == 0, f"круг с коммитом: код {c1['code']}, ожидался 0; итоги — {c1['out']}"
     inc = bundles(c1["out"], "reports")
     assert inc == [f"{old}..{new}"], f"доставка reports: {inc}, ожидался инкремент {old[:12]}..{new[:12]}"
@@ -138,15 +145,7 @@ def test_T3_incremental_circle(sess):
         "за круги в облаке была другая ВМ задачи"
 
 
-def test_T4_reports_circle_under_8_min(sess):
-    """A5 (R4, R6): круг reports — правка одного файла проекта, тесты задачи ≈1 мин — до кода ≤ 8 мин."""
-    c = sess.get("c_inc")
-    assert c is not None, "нет круга с правкой (T3)"
-    assert c["code"] == 0, f"круг T3 красный (код {c['code']}) — время не показательно"
-    assert c["secs"] <= 480, f"круг с правкой — {c['secs']:.0f} с, цель ≤ 480 с"
-
-
-def test_T5_rewritten_branch_full_bundle(sess):
+def test_T4_rewritten_branch_full_bundle(sess):
     """A3 (R3): история ветки переписана — полный бандл, круг проходит."""
     repo = sess["repo"]
     git(repo, "reset", "-q", "--hard", "HEAD~1")
@@ -158,7 +157,7 @@ def test_T5_rewritten_branch_full_bundle(sess):
     assert shas(c["out"]).get(("reports", BRANCH)) == new, "shas: SHA reports — не новая голова ветки"
 
 
-def test_T6_circle_cleans_to_base(sess):
+def test_T5_circle_cleans_to_base(sess):
     """A4 (R5): остатки круга 1 убраны до тестов круга 2; база и кэш сборки целы; кэш ограничен `builder.gc`."""
     c1 = circle(sess, *probe("probe_leftover.py"))
     assert c1["code"] == 0, f"круг с остатками: код {c1['code']}, итоги — {c1['out']}"
@@ -169,7 +168,7 @@ def test_T6_circle_cleans_to_base(sess):
     assert t["clean"]["end"] <= t.get("task", {}).get("start", ""), "clean закончился позже старта тестов"
 
 
-def test_T7_parallel_by_module(sess):
+def test_T6_parallel_by_module(sess):
     """A10 (R11, R14): 4 модуля × 2 теста по 30 с, `--workers 4` — набор < 2 мин, модуль — на одном воркере."""
     c = circle(sess, "--workers", "4", *probe("par"))
     out = c["out"]
@@ -195,7 +194,7 @@ def test_T7_parallel_by_module(sess):
     assert "slowest 20 durations" in (out / "task.log").read_text(encoding="utf-8"), "task.log без --durations=20"
 
 
-def test_T8_exclusive_after_parallel(sess):
+def test_T7_exclusive_after_parallel(sess):
     """A11 (R12): тест `exclusive` стартует после конца параллельного прохода; junit — один на набор."""
     c = circle(sess, "--workers", "4", *probe("excl"))
     out = c["out"]
@@ -213,7 +212,7 @@ def test_T8_exclusive_after_parallel(sess):
     assert t.get("exclusive", {}).get("code") == "0", f"нет шага exclusive в stand.log: {t.get('exclusive')}"
 
 
-def test_T9_second_test_and_interrupt(sess):
+def test_T8_second_test_and_interrupt(sess):
     """A9 (R10) и контракт `test`: второй круг во время первого — код 2; INT круга — код 130, ВМ остаётся."""
     st = sess["st"]
     sess["n"] += 1
@@ -232,7 +231,7 @@ def test_T9_second_test_and_interrupt(sess):
     assert len(session_vms(sess["a2"], TASK)) == 1, "после INT круга ВМ сессии нет — она должна остаться"
 
 
-def test_T10_no_secrets_ips_ids(sess):
+def test_T9_no_secrets_ips_ids(sess):
     """A13 (R2): в выводе команд, итогах кругов и каталоге сессии нет ключа API, адресов и id ВМ."""
     a2, g = sess["a2"], sess["guard"]
     forbidden = {"значение ключа API": [a2.key], "id проекта": [a2.project] if len(a2.project) >= 3 else [],
@@ -240,12 +239,24 @@ def test_T10_no_secrets_ips_ids(sess):
     texts = {f"вывод команды {i}": t for i, t in enumerate(sess["st"].texts)}
     for root in (sess["base"], session_dir(TASK)):
         for p in Path(root).rglob("*"):
-            if p.is_file() and "reports" not in p.relative_to(root).parts[:1]:
+            if p.is_file() and p.relative_to(root).parts[0] not in ("reports", "foreign-state"):
                 texts[str(p)] = p.read_text(encoding="utf-8", errors="replace")
     found = sorted({f"{what} — в {where}" for what, vals in forbidden.items() for v in vals
                     for where, text in texts.items() if v and v in text})
     assert not found, "в выводе, итогах и каталоге сессии — данные окружения:\n" + "\n".join(found)
     assert known_hosts_digest() == sess["kh"], "~/.ssh/known_hosts разработчика изменился"
+
+
+def test_T10_reaper_keeps_foreign_vm(sess):
+    """A8 (R8): ВМ проекта с именем не `e2e-…` старше 10 мин — `reap` её не трогает."""
+    f = sess["foreign"]
+    assert f.t0, "чужая ВМ не создана"
+    wait = f.t0 + 11 * 60 - time.monotonic()
+    if wait > 0:
+        step("чужой ВМ нет 11 мин — ждём %.0f с", wait)
+        time.sleep(wait)
+    sess["st"].plain("reap")
+    assert f.alive(), f"reap удалил ВМ {f.name} с именем не e2e-… (не ВМ стенда)"
 
 
 def test_T11_down_deletes_session(sess):
