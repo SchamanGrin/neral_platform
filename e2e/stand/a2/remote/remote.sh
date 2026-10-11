@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Шаги стенда на временной ВМ (`stand.sh` вызывает по ssh): remote.sh <шаг>.
 # Окружение прогона — ~/run/env (пишет stand.sh): проект, ветки, наборы, аргументы pytest. Итоги — ~/run/out.
+# Сессия отладки (`up`, `test`) живёт на ВМ между кругами: SHA последней сборки — ~/run/built/, базовый слепок
+# ресурсов Docker — ~/run/base/, ветки сессии — ~/run/session, номер круга — ~/run/circle.
 set -Eeuo pipefail
 RUN=$HOME/run
 OUT=$RUN/out
@@ -27,7 +29,23 @@ load_recipe() {
 
 has_fn() { declare -F "$1" >/dev/null; }
 
+# каталоги, которые `clean -fdx` при смене ветки сохраняет (R3): venv и KEEP рецепта репозитория
+keep_args() {
+  local -a KEEP=() args=(-e .venv)
+  if [[ -f $RUN/stand/recipes/$1.sh ]]; then
+    # shellcheck source=/dev/null
+    KEEP=($(. "$RUN/stand/recipes/$1.sh"; printf '%s\n' "${KEEP[@]}"))
+  fi
+  local k
+  for k in "${KEEP[@]}"; do args+=(-e "$k"); done
+  printf '%s\n' "${args[@]}"
+}
+
 step_code() {
+  # повтор шага после обрыва (R19) — с чистого места
+  local repo
+  for repo in "${REPOS[@]}"; do rm -rf "$(tree "$repo")"; done
+  rm -rf "$(tree e2e-main)" "$(tree e2e)"
   for repo in "${REPOS[@]}"; do
     local b="$RUN/bundles/$repo.bundle" dir branch
     git bundle list-heads "$b" >/dev/null
@@ -51,13 +69,140 @@ step_code() {
   info "e2e: $(git -C "$(tree e2e-main)" log -1 --format='%h %s') (main)"
 }
 
+# инкремент (R3): бандлы run/bundles/inc/<метка>.bundle — метка репозитория проекта, `e2e` (ветка тестов) или
+# `e2e-main`; fetch в refs/stand/*, рабочее дерево — на новую голову, чистка без сохраняемых каталогов
+step_sync() {
+  local b label dir branch
+  for b in "$RUN"/bundles/inc/*.bundle; do
+    [[ -e $b ]] || continue
+    label=$(basename "$b" .bundle)
+    case $label in
+      e2e-main) dir=$(tree e2e-main) branch=main ;;
+      e2e) dir=$(tree e2e-main) branch=$TESTS_BRANCH ;;
+      *) dir=$(tree "$label") branch=${BRANCH[$label]} ;;
+    esac
+    git -C "$dir" fetch -q -f "$b" "refs/heads/*:refs/stand/*"
+    case $label in
+      e2e)
+        if [[ -d $(tree e2e) ]]; then
+          git -C "$(tree e2e)" checkout -q -f -B "$branch" "refs/stand/$branch"
+          git -C "$(tree e2e)" clean -q -fdx -e .venv
+        else
+          git -C "$dir" worktree add -q -f -B "$branch" "$(tree e2e)" "refs/stand/$branch"
+        fi ;;
+      *)
+        git -C "$dir" checkout -q -f -B "$branch" "refs/stand/$branch"
+        mapfile -t keep < <(keep_args "${label%-main}")
+        git -C "$dir" clean -q -fdx "${keep[@]}" ;;
+    esac
+    info "$label: $(git -C "$dir" log -1 --format='%h %s' "refs/stand/$branch")"
+    rm -f "$b"
+  done
+}
+
+# SHA на ВМ (R3, В8): `<репо> <ветка> <SHA>`, ветки тестов — `e2e <ветка> <SHA>`
+step_shas() {
+  local repo
+  for repo in "${REPOS[@]}"; do
+    [[ $repo == e2e ]] && continue
+    [[ -d $(tree "$repo") ]] && echo "$repo ${BRANCH[$repo]} $(git -C "$(tree "$repo")" rev-parse HEAD)"
+  done
+  echo "e2e main $(git -C "$(tree e2e-main)" rev-parse HEAD)"
+  [[ $TESTS_BRANCH == main ]] || echo "e2e $TESTS_BRANCH $(git -C "$(tree e2e)" rev-parse HEAD)"
+}
+
+# что собрать (R4): `recipe` — ветка проекта не совпадает с последней успешной сборкой, `fakehost` — lib/fakehost
+step_build_plan() {
+  load_recipe
+  local built=$RUN/built
+  if has_fn build && [[ $(cat "$built/$PROJECT" 2>/dev/null) != "$(git -C "$(tree "$PROJECT")" rev-parse HEAD)" ]]; then
+    echo recipe
+  fi
+  [[ $(cat "$built/fakehost" 2>/dev/null) != "$(fakehost_tree)" ]] && echo fakehost
+  return 0
+}
+
+# SHA последней успешной сборки пишется только после неё: обрыв до конца не даёт ложного skip (R4)
+step_build_one() {
+  mkdir -p "$RUN/built"
+  case $1 in
+    recipe)
+      step_recipe build
+      git -C "$(tree "$PROJECT")" rev-parse HEAD >"$RUN/built/$PROJECT" ;;
+    fakehost)
+      step_fakehost
+      fakehost_tree >"$RUN/built/fakehost" ;;
+  esac
+}
+
+# базовый слепок ресурсов Docker после `up` (R5)
+docker_names() {
+  case $1 in
+    containers) docker ps -a --format '{{.Names}}' ;;
+    volumes) docker volume ls -q ;;
+    networks) docker network ls --format '{{.Name}}' ;;
+  esac | sort
+}
+step_base() {
+  mkdir -p "$RUN/base"
+  local k
+  for k in containers volumes networks; do docker_names "$k" >"$RUN/base/$k"; done
+  info "базовый слепок: контейнеров $(wc -l <"$RUN/base/containers"), томов $(wc -l <"$RUN/base/volumes"), сетей $(wc -l <"$RUN/base/networks")"
+}
+
+# чистка перед кругом (R5): `reset` рецепта, всё, чего нет в слепке, каталоги --basetemp; prune не трогаем
+step_clean() {
+  load_recipe
+  if has_fn reset; then (cd "$(tree "$PROJECT")" && reset); fi
+  local k n extra
+  for k in containers networks volumes; do
+    extra=$(comm -23 <(docker_names "$k") "$RUN/base/$k")
+    [[ -n $extra ]] || continue
+    n=$(wc -l <<<"$extra")
+    info "чистка: $k не из слепка — $n: $(tr '\n' ' ' <<<"$extra")"
+    case $k in
+      containers) xargs -r docker rm -f <<<"$extra" >/dev/null || true ;;
+      networks) xargs -r docker network rm <<<"$extra" >/dev/null || true ;;
+      volumes) xargs -r docker volume rm -f <<<"$extra" >/dev/null || true ;;
+    esac
+  done
+  sudo rm -rf "$RUN/tmp" "$RUN/live.log"
+  mkdir -p "$RUN/tmp"
+  find "$OUT" -mindepth 1 -maxdepth 1 ! -name .mem -exec rm -rf {} +
+  local left=''
+  for k in containers networks volumes; do
+    extra=$(comm -23 <(docker_names "$k") "$RUN/base/$k")
+    [[ -n $extra ]] && left+="$k: $(tr '\n' ' ' <<<"$extra"); "
+  done
+  if [[ -n $left ]]; then
+    info "чистка круга не удалила: $left"
+    exit 2
+  fi
+  info "чистка: окружение — как базовый слепок"
+}
+
+step_circle() {
+  local n
+  n=$(($(cat "$RUN/circle" 2>/dev/null || echo 0) + 1))
+  echo "$n" >"$RUN/circle"
+  echo "$n"
+}
+
 step_prepare() {
-  # память (МБ) и средняя загрузка за минуту раз в 5 с — для выбора тарифа (R11)
-  sudo systemd-run --unit=e2e-mem --quiet --collect bash -c \
+  # память (МБ) и средняя загрузка за минуту раз в 5 с — для выбора тарифа (R11); повтор шага (R19) — без второго
+  systemctl is-active --quiet e2e-mem || sudo systemd-run --unit=e2e-mem --quiet --collect bash -c \
     "while :; do echo \$(awk '/MemTotal/{t=\$2}/MemAvailable/{a=\$2}END{print int((t-a)/1024)}' /proc/meminfo) \$(cut -d' ' -f1 /proc/loadavg) >>'$OUT/.mem'; sleep 5; done"
   info "apt: пакеты хоста для тестов"
   "${APT[@]}" update
   "${APT[@]}" install "${HOST_PKGS[@]}"
+  # кэш сборки между кругами сессии живёт, его размер ограничен по диску ВМ (R5, В1); до установки Docker —
+  # демон стартует уже с ним
+  local gc='{"builder": {"gc": {"enabled": true, "defaultKeepStorage": "12GB"}}}'
+  if [[ $(sudo cat /etc/docker/daemon.json 2>/dev/null) != "$gc" ]]; then
+    sudo install -m 0755 -d /etc/docker
+    sudo tee /etc/docker/daemon.json >/dev/null <<<"$gc"
+    if command -v docker >/dev/null; then sudo systemctl restart docker; fi
+  fi
   if ! command -v docker >/dev/null; then
     info "Docker CE $DOCKER_VERSION из apt-репозитория Docker"
     sudo install -m 0755 -d /etc/apt/keyrings
@@ -79,9 +224,9 @@ SRC
     sudo usermod -aG docker "$USER"
   fi
   info "$(docker --version 2>/dev/null || sudo docker --version)"
-  info "venv тестов: pytest, httpx"
+  info "venv тестов: pytest, httpx, pytest-xdist"
   python3 -m venv "$RUN/venv"
-  "$RUN/venv/bin/pip" install -q pytest httpx
+  "$RUN/venv/bin/pip" install -q pytest httpx pytest-xdist==3.8.0
   "$RUN/venv/bin/pytest" --version
 }
 
@@ -91,11 +236,21 @@ step_recipe() {
   "$1"
 }
 
-step_fakehost() {
+fakehost_dir() {
   local lib
   lib=$(tree "$TASK_TREE")/lib/fakehost
   [[ -d $lib ]] || lib=$(tree e2e-main)/lib/fakehost
-  docker build -q -t neral-e2e/fakehost:local "$lib"
+  echo "$lib"
+}
+# хеш дерева lib/fakehost — признак «образ надо пересобрать» (R4)
+fakehost_tree() {
+  local lib
+  lib=$(fakehost_dir)
+  git -C "$lib" rev-parse "HEAD:lib/fakehost" 2>/dev/null || echo none
+}
+
+step_fakehost() {
+  docker build -q -t neral-e2e/fakehost:local "$(fakehost_dir)"
 }
 
 hub_remaining() {
@@ -109,7 +264,7 @@ hub_remaining() {
 step_pull() {
   info "Docker Hub: остаток анонимного лимита до pull — $(hub_remaining)"
   local dirs=("$(tree "$PROJECT")" "$(tree "$TASK_TREE")/lib" "$(tree "$TASK_TREE")/$TASK_TESTS")
-  for p in "${REGRESSION[@]}"; do dirs+=("$(tree e2e-main)/tests/$p"); done
+  for p in "${REG_DIRS[@]}"; do dirs+=("$(tree e2e-main)/$p"); done
   local list
   list=$(python3 -I "$RUN/stand/remote/images.py" "${dirs[@]}")
   mapfile -t images <<<"$list"
@@ -136,13 +291,20 @@ test_env() {
   fi
 }
 
-# три набора одновременно (R10); события — строки «== EVENT <набор> start|end [код]» в live.log
+# наборы одновременно (R10); события — строки «== EVENT <набор> start|end [код]» в live.log
 step_sets() {
   local live=$RUN/live.log
   : >"$OUT/codes"
+  mkdir -p "$RUN/tmp" "$OUT/logs"
+  rm -f "$RUN"/tmp/.par-*
   # конец наборов — и при обрыве скрипта (путь подставлен сразу: локальная переменная к выходу уже не видна)
   trap "echo '== EVENT all done' >>'$live'" EXIT
   test_env
+  export STAND_LIVE=$live STAND_LOGS=$OUT/logs PYTHONPATH=$RUN/stand/remote${PYTHONPATH:+:$PYTHONPATH}
+  SETS=(task)
+  ((${#REG_DIRS[@]})) && SETS+=(regression)
+  ((${#CHECK_PROJECTS[@]})) && SETS+=(check)
+  echo "${#SETS[@]}" >"$OUT/planned"
   one() {
     local name=$1 dir=$2
     shift 2
@@ -151,21 +313,18 @@ step_sets() {
     (cd "$dir" && "$@") 2>&1 | tee "$OUT/$name.log" | sed -u "s/^/[$name] /" >>"$live"
     local rc=${PIPESTATUS[0]}
     set -e
+    touch "$RUN/tmp/.par-$name"             # барьер монопольного прохода: на ошибке набора — тоже
     echo "$name=$rc" >>"$OUT/codes"
     echo "== EVENT $name end $rc" >>"$live"
   }
   local pids=()
-  one task "$(tree "$TASK_TREE")" "$RUN/venv/bin/pytest" -v -s -p no:cacheprovider --basetemp="$RUN/tmp/task" \
-    --junit-xml="$OUT/task.xml" "$TASK_TESTS" "${PYTEST_ARGS[@]}" &
+  one task "$(tree "$TASK_TREE")" bash "$RUN/stand/remote/remote.sh" pyset task "$TASK_TESTS" "${PYTEST_ARGS[@]}" &
   pids+=($!)
-  if ((${#REGRESSION[@]})); then
-    local sel=()
-    for p in "${REGRESSION[@]}"; do sel+=("tests/$p"); done
-    one regression "$(tree e2e-main)" "$RUN/venv/bin/pytest" -v -s -p no:cacheprovider --basetemp="$RUN/tmp/regression" \
-      --junit-xml="$OUT/regression.xml" "${sel[@]}" &
+  if ((${#REG_DIRS[@]})); then
+    one regression "$(tree e2e-main)" bash "$RUN/stand/remote/remote.sh" pyset regression "${REG_DIRS[@]}" &
     pids+=($!)
   fi
-  if [[ $CHECK == 1 ]]; then
+  if ((${#CHECK_PROJECTS[@]})); then
     one check "$(tree "$PROJECT")" bash "$RUN/stand/remote/remote.sh" recipe-check &
     pids+=($!)
   fi
@@ -174,13 +333,94 @@ step_sets() {
   echo "== EVENT all done" >>"$live"
 }
 
-step_recipe_check() {
-  load_recipe
-  if has_fn check; then
-    check
-  else
-    echo "рецепт $PROJECT: проверок нет (skip)"
+# воркеры набора (R11): явный --workers — как задан; иначе 4, если все каталоги набора — с проверенной изоляцией
+VERIFIED=(tests/reports)
+set_workers() {
+  if [[ -n ${WORKERS:-} ]]; then echo "$WORKERS"; return; fi
+  local d v ok
+  for d in "$@"; do
+    [[ $d == -* ]] && continue
+    ok=''
+    for v in "${VERIFIED[@]}"; do [[ $d == "$v" || $d == "$v"/* ]] && ok=1; done
+    [[ -n $ok ]] || { echo 0; return; }
+  done
+  echo 4
+}
+
+# набор pytest (R11, R12): сбор → параллельный проход (-n, loadscope) → монопольный после параллельных частей всех
+# наборов → один junit-xml → сверка состава с собранным; таймаут сессии — до конца срока ВМ
+step_pyset() {
+  local name=$1
+  shift
+  local -a sel=("$@") dirs=()
+  local a
+  for a in "${sel[@]}"; do [[ $a == -* ]] && break; dirs+=("$a"); done
+  local workers
+  workers=$(set_workers "${dirs[@]}")
+  local py=$RUN/venv/bin/pytest tmp=$RUN/tmp
+  local -a base=(-p no:cacheprovider -p stand_plugin)
+  export STAND_SET=$name
+  set +e
+  "$py" "${base[@]}" --collect-only -q "${sel[@]}" >"$tmp/$name.collected" 2>&1
+  local nx=0
+  if ((workers > 0)); then
+    "$py" "${base[@]}" --collect-only -q -m exclusive "${sel[@]}" >"$tmp/$name.exclusive" 2>&1
+    nx=$(grep -c '::' "$tmp/$name.exclusive")
   fi
+  local lim=$((${DEADLINE:-0} - $(date +%s) - 120))
+  ((lim > 60)) || lim=60
+  local rc rc2=0 xmls=()
+  if ((workers > 0)); then
+    echo "набор $name: воркеров $workers (--dist loadscope), монопольных тестов $nx"
+    timeout -k 30 "$lim" "$py" "${base[@]}" -v --durations=20 -n "$workers" --dist loadscope -m 'not exclusive' \
+      --basetemp="$tmp/$name" --junit-xml="$OUT/$name.par.xml" "${sel[@]}"
+    rc=$?
+    ((rc == 5 && nx > 0)) && rc=0              # все тесты набора — монопольные
+    xmls+=("$OUT/$name.par.xml")
+  else
+    timeout -k 30 "$lim" "$py" "${base[@]}" -v -s --durations=20 \
+      --basetemp="$tmp/$name" --junit-xml="$OUT/$name.xml" "${sel[@]}"
+    rc=$?
+  fi
+  touch "$tmp/.par-$name"
+  if ((nx > 0)); then
+    # ждём параллельные части всех наборов прогона (их список — SETS родителя, в run/out/planned — число)
+    while (($(find "$tmp" -maxdepth 1 -name '.par-*' | wc -l) < $(cat "$OUT/planned"))); do sleep 2; done
+    echo "== EVENT exclusive start" >>"$STAND_LIVE"
+    lim=$((${DEADLINE:-0} - $(date +%s) - 120))
+    ((lim > 60)) || lim=60
+    flock "$tmp/.exclusive.lock" timeout -k 30 "$lim" "$py" "${base[@]}" -v -s --durations=20 -m exclusive \
+      --basetemp="$tmp/$name-exclusive" --junit-xml="$OUT/$name.exclusive.xml" "${sel[@]}"
+    rc2=$?
+    echo "== EVENT exclusive end $rc2" >>"$STAND_LIVE"
+    xmls+=("$OUT/$name.exclusive.xml")
+  fi
+  if ((${#xmls[@]})); then
+    python3 -I "$RUN/stand/remote/junit.py" merge "$OUT/$name.xml" "${xmls[@]}" && rm -f "${xmls[@]}"
+  fi
+  if ((rc == 124 || rc == 137 || rc2 == 124 || rc2 == 137)); then
+    echo "набор $name: таймаут сессии pytest (срок ВМ) — итог по junit-xml, код 2"
+    exit 2
+  fi
+  ((rc2 > rc)) && rc=$rc2
+  if [[ -f $OUT/$name.xml ]] && ! python3 -I "$RUN/stand/remote/junit.py" verify "$OUT/$name.xml" "$tmp/$name.collected"; then
+    exit 2
+  fi
+  exit "$rc"
+}
+
+step_recipe_check() {
+  local p rc=0
+  for p in "${CHECK_PROJECTS[@]}"; do
+    if [[ ! -f $RUN/stand/recipes/$p.sh ]]; then
+      echo "== $p: рецепта нет — проверок нет (skip)"
+      continue
+    fi
+    echo "== проверки $p"
+    # shellcheck source=/dev/null
+    (. "$RUN/stand/recipes/$p.sh" && cd "$(tree "$p")" && if has_fn check; then check; else echo "рецепт $p: проверок нет (skip)"; fi) || rc=1
+  done
+  return "$rc"
 }
 
 step_info() {
@@ -201,6 +441,17 @@ step_info() {
 }
 
 case ${1:-} in
+  # шаг подготовки под замком ВМ; вывод — ещё и в run/logs/<шаг>.log: tee -p не умирает от обрыва ssh, шаг доходит
+  # до конца, а повтор после обрыва (R19) ждёт его на замке
+  logged)
+    name=$2
+    shift 2
+    mkdir -p "$RUN/logs"
+    exec 9>"$RUN/.step.lock"
+    flock 9
+    set +e
+    "$@" 2>&1 | tee -p -a "$RUN/logs/$name.log"
+    exit "${PIPESTATUS[0]}" ;;
   code) step_code ;;
   prepare) step_prepare ;;
   recipe) step_recipe "$2" ;;
@@ -208,6 +459,14 @@ case ${1:-} in
   fakehost) step_fakehost ;;
   pull) step_pull ;;
   sets) step_sets ;;
+  pyset) shift; step_pyset "$@" ;;
+  sync) step_sync ;;
+  shas) step_shas ;;
+  build-plan) step_build_plan ;;
+  build-one) step_build_one "$2" ;;
+  base) step_base ;;
+  clean) step_clean ;;
+  circle) step_circle ;;
   info) step_info ;;
   *) echo "remote.sh: неизвестный шаг ${1:-}" >&2; exit 2 ;;
 esac

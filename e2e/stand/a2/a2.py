@@ -7,12 +7,19 @@
 Команды (`python3 -I a2.py <команда>`):
   key                              проверить, что ключ API есть (без обращения к облаку)
   infra                            сеть `e2e-net` и группа `e2e-ssh` — найти или создать (R1)
-  create <state> <name> <ttl_min> <flavor>   заказать ВМ, сразу дать имя и срок (R2); id — в <state>/id
+  create <state> <name> <ttl_min> <flavor> <idle_min>   заказать ВМ, сразу дать имя, срок, простой и пульс (R2, R7)
+  exists <name>                    код 0, если в проекте есть ВМ с таким именем (уникальность имени ВМ `run`)
+  find <state> <task> session|run [<name>]   найти ВМ задачи по имени: id, имя — в <state>; код 4 — нет, 5 — их
+                                   несколько (имена — в вывод)
   wait <state> <timeout_s>         ждать active/on и публичный адрес; адрес — в <state>/ip
+  start <state> <timeout_s>        включить выключенную ВМ (таймер простоя) и ждать, как `wait`
   age <state>                      секунд от created_at ВМ прогона
+  life <state>                     `<возраст, с> <ttl, мин> <idle, мин>` из created_at и комментария
+  beat <state> [lost]              пульс: `beat=<сейчас>` в комментарии (R7, R9); `lost` — связь потеряна (R20)
   delete <state>                   снять внешний адрес, удалить ВМ с дисками, дождаться исчезновения (R5)
-  reap                             удалить просроченные ВМ проекта (R5 (2))
-  status                           ВМ проекта: имя, состояние, возраст; число публичных адресов
+  reap                             удалить ВМ проекта: e2e-… старше срока или без пульса дольше простоя (кроме lost=1),
+                                   безымянные старше 10 мин; прочие ВМ не трогает (R8)
+  status                           ВМ проекта: имя, состояние, возраст, остаток простоя и срока; число публичных адресов
 """
 
 import json
@@ -178,6 +185,24 @@ def ttl_of(srv: dict) -> int:
     return int(m.group(1)) if m else DEFAULT_TTL_MIN
 
 
+def life_of(srv: dict) -> dict:
+    """Комментарий ВМ `e2e-stand ttl=<мин>m idle=<мин>m beat=<unix> [lost=1]`; старый вид — только `ttl` (R7)."""
+    c = str(srv.get("comment") or "")
+    idle = re.search(r"\bidle=(\d+)m", c)
+    beat = re.search(r"\bbeat=(\d+)", c)
+    return {"ttl": ttl_of(srv), "idle": int(idle.group(1)) if idle else None,
+            "beat": int(beat.group(1)) if beat else None, "lost": bool(re.search(r"\blost=1\b", c))}
+
+
+def comment(ttl: int, idle: int | None, beat: int | None, lost: bool = False) -> str:
+    parts = ["e2e-stand", f"ttl={ttl}m"]
+    if idle is not None:
+        parts += [f"idle={idle}m", f"beat={beat or int(time.time())}"]
+    if lost:
+        parts.append("lost=1")
+    return " ".join(parts)
+
+
 # --- команды
 def cmd_key():
     api_key(inventory())
@@ -256,7 +281,7 @@ def find_volume_type(a: A2):
     return (ssd or types)[0]["id"] if (ssd or types) else None
 
 
-def cmd_create(a: A2, state: Path, name: str, ttl_min: int, flavor: str):
+def cmd_create(a: A2, state: Path, name: str, ttl_min: int, flavor: str, idle_min: int):
     net, group = find_infra(a)
     disk = {"size_gb": DISK_GB}
     vt = find_volume_type(a)
@@ -269,8 +294,37 @@ def cmd_create(a: A2, state: Path, name: str, ttl_min: int, flavor: str):
     srv = a.call("POST", "/servers", body)
     (state / "id").write_text(str(srv["id"]))
     # имя — сразу за созданием: ВМ без имени уборщик считает сиротой через ORPHAN_S
-    a.call("PATCH", f"/servers/{srv['id']}", {"name": name, "comment": f"e2e-stand ttl={ttl_min}m"})
-    print(f"ВМ {name}: заказана ({flavor}, срок {ttl_min} мин)")
+    (state / "name").write_text(name)
+    a.call("PATCH", f"/servers/{srv['id']}", {"name": name, "comment": comment(ttl_min, idle_min, None)})
+    print(f"ВМ {name}: заказана ({flavor}, срок {ttl_min} мин, простой {idle_min} мин)")
+
+
+def cmd_exists(a: A2, name: str):
+    sys.exit(0 if any(s.get("name") == name for s in a.servers()) else 1)
+
+
+def task_vms(a: A2, task: str, kind: str) -> list[dict]:
+    """ВМ задачи по имени (R2, R20): сессия — `e2e-<задача>-s-<время>`, `run` — `e2e-<задача>-<время>[-<4 hex>]`."""
+    t = re.escape(task)
+    pat = rf"^e2e-{t}-s-\d{{8}}-\d{{6}}$" if kind == "session" else rf"^e2e-{t}-\d{{8}}-\d{{6}}(-[0-9a-f]{{4}})?$"
+    return [s for s in a.servers() if re.match(pat, str(s.get("name") or ""))
+            and s.get("status") not in ("deleted", "deleting")]
+
+
+def cmd_find(a: A2, state: Path, task: str, kind: str, name: str = ""):
+    vms = task_vms(a, task, kind)
+    if name:
+        vms = [s for s in vms if s.get("name") == name]
+    if not vms:
+        sys.exit(4)
+    if len(vms) > 1:
+        for s in sorted(vms, key=lambda x: str(x.get("name"))):
+            print(s.get("name"))
+        sys.exit(5)
+    s = vms[0]
+    (state / "id").write_text(str(s["id"]))
+    (state / "name").write_text(str(s["name"]))
+    print(s["name"])
 
 
 def sid_of(state: Path) -> str:
@@ -305,6 +359,32 @@ def write_mask(a: A2, state: Path, s: dict):
     """Значения, которые стенд вычищает из вывода и итогов (A7): адреса, id ВМ и проекта."""
     vals = [s.get(k) for k in ("public_ip", "private_ip", "openstack_id", "id")] + [a.project]
     (state / "mask").write_text("".join(f"{v}\n" for v in vals if v is not None and len(str(v)) >= 3))
+
+
+def cmd_start(a: A2, state: Path, timeout: float):
+    s = a.server(sid_of(state)) or {}
+    if s.get("power_state") != "on":
+        print(f"ВМ: {s.get('status')}/{s.get('power_state')} — включаю", flush=True)
+        a.call("POST", f"/servers/{sid_of(state)}/power", {"action": "start"})
+    cmd_wait(a, state, timeout)
+
+
+def cmd_life(a: A2, state: Path):
+    s = a.server(sid_of(state))
+    if not s:
+        raise StandError("ВМ не найдена")
+    lf = life_of(s)
+    print(int(age_s(s)), lf["ttl"], lf["idle"] or 0)
+
+
+def cmd_beat(a: A2, state: Path, lost: bool):
+    sid = sid_of(state)
+    s = a.server(sid)
+    if not s:
+        raise StandError("ВМ не найдена")
+    lf = life_of(s)
+    a.call("PATCH", f"/servers/{sid}", {"name": s.get("name"),
+                                         "comment": comment(lf["ttl"], lf["idle"], int(time.time()), lost or lf["lost"])})
 
 
 def cmd_age(a: A2, state: Path):
@@ -361,17 +441,24 @@ def cmd_delete(a: A2, state: Path):
 
 def cmd_reap(a: A2):
     n = 0
+    now = time.time()
     for s in a.servers():
         name = str(s.get("name") or "")
         age = age_s(s)
         if name.startswith("e2e-"):
-            if age < ttl_of(s) * 60:
+            lf = life_of(s)
+            if age >= lf["ttl"] * 60:
+                why = f"старше срока {lf['ttl']} мин"
+            elif lf["beat"] and lf["idle"] and not lf["lost"] and now - lf["beat"] >= lf["idle"] * 60:
+                why = f"без пульса дольше простоя {lf['idle']} мин"
+            else:
                 continue
-            why = f"старше срока {ttl_of(s)} мин"
-        else:
+        elif not name.strip():
             if age < ORPHAN_S:
                 continue
             name, why = "без имени", f"безымянная старше {ORPHAN_S // 60} мин"
+        else:
+            continue                                  # чужая ВМ проекта — не наша забота (R8)
         print(f"уборщик: ВМ {name} — {why}, удаляю", flush=True)
         delete_server(a, s["id"], f"ВМ {name}")
         n += 1
@@ -380,9 +467,17 @@ def cmd_reap(a: A2):
 
 def cmd_status(a: A2):
     srvs = a.servers()
+    now = time.time()
     for s in srvs:
-        print(f"{s.get('name') or '(без имени)'}\t{s.get('status')}/{s.get('power_state')}\t"
-              f"{int(age_s(s) // 60)} мин\tсрок {ttl_of(s)} мин")
+        lf = life_of(s)
+        age = age_s(s)
+        head = f"{s.get('name') or '(без имени)'}\t{s.get('status')}/{s.get('power_state')}\t{int(age // 60)} мин"
+        if lf["beat"] and lf["idle"]:
+            idle_left = max(0, int((lf["idle"] * 60 - (now - lf["beat"])) // 60))
+            ttl_left = max(0, int((lf["ttl"] * 60 - age) // 60))
+            print(f"{head}\tпростой {idle_left} мин\tсрок {ttl_left} мин{chr(9) + 'связь потеряна' if lf['lost'] else ''}")
+        else:
+            print(f"{head}\tсрок {lf['ttl']} мин")
     print(f"ВМ проекта: {len(srvs)}; публичных адресов тенанта занято: {a.floating_used()}")
 
 
@@ -397,11 +492,21 @@ def main(argv: list[str]):
         if cmd == "infra":
             cmd_infra(a)
         elif cmd == "create":
-            cmd_create(a, Path(args[0]), args[1], int(args[2]), args[3])
+            cmd_create(a, Path(args[0]), args[1], int(args[2]), args[3], int(args[4]))
+        elif cmd == "exists":
+            cmd_exists(a, args[0])
+        elif cmd == "find":
+            cmd_find(a, Path(args[0]), args[1], args[2], *args[3:4])
         elif cmd == "wait":
             cmd_wait(a, Path(args[0]), float(args[1]))
+        elif cmd == "start":
+            cmd_start(a, Path(args[0]), float(args[1]))
         elif cmd == "age":
             cmd_age(a, Path(args[0]))
+        elif cmd == "life":
+            cmd_life(a, Path(args[0]))
+        elif cmd == "beat":
+            cmd_beat(a, Path(args[0]), args[1:2] == ["lost"])
         elif cmd == "delete":
             try:
                 cmd_delete(a, Path(args[0]))
