@@ -118,7 +118,7 @@ def test_T3_login_stores_key_outside_workspace(asvc, tmp_path):
     ok = w.cli("login", "--api", asvc.url, "--installation", INSTALLATION, input=w.key + "\n", token=False)
     assert ok.code == 0, asvc.masked(ok.describe())
     assert cred.is_file() and mode_of(cred) == 0o600, f"файл ключей: {cred.exists()} {oct(mode_of(cred))}"
-    assert not str(cred).startswith(str(w.root))
+    assert not cred.resolve().is_relative_to(w.root.resolve()), f"ключ в каталоге пакета: {cred}"
     for r in (bad, ok):
         assert w.key not in r.out + r.err, "CLI напечатал ключ"
     src = w.cli("sources", "--json", token=False)

@@ -38,7 +38,8 @@ def test_T1_openapi_contract(svc):
     assert r.status_code == 200, r.status_code
     text = r.text
     assert re.search(r"^openapi:\s*['\"]?3\.2\.\d+", text, re.M), "контракт не OpenAPI 3.2"
-    assert re.search(r"^\s+version:\s*['\"]?1\.0\.0", text, re.M), "версия контракта не 1.0.0"
+    # мажор 1 — совместимость с потребителями; минорные прибавки — новые ручки (author-workspace R24: 1.1.0)
+    assert re.search(r"^\s+version:\s*['\"]?1\.\d+\.\d+", text, re.M), "версия контракта не 1.x.y"
     declared = {_norm(m.group(1)) for m in re.finditer(r"^ {2}(/[^\s:]*(?::[a-z]+)?):\s*$", text, re.M)}
     missing = [p for p in CONTRACT_PATHS if p not in declared]
     assert not missing, f"пути сервиса без контракта: {missing}"
