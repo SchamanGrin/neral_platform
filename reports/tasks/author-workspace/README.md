@@ -4,10 +4,10 @@
 | --- | --- |
 | Репозитории | ведущий: `reports`; затронуты: `neral-e2e` (приёмка) |
 | Этап | 7 — PR: ветки влиты, описания готовы; круг исправлений 2 из 3 закрыт (T29 `live` и полный прогон 13 зелёные) |
-| Статус | ждёт владельца — push и открытие PR |
-| Следующий шаг | владелец: подтвердить П1 `neral-e2e` (коммиты `chore/stand-live` уходят с веткой) и дать команду push + PR; A28 — владелец на следующем отчёте |
-| Ветки | `docs/author-workspace`, `feature/author-workspace` (копия `wt/reports-author-workspace`), `fix/author-workspace-1`, `fix/author-workspace-2` (влиты); `neral-e2e`: `test/author-workspace` (`0531b5b`, копия `wt/e2e-author-workspace`) |
-| PR | — |
+| Статус | в PR — ждёт влива владельцем (оба PR вместе) |
+| Следующий шаг | владелец: влить оба PR вместе; затем удалить ветки `docs/`, `test/`, `fix/` задачи и копии `wt/`; A28 — владелец на следующем отчёте |
+| Ветки | `docs/author-workspace`, `feature/author-workspace` (копия `wt/reports-author-workspace`), `fix/author-workspace-1`, `fix/author-workspace-2` (влиты); `neral-e2e`: `test/author-workspace` (`e772368`, копия `wt/e2e-author-workspace`) |
+| PR | https://github.com/SchamanGrin/neral-reports/pull/4, https://github.com/SchamanGrin/neral-e2e/pull/4 |
 | Токены всего | 76 428 761 (см. `model-log.md`) |
 
 ## Цель

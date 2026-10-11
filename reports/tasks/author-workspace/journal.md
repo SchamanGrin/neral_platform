@@ -180,3 +180,5 @@
   попал туда (`3c198af`) и сразу откачен (`reset --keep` на `1b569eb`, поверх ничего не было); влив в `main` — через
   копию `wt/e2e-main-merge`.
 - **Дальше:** команда владельца — push и PR (`reports`, `neral-e2e`), вливаются вместе; A28 — владелец сам.
+
+- **PR открыты** (команда владельца, П1 подтверждён): https://github.com/SchamanGrin/neral-reports/pull/4, https://github.com/SchamanGrin/neral-e2e/pull/4.
