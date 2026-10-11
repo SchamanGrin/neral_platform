@@ -161,3 +161,22 @@
   одной ВМ (`docs/backlog-infra.md`).
 - **Дальше:** этап 7 — ворота владельца: T29 (`live`, платный) и репетиция A28 — по его команде; затем `dev-pr`:
   PR `feature/author-workspace` → `main` (`reports`) и `test/author-workspace` → `main` (`neral-e2e`), вливаются вместе.
+
+## 2026-10-11 · Этапы 6–7. T29 через прокси, круг исправлений 2, подготовка PR · ветки `fix/author-workspace-2`, `feature/author-workspace`
+
+- **Сеть:** из A2 OpenRouter, OpenAI, Anthropic — 403 (география); по решению владельца платные тесты идут через тот же
+  прокси OpenRouter, что у `geoaktiv-public` (`AI_SERVICE_URL`). Стенд: флаг `--live-env` (`neral-e2e`
+  `chore/stand-live`, влит в `main` `f49f2cb`); файл — `Ключи облака/llm_proxy/live.env` вне git.
+- **Круг 2 (`fix/author-workspace-2`):** T29 нашёл три дефекта механизма — пустой `enum` правил в схеме `write`
+  (`f96c03e`), `finish_reason: error` как успех (`f96c03e`), требования типов утверждений не видны модели (`606d81a`).
+  Причины воспроизведены одиночными вызовами через прокси до прогонов стенда (меньше $0,02).
+- **Прогоны 8–13** (`runs/8.md`): 11 — T29 + `make check` зелёные; 12 — ошибка стенда (ssh к ВМ); 13 — полный: задача
+  47 / 47 с T29, регрессия 159 / 1 пропуск / 1 красный T1 `reports-service` из `main` (известная правка в
+  `test/author-workspace`), `make check` зелёный.
+- **Влив:** `fix-2` → `feature`; `main` (переименование шлюза в `gw`, только комментарии и документы) → `feature` и
+  `test/author-workspace` — без повторного прогона, кода не меняет; `dev-pr-check`: `reports` — ЧИСТО, `neral-e2e` —
+  ПОДТВЕРДИТЬ (П1, коммиты `chore/stand-live` из локального `main`).
+- **Инцидент:** основное дерево `e2e` переключила параллельная сессия на `test/stand-speed`; мой влив `chore/stand-live`
+  попал туда (`3c198af`) и сразу откачен (`reset --keep` на `1b569eb`, поверх ничего не было); влив в `main` — через
+  копию `wt/e2e-main-merge`.
+- **Дальше:** команда владельца — push и PR (`reports`, `neral-e2e`), вливаются вместе; A28 — владелец сам.
