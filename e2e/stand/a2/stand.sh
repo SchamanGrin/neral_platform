@@ -6,11 +6,13 @@
 #
 #   stand.sh run  --task <задача> --repo <репо>=<ветка> [--repo …] --tests <ветка neral-e2e>
 #                 [--task-tests <путь>] [--regression <проект>,…|''] [--no-check] [--workers <n>] [--flavor m1.medium]
-#                 [--ttl 3h] [--idle 30m] [--ready-timeout 600] [--reconnects 5] [--out <каталог>] [-- <аргументы pytest>]
+#                 [--ttl 3h] [--idle 30m] [--ready-timeout 600] [--reconnects 5] [--out <каталог>] [--live-env <файл>]
+#                 [-- <аргументы pytest>]
 #   stand.sh up   --task <задача> --repo <репо>=<ветка> [--repo …] --tests <ветка> [--flavor m1.medium] [--ttl 8h]
 #                 [--idle 60m] [--ready-timeout 600] [--out <каталог>]
 #   stand.sh test --task <задача> [--repo <репо>=<ветка> …] [--tests <ветка>] [--task-tests <путь>]
-#                 [--regression <проект>,…] [--check] [--workers <n>] [--reconnects 5] [--out <каталог>] [-- <аргументы>]
+#                 [--regression <проект>,…] [--check] [--workers <n>] [--reconnects 5] [--out <каталог>]
+#                 [--live-env <файл>] [-- <аргументы>]
 #   stand.sh down --task <задача>
 #   stand.sh collect --task <задача> [--vm <имя>] [--out <каталог>]
 #   stand.sh infra | reap | status
@@ -73,12 +75,30 @@ mask() {
 }
 build_mask() {
   local v s=''
-  [[ -s $STATE/mask ]] || return 0
   while IFS= read -r v; do
     v=$(printf '%s' "$v" | sed 's/[.[\*^$/]/\\&/g')
     s+="s/\\b$v\\b/[vm]/g;" # без угловых скобок: маска попадает и в task.xml
-  done <"$STATE/mask"
+  done < <(cat "$STATE/mask" 2>/dev/null; live_secrets)
   MASK_SED=$s
+}
+
+# платный прогон (--live-env): из файла берутся только LLM_* и E2E_LIVE_*, на ВМ — с правами 600; ключи и адреса
+# (*KEY, *TOKEN, *SECRET, *PASSWORD, *URL) — в маску вывода
+live_env_lines() {
+  sed -n -E "s/^(export +)?((LLM|E2E_LIVE)_[A-Z0-9_]*)=([\"']?)(.*)\\4[[:space:]]*\$/\\2=\\5/p" "$LIVE_ENV"
+}
+live_secrets() {
+  [[ -n $LIVE_ENV ]] || return 0
+  live_env_lines | sed -n -E 's/^[A-Z0-9_]*(KEY|TOKEN|SECRET|PASSWORD|URL)=//p' | awk 'length >= 3'
+}
+# файл на ВМ — при каждой доставке кода: без --live-env круг идёт без платных тестов
+ship_live() {
+  if [[ -z $LIVE_ENV ]]; then
+    vm 'rm -f run/live.env'
+    return
+  fi
+  live_env_lines | vm 'umask 077; cat > run/live.env' || { sl "live.env не доставлен"; return 2; }
+  sl "== $(ts) live: платные тесты включены (E2E_LIVE=1), переменных $(live_env_lines | wc -l)"
 }
 
 # ---------- ssh к ВМ: свой known_hosts (прогона или сессии), accept-new, имена хешированы (R4 стенда, R2)
@@ -371,7 +391,7 @@ on_line() {
 }
 
 # ---------- аргументы run / up / test
-TESTS='' TASK_TESTS='' REGRESSION_ARG='' REG_SET='' CHECK=1 CHECK_SKIP='' WORKERS='' FLAVOR=m1.medium TTL='' IDLE=''
+TESTS='' TASK_TESTS='' LIVE_ENV='' REGRESSION_ARG='' REG_SET='' CHECK=1 CHECK_SKIP='' WORKERS='' FLAVOR=m1.medium TTL='' IDLE=''
 READY_TIMEOUT=600 RECONNECTS=5 VM_ARG=''
 declare -a REPO_ARGS=() PYTEST_ARGS=() USER_REPOS=() REPOS=() REG_NAMES=() REG_DIRS=() CHECK_PROJECTS=() PLAN_NOTES=()
 declare -A BRANCH=()
@@ -394,11 +414,13 @@ parse_args() {
       --reconnects) RECONNECTS=$2; shift 2 ;;
       --vm) VM_ARG=$2; shift 2 ;;
       --out) OUT=$2; shift 2 ;;
+      --live-env) LIVE_ENV=$2; shift 2 ;;
       --) shift; PYTEST_ARGS=("$@"); break ;;
       *) die "неизвестный аргумент $1" ;;
     esac
   done
   [[ -z $WORKERS || $WORKERS =~ ^[0-9]+$ ]] || die "--workers — число воркеров (0 — без xdist)"
+  [[ -z $LIVE_ENV || -r $LIVE_ENV ]] || die "--live-env: файл $LIVE_ENV не читается"
 }
 
 # --repo <репо>=<ветка> → BRANCH, USER_REPOS (порядок как в аргументах)
@@ -511,6 +533,7 @@ do_code_full() {
   git -C "$E2E_REPO" bundle create - "${refs[@]}" 2>/dev/null | vm 'cat > run/bundles/e2e.bundle' ||
     { sl "бандл e2e не доставлен"; return 2; }
   write_env || return
+  ship_live || return
   remote_step code bash run/stand/remote/remote.sh code
 }
 
@@ -906,6 +929,7 @@ do_code_inc() {
   send_ref e2e "$E2E_REPO" main e2e-main "$vmshas" || return
   [[ $TESTS == main ]] || { send_ref e2e "$E2E_REPO" "$TESTS" e2e "$vmshas" || return; }
   write_env || return
+  ship_live || return
   remote_step code bash run/stand/remote/remote.sh sync
 }
 send_ref() {

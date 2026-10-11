@@ -16,10 +16,11 @@
 ```bash
 stand/a2/stand.sh run --task <задача> --repo <репо>=<ветка> [--repo …] --tests <ветка neral-e2e> \
   [--task-tests <путь в neral-e2e>] [--regression <проект>,…|''] [--no-check] [--workers <n>] \
-  [--flavor m1.medium] [--ttl 3h] [--idle 30m] [--ready-timeout 600] [--reconnects 5] [--out <каталог>] [-- <аргументы pytest задачи>]
+  [--flavor m1.medium] [--ttl 3h] [--idle 30m] [--ready-timeout 600] [--reconnects 5] [--out <каталог>] [--live-env <файл>] \
+  [-- <аргументы pytest задачи>]
 stand/a2/stand.sh up   --task <задача> --repo <репо>=<ветка> [--repo …] --tests <ветка> [--flavor m1.medium] [--ttl 8h] [--idle 60m]
 stand/a2/stand.sh test --task <задача> [--repo <репо>=<ветка> …] [--tests <ветка>] [--task-tests <путь>] \
-  [--regression <проект>,…] [--check] [--workers <n>] [--out <каталог>] [-- <аргументы pytest задачи>]
+  [--regression <проект>,…] [--check] [--workers <n>] [--out <каталог>] [--live-env <файл>] [-- <аргументы pytest задачи>]
 stand/a2/stand.sh down --task <задача>
 stand/a2/stand.sh collect --task <задача> [--vm <имя>] [--out <каталог>]   # итоги после потери связи
 stand/a2/stand.sh infra     # сеть e2e-net и группа e2e-ssh тестового проекта — один раз, повтор безопасен
@@ -54,6 +55,10 @@ cd ~/project/Neral/neral_platform/e2e && stand/a2/stand.sh down --task <зада
 - Пути репозиториев — соседние каталоги корня, переопределяются `REPORTS_REPO`, `GW_REPO`, `DEVOPS_REPO`,
   `DEMO_REPO`, `E2E_REPO`. Ветки берутся из локальных репозиториев (коммиты, не рабочее дерево).
 - Данные окружения — `$DEVOPS_REPO/servers/a2-test/inventory.env` (или `A2_TEST_INVENTORY`).
+- `--live-env <файл>` — платные тесты (`live`), только по команде владельца: из файла на ВМ уходят строки `LLM_*` и
+  `E2E_LIVE_*` (файл с правами 600), включается `E2E_LIVE=1`, значения маскируются в выводе и итогах. У `test` флаг действует на один круг: без него
+  файл с ВМ сессии удаляется. Из сети A2
+  OpenRouter закрыт (403 по географии) — `LLM_BASE_URL` указывает на прокси OpenRouter, ключ подставляет прокси.
 
 **Коды:** `0` — всё зелёное; `1` — красные тесты или проверки; `2` — ошибка стенда (тесты не судимы); `3` — ВМ не
 удалена (`reap` или владелец); `130`/`143` — прерван, ВМ `run` удалена.
