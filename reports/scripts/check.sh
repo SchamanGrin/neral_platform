@@ -41,7 +41,10 @@ pg_up() {
   done
   return 1
 }
-pg_down() { docker rm -f "$1" >/dev/null 2>&1 || true; docker network rm "$1" >/dev/null 2>&1 || true; }
+pg_down() {
+  docker rm -f "$1" >/dev/null 2>&1 || true
+  docker network rm "$1" >/dev/null 2>&1 || true
+}
 pg_env() { echo --network "$1" -e PGHOST="$1" -e PGUSER=postgres -e PGPASSWORD=schema -e PGDATABASE=postgres; }
 
 # модульные тесты; тесты с базой сервиса (REPORTS_TEST_DB=1, author-workspace W16) — на чистом Postgres
