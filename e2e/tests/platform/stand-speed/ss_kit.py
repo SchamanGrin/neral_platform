@@ -6,7 +6,6 @@
 """
 
 import hashlib
-import sys
 import os
 import re
 import subprocess
@@ -200,31 +199,3 @@ def probe(name: str) -> list[str]:
     """`--task-tests` пробника этой задачи; каталог пробников — с отбором `probe_*.py`."""
     path = f"{PROBES}/{name}"
     return ["--task-tests", path, *(PROBE_FILES if not name.endswith(".py") else [])]
-
-
-class ForeignVM:
-    """ВМ проекта с именем не `e2e-…` (A8): создаётся и удаляется командой стенда `a2.py create`/`delete` (контракт
-    `create <state> <name> <ttl_min> <flavor>`), с отдельным каталогом состояния."""
-
-    def __init__(self, a2: A2, state: Path):
-        self.a2, self.state = a2, state
-        self.name = f"keep-stand-speed-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}"
-        self.t0 = 0.0
-
-    def _a2py(self, *args: str) -> int:
-        a2py = e2e_repo() / "stand" / "a2" / "a2.py"
-        return subprocess.run([sys.executable, "-I", str(a2py), *args], env={**os.environ, **repos_env()},
-                              timeout=900, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
-
-    def create(self):
-        self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
-        assert self._a2py("create", str(self.state), self.name, "120", "m1.medium") == 0, "чужая ВМ не создана"
-        self.t0 = time.monotonic()
-
-    def alive(self) -> bool:
-        return any(s.get("name") == self.name for s in self.a2.servers())
-
-    def delete(self):
-        if (self.state / "id").exists():
-            self._a2py("delete", str(self.state))
-        assert not self.alive(), f"ВМ {self.name} не удалена — удалить вручную"

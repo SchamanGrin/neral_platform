@@ -1,4 +1,4 @@
-"""T14 (A15, R17): регрессия `run` — по затронутым проектам, проект без изменений кода пропускается.
+"""T11 (A15, R17): регрессия `run` — по затронутым проектам, проект без изменений кода пропускается.
 
 Ветки проектов — в клонах во временном каталоге теста. Состав регрессии виден до тестов: заголовок прогона
 (`… регрессия <проекты>, …`) и строка пропуска; после создания ВМ прогон прерывается — полная регрессия не нужна.
@@ -17,7 +17,7 @@ from st_kit import e2e_repo, repos_env
 pytestmark = pytest.mark.cloud
 
 
-def test_T14_regression_touched_projects_only(stand, a2, tmp_path):
+def test_T11_regression_touched_projects_only(stand, a2, tmp_path):
     task = "stand-speed-reg"
     reports = clone(repos_env()["REPORTS_REPO"], tmp_path / "reports", "ss-tasks")
     commit(reports, "tasks/stand-speed-probe/README.md", "только документы задачи")

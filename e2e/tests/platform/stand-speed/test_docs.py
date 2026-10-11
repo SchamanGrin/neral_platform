@@ -1,4 +1,4 @@
-"""T15 (A14, R16): этапы 5–6 ведутся сессией (`up`/`test`/`down`), полный прогон — `run`; паспорт — тариф и сессии.
+"""T12 (A14, R16): этапы 5–6 ведутся сессией (`up`/`test`/`down`), полный прогон — `run`; паспорт — тариф и сессии.
 
 `ROOT_REPO` — корневой репозиторий (по умолчанию — каталог над `neral-e2e`); `DEVOPS_REPO` — `neral-devops`.
 """
@@ -14,7 +14,7 @@ def _text(p: Path) -> str:
     return p.read_text(encoding="utf-8")
 
 
-def test_T15_process_uses_session():
+def test_T12_process_uses_session():
     root = Path(os.environ.get("ROOT_REPO", E2E_ROOT.parent))
     devops = Path(os.environ.get("DEVOPS_REPO", E2E_ROOT.parent / "devops"))
     docs = {
