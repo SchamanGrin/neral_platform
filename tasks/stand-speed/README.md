@@ -3,12 +3,12 @@
 | | |
 | --- | --- |
 | Репозитории | ведущий: корневой (процесс); затронуты: `neral-e2e` (`stand/a2/`), `neral-devops` (паспорт `servers/a2-test/`) |
-| Этап | 4 — завершён: реализация, сквозные тесты задачи зелёные 13/13 на A2 |
+| Этап | 5 — замеры М1 (3:54 ≤ 8 мин) и М2 (21:33 против 31 мин, итоги = эталон) зелёные; регрессия стенда впереди |
 | Статус | в работе — этап 5 |
-| Следующий шаг | `/clear`, этап 5 — `dev-test-fix`: ветка замера М2 `test/stand-speed-m2` (author-workspace `0531b5b` + коммиты обвязки R13, T22 — `exclusive`), полный прогон |
-| Ветки | корневой: `docs/stand-speed`, `feature/stand-speed`; `neral-e2e`: `test/stand-speed`, `feature/stand-speed`; `neral-devops`: `docs/stand-speed` |
+| Следующий шаг | `/clear`, этап 5 — регрессия стенда: `neral-e2e` `main` `tests/platform/e2e-stand-a2` против `feature/stand-speed` (по «да» владельца); решение владельца по двум находкам (`runs/1.md`, `runs/2.md`): круг `fix/` или бэклог |
+| Ветки | корневой: `docs/stand-speed`, `feature/stand-speed`; `neral-e2e`: `test/stand-speed`, `feature/stand-speed`; `neral-devops`: `docs/stand-speed`; замер М1/М2 — `test/stand-speed-m2` в `neral-e2e`, `reports`, `devops` |
 | PR | — |
-| Токены всего | 54 755 315 (см. `model-log.md`) |
+| Токены всего | 60 127 564 (см. `model-log.md`) |
 
 ## Откуда
 Задача author-workspace, этапы 5–6 (2026-10-11): 7 прогонов за 2 ч; полный прогон ≈31 мин — подготовка ВМ ≈7,5 мин,
@@ -53,5 +53,5 @@ GitHub (I4).
 - нет
 
 ## Артефакты
-`research.md` · `spec.md` · `acceptance.md` · `reviews/` · `runs/` · `journal.md` · `model-log.md`; код —
+`research.md` · `spec.md` · `acceptance.md` · `reviews/` · `runs/` (1 — М2, 2 — М1) · `journal.md` · `model-log.md`; код —
 `neral-e2e` `stand/a2/`; сквозные тесты — `neral-e2e/tests/platform/stand-speed/`.
