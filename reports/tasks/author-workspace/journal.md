@@ -182,3 +182,9 @@
 - **Дальше:** команда владельца — push и PR (`reports`, `neral-e2e`), вливаются вместе; A28 — владелец сам.
 
 - **PR открыты** (команда владельца, П1 подтверждён): https://github.com/SchamanGrin/neral-reports/pull/4, https://github.com/SchamanGrin/neral-e2e/pull/4.
+
+## 2026-10-11 · Этап 7. Влив
+
+- PR влиты по команде владельца: `neral-reports` #4 (`c6f20c4`), `neral-e2e` #4 (`bad17b3`). Ветки задачи
+  (`docs/`, `feature/`, `fix/`, `test/`, `chore/stand-live`) и копии `wt/` удалены.
+- Открыто: A28 — владелец проводит сам на следующем отчёте.
