@@ -44,7 +44,8 @@ def test_T11_regression_touched_projects_only(stand, a2, tmp_path):
 
 def test_T13_connection_loss_retry_and_collect(stand, a2, tmp_path):
     """A17 (R19), A18 (R20): обрыв ssh на подготовке — шаг повторён; связь потеряна во время тестов — ВМ остаётся,
-    `collect` привозит итоги и удаляет её. Обрыв — SIGKILL процессам `ssh` стенда (сам стенд жив), как T13 e2e-stand-a2."""
+    `collect` привозит итоги и удаляет её. Обрыв — SIGTERM процессам `ssh` стенда (сам стенд жив): `ssh` выходит
+    кодом `255`, как при сетевом обрыве; SIGKILL дал бы `137` от `timeout`, а R19 повторяет шаг только при `255`."""
     task = "stand-speed-link"
     repo = probe_repo(tmp_path / "probe", "ss-probe")
     st = Stand(stand, task, env={"PROBE_REPO": str(repo)})
@@ -78,9 +79,9 @@ def test_T13_connection_loss_retry_and_collect(stand, a2, tmp_path):
 def _drop_ssh(r, where: str):
     r.wait_for(lambda: bool(r.ssh_pids()), timeout=120, what=f"процесс ssh стенда ({where})")
     pids = r.ssh_pids()
-    step("обрыв ssh на %s: SIGKILL процессам ssh стенда (%d шт.)", where, len(pids))
+    step("обрыв ssh на %s: SIGTERM процессам ssh стенда (%d шт.)", where, len(pids))
     for pid in pids:
         try:
-            os.kill(pid, signal.SIGKILL)
+            os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
