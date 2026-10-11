@@ -60,7 +60,7 @@ scp edge/Caddyfile "$ADMIN_USER@$HOST_PUBLIC_IP:/tmp/" && ssh "$ADMIN_USER@$HOST
 
 ## Доступ для выкатки (CI)
 
-Поля контракта (`contract.md`, раздел 1) в GitHub `neral-reports` и `neral-reports-llm` вносит владелец:
+Поля контракта (`contract.md`, раздел 1) в GitHub `neral-reports` и `neral-gw` вносит владелец:
 `python3 -I set-gh-secrets.py` (читает `inventory.env`, ключи из `KEYS_DIR` и таблицу «Договорённости»; печатает только
 имя и статус, при любой неуспешной записи завершается ненулевым кодом). Повторный запуск перезаписывает значения.
 
