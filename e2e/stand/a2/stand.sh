@@ -71,7 +71,8 @@ build_mask() {
   MASK_SED=$s
 }
 
-# платный прогон (--live-env): из файла берутся только LLM_* и E2E_LIVE_*; значения — в маску вывода и на ВМ с правами 600
+# платный прогон (--live-env): из файла берутся только LLM_* и E2E_LIVE_*, на ВМ — с правами 600; ключи и адреса
+# (*KEY, *TOKEN, *SECRET, *PASSWORD, *URL) — в маску вывода
 live_env_lines() {
   sed -n -E "s/^(export +)?((LLM|E2E_LIVE)_[A-Z0-9_]*)=([\"']?)(.*)\\4[[:space:]]*\$/\\2=\\5/p" "$LIVE_ENV"
 }
@@ -361,7 +362,8 @@ cmd_run() {
     return 2
   fi
   IP=$(<"$STATE/ip")
-  [[ -n $LIVE_ENV ]] && live_env_lines | sed 's/^[^=]*=//' | awk 'length >= 3' >>"$STATE/mask"
+  [[ -n $LIVE_ENV ]] && live_env_lines | sed -n -E 's/^[A-Z0-9_]*(KEY|TOKEN|SECRET|PASSWORD|URL)=//p' |
+    awk 'length >= 3' >>"$STATE/mask"
   build_mask
   until timeout --foreground 15 ssh "${SSH_OPTS[@]}" "e2e@$IP" true >/dev/null 2>&1; do
     if (($(rem) <= 0)); then
