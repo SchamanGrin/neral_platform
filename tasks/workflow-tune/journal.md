@@ -84,3 +84,10 @@
   `model-log.md` идут через `Bash` (`tail`, `cat`, `grep`), а не `Read` — правило в `dev-pipeline` не действует.
 - **Решения:** владелец — закрыть задачу; чтения `model-log.md` — задача P1 в `docs/backlog-process.md`.
 - **Дальше:** —
+
+## 2026-10-11 · Влив закрытия в `main` корневого · по команде владельца
+
+- **Сделано:** `dev-pr-check`: чисто, корневой `docs/workflow-tune` `65a6bcb726c21fdfb0a9e34b7a5871626a9e6add` (ветка
+  закрытия `docs/workflow-tune-close` переименована в `docs/workflow-tune`: проверка берёт имя задачи из ветки);
+  влив `--no-ff` в `main`; ветка `docs/workflow-tune` и рабочая копия `wt/root-workflow-tune-close` удалены.
+- **Дальше:** — (задача закрыта; продолжение — `docs/backlog-process.md`, P1).
