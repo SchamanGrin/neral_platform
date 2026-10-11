@@ -73,7 +73,7 @@ def scan(root, repo):
         card = f'tasks/{task}/README.md'
         if 'main' in bs:
             main = card_fields(git(path, 'show', f'main:{card}') or '')
-            if main.get('Статус', '').lower().startswith(CLOSED):
+            if main.get('Статус', '').lstrip('*_ ').lower().startswith(CLOSED):
                 continue
         dated = []
         for b in bs:
@@ -88,7 +88,7 @@ def scan(root, repo):
             warn.append(f'⚠ {name}/{b}: не прочитано')
             continue
         f = card_fields(text)
-        if f.get('Статус', '').lower().startswith(CLOSED):
+        if f.get('Статус', '').lstrip('*_ ').lower().startswith(CLOSED):
             continue
         copy = next((w for br, w in wts.items() if br.endswith('/' + task)), '')
         rows.append((ts, task, name, b, f.get('Этап'), f.get('Статус'), f.get('Следующий шаг'), copy))

@@ -91,3 +91,9 @@
   закрытия `docs/workflow-tune-close` переименована в `docs/workflow-tune`: проверка берёт имя задачи из ветки);
   влив `--no-ff` в `main`; ветка `docs/workflow-tune` и рабочая копия `wt/root-workflow-tune-close` удалены.
 - **Дальше:** — (задача закрыта; продолжение — `docs/backlog-process.md`, P1).
+
+## 2026-10-11 · Исправление индекса задач · ветка `fix/workflow-tune-1`
+
+- **Сделано:** `tasks_index.py` сверял статус с началом строки, и статус «**закрыта**» (жирный) не считался
+  закрытым — закрытые `workflow-tune` и `e2e-stand-a2` оставались в индексе. Перед сверкой снимаются `*`, `_`,
+  пробелы. Проверено: в индексе `author-workspace`, `gateway-bifrost`, `infra-deploy`; 0,32 с.
