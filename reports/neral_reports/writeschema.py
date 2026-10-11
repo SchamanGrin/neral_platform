@@ -13,7 +13,11 @@ def claim_field_values(spec: dict) -> list[str]:
 
 
 def nullable_enum(values: list) -> dict:
-    """Перечень или null — через anyOf: `{"type": [T, "null"], "enum": [..., null]}` Anthropic отвергает."""
+    """Перечень или null — через anyOf: `{"type": [T, "null"], "enum": [..., null]}` Anthropic отвергает.
+    Пустой перечень (у пакета нет правил) — только null: `"enum": []` провайдер strict-режима отвергает
+    (DeepInfra отвечает `finish_reason: error` без текста)."""
+    if not values:
+        return {"type": "null"}
     return {"anyOf": [{"type": "string", "enum": list(values)}, {"type": "null"}]}
 
 
