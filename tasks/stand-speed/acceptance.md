@@ -1,6 +1,6 @@
 # stand-speed — каталог приёмки
 
-Спека 0.4. Сквозные тесты проверяют, что механизмы работают, — на пробниках, без ожиданий по часам; скорость —
+Спека 0.5. Сквозные тесты проверяют, что механизмы работают, — на пробниках, без ожиданий по часам; скорость —
 замерами М1, М2 на прогоне рабочей задачи; сроки жизни ВМ (A6–A8) — вручную (решения владельца 2026-10-11). Тесты — `neral-e2e`, ветка `test/stand-speed`,
 `tests/platform/stand-speed/`. Проверяемая система — команда `stand/a2/stand.sh` из рабочего дерева `E2E_REPO` (до
 влива — копия ветки `feature/stand-speed`) и облако A2: облако читается через API (ключ тестового проекта, только
@@ -32,7 +32,7 @@
 | T10 | A9 | R1 | сессия | `down` | код `0`; ВМ сессии нет; `status` её не показывает; `known_hosts` сессии удалён | облако | `cloud` | `test_session.py::test_T10_down_deletes_session` |
 | T11 | A15 | R17 | клоны: `reports` `ss-tasks` — коммит только в `tasks/`; `gw` `ss-code` — коммит вне `tasks/` | `run --repo reports=ss-tasks --repo gw=ss-code` без `--regression`; после `vm end 0` — `SIGINT` | заголовок прогона: регрессия — только `gw`; `stand.log` — `regression skip reports: код = main`; ВМ удалена | облако | `cloud` | `test_runs.py::test_T11_regression_touched_projects_only` |
 | T12 | A14 | R16 | корневой (`ROOT_REPO`), `neral-e2e`, `neral-devops` | чтение документов | `dev-test-fix` и README стенда содержат `stand.sh up`, `test`, `down`, `run`; README — `--workers`; паспорт `servers/a2-test` — `m1.medium` и сессии | документы | — | `test_docs.py::test_T12_process_uses_session` |
-| T13 | A17, A18 | R19, R20 | пробный проект; `probe_minute.py` | `run --reconnects 0`; после `prepare start` + 20 с — `SIGKILL` процессам `ssh` стенда; после `task start` + 10 с — снова; затем `collect` | `stand.log` — `retry prepare 1`, `prepare end 0`; `run` — код `2`, в выводе `stand.sh collect`, ВМ на месте; `collect` — код `0`, `task.xml` — 1 passed, ВМ удалена | облако | `cloud` | `test_runs.py::test_T13_connection_loss_retry_and_collect` |
+| T13 | A17, A18 | R19, R20 | пробный проект; `probe_minute.py` | `run --reconnects 0`; после `prepare start` + 20 с — `SIGTERM` процессам `ssh` стенда (`ssh` выходит кодом `255`, как при обрыве); после `task start` + 10 с — снова; затем `collect` | `stand.log` — `retry prepare 1`, `prepare end 0`; `run` — код `2`, в выводе `stand.sh collect`, ВМ на месте; `collect` — код `0`, `task.xml` — 1 passed, ВМ удалена | облако | `cloud` | `test_runs.py::test_T13_connection_loss_retry_and_collect` |
 
 **Замеры на рабочей задаче** (этап 5, не сквозные; итог — `runs/<n>.md` stand-speed). Задача author-workspace —
 эталон того же кода: прогон 7 (2026-10-11), ≈ 31 мин, зелёный.
@@ -40,7 +40,7 @@
 | М | A | R | Действие | Ожидаемый результат |
 | --- | --- | --- | --- | --- |
 | М1 | A5 | R4, R6 | `up` сессии author-workspace (ветки прогона 7); правка одного файла `reports`; `test` с тестами задачи | от запуска `test` до кода ≤ 8 мин |
-| М2 | A12 | R11, R13, R15 | `run` author-workspace на SHA прогона 7, тариф по умолчанию, `--workers 4` | ≤ 15 мин от `run` до кода; исход каждого теста `task.xml`/`regression.xml` = прогону 7; `vm`: `m1.medium`, `cpus=4`, пик ≤ 7168 МБ |
+| М2 | A12 | R11, R13, R15 | `run` author-workspace на SHA прогона 7, тариф по умолчанию, `--workers 4` | ≤ 15 мин от `run` до кода; ветка тестов `test/stand-speed-m2` (спека, М2); множество `nodeid` и исход каждого (208: 205 passed, 3 skipped) = `task.xml` прогона 7; `vm`: `m1.medium`, `cpus=4`, пик ≤ 7168 МБ |
 
 **Ручные проверки сроков жизни** (владелец; после прогонов этапа 5 и на боевых прогонах — ВМ в кабинете A2 удалены):
 A6 — сессия без команд дольше `idle` выключена и удалена `reap`; A7 — брошенный `run` удалён `reap` после `idle`;
@@ -63,6 +63,9 @@ R17 — T11; R19, R20 — T13.
   время подготовки ВМ плавает, тест был бы нестабилен.
 - Раздел 4, OOM воркера: таймаут сессии pytest и код набора `2` — по разбору итогов, если случится.
 - Раздел 4, чистка не удалила ресурс: код `2` до тестов — просмотр кода на ревью.
+- R4, ложный `skip` после обрыва: SHA последней успешной сборки (`run/built/<репо>`) — просмотр кода на ревью.
+- R20, `collect` на выключенной ВМ и выбор из двух ВМ `run` (`--vm`) — просмотр кода и разбор, если случится;
+  сквозным не проверяется: два `run` и ожидание `idle` удвоили бы время приёмки.
 
 **Время и стоимость.** ≈ 15 мин двумя процессами pytest (сессия; остальное), ≈ 4 ₽: сессия (`test_session.py`) — подготовка ВМ ≈ 7 мин один раз (ВМ, Docker,
 образ `fakehost`; сборка пробного проекта — секунды), десять кругов с пробниками по ≈ 1 мин; одновременно — `test_runs.py`: регрессия (≈ 5 мин, своя ВМ,
