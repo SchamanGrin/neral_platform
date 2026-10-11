@@ -1,0 +1,322 @@
+<title>Шлюз LLM: infra-deploy</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;500;600&family=Unbounded:wght@500;700&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+  /* Макет: одна колонка отчёта ~70 знаков, широкие блоки схем и таблиц со своей прокруткой; сверху — сводка состояния. */
+  :root {
+    --bg: #f4f6f4;
+    --surface: #ffffff;
+    --fg: #17201c;
+    --muted: #5b6a63;
+    --line: #d7dfda;
+    --accent: #1f5f8b;
+    --ok: #1d7a46;
+    --warn: #a35a0b;
+    --wait: #6a6f86;
+    --ok-bg: #e3f2e9;
+    --warn-bg: #f8ecdc;
+    --wait-bg: #eceef4;
+    --code-bg: #eaefec;
+    --font-display: "Unbounded", "Golos Text", system-ui, sans-serif;
+    --font-body: "Golos Text", system-ui, -apple-system, "Segoe UI", sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #111614; --surface: #19201d; --fg: #e4ebe7; --muted: #9aaba2; --line: #2c3833;
+      --accent: #7fb6e0; --ok: #6fcf97; --warn: #f0b264; --wait: #a9aecb;
+      --ok-bg: #173226; --warn-bg: #3a2a14; --wait-bg: #232737; --code-bg: #1f2925;
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #111614; --surface: #19201d; --fg: #e4ebe7; --muted: #9aaba2; --line: #2c3833;
+    --accent: #7fb6e0; --ok: #6fcf97; --warn: #f0b264; --wait: #a9aecb;
+    --ok-bg: #173226; --warn-bg: #3a2a14; --wait-bg: #232737; --code-bg: #1f2925;
+    color-scheme: dark;
+  }
+  body { background: var(--bg); color: var(--fg); font: 16px/1.6 var(--font-body); }
+  .page { max-width: 980px; margin: 0 auto; padding-inline: 20px; padding-block: 40px 72px; display: grid; gap: 48px; }
+  .prose { max-width: 70ch; }
+  header { display: grid; gap: 14px; }
+  .eyebrow { font: 600 12px/1 var(--font-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+  h1 { font: 700 clamp(28px, 5vw, 42px)/1.12 var(--font-display); margin: 0; text-wrap: balance; letter-spacing: -.01em; }
+  h2 { font: 500 22px/1.25 var(--font-display); margin: 0 0 14px; text-wrap: balance; }
+  h3 { font: 600 17px/1.35 var(--font-body); margin: 22px 0 8px; }
+  p { margin: 0 0 12px; }
+  .lead { font-size: 18px; color: var(--fg); max-width: 68ch; }
+  .meta { color: var(--muted); font-size: 14px; }
+  code, .mono { font-family: var(--font-mono); font-size: .88em; }
+  code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+  a { color: var(--accent); }
+
+  .status { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+  .stat { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; display: grid; gap: 4px; min-width: 0; }
+  .stat b { font: 600 22px/1.2 var(--font-mono); font-variant-numeric: tabular-nums; }
+  .stat span { color: var(--muted); font-size: 14px; }
+
+  .pill { display: inline-block; font: 600 12px/1 var(--font-mono); padding: 5px 8px; border-radius: 999px; white-space: nowrap; }
+  .pill.ok { background: var(--ok-bg); color: var(--ok); }
+  .pill.warn { background: var(--warn-bg); color: var(--warn); }
+  .pill.wait { background: var(--wait-bg); color: var(--wait); }
+
+  .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+  table { border-collapse: collapse; width: 100%; font-size: 15px; }
+  th, td { text-align: left; vertical-align: top; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+  th { font: 600 12px/1.3 var(--font-mono); letter-spacing: .05em; text-transform: uppercase; color: var(--muted); background: var(--code-bg); }
+  tr:last-child td { border-bottom: 0; }
+  td.num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+  .diagram { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 16px; overflow-x: auto; }
+  .diagram pre.mermaid { margin: 0; background: transparent; }
+  figcaption { color: var(--muted); font-size: 14px; margin-top: 8px; }
+  figure { margin: 0; }
+
+  .scenarios { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+  .scenario { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 16px 18px; min-width: 0; }
+  .scenario h3 { margin-top: 0; }
+  .scenario .who { font: 600 12px/1 var(--font-mono); letter-spacing: .06em; text-transform: uppercase; color: var(--accent); margin-bottom: 8px; }
+  .scenario ol { margin: 0; padding-left: 20px; display: grid; gap: 4px; }
+  .scenario .result { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); font-size: 14px; color: var(--muted); }
+
+  ul.tight { margin: 0; padding-left: 20px; display: grid; gap: 6px; }
+  .next { border-left: 3px solid var(--warn); padding: 4px 0 4px 16px; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  @media (max-width: 480px) { th, td { padding: 8px 10px; } .page { gap: 36px; } }
+</style>
+
+<main class="page">
+  <header>
+    <div class="eyebrow">neral-reports-llm · задача infra-deploy · 7 октября 2026</div>
+    <h1>LLM-шлюз: окружение как код и выкатка</h1>
+    <p class="lead">Шлюз со всем окружением описан в репозитории: локально он поднимается одной командой, на сервер A2 Cloud выкатывается CI по вливу в ветку <code>stage</code>, сам проверяется и сам откатывается при сбое. Код написан, все проверки PR зелёные; осталось прогнать сквозные тесты и сделать первую выкатку на сервер.</p>
+    <p class="meta">Ветки: <code>reports-llm</code> — <code>feature/infra-deploy</code> (6d23cc6); <code>neral-e2e</code> — <code>test/infra-deploy</code>. Спека 0.13 и тесты утверждены владельцем.</p>
+  </header>
+
+  <section aria-labelledby="state">
+    <h2 id="state">Состояние</h2>
+    <div class="status">
+      <div class="stat"><span>Этап</span><b>4 из 7</b><span>реализация, код готов</span></div>
+      <div class="stat"><span>make check</span><b>7 / 7</b><span>групп проверок зелёные</span></div>
+      <div class="stat"><span>Сквозные тесты</span><b>36</b><span>написаны, не прогнаны на коде</span></div>
+      <div class="stat"><span>Ревью Codex</span><b>2,8 → 3,6</b><span>3 итерации, блокеров нет</span></div>
+    </div>
+
+    <h3>Этапы задачи</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Этап</th><th>Результат</th><th>Статус</th></tr></thead>
+        <tbody>
+          <tr><td>1. Спека и ресерч</td><td>спека 0.13: требования R1–R27, контракт проверки; ресерч В1–В22 (A2 Cloud, CI, TLS, мониторинг, миграции)</td><td><span class="pill ok">готово</span></td></tr>
+          <tr><td>2. Приёмка</td><td>каталог T1–T36, сквозные тесты в <code>neral-e2e</code>, обвязка проверена <code>lib.selfcheck</code></td><td><span class="pill ok">готово</span></td></tr>
+          <tr><td>3. Ревью Codex</td><td>3 итерации, зрелость 2,8 → 3,1 → 3,6; спека и тесты утверждены</td><td><span class="pill ok">готово</span></td></tr>
+          <tr><td>4. Реализация</td><td>каркас Go, мигратор, образ, compose, мониторинг, выкатка, CI; <code>make check</code> зелёный</td><td><span class="pill warn">код готов</span></td></tr>
+          <tr><td>5. Прогон тестов</td><td>сквозные тесты против кода: локальный стенд и тестовый сервер</td><td><span class="pill wait">ждёт разрешения</span></td></tr>
+          <tr><td>6. Исправления</td><td>круги в <code>fix/infra-deploy-n</code>, не больше трёх</td><td><span class="pill wait">впереди</span></td></tr>
+          <tr><td>7. PR</td><td><code>feature/infra-deploy</code> и <code>test/infra-deploy</code> в <code>main</code> вместе</td><td><span class="pill wait">по команде</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section aria-labelledby="solution" class="prose">
+    <h2 id="solution">Решение</h2>
+    <p>Машину владелец готовит один раз вручную по <code>deploy/README.md</code>: ВМ в портале A2, Docker, пользователь <code>deploy</code>, отдельный диск данных в <code>/srv/gateway</code>, запись DNS. Всё остальное — код в репозитории шлюза, и единая точка входа для человека и CI — <code>make</code>.</p>
+    <ul class="tight">
+      <li><b>Шлюз.</b> Каркас на Go без сторонних библиотек, кроме <code>pgx</code>: <code>/health</code>, <code>/metrics</code>, <code>/v1/models</code> с проверкой ключа потребителя. Образ distroless, без shell, не от root.</li>
+      <li><b>Вход.</b> Caddy с сертификатом Let's Encrypt для <code>gw.neral.ru</code>; наружу открыты только <code>/health</code> и <code>/v1/*</code>, потоки SSE идут без буферизации.</li>
+      <li><b>База.</b> Postgres 18 со сжатием <code>lz4</code>. Миграции — SQL в бинаре, только вперёд, каждая в своей транзакции; перед новыми миграциями снимок базы уходит в S3 A2, хранятся 10 последних.</li>
+      <li><b>Мониторинг.</b> Prometheus и Alertmanager на том же сервере: шлюз и Postgres недоступны, диск заполнен на 70 и 90%, сертификат истекает. Канал оповещений подключается позже одной правкой.</li>
+      <li><b>Выкатка.</b> Образ собирается на раннере GitHub и уходит на сервер по SSH без реестра. Каждая версия ложится в свой каталог и включается атомарно; при любом сбое — откат на подтверждённую версию.</li>
+      <li><b>Доступ.</b> Хранилища без шифрования, на закрытых ключах: бакет приватный, ключи только у шлюза и в секретах GitHub, база снаружи недоступна.</li>
+    </ul>
+
+    <h3>Решения владельца, определившие задачу</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Вопрос</th><th>Решение</th></tr></thead>
+        <tbody>
+          <tr><td>Подготовка машины</td><td>вручную, вне git: ВМ, ключи, Docker — через портал A2</td></tr>
+          <tr><td>Выкатка</td><td>полностью в CI; PR в <code>stage</code> — проверки, влив — выкатка</td></tr>
+          <tr><td>Сборка</td><td>на раннерах GitHub, пока доступны; на сервер — готовый образ</td></tr>
+          <tr><td>Домен и TLS</td><td><code>gw.neral.ru</code>, доступ по ключу; запись DNS — вручную</td></tr>
+          <tr><td>Postgres</td><td>18 вместо 16 из проекта</td></tr>
+          <tr><td>Бэкапы</td><td>регулярных нет; снимок перед миграциями — в S3</td></tr>
+          <tr><td>Приёмка</td><td>сквозные тесты в отдельном репозитории <code>neral-e2e</code></td></tr>
+          <tr><td>Сборка и скачивание</td><td>только по команде владельца, не агентом</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section aria-labelledby="schemes">
+    <h2 id="schemes">Схемы взаимодействия</h2>
+
+    <figure>
+      <div class="diagram">
+<pre class="mermaid">
+flowchart LR
+  R["neral-reports<br/>(потребитель)"] -- "HTTPS, Bearer-ключ" --> C
+  subgraph S["Сервер A2 Cloud · проект compose neral-gw"]
+    C["Caddy<br/>TLS gw.neral.ru<br/>наружу: /health, /v1/*"] -- "проброс без буфера" --> G["gateway<br/>Go, distroless"]
+    M["migrate<br/>одноразовый"] --> P[("Postgres 18<br/>/srv/gateway")]
+    G --> P
+    PR["Prometheus"] -. "/metrics" .-> G
+    PR -. "pg_up" .-> PE["postgres-exporter"] --> P
+    PR -. "диск" .-> NE["node-exporter"]
+    PR -. "срок сертификата" .-> BB["blackbox-exporter"] --> C
+    PR --> AM["Alertmanager<br/>канал — позже"]
+  end
+  M -- "снимок перед миграцией<br/>(rclone, sha256)" --> S3[("S3 A2<br/>snapshots/, 10 последних")]
+</pre>
+      </div>
+      <figcaption>Работающий сервер. Наружу открыты только 80 и 443 у Caddy; всё остальное — во внутренней сети compose.</figcaption>
+    </figure>
+
+    <figure style="margin-top: 28px">
+      <div class="diagram">
+<pre class="mermaid">
+flowchart LR
+  D["Ветка задачи"] -- "PR в stage<br/>по команде владельца" --> PRC["stage-pr<br/>make check + make build"]
+  PRC -- "зелёный" --> MERGE["Влив в stage"]
+  MERGE --> CI["stage-deploy<br/>make build → make deploy"]
+  CI -- "docker save | ssh" --> SRV["Сервер<br/>/srv/gateway/deploy"]
+  CI -- "дымовые проверки по HTTPS" --> GW["gw.neral.ru"]
+</pre>
+      </div>
+      <figcaption>Поставка: PR в <code>stage</code> только проверяет, влив выкатывает. Одна выкатка за раз; ожидающая заменяется более новой.</figcaption>
+    </figure>
+
+    <figure style="margin-top: 28px">
+      <div class="diagram">
+<pre class="mermaid">
+flowchart TD
+  A(["make deploy"]) --> REC{"current ≠ confirmed?<br/>прерванная выкатка"}
+  REC -- "да" --> R1["recover: вернуть confirmed"] --> CH
+  REC -- "нет" --> CH["check-host<br/>Docker, диск данных, место"]
+  CH -- "не готова" --> STOP1(["стоп до изменений"])
+  CH --> TR["transfer<br/>релиз в releases/тег, образ"]
+  TR --> MG["migrate<br/>снимок в S3 → миграции"]
+  MG -- "сбой" --> STOP2(["стоп: рабочая версия не тронута"])
+  MG --> SW["switch<br/>атомарно current → релиз"]
+  SW --> UP["up<br/>контейнеры здоровы"]
+  UP --> SM["smoke<br/>/health, ключ, /metrics = 404"]
+  UP -- "сбой" --> RB["rollback на confirmed"]
+  SM -- "сбой" --> RB
+  SM --> CF(["confirm: confirmed = тег"])
+</pre>
+      </div>
+      <figcaption>Этапы выкатки. Каждый по завершении печатает <code>deploy: phase=&lt;этап&gt;</code>; до переключения сбой ничего не меняет, после — откатывает.</figcaption>
+    </figure>
+
+    <figure style="margin-top: 28px">
+      <div class="diagram">
+<pre class="mermaid">
+flowchart LR
+  ROOT["Корневой репозиторий<br/>процесс, решения, бэклог"] -.-> LLM
+  SPEC["neral-reports<br/>спецификация 1.3"] -- "источник истины" --> LLM["neral-reports-llm<br/>tasks/infra-deploy, код"]
+  LLM -- "контракт проверки" --> E2E["neral-e2e<br/>сквозные тесты T1–T36"]
+  E2E -- "make up / deploy, HTTPS, Docker, S3" --> LLM
+  E2E -- "тестовый сервер<br/>Docker-in-Docker + SSH" --> FH["fakehost"]
+</pre>
+      </div>
+      <figcaption>Репозитории задачи. Тесты проверяют шлюз снаружи и знают о нём только контракт из спеки.</figcaption>
+    </figure>
+  </section>
+
+  <section aria-labelledby="scenarios">
+    <h2 id="scenarios">Пользовательские сценарии</h2>
+    <div class="scenarios">
+      <article class="scenario">
+        <div class="who">Владелец</div>
+        <h3>Выкатить новую версию</h3>
+        <ol>
+          <li>Даёт команду открыть PR в <code>stage</code>.</li>
+          <li>CI прогоняет <code>make check</code> и сборку; результат — в PR.</li>
+          <li>Вливает PR.</li>
+          <li>CI собирает образ, выкатывает, проверяет <code>gw.neral.ru</code>.</li>
+        </ol>
+        <p class="result">Через несколько минут работает новая версия; если проверки не прошли — прежняя, выкатка красная.</p>
+      </article>
+      <article class="scenario">
+        <div class="who">Владелец</div>
+        <h3>Подготовить или пересоздать машину</h3>
+        <ol>
+          <li>Создаёт ВМ и диск данных в портале A2, ставит Docker по <code>deploy/README.md</code>.</li>
+          <li>Добавляет запись A и секреты GitHub (адрес, ключ хоста, ключи S3).</li>
+          <li>Проверяет: <code>ssh deploy@IP bash -s &lt; deploy/check-host.sh</code>.</li>
+          <li>Перезапускает последнюю выкатку <code>stage</code>.</li>
+        </ol>
+        <p class="result">Данные на прежнем диске сохраняются; при смене IP — правка записи A и двух секретов.</p>
+      </article>
+      <article class="scenario">
+        <div class="who">Сервис отчётов</div>
+        <h3>Обратиться к шлюзу</h3>
+        <ol>
+          <li>Отправляет запрос на <code>https://gw.neral.ru/v1/…</code> с <code>Authorization: Bearer &lt;ключ&gt;</code>.</li>
+          <li>Caddy пропускает только <code>/health</code> и <code>/v1/*</code>.</li>
+          <li>Шлюз сверяет SHA-256 ключа.</li>
+        </ol>
+        <p class="result">Верный ключ — 200; нет или неверный — 401 <code>unauthorized</code>. Путь к провайдерам моделей — шаг 1 плана.</p>
+      </article>
+      <article class="scenario">
+        <div class="who">Разработчик</div>
+        <h3>Добавить миграцию схемы</h3>
+        <ol>
+          <li>Кладёт <code>migrations/0002_&lt;имя&gt;.sql</code>, совместимую с прошлой версией шлюза.</li>
+          <li><code>make schema</code> обновляет эталон, <code>make check</code> проверяет.</li>
+          <li><code>make build && make migrate</code> на локальном стенде.</li>
+        </ol>
+        <p class="result">Снимок уходит в S3 до миграции; правка уже выкаченной миграции или нетранзакционная операция — отказ.</p>
+      </article>
+      <article class="scenario">
+        <div class="who">Разработчик</div>
+        <h3>Работать локально</h3>
+        <ol>
+          <li><code>make build</code> — образ (по команде владельца).</li>
+          <li><code>make up</code> — тот же compose с локальным CA и S3 Versity.</li>
+          <li><code>make test</code> — дымовые проверки; <code>make down</code> / <code>make clean</code>.</li>
+        </ol>
+        <p class="result">Стенд на <code>https://localhost:8443</code>; данные переживают <code>down</code>, удаляются <code>clean</code>.</p>
+      </article>
+      <article class="scenario">
+        <div class="who">Дежурный</div>
+        <h3>Разобраться со сбоем</h3>
+        <ol>
+          <li>Alertmanager показывает <code>GatewayDown</code>, <code>PostgresDown</code>, <code>DiskUsage*</code> или <code>CertExpiringSoon</code>.</li>
+          <li>Логи: <code>dc logs gateway</code> из <code>/srv/gateway/deploy/current</code>.</li>
+          <li>При необходимости — ручной откат или восстановление снимка по <code>deploy/README.md</code>.</li>
+        </ol>
+        <p class="result">Канал доставки оповещений (почта, Telegram) ещё не подключён — оповещения видны в Alertmanager.</p>
+      </article>
+    </div>
+  </section>
+
+  <section aria-labelledby="venv" class="prose">
+    <h2 id="venv">Окружение Python для тестов</h2>
+    <p>В проекте одно виртуальное окружение — <code>e2e/.venv</code>, 35 МБ. Других нет ни в шлюзе, ни на сервере, ни в образе: шлюз написан на Go и Python не использует.</p>
+    <ul class="tight">
+      <li><b>Откуда.</b> Его создал агент на этапе 2, когда понадобилось запускать сквозные тесты: <code>python3 -m venv .venv</code> и установка двух пакетов из <code>e2e/requirements.txt</code> — <code>pytest 9.1.1</code> и <code>httpx 0.28.1</code>. Это было до правила «первое скачивание — только по команде владельца»; теперь пересоздавать окружение — тоже по команде владельца.</li>
+      <li><b>Зачем.</b> Сквозные тесты написаны на Python: <code>pytest</code> их запускает, <code>httpx</code> обращается к шлюзу так же, как будет обращаться сервис отчётов. Ставить пакеты в системный Python Ubuntu 24.04 запрещено (он помечен как внешне управляемый, PEP 668), а отдельное окружение не задевает систему и закрепляет версии.</li>
+      <li><b>Где не участвует.</b> В git его нет (<code>.gitignore</code>), на сервер и в образ шлюза оно не попадает. Удалить можно в любой момент; восстанавливается командой из <code>e2e/README.md</code>: <code>python3 -m venv .venv &amp;&amp; .venv/bin/pip install -r requirements.txt</code>.</li>
+    </ul>
+  </section>
+
+  <section aria-labelledby="next" class="prose">
+    <h2 id="next">Что дальше</h2>
+    <div class="next">
+      <ul class="tight">
+        <li><b>Прогон сквозных тестов</b> (этап 5): нужно разрешение владельца — скачает образы Caddy, Alertmanager, экспортёров и соберёт варианты образа шлюза.</li>
+        <li><b>Первая выкатка в A2</b>: подготовка машины по <code>deploy/README.md</code>, секреты GitHub, запись A <code>gw.neral.ru</code>; затем боевые тесты T31–T33.</li>
+        <li><b>PR</b> <code>feature/infra-deploy</code> и <code>test/infra-deploy</code> — после зелёного прогона, по команде владельца; вместе с ними вливаются <code>docs/spec-approval</code> и <code>docs/storage-access</code>.</li>
+      </ul>
+    </div>
+    <h3>Риски</h3>
+    <ul class="tight">
+      <li>Доступность SSH сервера A2 с раннеров GitHub проверится только первой выкаткой; запасной путь — свой раннер в РФ.</li>
+      <li>Порог диска и срок сертификата проверены только тестами правил (<code>promtool</code>), не вживую.</li>
+      <li>Пересоздание ВМ меняет публичный IP: шлюз недоступен по домену до правки записи A.</li>
+    </ul>
+  </section>
+</main>
