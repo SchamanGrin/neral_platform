@@ -131,6 +131,11 @@ test_env() {
   E2E_REPO=$RUN/$TASK_TREE
   export REPORTS_REPO DEVOPS_REPO DEMO_REPO GATEWAY_REPO E2E_REPO
   load_recipe
+  # платный прогон: stand.sh --live-env кладёт LLM_* и E2E_LIVE_* в файл на ВМ
+  if [[ -f $RUN/live.env ]]; then
+    while IFS= read -r kv; do [[ -n $kv ]] && export "${kv?}"; done <"$RUN/live.env"
+    export E2E_LIVE=1
+  fi
   if has_fn test_env_vars; then
     while IFS= read -r kv; do [[ -n $kv ]] && export "${kv?}"; done < <(cd "$(tree "$PROJECT")" && test_env_vars)
   fi
