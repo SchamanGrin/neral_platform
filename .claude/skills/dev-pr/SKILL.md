@@ -7,7 +7,7 @@ disable-model-invocation: true
 # Этап 7. PR
 
 Результат: открытый PR `feature/<задача>` → `main` на GitHub в каждом затронутом репозитории
-(`SchamanGrin/neral-demo`, `neral-reports`, `neral-reports-llm`; удалённый — `git -C <репо> remote -v`) и PR
+(`SchamanGrin/neral-demo`, `neral-reports`, `neral-gw`; удалённый — `git -C <репо> remote -v`) и PR
 `test/<задача>` → `main` в `neral-e2e`; вливаются вместе.
 Общий порядок — скилл `dev-pipeline`.
 

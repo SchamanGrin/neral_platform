@@ -1,1 +1,1 @@
-../reports-llm/docs/design.md
+../gw/docs/design.md
