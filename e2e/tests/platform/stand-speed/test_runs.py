@@ -8,6 +8,7 @@
 import os
 import re
 import signal
+import subprocess
 import time
 
 import pytest
@@ -27,11 +28,16 @@ def test_T11_regression_touched_projects_only(stand, a2, tmp_path):
     commit(reports, "stand-speed-probe.txt", "код reports")
     gw = clone(os.environ.get("GW_REPO", e2e_repo().parent / "gw"), tmp_path / "gw", "ss-tasks")
     commit(gw, "tasks/stand-speed-probe/README.md", "только документы задачи")
-    st = Stand(stand, task, env={"REPORTS_REPO": str(reports), "GW_REPO": str(gw)})
+    # код меняется и в demo; регрессия — из `main` neral-e2e: нет там `tests/demo` — явный пропуск, не отказ
+    demo = clone(repos_env()["DEMO_REPO"], tmp_path / "demo", "ss-code")
+    commit(demo, "stand-speed-probe.txt", "код demo")
+    demo_suite = subprocess.run(["git", "-C", str(e2e_repo()), "ls-tree", "-d", "main", "tests/demo"],
+                                capture_output=True, text=True).stdout.strip()
+    st = Stand(stand, task, env={"REPORTS_REPO": str(reports), "GW_REPO": str(gw), "DEMO_REPO": str(demo)})
     out = tmp_path / "out"
     with guarded(a2) as g:
         g.own(task)
-        r = st.start("run", out, "--repo", "reports=ss-code", "--repo", "gw=ss-tasks", "--tests", TESTS_BRANCH,
+        r = st.start("run", out, "--repo", "reports=ss-code", "--repo", "gw=ss-tasks", "--repo", "demo=ss-code", "--tests", TESTS_BRANCH,
                      "--no-check", *probe("probe_ok.py"))
         r.wait_for(lambda: step_times(out).get("vm", {}).get("code") == "0", timeout=1200, what="vm end 0")
         r.signal(signal.SIGINT)
@@ -39,9 +45,12 @@ def test_T11_regression_touched_projects_only(stand, a2, tmp_path):
     log = stand_log(out)
     head = re.search(r"регрессия ([^,]+),", log)
     assert head, "в stand.log нет заголовка прогона с составом регрессии"
-    assert head.group(1).split() == ["reports"], \
-        f"регрессия: {head.group(1)!r}, ожидался только reports (код изменён в нём)"
+    want = ["reports", "demo"] if demo_suite else ["reports"]
+    assert head.group(1).split() == want, f"регрессия: {head.group(1)!r}, ожидалось {want} (код изменён в них)"
     assert "regression skip gw: код = main" in log, "в stand.log нет пропуска регрессии gw"
+    if not demo_suite:
+        assert "regression skip demo: нет tests/demo в main neral-e2e" in log, \
+            "в stand.log нет пропуска регрессии demo без каталога тестов"
 
 
 def test_T13_connection_loss_retry_and_collect(stand, a2, tmp_path):
@@ -80,10 +89,15 @@ def test_T13_connection_loss_retry_and_collect(stand, a2, tmp_path):
 
 def _drop_ssh(r, where: str):
     r.wait_for(lambda: bool(r.ssh_pids()), timeout=120, what=f"процесс ssh стенда ({where})")
-    # только установленные сеансы: ssh, получивший SIGTERM до соединения, выходит 143, а не 255
-    first = set(r.ssh_pids())
-    time.sleep(3)
-    pids = sorted(first & set(r.ssh_pids())) or r.ssh_pids()
+    # только установленные сеансы — ssh, живущий ≥ 3 с: получивший SIGTERM до соединения выходит 143, а не 255
+    pids: list[int] = []
+
+    def settled() -> bool:
+        first = set(r.ssh_pids())
+        time.sleep(3)
+        pids[:] = sorted(first & set(r.ssh_pids()))
+        return bool(pids)
+    r.wait_for(settled, timeout=120, what=f"сеанс ssh стенда старше 3 с ({where})")
     step("обрыв ssh на %s: SIGTERM процессам ssh стенда (%d шт.)", where, len(pids))
     for pid in pids:
         try:
