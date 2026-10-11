@@ -22,7 +22,7 @@
 GitHub (I4).
 
 ## Чек-лист
-- [ ] 1. Ресерч `research.md`
+- [x] 1. Ресерч `research.md`
 - [ ] 1. Спека `spec.md`
 - [ ] 2. Каталог `acceptance.md` + сквозные тесты в `neral-e2e` красные
 - [ ] 3. Ревью Codex (итераций: ), журнал `reviews/README.md`
