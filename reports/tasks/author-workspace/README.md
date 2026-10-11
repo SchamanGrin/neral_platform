@@ -4,7 +4,7 @@
 | --- | --- |
 | Репозитории | ведущий: `reports`; затронуты: `neral-e2e` (приёмка) |
 | Этап | 7 — завершён: PR влиты 2026-10-11 |
-| Статус | влито |
+| Статус | влита |
 | Следующий шаг | — (A28 — владелец сам, на следующем отчёте; протокол — `runs/`) |
 | Ветки | все влиты и удалены (2026-10-11): `docs/`, `feature/`, `fix/author-workspace-1`, `fix/author-workspace-2`; `neral-e2e`: `test/author-workspace`, `chore/stand-live` |
 | PR | https://github.com/SchamanGrin/neral-reports/pull/4, https://github.com/SchamanGrin/neral-e2e/pull/4 |
