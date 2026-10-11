@@ -18,6 +18,7 @@ from pathlib import Path, PurePosixPath
 
 import anyio
 import jsonschema
+import yaml
 from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
@@ -197,10 +198,23 @@ def _invalid(errors: list[dict]) -> Problem:
     return Problem(422, "package_invalid", f"пакет не прошёл проверку: ошибок {len(errors)}", errors=errors)
 
 
+def _raw_report(root: Path) -> dict | None:
+    """`report.yaml` как есть, до проверки пакета; не читается — `None` (ошибку покажет `validate`)."""
+    try:
+        rep = yaml.safe_load((root / "report.yaml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return None
+    return rep if isinstance(rep, dict) else None
+
+
 def draft_source(inst, p: auth.Principal, report: dict) -> str:
-    """Источник черновика: `source.name` пакета или единственный источник инсталляции (R35 — до прогона)."""
+    """Источник черновика: `source.name` пакета, иначе единственный открытый ключу, иначе единственный источник
+    инсталляции (R35 — до прогона). Выбранный источник записывается в версию — прогоны берут его оттуда."""
     name = (report.get("source") or {}).get("name")
     if not name:
+        mine = [s for s in (inst.sources or {}) if p.may_source(s)]
+        if len(mine) == 1:
+            return mine[0]
         try:
             name, _ = sources.pick(inst, report)
         except sources.SourceConfigError as e:
@@ -252,6 +266,9 @@ def _create_draft(p: auth.Principal, body: dict, base: str) -> dict:
             f = root / rel
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_bytes(data)
+        pre = _raw_report(root)
+        if pre is not None and isinstance(pre.get("source"), dict) and isinstance(pre["source"].get("name"), str):
+            draft_source(inst, p, pre)                   # права на источник — до проверки пакета (R35)
         v = validate(root)
         if not v["ok"]:
             raise _invalid(_rel_errors(v["errors"], root))

@@ -26,9 +26,9 @@ def render() -> str:
         quota = []
         try:
             for inst in config.installations():
-                q = inst.limit("storage_quota_bytes")
-                if q:
-                    quota.append((inst.id, min(storage_used(c, inst.id) / float(q), 1.0)))
+                lim = inst.limit("storage_quota_bytes")
+                if lim:
+                    quota.append((inst.id, min(storage_used(c, inst.id) / float(lim), 1.0)))
         except config.ConfigError:
             pass
     out = ["# HELP reports_runs_total Завершённые и текущие прогоны по статусу.", "# TYPE reports_runs_total counter"]

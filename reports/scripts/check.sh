@@ -30,8 +30,31 @@ py_in() {
       -r requirements.lock && $script"
 }
 
+# pg_up <имя>: чистый Postgres 16 в своей сети <имя> (контейнер — то же имя); ждать готовности
+pg_up() {
+  local i
+  docker network create "$1" >/dev/null
+  docker run -d --rm --name "$1" --network "$1" -e POSTGRES_PASSWORD=schema "$IMG_PG16" >/dev/null
+  for ((i = 0; i < 60; i++)); do
+    docker exec "$1" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  return 1
+}
+pg_down() {
+  docker rm -f "$1" >/dev/null 2>&1 || true
+  docker network rm "$1" >/dev/null 2>&1 || true
+}
+pg_env() { echo --network "$1" -e PGHOST="$1" -e PGUSER=postgres -e PGPASSWORD=schema -e PGDATABASE=postgres; }
+
+# модульные тесты; тесты с базой сервиса (REPORTS_TEST_DB=1, author-workspace W16) — на чистом Postgres
 python_checks() {
-  py_in 'python -m unittest discover -s tests -t . -q'
+  local name="reports-unit-$$"
+  # shellcheck disable=SC2064 # имя фиксируется сейчас
+  trap "pg_down $name" RETURN
+  pg_up "$name" || return 1
+  # shellcheck disable=SC2046 # аргументы docker run — словами
+  py_in 'python -m unittest discover -s tests -t . -q' -e REPORTS_TEST_DB=1 $(pg_env "$name")
 }
 
 openapi_check() { # контракт сервиса — валидный OpenAPI 3.2 (схема OAS 3.2 от 2025-09-17, service/oas-3.2.schema.json)
@@ -98,17 +121,12 @@ workflow_checks() {
 
 # Схема после всех миграций на чистом Postgres (reports-service migrate) — как scripts/schema-dump.sh
 render_schema() {
-  local name="reports-schema-$$" net="reports-schema-$$" i
-  docker network create "$net" >/dev/null
-  docker run -d --rm --name "$name" --network "$net" -e POSTGRES_PASSWORD=schema "$IMG_PG16" >/dev/null
-  # shellcheck disable=SC2064 # имена фиксируются сейчас
-  trap "docker rm -f $name >/dev/null 2>&1; docker network rm $net >/dev/null 2>&1 || true" RETURN
-  for ((i = 0; i < 60; i++)); do
-    docker exec "$name" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1 && break
-    sleep 1
-  done
-  py_in 'python -m neral_reports_service.cli migrate >/dev/null' --network "$net" -e PGHOST="$name" -e PGUSER=postgres \
-    -e PGPASSWORD=schema -e PGDATABASE=postgres || return 1
+  local name="reports-schema-$$"
+  # shellcheck disable=SC2064 # имя фиксируется сейчас
+  trap "pg_down $name" RETURN
+  pg_up "$name" || return 1
+  # shellcheck disable=SC2046 # аргументы docker run — словами
+  py_in 'python -m neral_reports_service.cli migrate >/dev/null' $(pg_env "$name") || return 1
   echo "-- Эталон схемы reports после всех миграций (scripts/schema-dump.sh). Не править руками."
   docker exec "$name" pg_dump -U postgres -d postgres --schema-only --no-owner --no-privileges -n reports |
     grep -v '^-- Dumped \|^SET \|^SELECT pg_catalog.set_config\|^\\restrict\|^\\unrestrict' | cat -s
