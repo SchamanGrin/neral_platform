@@ -66,4 +66,5 @@ start|end|skip [код]`, `reconnect <n>`); `task.log`/`task.xml`, `regression.l
 - `reports` — `make venv WHEELS=`, `make build` (браузер скачивается на ВМ), `make check`; тестам — `REPORTS_TAG`, `REPORTS_CHROME`.
 - `demo` — `build`: `./deploy.sh` (одноразовый `.env`, данные всех сценариев, ~15 мин) и образ браузерных тестов;
   `check`: pytest `gen` и Playwright `e2e`, отчёт — `check/playwright-report/`.
-- `reports-llm` — появится с первым этапом 5 его задачи.
+- `reports-llm` — `build`: `make build` (образ шлюза, прогрев слоёв и модулей Go), `check`: `make check` (инструменты —
+  в контейнерах проекта); тестам — `GATEWAY_TAG`, путь `GATEWAY_REPO` задаёт стенд.
