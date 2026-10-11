@@ -1,6 +1,6 @@
 # stand-speed — каталог приёмки
 
-Спека 0.6. Сквозные тесты проверяют, что механизмы работают, — на пробниках, без ожиданий по часам; скорость —
+Спека 0.7. Сквозные тесты проверяют, что механизмы работают, — на пробниках, без ожиданий по часам; скорость —
 замерами М1, М2 на прогоне рабочей задачи; сроки жизни ВМ (A6–A8) — вручную (решения владельца 2026-10-11). Тесты — `neral-e2e`, ветка `test/stand-speed`,
 `tests/platform/stand-speed/`. Проверяемая система — команда `stand/a2/stand.sh` из рабочего дерева `E2E_REPO` (до
 влива — копия ветки `feature/stand-speed`) и облако A2: облако читается через API (ключ тестового проекта, только
@@ -30,9 +30,9 @@
 | T8 | A9 | R10; раздел 3 (коды `test`) | сессия; круг с `probe_slow.py` идёт (`task start`) | второй `test`; затем `SIGINT` первому | второй — код `2`, «круг идёт»; первый — код `130`, `task.log` привезён; ВМ сессии на месте | облако | `cloud` | `test_session.py::test_T8_second_test_and_interrupt` |
 | T9 | A13 | R2 | итоги T1–T8 | поиск в выводе всех команд, итогах и каталоге сессии | нет значения ключа API, id проекта, адресов и id ВМ (тест узнаёт их из API во время модуля); `~/.ssh/known_hosts` разработчика не изменился | облако (итоги) | `cloud` | `test_session.py::test_T9_no_secrets_ips_ids` |
 | T10 | A9 | R1 | сессия | `down` | код `0`; ВМ сессии нет; `status` её не показывает; `known_hosts` сессии удалён | облако | `cloud` | `test_session.py::test_T10_down_deletes_session` |
-| T11 | A15 | R17 | клоны: `reports` `ss-code` — коммит вне `tasks/`; `gw` `ss-tasks` — коммит только в `tasks/` | `run --repo reports=ss-code --repo gw=ss-tasks` без `--regression`; после `vm end 0` — `SIGINT` | заголовок прогона: регрессия — только `reports` (каталог `tests/reports` есть); `stand.log` — `regression skip gw: код = main`; ВМ удалена | облако | `cloud` | `test_runs.py::test_T11_regression_touched_projects_only` |
+| T11 | A15 | R17 | клоны: `reports` и `demo` `ss-code` — коммит вне `tasks/`; `gw` `ss-tasks` — коммит только в `tasks/` | `run --repo reports=ss-code --repo gw=ss-tasks --repo demo=ss-code` без `--regression`; после `vm end 0` — `SIGINT` | заголовок прогона: регрессия — `reports` (и `demo`, если в `main` `neral-e2e` есть `tests/demo`); `stand.log` — `regression skip gw: код = main`; без `tests/demo` — `regression skip demo: нет tests/demo в main neral-e2e`; ВМ удалена | облако | `cloud` | `test_runs.py::test_T11_regression_touched_projects_only` |
 | T12 | A14 | R16 | корневой (`ROOT_REPO`), `neral-e2e`, `neral-devops` | чтение документов | `dev-test-fix` и README стенда содержат `stand.sh up`, `test`, `down`, `run`; README — `--workers`; паспорт `servers/a2-test` — `m1.medium` и сессии | документы | — | `test_docs.py::test_T12_process_uses_session` |
-| T13 | A17, A18 | R19, R20 | пробный проект; `probe_minute.py` | `run --reconnects 0`; после `prepare start` + 20 с — `SIGTERM` процессам `ssh` стенда установленных сеансов (`ssh` выходит кодом `255`, как при обрыве; замер OpenSSH 9.6); после `task start` + 10 с — снова; затем `collect` | `stand.log` — `retry prepare 1`, `prepare end 0`; `run` — код `2`, в выводе `stand.sh collect`, ВМ на месте; `collect` — код `0`, `task.xml` — 1 passed, ВМ удалена | облако | `cloud` | `test_runs.py::test_T13_connection_loss_retry_and_collect` |
+| T13 | A17, A18 | R19, R20 | пробный проект; `probe_minute.py` | `run --reconnects 0`; после `prepare start` + 20 с — `SIGTERM` процессам `ssh` стенда сеанса старше 3 с (`ssh` выходит кодом `255`, как при обрыве; замер OpenSSH 9.6); после `task start` + 10 с — снова; затем `collect` | `stand.log` — `retry prepare 1`, `prepare end 0`; `run` — код `2`, в выводе `stand.sh collect`, ВМ на месте; `collect` — код `0`, `task.xml` — 1 passed, ВМ удалена | облако | `cloud` | `test_runs.py::test_T13_connection_loss_retry_and_collect` |
 
 **Замеры на рабочей задаче** (этап 5, не сквозные; итог — `runs/<n>.md` stand-speed). Задача author-workspace —
 эталон того же кода: прогон 7 (2026-10-11), ≈ 31 мин, зелёный.
@@ -65,6 +65,8 @@ R17 — T11; R19, R20 — T13.
 - Раздел 4, чистка не удалила ресурс: код `2` до тестов — просмотр кода на ревью.
 - R4, ложный `skip` после обрыва: SHA последней успешной сборки (`run/built/<репо>`) — просмотр кода на ревью.
 - R4 `fakehost`, R3 `KEEP`, R17 `REG_DIR`, R20 `lost=1` и суффикс имени ВМ — просмотр кода на ревью (ревью it2).
+- R20, `lost=1`: `run` с потерей связи, `collect` позже `idle` — ВМ на месте, итоги привезены (владелец, на боевом
+  прогоне, если случится; ревью it3, W23).
 - R20, `collect` на выключенной ВМ и выбор из двух ВМ `run` (`--vm`) — просмотр кода и разбор, если случится;
   сквозным не проверяется: два `run` и ожидание `idle` удвоили бы время приёмки.
 
