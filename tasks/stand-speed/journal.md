@@ -193,3 +193,17 @@
 
 - **Решения:** владелец — ручные A6–A8: ВМ в кабинете A2 нет; «можно делать pr».
 - **Дальше:** `/clear`, этап 7 — `dev-pr`.
+
+## 2026-10-11 · Этап 7. Подготовка PR — `main` ушёл вперёд · ветки `neral-e2e` `feature/stand-speed`, `neral-devops` `docs/stand-speed`
+
+- **Сделано:** `dev-pr-check`: чисто — корневой `feature/stand-speed` `880313b`, `neral-e2e` `feature/stand-speed`
+  `69fef92`, `neral-devops` `docs/stand-speed` `176f02b`. `main` ушёл вперёд: `neral-e2e` — 14 коммитов (`--live-env`
+  стенда из `chore/stand-live`, набор `tests/reports/author-workspace`), `neral-devops` — 2 (Caddyfile `a2-demo`).
+  Влит свежий `main`: `neral-devops` `1d674ac` — без конфликтов; `neral-e2e` `e032469` — конфликт в `stand/a2/stand.sh`,
+  `README.md`: `--live-env` перенесён в код сессий — флаг у `run` и `test` (у `test` — на один круг: без флага файл
+  с ВМ удаляется), маска значений — в `build_mask` для всех режимов, файл на ВМ — при каждой доставке кода. Разбор
+  файла — тот же, что в `main`; маска проверена локально на подставном файле. Повторный `dev-pr-check`: чисто —
+  `neral-e2e` `e032469`, `neral-devops` `1d674ac`.
+- **Проблемы:** прогоны `runs/1–3` сделаны до влива и для `e032469` недействительны (`dev-pr`, допуск).
+- **Дальше:** по «да» владельца — сквозные тесты задачи `tests/platform/stand-speed` против `e032469` (≈ 15–35 мин,
+  ≈ 4–10 ₽), файл `runs/4.md`; затем push и PR `neral-e2e`, `neral-devops`; корневой — влив по команде.

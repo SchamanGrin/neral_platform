@@ -4,8 +4,8 @@
 | --- | --- |
 | Репозитории | ведущий: корневой (процесс); затронуты: `neral-e2e` (`stand/a2/`), `neral-devops` (паспорт `servers/a2-test/`) |
 | Этап | 5 — завершён: М1 3:54, М2 21:33 (итоги = эталон), регрессия механизмов стенда зелёная |
-| Статус | этап 5 завершён — ворота PR |
-| Следующий шаг | `/clear`, этап 7 — `dev-pr` (команда владельца дана): `dev-pr-check`, PR `neral-e2e` `feature/stand-speed`, корневой `feature/stand-speed`, `neral-devops` `docs/stand-speed`; после влива — убрать ветки и копии `test/stand-speed-m2` |
+| Статус | этап 7 — `main` влит в ветки, нужен повторный прогон задачи |
+| Следующий шаг | по «да» владельца — `tests/platform/stand-speed` против `neral-e2e` `e032469` (`runs/4.md`), затем push и PR `neral-e2e`, `neral-devops`; корневой — влив по команде; после — убрать ветки и копии `test/stand-speed-m2` |
 | Ветки | корневой: `docs/stand-speed`, `feature/stand-speed`; `neral-e2e`: `test/stand-speed`, `feature/stand-speed`; `neral-devops`: `docs/stand-speed`; замер М1/М2 — `test/stand-speed-m2` в `neral-e2e`, `reports`, `devops` |
 | PR | — |
 | Токены всего | 69 129 490 (см. `model-log.md`) |
