@@ -12,7 +12,7 @@ demo.neral.tech {
 
 # reports: публичные пути таблицы; прочее (в т. ч. /metrics) — 404
 reports.neral.tech {
-	@public path /health /v1/* /widget/* /embed/* /r/* /documents/* /static/*
+	@public path /health /v1/* /widget/* /embed/* /r/* /documents/* /static/* /author/*
 	handle @public {
 		reverse_proxy 127.0.0.1:8090 {
 			flush_interval -1
