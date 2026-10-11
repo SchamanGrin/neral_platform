@@ -1,0 +1,281 @@
+<!--
+  Шаблон справки dev-brief. Копируй целиком, меняй только содержимое между маркерами «▸».
+  Блоки, которые типу не нужны, удаляй вместе с разделом. Оформление и скрипт не правь:
+  владелец привык к этому виду, а скрипт формы проверен (Т5, Т6 спеки html-brief).
+  Вопросов нет — удали раздел «Нужно ваше решение» и весь <script>; публикуй без capabilities.
+-->
+<title>▸ Задача: суть в 2–4 словах</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+:root{
+  --bg:#f5f6f4; --surface:#ffffff; --ink:#1c2422; --muted:#5d6966; --line:#d9dedb;
+  --accent:#1f6b5c; --accent-soft:#e2efeb; --warn:#a2640f; --warn-soft:#f6ebd9;
+  --prep:#8a9a95; --ok:#2d7a3e;
+  --f-body:"Golos Text",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --f-mono:"JetBrains Mono",ui-monospace,"SFMono-Regular",Menlo,monospace;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#131817; --surface:#1b2220; --ink:#e4ebe8; --muted:#9aa8a3; --line:#2e3835;
+  --accent:#5cb8a3; --accent-soft:#1d3530; --warn:#e0a54e; --warn-soft:#3a2d18;
+  --prep:#6c7b77; --ok:#6cc27e; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#131817; --surface:#1b2220; --ink:#e4ebe8; --muted:#9aa8a3; --line:#2e3835;
+  --accent:#5cb8a3; --accent-soft:#1d3530; --warn:#e0a54e; --warn-soft:#3a2d18;
+  --prep:#6c7b77; --ok:#6cc27e; color-scheme:dark}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--ink);font:16px/1.6 var(--f-body);margin:0;padding-inline:16px;padding-block:32px 64px}
+main{max-width:760px;margin:0 auto;display:flex;flex-direction:column;gap:40px}
+h1,h2,h3{text-wrap:balance;line-height:1.25;margin:0}
+h1{font-size:2rem;font-weight:700} h2{font-size:1.35rem;font-weight:600} h3{font-size:1.1rem;font-weight:600}
+p{margin:0}
+section,header{display:flex;flex-direction:column;gap:14px}
+.eyebrow{font:600 .75rem/1 var(--f-mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.lead{font-size:1.08rem}
+.muted{color:var(--muted)}
+code,.mono{font-family:var(--f-mono);font-size:.88em}
+ul,ol{margin:0;padding-left:1.2em;display:flex;flex-direction:column;gap:6px}
+.num{font-variant-numeric:tabular-nums}
+.how{font-size:.88rem;color:var(--muted);border-left:2px solid var(--line);padding-left:10px}
+.ask{background:var(--accent-soft);border-radius:8px;padding:16px 18px;display:flex;flex-direction:column;gap:8px}
+.ask b{color:var(--accent)}
+.note{background:var(--warn-soft);border-radius:6px;padding:12px 14px;font-size:.92rem}
+.done li::marker{color:var(--ok)}
+.stages{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;font:600 .72rem var(--f-mono)}
+.stages span{padding:6px 4px;text-align:center;border-radius:4px;background:var(--line);color:var(--muted)}
+.stages .past{background:var(--accent-soft);color:var(--accent)} .stages .now{background:var(--accent);color:var(--bg)}
+@media (max-width:520px){.stages{grid-template-columns:repeat(4,1fr)}}
+/* столбики: ширина сегмента — доля в процентах */
+.bars{display:flex;flex-direction:column;gap:12px}
+.bar-row{display:grid;grid-template-columns:150px 1fr;gap:12px;align-items:center}
+.bar-label{font-size:.9rem;color:var(--muted)}
+.bar{display:flex;height:30px;border-radius:4px;overflow:hidden;background:var(--line)}
+.seg{display:flex;align-items:center;padding-inline:8px;font:600 .78rem var(--f-mono);color:var(--bg);white-space:nowrap;overflow:hidden;background:var(--accent)}
+.seg.alt{background:var(--prep)}
+@media (max-width:520px){.bar-row{grid-template-columns:1fr;gap:4px}}
+/* схема: узлы и стрелки; для сложных — inline SVG с цветами из var(--…) */
+.flow{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.node{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:10px 12px;font-size:.9rem;max-width:200px}
+.node b{display:block} .node.key{border-color:var(--accent)}
+.arrow{color:var(--muted);font-family:var(--f-mono)}
+/* таблица */
+.table-wrap{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:.95rem}
+th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--muted);font-size:.82rem;letter-spacing:.03em}
+td.goal{font-weight:600;color:var(--accent)}
+/* словарь */
+dl.terms{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;margin:0}
+dl.terms dt{font-weight:600} dl.terms dd{margin:0}
+/* вопросы */
+.q{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:22px;display:flex;flex-direction:column;gap:14px}
+.q-head{display:flex;gap:12px;align-items:baseline}
+.q-n{font:600 .9rem var(--f-mono);color:var(--accent)}
+.q h4{margin:0;font-size:.82rem;font-weight:600;color:var(--muted);letter-spacing:.03em}
+.opts{display:flex;flex-direction:column;gap:10px;border:0;margin:0;padding:0}
+.opt{display:grid;grid-template-columns:22px 1fr;gap:10px;padding:12px 14px;border:1px solid var(--line);border-radius:6px;cursor:pointer}
+.opt:hover{border-color:var(--accent)}
+.opt input{margin-top:5px;accent-color:var(--accent)}
+.opt:has(input:checked){border-color:var(--accent);background:var(--accent-soft)}
+.opt-title{font-weight:600}
+.rec{display:inline-block;margin-left:8px;font:600 .7rem var(--f-mono);letter-spacing:.06em;text-transform:uppercase;color:var(--accent);border:1px solid var(--accent);border-radius:3px;padding:1px 6px;vertical-align:2px}
+.opt dl{margin:6px 0 0;display:grid;grid-template-columns:auto 1fr;gap:2px 10px;font-size:.9rem}
+.opt dt{color:var(--muted)} .opt dd{margin:0;min-width:0}
+label.free{font-size:.9rem;color:var(--muted)}
+textarea{width:100%;min-height:76px;font:inherit;font-size:.95rem;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:10px 12px;resize:vertical}
+textarea:focus,.opt:focus-within{outline:2px solid var(--accent);outline-offset:1px}
+.status{font:.8rem var(--f-mono);color:var(--muted);min-height:1.2em}
+.status.ok{color:var(--ok)} .status.err{color:var(--warn)}
+.tally{position:sticky;top:0;z-index:1;background:var(--bg);padding:10px 0;display:flex;flex-wrap:wrap;gap:12px;align-items:center;border-bottom:1px solid var(--line)}
+button{font:600 .9rem var(--f-body);color:var(--bg);background:var(--accent);border:0;border-radius:6px;padding:10px 16px;cursor:pointer}
+button.ghost{background:transparent;color:var(--accent);border:1px solid var(--accent)}
+button:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+@media (prefers-reduced-motion:no-preference){.opt{transition:border-color .15s,background .15s}}
+@media print{.tally,button,textarea,.status{display:none}}
+</style>
+
+<main>
+<header>
+  <span class="eyebrow">Neral · ▸ задача · ▸ тип справки · ▸ дата</span>
+  <h1>▸ Итог с цифрой: «Прогон тестов: с 31 минуты до 15»</h1>
+  <p class="lead">▸ Два-три предложения: что происходит и почему это важно сейчас.</p>
+  <div class="ask">
+    <span class="eyebrow">Что нужно от вас</span>
+    <p>▸ <b>Ответить на 4 вопроса</b> / <b>утвердить</b> / <b>ничего — для сведения</b>. Сколько времени займёт: ▸ 10 минут.</p>
+    <p>▸ Рекомендация одной фразой и что будет, если согласиться с ней.</p>
+  </div>
+</header>
+
+<section>
+  <span class="eyebrow">Контекст</span>
+  <h2>Что за задача и где мы</h2>
+  <p>▸ Neral — платформа из трёх сервисов: демо-дашборды, модуль AI-отчётов и шлюз к языковым моделям. Затем — какой
+     сервис затронут, какую проблему решает задача и для кого.</p>
+  <div class="stages" role="img" aria-label="Этап ▸ из 7">
+    <span class="past">1 спека</span><span class="now">2 приёмка</span><span>3 ревью</span><span>4 код</span><span>5 прогон</span><span>6 исправл.</span><span>7 PR</span>
+  </div>
+  <p class="muted">▸ Что уже сделано и что происходит на текущем этапе — одной-двумя фразами.</p>
+</section>
+
+<!-- ▸ Разделы по типу — types.md. Ниже — готовые блоки, бери нужные. -->
+
+<section>
+  <span class="eyebrow">▸ Проблема в цифрах</span>
+  <h2>▸ Куда уходит время</h2>
+  <div class="bars" role="img" aria-label="▸ подпись для чтения с экрана">
+    <div class="bar-row"><span class="bar-label">▸ Сейчас</span>
+      <div class="bar"><div class="seg alt" style="width:24%">7,5 мин</div><div class="seg" style="width:76%">23 мин</div></div></div>
+    <div class="bar-row"><span class="bar-label">▸ Цель</span>
+      <div class="bar" style="background:transparent"><div class="seg alt" style="width:24%">7,5</div><div class="seg" style="width:25%">7–8</div></div></div>
+  </div>
+</section>
+
+<section>
+  <span class="eyebrow">Как устроено</span>
+  <h2>▸ Кто с кем работает</h2>
+  <div class="flow" role="img" aria-label="▸ описание схемы словами">
+    <div class="node"><b>▸ Пользователь</b>нажимает кнопку на дашборде</div><span class="arrow">→</span>
+    <div class="node key"><b>▸ Сервис отчётов</b>считает и пишет выводы</div><span class="arrow">→</span>
+    <div class="node"><b>▸ Шлюз</b>единый вход к моделям</div>
+  </div>
+  <p>▸ Принцип простыми словами.</p>
+  <p class="how">Как сделано: ▸ одна строка техники — для тех, кому нужно.</p>
+</section>
+
+<section>
+  <span class="eyebrow">Уже решено</span>
+  <h2>Что не обсуждаем</h2>
+  <ul class="done">
+    <li>▸ Решение — и почему (кем и когда принято).</li>
+  </ul>
+</section>
+
+<section id="questions">
+  <span class="eyebrow">Нужно ваше решение</span>
+  <h2>▸ Четыре вопроса</h2>
+  <p class="muted">Выберите вариант или напишите свой. Ответы сохраняются сами и попадают к агенту; закончив, напишите в чат «готово».</p>
+  <div class="note" id="db-note" hidden>Сохранение здесь недоступно. Нажмите «Скопировать ответы» и отправьте текст в чат.</div>
+  <div class="tally">
+    <span class="status" id="tally" aria-live="polite"></span>
+    <button type="button" class="ghost" id="accept-rec">Принять рекомендации по неотвеченным</button>
+  </div>
+
+  <!-- Вопрос: data-q — короткий латинский id (он же документ answers/<id>); value вариантов — буквы. -->
+  <article class="q" data-q="▸q1">
+    <div class="q-head"><span class="q-n">1</span><h3>▸ Вопрос одной фразой, как его задал бы руководитель</h3></div>
+    <h4>О чём речь</h4>
+    <p>▸ Ситуация простыми словами, с примером. Новое понятие — объяснено здесь же.</p>
+    <h4>На что влияет</h4>
+    <p>▸ Сроки, деньги, риск, объём переделки — что изменится от ответа.</p>
+    <fieldset class="opts">
+      <legend class="muted" style="font-size:.85rem;margin-bottom:4px">Варианты</legend>
+      <label class="opt"><input type="radio" name="▸q1" value="а" data-rec><span><span class="opt-title">а) ▸ Вариант</span><span class="rec">рекомендую</span>
+        <dl><dt>Плюс</dt><dd>▸</dd><dt>Минус</dt><dd>▸</dd><dt>Цена</dt><dd>▸ минуты, рубли, переделка</dd><dt>Почему</dt><dd>▸ почему рекомендую</dd></dl></span></label>
+      <label class="opt"><input type="radio" name="▸q1" value="б"><span><span class="opt-title">б) ▸ Вариант</span>
+        <dl><dt>Плюс</dt><dd>▸</dd><dt>Минус</dt><dd>▸</dd><dt>Цена</dt><dd>▸</dd></dl></span></label>
+    </fieldset>
+    <label class="free" for="▸q1-note">Свой ответ или комментарий</label>
+    <textarea id="▸q1-note" placeholder="▸ пример свободного ответа"></textarea>
+    <div class="status" aria-live="polite"></div>
+  </article>
+
+  <article class="q" data-q="other">
+    <div class="q-head"><span class="q-n">+</span><h3>Что ещё учесть</h3></div>
+    <textarea aria-label="Что ещё учесть" placeholder="Любые замечания к задаче"></textarea>
+    <div class="status" aria-live="polite"></div>
+  </article>
+
+  <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center">
+    <button type="button" id="copy">Скопировать ответы</button>
+    <span class="status" id="copy-status" aria-live="polite"></span>
+  </div>
+</section>
+
+<section>
+  <span class="eyebrow">Дальше</span>
+  <h2>Что будет после ответа</h2>
+  <p>▸ Следующий шаг агента и когда владелец увидит результат.</p>
+</section>
+
+<section>
+  <span class="eyebrow">Словарь</span>
+  <dl class="terms"><dt>▸ Термин</dt><dd>▸ объяснение одной фразой</dd></dl>
+</section>
+</main>
+
+<script>
+(function(){
+  const TASK = '▸ задача';
+  const qs = [...document.querySelectorAll('.q')];
+  const asked = qs.filter(q => q.dataset.q !== 'other');
+  const timers = {};
+  let db = null;
+  const read = q => {
+    const r = q.querySelector('input[type=radio]:checked');
+    return {choice: r ? r.value : '', note: q.querySelector('textarea').value.trim()};
+  };
+  const setStatus = (el, text, cls) => { el.textContent = text; el.className = 'status' + (cls ? ' ' + cls : ''); };
+  const statusOf = q => q.querySelector('.status');
+  const time = d => new Date(d).toLocaleString('ru-RU', {day:'numeric', month:'short', hour:'2-digit', minute:'2-digit'});
+  function tally(){
+    const n = asked.filter(q => { const v = read(q); return v.choice || v.note; }).length;
+    setStatus(document.getElementById('tally'), 'Отвечено ' + n + ' из ' + asked.length, n === asked.length ? 'ok' : '');
+  }
+  async function save(q){
+    if(!db) return;
+    const v = read(q);
+    try{
+      await db.doc('answers/' + q.dataset.q).set({choice: v.choice, note: v.note, at: new Date().toISOString()});
+      setStatus(statusOf(q), 'Сохранено ' + time(Date.now()), 'ok');
+    }catch(e){
+      setStatus(statusOf(q), 'Не сохранилось: ' + ((e && (e.message || e.code)) || 'ошибка') + '. Скопируйте ответы кнопкой внизу.', 'err');
+    }
+  }
+  function changed(q, delay){
+    tally();
+    clearTimeout(timers[q.dataset.q]);
+    if(db) setStatus(statusOf(q), 'Не сохранено…', 'err');
+    timers[q.dataset.q] = setTimeout(() => save(q), delay);
+  }
+  qs.forEach(q => {
+    q.querySelectorAll('input[type=radio]').forEach(r => r.addEventListener('change', () => changed(q, 100)));
+    q.querySelector('textarea').addEventListener('input', () => changed(q, 900));
+  });
+  function apply(q, d){
+    if(document.activeElement && q.contains(document.activeElement)) return;
+    q.querySelectorAll('input[type=radio]').forEach(r => { r.checked = (r.value === d.choice); });
+    const t = q.querySelector('textarea'); if(t.value.trim() !== (d.note || '')) t.value = d.note || '';
+    if(d.at) setStatus(statusOf(q), 'Сохранено ' + time(d.at), 'ok');
+  }
+  document.getElementById('accept-rec').addEventListener('click', () => {
+    asked.forEach(q => {
+      const v = read(q), rec = q.querySelector('input[data-rec]');
+      if(!v.choice && !v.note && rec){ rec.checked = true; changed(q, 100); }
+    });
+  });
+  document.getElementById('copy').addEventListener('click', async () => {
+    const lines = qs.map(q => {
+      const v = read(q), h = q.querySelector('h3').textContent;
+      return h + '\n  вариант: ' + (v.choice || '—') + (v.note ? '\n  ответ: ' + v.note : '');
+    });
+    const text = TASK + ' — ответы\n\n' + lines.join('\n\n');
+    const st = document.getElementById('copy-status');
+    try{ await navigator.clipboard.writeText(text); setStatus(st, 'Скопировано', 'ok'); }
+    catch(e){
+      const ta = document.createElement('textarea'); ta.value = text; ta.style.minHeight = '200px';
+      document.getElementById('copy').parentElement.after(ta); ta.select();
+      setStatus(st, 'Выделите текст ниже и скопируйте вручную', 'err');
+    }
+  });
+  tally();
+  (async () => {
+    try{ db = window.claude ? await window.claude.use('db') : null; }catch(e){ db = null; }
+    if(!db){ document.getElementById('db-note').hidden = false; return; }
+    const byId = Object.fromEntries(qs.map(q => [q.dataset.q, q]));
+    db.collection('answers').onSnapshot(snap => {
+      snap.docs.forEach(s => { const q = byId[s.id]; if(q && s.exists) apply(q, s.data()); });
+      tally();
+    }, () => {});
+  })();
+})();
+</script>
