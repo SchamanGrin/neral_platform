@@ -78,3 +78,16 @@
 - **Команда красного прогона** (≈ 5 мин, ВМ создаёт только T11): `cd /home/grin/project/Neral/neral_platform/e2e &&
   .venv/bin/pytest -v tests/platform/stand-speed 2>&1 | tee runs/stand-speed-red.log | grep -E '::test_'`.
 - **Дальше:** владелец — красный прогон; затем этап 3 — `dev-codex-review`.
+
+## 2026-10-11 · Этап 2. Сессия на пробном проекте · ветки `docs/stand-speed`, `neral-e2e` `test/stand-speed`
+
+- **Сделано:** R18 — пробный проект стенда (`probe`, `PROBE_REPO`, рецепт `recipes/probe.sh`: `docker build` по
+  `Dockerfile` на `scratch`); сессия приёмки идёт на нём вместо `reports`: подготовка ≈ 7 мин, пересборка — секунды.
+  Приёмка ≈ 15 мин, ≈ 3 ₽.
+- **Решения:** владелец — пересборка `reports` в проверке механизмов не нужна, `reports` меняется; для скорости —
+  стабильный `demo`. Агент: `demo` для механизмов тяжелее `reports` (развёртывание с генерацией данных ≈ 12 мин, образ
+  Playwright 1,5 ГБ) — взят пробный проект; замеры скорости М1, М2 — на author-workspace с SHA прогона 7: код
+  заморожен, изменения `reports` на замер не влияют (предложено владельцу).
+- **Команда красного прогона** (≈ 5 мин): `cd /home/grin/project/Neral/neral_platform/e2e && .venv/bin/pytest -v
+  tests/platform/stand-speed 2>&1 | tee runs/stand-speed-red.log | grep -E '::test_'`.
+- **Дальше:** владелец — красный прогон; затем этап 3 — `dev-codex-review`.

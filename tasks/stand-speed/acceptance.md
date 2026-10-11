@@ -10,7 +10,8 @@
 **Где идут тесты.** На машине разработчика, как приёмка e2e-stand-a2: стенд — запускающая сторона. Маркер `cloud` —
 платные ВМ A2 (`m1.medium` ≈ 10 ₽/ч), запускает агент. Тест судит только ВМ своих задач (`stand-speed-<вид>`) и в
 конце сверяет, что их нет и публичных адресов не прибавилось. Ветки проектов, в которые тест добавляет коммиты, —
-локальные клоны `main` во временном каталоге теста: рабочие деревья разработчика не меняются.
+пробный проект (R18) и клоны во временном каталоге теста: рабочие деревья разработчика не меняются, от изменений
+`reports` и `demo` тесты не зависят.
 
 **Пробники** (`probes/`, имена не `test_*`): `probe_ok.py` — зелёный; `probe_minute.py` — зелёный на 1 мин;
 `probe_leftover.py` / `probe_clean.py` — оставить ресурсы Docker / проверить чистку и кэш; `par/` — 4 модуля × 2
@@ -19,10 +20,10 @@
 
 | T | A | R | Условие | Действие | Ожидаемый результат | Где | Маркеры | Тест |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| T1 | A1 | R1, R2, R8 | клон `reports`, ветка `ss-probe` | `up --repo reports=ss-probe --tests test/stand-speed` | код `0`; шаги `vm`, `ready`, `code`, `prepare`, `build`, `pull` — `end 0`; шагов `task`/`regression`/`check`/`exclusive` нет; одна ВМ `e2e-stand-speed-sess-s-…`; `status` — её строка с остатком простоя (0–60 мин) и срока (1–8 ч); каталог сессии `runs/<задача>/session/` — права 700, `known_hosts` хеширован (`\|1\|`) | облако | `cloud` | `test_session.py::test_T1_up_prepares_session` |
+| T1 | A1 | R1, R2, R8, R18 | пробный проект (`PROBE_REPO`): `Dockerfile` на `scratch`, ветка `ss-probe` | `up --repo probe=ss-probe --tests test/stand-speed` | код `0`; шаги `vm`, `ready`, `code`, `prepare`, `build`, `pull` — `end 0`; шагов `task`/`regression`/`check`/`exclusive` нет; одна ВМ `e2e-stand-speed-sess-s-…`; `status` — её строка с остатком простоя (0–60 мин) и срока (1–8 ч); каталог сессии `runs/<задача>/session/` — права 700, `known_hosts` хеширован (`\|1\|`) | облако | `cloud` | `test_session.py::test_T1_up_prepares_session` |
 | T2 | A9 | R1 | сессия T1 | `up` ещё раз; `test` и `down` задачи без сессии | все три — код `2`; причины «сессия есть», «сессии нет»; новых ВМ нет | облако | `cloud` | `test_session.py::test_T2_session_conflicts_exit2` |
-| T3 | A2 | R3, R4, R6 | сессия; в ветку добавлен коммит в `neral_reports_service/__init__.py` | `test` с `probe_minute.py`; затем `test` с `probe_ok.py` без коммитов | круг 1: код `0`, `bundle reports <старый>..<новый>`, `build end 0` (не `skip`), `shas` — новая голова, `codes` — только `task`, строка `session <имя ВМ> круг <n>`; круг 2: код `0`, `build skip`, бандла `reports` нет, `session <то же имя> круг <n+1>`; ВМ задачи за круги — одна | облако | `cloud` | `test_session.py::test_T3_incremental_circle` |
-| T4 | A3 | R3 | сессия; ветка: `reset --hard HEAD~1` + новый коммит | `test` с `probe_ok.py` | код `0`; `bundle reports full <новый>`; `shas` — новая голова | облако | `cloud` | `test_session.py::test_T4_rewritten_branch_full_bundle` |
+| T3 | A2 | R3, R4, R6 | сессия; в ветку добавлен коммит в `probe.txt` (файл образа) | `test` с `probe_minute.py`; затем `test` с `probe_ok.py` без коммитов | круг 1: код `0`, `bundle probe <старый>..<новый>`, `build end 0` (не `skip`), `shas` — новая голова, `codes` — только `task`, строка `session <имя ВМ> круг <n>`; круг 2: код `0`, `build skip`, бандла `probe` нет, `session <то же имя> круг <n+1>`; ВМ задачи за круги — одна | облако | `cloud` | `test_session.py::test_T3_incremental_circle` |
+| T4 | A3 | R3 | сессия; ветка: `reset --hard HEAD~1` + новый коммит | `test` с `probe_ok.py` | код `0`; `bundle probe full <новый>`; `shas` — новая голова | облако | `cloud` | `test_session.py::test_T4_rewritten_branch_full_bundle` |
 | T5 | A4 | R5 | сессия | круг `probe_leftover.py` (запоминает ресурсы Docker, оставляет контейнер, том, сеть `ss-probe-*`); круг `probe_clean.py` | оба — код `0`, то есть во втором круге до тестов: остатков нет, ресурсы базового слепка на месте, `Build Cache` не `0B`, `daemon.json` — `builder.gc` включён с пределом; `clean end 0` раньше `task start` | облако (ВМ) | `cloud` | `test_session.py::test_T5_circle_cleans_to_base` |
 | T6 | A10 | R11, R14 | сессия; пробники `par/` | `test --workers 4` | код `0`; набор `task` < 120 с (последовательно — 240); `task.xml` — 8 passed; тесты модуля — на одном воркере, воркеров ≥ 2 (свойства junit); `logs/task-gw*.log` ≥ 2 с шагами пробника; в выводе — шаги с префиксом `[task/gw<n>]` и `PASSED`; `task.log` — `slowest 20 durations` | облако | `cloud` | `test_session.py::test_T6_parallel_by_module` |
 | T7 | A11 | R12 | сессия; пробники `excl/` | `test --workers 4` | код `0`; `task.xml` — 5 passed (один файл на набор); монопольный тест стартовал не раньше конца последнего параллельного; шаг `exclusive end 0` | облако | `cloud` | `test_session.py::test_T7_exclusive_after_parallel` |
@@ -62,11 +63,11 @@ R17 — T11.
 - Раздел 4, OOM воркера: таймаут сессии pytest и код набора `2` — по разбору итогов, если случится.
 - Раздел 4, чистка не удалила ресурс: код `2` до тестов — просмотр кода на ревью.
 
-**Время и стоимость.** ≈ 25 мин, ≈ 5 ₽: сессия (`test_session.py`) — подготовка ВМ ≈ 10 мин один раз, две
-пересборки `reports` после коммитов ≈ 3–4 мин каждая, восемь кругов с пробниками по 1–2 мин; одновременно —
-регрессия (`test_runs.py`, ≈ 5 мин, своя ВМ, прерывается после создания) и документы. Ожиданий по часам нет. Красный
-прогон против `main` стенда — ≈ 5 мин: команды `up`/`test`/`down` и `--workers` падают сразу кодом `2`; ВМ создаёт
-только T11.
+**Время и стоимость.** ≈ 15 мин, ≈ 3 ₽: сессия (`test_session.py`) — подготовка ВМ ≈ 7 мин один раз (ВМ, Docker,
+образ `fakehost`; сборка пробного проекта — секунды), десять кругов с пробниками по ≈ 1 мин; одновременно — регрессия
+(`test_runs.py`, ≈ 5 мин, своя ВМ, прерывается после создания) и документы. Ожиданий по часам и сборок проектов
+платформы нет. Красный прогон против `main` стенда — ≈ 5 мин: `up`/`test`/`down`, `--workers` и проект `probe`
+падают сразу кодом `2`; ВМ создаёт только T11.
 
 **Допущения.** Модуль `test_session.py` — один `up` и восемь кругов на одной ВМ; тесты опираются на порядок и итоги
 предыдущих (как T2–T4 стенда). Контракт, на который опираются тесты (`--out` у `up`/`test`, строки `bundle …`,
