@@ -1,7 +1,7 @@
 """T1–T10 (A1–A4, A9–A11, A13): сессия отладки на одной ВМ — один `up` на модуль, круги `test` по порядку, `down`.
 
-Проект сессии — `reports`: клон `main` во временном каталоге с веткой `ss-probe`, в которую тесты добавляют коммиты
-(`REPORTS_REPO` — клон). Вместо тестов задачи круги гоняют пробники `probes/` из ветки тестов этой задачи. Тесты
+Проект сессии — пробный (`probe`, R18): git-репозиторий во временном каталоге с `Dockerfile` на `scratch` и веткой
+`ss-probe`, в которую тесты добавляют коммиты (`PROBE_REPO`); сборка — секунды, от проектов платформы не зависит. Вместо тестов задачи круги гоняют пробники `probes/` из ветки тестов этой задачи. Тесты
 модуля идут по порядку и опираются на ВМ сессии и итоги предыдущих; без `up` (T1) остальные падают.
 """
 
@@ -13,13 +13,12 @@ from pathlib import Path
 import pytest
 
 from lib.sh import step
-from ss_kit import (TESTS_BRANCH, Stand, bundles, clone, codes, commit, git, guarded, iso_s, junit_cases,
-                    known_hosts_digest, probe, session_dir, session_lines, session_vms, shas, step_times, steps)
-from st_kit import repos_env
+from ss_kit import (TESTS_BRANCH, Stand, bundles, codes, commit, git, guarded, iso_s, junit_cases,
+                    known_hosts_digest, probe, probe_repo, session_dir, session_lines, session_vms, shas, step_times, steps)
 
 TASK = "stand-speed-sess"
 BRANCH = "ss-probe"
-CODE_FILE = "neral_reports_service/__init__.py"       # правка кода проекта: файл образа сервиса
+CODE_FILE = "probe.txt"                               # файл образа пробного проекта
 
 pytestmark = pytest.mark.cloud
 
@@ -28,16 +27,16 @@ pytestmark = pytest.mark.cloud
 def sess(stand, a2, tmp_path_factory):
     """`up` сессии; после модуля — `down`, если ВМ сессии осталась, и сверка облака."""
     base = tmp_path_factory.mktemp("session")
-    repo = clone(repos_env()["REPORTS_REPO"], base / "reports", BRANCH)
-    st = Stand(stand, TASK, env={"REPORTS_REPO": str(repo)})
+    repo = probe_repo(base / "probe", BRANCH)
+    st = Stand(stand, TASK, env={"PROBE_REPO": str(repo)})
     ctx = {"base": base, "repo": repo, "st": st, "a2": a2, "kh": known_hosts_digest(), "n": 0}
     with guarded(a2) as g:
         g.own(TASK)
         ctx["guard"] = g
         try:
             out = base / "up"
-            step("up сессии %s: reports=%s → %s", TASK, BRANCH, out)
-            code, text, secs = st.call("up", out, "--repo", f"reports={BRANCH}", "--tests", TESTS_BRANCH,
+            step("up сессии %s: probe=%s → %s", TASK, BRANCH, out)
+            code, text, secs = st.call("up", out, "--repo", f"probe={BRANCH}", "--tests", TESTS_BRANCH,
                                        timeout=3600)
             ctx["up"] = {"code": code, "text": text, "out": out, "secs": secs}
             yield ctx
@@ -95,7 +94,7 @@ def test_T1_up_prepares_session(sess):
 def test_T2_session_conflicts_exit2(sess):
     """A9 (R1): второй `up` при живой сессии и `test`/`down` без сессии — код 2, новых ВМ нет."""
     st = sess["st"]
-    code, text, _ = st.call("up", sess["base"] / "up-again", "--repo", f"reports={BRANCH}", "--tests", TESTS_BRANCH,
+    code, text, _ = st.call("up", sess["base"] / "up-again", "--repo", f"probe={BRANCH}", "--tests", TESTS_BRANCH,
                             timeout=600)
     assert code == 2, f"up при живой сессии: код {code}, ожидался 2"
     assert "сессия есть" in text, "up при живой сессии не называет причину («сессия есть: test или down»)"
@@ -118,12 +117,12 @@ def test_T3_incremental_circle(sess):
 
     c1 = circle(sess, *probe("probe_minute.py"))
     assert c1["code"] == 0, f"круг с коммитом: код {c1['code']}, ожидался 0; итоги — {c1['out']}"
-    inc = bundles(c1["out"], "reports")
-    assert inc == [f"{old}..{new}"], f"доставка reports: {inc}, ожидался инкремент {old[:12]}..{new[:12]}"
+    inc = bundles(c1["out"], "probe")
+    assert inc == [f"{old}..{new}"], f"доставка probe: {inc}, ожидался инкремент {old[:12]}..{new[:12]}"
     t = step_times(c1["out"])
     assert t.get("build", {}).get("code") == "0" and "skip" not in t.get("build", {}), \
         f"сборка после правки кода не выполнена: {t.get('build')}"
-    assert shas(c1["out"]).get(("reports", BRANCH)) == new, "shas: SHA reports — не новая голова ветки"
+    assert shas(c1["out"]).get(("probe", BRANCH)) == new, "shas: SHA probe — не новая голова ветки"
     assert set(codes(c1["out"])) == {"task"}, f"круг по умолчанию — только тесты задачи (R6): {codes(c1['out'])}"
     s1 = session_lines(c1["out"])
     assert len(s1) == 1 and s1[0][0] == name, f"строка session круга: {s1}, ВМ сессии {name}"
@@ -132,8 +131,8 @@ def test_T3_incremental_circle(sess):
     assert c2["code"] == 0, f"круг без коммитов: код {c2['code']}, итоги — {c2['out']}"
     t = step_times(c2["out"])
     assert "skip" in t.get("build", {}), f"круг без коммитов пересобрал проект: {t.get('build')}"
-    assert not [b for b in bundles(c2["out"], "reports") if ".." in b or b.startswith("full")], \
-        f"круг без коммитов вёз бандл reports: {bundles(c2['out'], 'reports')}"
+    assert not [b for b in bundles(c2["out"], "probe") if ".." in b or b.startswith("full")], \
+        f"круг без коммитов вёз бандл probe: {bundles(c2['out'], 'probe')}"
     s2 = session_lines(c2["out"])
     assert len(s2) == 1 and s2[0][0] == name and s2[0][1] == s1[0][1] + 1, f"строки session: {s1} → {s2}"
     assert len({str(s.get('name')) for s in sess["guard"].watch.seen.values() if sess['guard'].mine(s)}) == 1, \
@@ -147,9 +146,9 @@ def test_T4_rewritten_branch_full_bundle(sess):
     new = commit(repo, CODE_FILE, "# stand-speed: круг после переписи")
     c = circle(sess, *probe("probe_ok.py"))
     assert c["code"] == 0, f"круг после переписи: код {c['code']}, итоги — {c['out']}"
-    assert bundles(c["out"], "reports") == [f"full {new}"], \
-        f"доставка reports после переписи: {bundles(c['out'], 'reports')}, ожидался полный бандл {new[:12]}"
-    assert shas(c["out"]).get(("reports", BRANCH)) == new, "shas: SHA reports — не новая голова ветки"
+    assert bundles(c["out"], "probe") == [f"full {new}"], \
+        f"доставка probe после переписи: {bundles(c['out'], 'probe')}, ожидался полный бандл {new[:12]}"
+    assert shas(c["out"]).get(("probe", BRANCH)) == new, "shas: SHA probe — не новая голова ветки"
 
 
 def test_T5_circle_cleans_to_base(sess):
@@ -234,7 +233,7 @@ def test_T9_no_secrets_ips_ids(sess):
     texts = {f"вывод команды {i}": t for i, t in enumerate(sess["st"].texts)}
     for root in (sess["base"], session_dir(TASK)):
         for p in Path(root).rglob("*"):
-            if p.is_file() and p.relative_to(root).parts[0] != "reports":
+            if p.is_file() and p.relative_to(root).parts[0] != "probe":
                 texts[str(p)] = p.read_text(encoding="utf-8", errors="replace")
     found = sorted({f"{what} — в {where}" for what, vals in forbidden.items() for v in vals
                     for where, text in texts.items() if v and v in text})

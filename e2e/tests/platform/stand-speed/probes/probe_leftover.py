@@ -17,4 +17,4 @@ def test_probe_leftover():
     assert images, "на ВМ нет ни одного образа — контейнер-остаток создать не из чего"
     docker("network", "create", PREFIX + "net")
     docker("volume", "create", PREFIX + "vol")
-    docker("create", "--name", PREFIX + "ctr", "--network", PREFIX + "net", "-v", PREFIX + "vol:/probe", images[0])
+    docker("create", "--name", PREFIX + "ctr", "--network", PREFIX + "net", "-v", PREFIX + "vol:/probe", images[0], "true")

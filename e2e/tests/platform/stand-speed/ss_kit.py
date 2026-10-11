@@ -57,6 +57,21 @@ def clone(src: str | Path, dst: Path, branch: str) -> Path:
     return dst
 
 
+def probe_repo(dst: Path, branch: str) -> Path:
+    """Пробный проект стенда (R18): `Dockerfile` на `scratch` с одним файлом — сборка за секунды, без скачиваний;
+    ветки `main` и `branch` (с одним коммитом сверху)."""
+    dst.mkdir(parents=True)
+    r = subprocess.run(["git", "init", "-q", "-b", "main", str(dst)], capture_output=True, text=True)
+    assert r.returncode == 0, f"git init {dst}: {r.stderr}"
+    (dst / "Dockerfile").write_text("FROM scratch\nCOPY probe.txt /probe.txt\n", encoding="utf-8")
+    (dst / "probe.txt").write_text("stand-speed\n", encoding="utf-8")
+    git(dst, "add", "-A")
+    git(dst, "commit", "-q", "-m", "пробный проект стенда")
+    git(dst, "switch", "-q", "-c", branch)
+    commit(dst, "probe.txt", f"ветка {branch}")
+    return dst
+
+
 def commit(repo: Path, path: str, line: str) -> str:
     """Коммит: строка дописана в файл `path` (файл создаётся при отсутствии); возвращает полный SHA."""
     f = repo / path
