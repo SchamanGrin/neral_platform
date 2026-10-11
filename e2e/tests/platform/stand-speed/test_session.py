@@ -228,6 +228,9 @@ def test_T8_second_test_and_interrupt(sess):
 def test_T9_no_secrets_ips_ids(sess):
     """A13 (R2): в выводе команд, итогах кругов и каталоге сессии нет ключа API, адресов и id ВМ."""
     a2, g = sess["a2"], sess["guard"]
+    assert any(g.mine(x) for x in g.watch.seen.values()), "ВМ сессии в облаке не появлялась — проверять нечего"
+    assert sess["n"] > 0 and any((sess["base"] / f"circle-{i}" / "stand.log").exists() for i in range(1, sess["n"] + 1)), \
+        "нет итогов ни одного круга — проверять нечего"
     forbidden = {"значение ключа API": [a2.key], "id проекта": [a2.project] if len(a2.project) >= 3 else [],
                  "id или адрес ВМ": g.watch.leaks()}
     texts = {f"вывод команды {i}": t for i, t in enumerate(sess["st"].texts)}
