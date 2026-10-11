@@ -88,7 +88,7 @@ def claude_rows(session, since, until):
     s = claude_usage(path, since, until)
     yield s['first'][:10], 'Claude Code, основная сессия', s['model'], session, s, peak_note(s)
     for sub in sorted(glob.glob(os.path.join(path[:-6], 'subagents', 'agent-*.jsonl'))):
-        s = claude_usage(sub, a.since, a.until)
+        s = claude_usage(sub, since, until)
         if not s['calls']:
             continue
         meta_path = sub[:-6] + '.meta.json'

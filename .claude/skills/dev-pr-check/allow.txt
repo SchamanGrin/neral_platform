@@ -4,3 +4,4 @@
 # Библиотеки, которые можно скачать у поставщика, в git не кладутся и сюда не вносятся (решение владельца 2026-10-09).
 # Значения (IP, id) — только отпечатком: python3 -c "import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())" <значение>
 demo П3 scenarios/aurevia/cache/osm/*.json  # кэш OSM сценария «Ауревия», в git с начала проекта; 2026-10-09, утверждено владельцем
+devops П6 sha256:f6ec341841b5e3ce29db6078ded9a63f3b276c7d35354a3b39e3a5c181f9f952  # имя переменной ключа API в inventory.env.example (не значение); 2026-10-11, утверждено владельцем
