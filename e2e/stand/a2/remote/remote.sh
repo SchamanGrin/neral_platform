@@ -52,9 +52,9 @@ step_code() {
 }
 
 step_prepare() {
-  # пик памяти ВМ за прогон — для выбора тарифа (R11)
+  # память (МБ) и средняя загрузка за минуту раз в 5 с — для выбора тарифа (R11)
   sudo systemd-run --unit=e2e-mem --quiet --collect bash -c \
-    "while :; do awk '/MemTotal/{t=\$2}/MemAvailable/{a=\$2}END{print int((t-a)/1024)}' /proc/meminfo >>'$OUT/.mem'; sleep 5; done"
+    "while :; do echo \$(awk '/MemTotal/{t=\$2}/MemAvailable/{a=\$2}END{print int((t-a)/1024)}' /proc/meminfo) \$(cut -d' ' -f1 /proc/loadavg) >>'$OUT/.mem'; sleep 5; done"
   info "apt: пакеты хоста для тестов"
   "${APT[@]}" update
   "${APT[@]}" install "${HOST_PKGS[@]}"
@@ -186,7 +186,10 @@ step_recipe_check() {
 step_info() {
   {
     echo "flavor=$FLAVOR"
-    [[ -s $OUT/.mem ]] && echo "mem_peak_mb=$(sort -n "$OUT/.mem" | tail -1)"
+    if [[ -s $OUT/.mem ]]; then
+      echo "mem_peak_mb=$(sort -n -k1,1 "$OUT/.mem" | tail -1 | cut -d' ' -f1)"
+      LC_ALL=C awk 'NF == 2 {n++; s += $2; if ($2 > m) m = $2} END {if (n) printf "load1_peak=%.1f\nload1_avg=%.1f\n", m, s / n}' "$OUT/.mem"
+    fi
     echo "mem_total_mb=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)"
     echo "cpus=$(nproc)"
     echo "docker=$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo -)"
