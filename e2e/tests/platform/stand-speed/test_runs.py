@@ -1,4 +1,4 @@
-"""T11 (A15, R17): регрессия `run` — по затронутым проектам, проект без изменений кода пропускается.
+"""T11 (A15, R17), T13 (A17, A18; R19, R20): регрессия `run` по затронутым проектам; обрыв связи с ВМ.
 
 Ветки проектов — в клонах во временном каталоге теста. Состав регрессии виден до тестов: заголовок прогона
 (`… регрессия <проекты>, …`) и строка пропуска; после создания ВМ прогон прерывается — полная регрессия не нужна.
@@ -8,10 +8,13 @@
 import os
 import re
 import signal
+import time
 
 import pytest
 
-from ss_kit import TESTS_BRANCH, Stand, clone, commit, guarded, probe, stand_log, step_times
+from lib.sh import step
+from ss_kit import (TESTS_BRANCH, Stand, clone, commit, guarded, junit_cases, probe, probe_repo, stand_log,
+                    step_times)
 from st_kit import e2e_repo, repos_env
 
 pytestmark = pytest.mark.cloud
@@ -37,3 +40,47 @@ def test_T11_regression_touched_projects_only(stand, a2, tmp_path):
     assert head, "в stand.log нет заголовка прогона с составом регрессии"
     assert head.group(1).split() == ["gw"], f"регрессия: {head.group(1)!r}, ожидался только gw (код изменён в нём)"
     assert "regression skip reports: код = main" in log, "в stand.log нет пропуска регрессии reports"
+
+
+def test_T13_connection_loss_retry_and_collect(stand, a2, tmp_path):
+    """A17 (R19), A18 (R20): обрыв ssh на подготовке — шаг повторён; связь потеряна во время тестов — ВМ остаётся,
+    `collect` привозит итоги и удаляет её. Обрыв — SIGKILL процессам `ssh` стенда (сам стенд жив), как T13 e2e-stand-a2."""
+    task = "stand-speed-link"
+    repo = probe_repo(tmp_path / "probe", "ss-probe")
+    st = Stand(stand, task, env={"PROBE_REPO": str(repo)})
+    out, out2 = tmp_path / "out", tmp_path / "collect"
+    with guarded(a2) as g:
+        g.own(task)
+        r = st.start("run", out, "--repo", "probe=ss-probe", "--tests", TESTS_BRANCH, "--no-check",
+                     "--regression", "", "--reconnects", "0", *probe("probe_minute.py"))
+        r.wait_for(lambda: "start" in step_times(out).get("prepare", {}), timeout=1200, what="prepare start")
+        time.sleep(20)
+        _drop_ssh(r, "prepare")
+        r.wait_for(lambda: "start" in step_times(out).get("task", {}), timeout=1800, what="task start")
+        time.sleep(10)
+        _drop_ssh(r, "task")
+        code = r.wait(timeout=600)
+        st.texts.append(r.text)
+        assert re.search(r"^== \S+ retry prepare 1$", stand_log(out), flags=re.M), \
+            "в stand.log нет retry prepare 1 после обрыва ssh на подготовке"
+        assert step_times(out).get("prepare", {}).get("code") == "0", "prepare после повтора не завершился кодом 0"
+        assert code == 2, f"run после потери связи во время тестов: код {code}, ожидался 2"
+        assert "stand.sh collect" in r.text, "run не советует stand.sh collect"
+        assert g.own_vms(), "run удалил ВМ после потери связи — итоги потеряны"
+
+        code, _, _ = st.call("collect", out2, timeout=900)
+        assert code == 0, f"collect: код {code}, ожидался 0 (пробник зелёный)"
+        cases = junit_cases(out2 / "task.xml")
+        assert [x["outcome"] for x in cases] == ["passed"], f"итоги collect, task.xml: {cases}"
+        assert not g.own_vms(), "collect не удалил ВМ run"
+
+
+def _drop_ssh(r, where: str):
+    r.wait_for(lambda: bool(r.ssh_pids()), timeout=120, what=f"процесс ssh стенда ({where})")
+    pids = r.ssh_pids()
+    step("обрыв ssh на %s: SIGKILL процессам ssh стенда (%d шт.)", where, len(pids))
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
