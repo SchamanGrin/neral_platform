@@ -50,3 +50,20 @@
   падают сразу кодом `2` стенда): `cd /home/grin/project/Neral/neral_platform/e2e && .venv/bin/pytest -v
   tests/platform/stand-speed 2>&1 | tee runs/stand-speed-red.log`.
 - **Дальше:** владелец — красный прогон облачных тестов; затем этап 3 — `dev-codex-review`.
+
+## 2026-10-11 · Этап 2. Приёмка 0.4 — механизмы короткими тестами · ветки `docs/stand-speed`, `neral-e2e` `test/stand-speed`
+
+- **Сделано:** спека 0.4 и каталог: 15 сквозных тестов вместо 18; скорость (A5 — круг ≤ 8 мин, A12 — полный ≤ 15 мин
+  и те же итоги) — замеры М1, М2 на прогоне author-workspace (эталон — прогон 7); простой в A6/A7 — 5 мин; A15 и A16 —
+  один прогон с прерыванием после создания ВМ; чужая ВМ (A8) живёт рядом с сессией; A10 — 4 модуля × 2 теста;
+  контракт для тестов (`--out`, `bundle …`, `status`, тексты отказов) — в разделе 3 спеки; R7, R9 — пульс раз в
+  `min(5 мин, idle/2)`, чтобы короткий `idle` не гасил идущую команду.
+- **Решения:** владелец — «проверим работоспособность новых механизмов, а тестовый прогон сделаем на рабочей задаче»
+  (после вопроса, зачем приёмке задачи о скорости больше часа; отчёт https://claude.ai/artifact/8HyxHoAjSYXgSvNXaYn7gA).
+  Было ≈ 3,5 ч и ≈ 40 ₽ → ≈ 40 мин двумя процессами и ≈ 10 ₽.
+- **Команда красного прогона** (≈ 12 мин, ≈ 2 ₽): `cd /home/grin/project/Neral/neral_platform/e2e && (.venv/bin/pytest
+  -v tests/platform/stand-speed/test_session.py > runs/stand-speed-red-1.log 2>&1 & .venv/bin/pytest -v
+  tests/platform/stand-speed/test_lifetime.py tests/platform/stand-speed/test_runs.py
+  tests/platform/stand-speed/test_docs.py > runs/stand-speed-red-2.log 2>&1 & wait); grep -hE '^(PASSED|FAILED|ERROR)|::test_'
+  runs/stand-speed-red-*.log | tail -40`.
+- **Дальше:** владелец — красный прогон; затем этап 3 — `dev-codex-review`.
