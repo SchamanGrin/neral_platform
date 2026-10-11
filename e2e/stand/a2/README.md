@@ -25,7 +25,7 @@ cd ~/project/Neral/neral_platform/e2e && stand/a2/stand.sh run --task <зада�
 
 - Первый `--repo` — проект задачи, его рецепт обязателен. `devops` и `demo` доставляются с `main`, если не заданы.
 - `--task-tests` — по умолчанию `tests/<проект>/<задача>`; `--regression` — по умолчанию проект задачи.
-- Пути репозиториев — соседние каталоги корня, переопределяются `REPORTS_REPO`, `REPORTS_LLM_REPO`, `DEVOPS_REPO`,
+- Пути репозиториев — соседние каталоги корня, переопределяются `REPORTS_REPO`, `GW_REPO`, `DEVOPS_REPO`,
   `DEMO_REPO`, `E2E_REPO`. Ветки берутся из локальных репозиториев (коммиты, не рабочее дерево).
 - Данные окружения — `$DEVOPS_REPO/servers/a2-test/inventory.env` (или `A2_TEST_INVENTORY`).
 
@@ -66,5 +66,5 @@ start|end|skip [код]`, `reconnect <n>`); `task.log`/`task.xml`, `regression.l
 - `reports` — `make venv WHEELS=`, `make build` (браузер скачивается на ВМ), `make check`; тестам — `REPORTS_TAG`, `REPORTS_CHROME`.
 - `demo` — `build`: `./deploy.sh` (одноразовый `.env`, данные всех сценариев, ~15 мин) и образ браузерных тестов;
   `check`: pytest `gen` и Playwright `e2e`, отчёт — `check/playwright-report/`.
-- `reports-llm` — `build`: `make build` (образ шлюза, прогрев слоёв и модулей Go), `check`: `make check` (инструменты —
+- `gw` — `build`: `make build` (образ шлюза, прогрев слоёв и модулей Go), `check`: `make check` (инструменты —
   в контейнерах проекта); тестам — `GATEWAY_TAG`, путь `GATEWAY_REPO` задаёт стенд.

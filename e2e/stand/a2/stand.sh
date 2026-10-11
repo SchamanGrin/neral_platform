@@ -16,7 +16,7 @@ E2E_TREE=$(cd "$HERE/../.." && pwd)
 ROOT=$(cd "$(git -C "$E2E_TREE" rev-parse --path-format=absolute --git-common-dir)/../.." && pwd)
 export E2E_REPO=${E2E_REPO:-$E2E_TREE}
 export REPORTS_REPO=${REPORTS_REPO:-$ROOT/reports}
-export REPORTS_LLM_REPO=${REPORTS_LLM_REPO:-${GATEWAY_REPO:-$ROOT/reports-llm}}
+export GW_REPO=${GW_REPO:-${GATEWAY_REPO:-$ROOT/gw}}
 export DEVOPS_REPO=${DEVOPS_REPO:-$ROOT/devops}
 export DEMO_REPO=${DEMO_REPO:-$ROOT/demo}
 
@@ -28,7 +28,7 @@ die() { say "stand: $*"; exit 2; }
 repo_path() {
   case $1 in
     reports) echo "$REPORTS_REPO" ;;
-    reports-llm) echo "$REPORTS_LLM_REPO" ;;
+    gw) echo "$GW_REPO" ;;
     devops) echo "$DEVOPS_REPO" ;;
     demo) echo "$DEMO_REPO" ;;
     e2e) echo "$E2E_REPO" ;;
@@ -269,7 +269,7 @@ cmd_run() {
   for r in "${REPO_ARGS[@]}"; do
     repo=${r%%=*} branch=${r#*=}
     [[ $r == *=* && -n $branch ]] || die "--repo $r: нужно <репо>=<ветка>"
-    repo_path "$repo" >/dev/null || die "--repo: неизвестный репозиторий $repo (reports, reports-llm, demo, devops)"
+    repo_path "$repo" >/dev/null || die "--repo: неизвестный репозиторий $repo (reports, gw, demo, devops)"
     BRANCH[$repo]=$branch
     REPOS+=("$repo")
   done
