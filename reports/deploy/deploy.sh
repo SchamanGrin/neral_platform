@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Выкатка сервиса отчётов на сервер (make deploy; в CI — по вливу в stage). Выполняется на раннере, сервер — по SSH.
-# Схема — копия выкатки шлюза (reports-llm, infra-deploy R14–R19; спека reports-service R35).
+# Схема — копия выкатки шлюза (gw, infra-deploy R14–R19; спека reports-service R35).
 #
 #   check-host → recover → transfer → migrate → switch → up → smoke → confirm → edge
 #   (сбой после switch до confirm → rollback; сбой edge — ошибка без отката: сервис исправен, неисправен вход)
