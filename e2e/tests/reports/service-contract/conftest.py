@@ -18,12 +18,19 @@ from lib.pg import PgServer  # noqa: E402
 from lib.sh import run, step  # noqa: E402
 from report_engine_pkgs import DATA_SQL  # noqa: E402
 from rs_kit import reader_dsn  # noqa: E402
-from sc_kit import Platform, reports_tag  # noqa: E402
+from sc_kit import Platform, remove_derived, reports_tag  # noqa: E402
 
 
 @pytest.fixture(scope="module")
 def tag() -> str:
     return reports_tag()
+
+
+@pytest.fixture(autouse=True)
+def _derived_images():
+    """Образы-наследники теста удаляются после него (stand-speed R13)."""
+    yield
+    remove_derived()
 
 
 @pytest.fixture

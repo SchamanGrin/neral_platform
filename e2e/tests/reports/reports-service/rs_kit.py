@@ -11,7 +11,6 @@ import json
 import os
 import secrets
 import signal
-import socket
 import subprocess
 import time
 from pathlib import Path
@@ -20,6 +19,7 @@ import httpx
 
 from lib import jws
 from lib import llm_stub as ls
+from lib import ports
 from lib.sh_mask import mask_text
 from report_engine_pkgs import SCOPE_T1, T1, Package, good_write, sales_package
 
@@ -35,9 +35,7 @@ def default_scenario(req: ls.Request) -> ls.Reply:
 
 
 def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    return ports.free_port()                     # диапазон воркера xdist, не bind(0) (stand-speed R13)
 
 
 def service_exe() -> Path:

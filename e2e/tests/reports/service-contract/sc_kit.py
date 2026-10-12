@@ -51,9 +51,14 @@ def reports_tag() -> str:
     return tag
 
 
+_DERIVED: list[str] = []
+
+
 def derived_image(tag: str, suffix: str, tmp: Path, broken: bool = False) -> str:
-    """Образ-наследник локального тега, без скачивания: `-broken` падает при старте, иначе — другая версия /health."""
-    new = f"{tag}-{suffix}"
+    """Образ-наследник локального тега, без скачивания: `-broken` падает при старте, иначе — другая версия /health.
+    Тег уникален на вызов и удаляется после теста (`remove_derived`): параллельные тесты не делят образ (stand-speed R13)."""
+    new = f"{tag}-{suffix}-{secrets.token_hex(3)}"
+    _DERIVED.append(f"{IMAGE}:{new}")
     step("образ-наследник %s (%s, без скачивания)", new, "падает при старте" if broken else "другая версия /health")
     d = tmp / f"img-{suffix}"
     d.mkdir(exist_ok=True)
@@ -61,6 +66,11 @@ def derived_image(tag: str, suffix: str, tmp: Path, broken: bool = False) -> str
     (d / "Dockerfile").write_text(f"FROM {IMAGE}:{tag}\n{tail}\n")
     run(["docker", "build", "-q", "-t", f"{IMAGE}:{new}", str(d)])
     return new
+
+
+def remove_derived() -> None:
+    while _DERIVED:
+        run(["docker", "rmi", "-f", _DERIVED.pop()], check=False)
 
 
 class Platform:

@@ -3,6 +3,9 @@
 # Инструменты проверок (Go, shellcheck, hadolint, promtool) — в контейнерах проекта, пакетов хоста не нужно.
 # Тесты задачи собирают свои образы сами (GATEWAY_REPO задаёт стенд); build здесь прогревает слои и модули Go.
 
+# каталог регрессии шлюза в neral-e2e (R17 stand-speed)
+REG_DIR=tests/gateway
+
 build() {
   make build GATEWAY_TAG="$(scripts/tag.sh)"
 }

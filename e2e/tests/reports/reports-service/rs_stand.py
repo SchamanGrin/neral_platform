@@ -45,10 +45,8 @@ def reports_tag() -> str:
 
 
 def free_port() -> int:
-    import socket
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    from lib import ports
+    return ports.free_port()                     # диапазон воркера xdist, не bind(0) (stand-speed R13)
 
 
 class Stand:

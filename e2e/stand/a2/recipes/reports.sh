@@ -2,6 +2,9 @@
 # Рецепт стенда для neral-reports (R15): окружение, образ, проверки PR — цели Makefile проекта.
 # Функции вызываются в рабочем дереве проекта на ВМ; нет функции — шаг пропускается (skip).
 
+# смена ветки в сессии (`clean -fdx`) сохраняет браузер сборки (build/) — его тянет только `make build`
+KEEP=(build)
+
 prepare() {
   # PyYAML, jsonschema и cryptography venv берёт из системного Python (--system-site-packages)
   "${APT[@]}" install python3-yaml python3-jsonschema python3-cryptography

@@ -33,6 +33,7 @@ def test_T11_killed_worker_retried_one_version(service_factory):
         assert len(_versions(svc, c, document_id(st))) == 1
 
 
+@pytest.mark.exclusive                 # порог времени — без соседней нагрузки (stand-speed R12)
 def test_T12_fenced_attempt_saves_nothing(service_factory):
     """Замороженная попытка теряет аренду; оживая после успеха новой попытки, она не пишет ни версии, ни статуса."""
     gate = Gate()
@@ -53,6 +54,7 @@ def test_T12_fenced_attempt_saves_nothing(service_factory):
         assert len(_versions(svc, c, document_id(after))) == 1, "отстранённая попытка сохранила версию"
 
 
+@pytest.mark.exclusive                 # порог времени — без соседней нагрузки (stand-speed R12)
 def test_T13_three_deaths_fail_run(service_factory):
     hold = Gate()                                                # никогда не открывается: каждая попытка висит
     svc = service_factory(hold, lease_s=5).start()
@@ -140,6 +142,7 @@ def sleepy(q: Query, current: str) -> Facts:
 '''
 
 
+@pytest.mark.exclusive                 # порог времени — без соседней нагрузки (stand-speed R12)
 def test_T64_tool_timeout(service_factory):
     """R9: тул дольше `tool_timeout_s` — прогон `failed` `tool_timeout`, исполнитель свободен для следующего."""
     svc = service_factory()
