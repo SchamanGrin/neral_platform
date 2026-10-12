@@ -8,7 +8,7 @@
 | Следующий шаг | — |
 | Ветки | корневой: `docs/stand-speed`, `feature/stand-speed`; `neral-e2e`: `test/stand-speed`, `feature/stand-speed`; `neral-devops`: `docs/stand-speed`; замер М1/М2 — `test/stand-speed-m2` в `neral-e2e`, `reports`, `devops` |
 | PR | https://github.com/SchamanGrin/neral-e2e/pull/5 (слит `ddc0602`), https://github.com/SchamanGrin/neral-devops/pull/2 (слит `567f6ae`) |
-| Токены всего | 69 129 490 (см. `model-log.md`) |
+| Токены всего | 74 396 001 (см. `model-log.md`) |
 
 ## Откуда
 Задача author-workspace, этапы 5–6 (2026-10-11): 7 прогонов за 2 ч; полный прогон ≈31 мин — подготовка ВМ ≈7,5 мин,
