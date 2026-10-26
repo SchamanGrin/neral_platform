@@ -1,0 +1,14 @@
+# Конфиг страницы сценария (web/index.tsx читает его через client.config()). Платформе нужны title и дисклеймер
+# note (core/neral_core/schema/dashboard.schema.json); остальное — ваше: при желании своя схема dashboard.schema.json
+# рядом и проверка ссылок hooks.validate_config(dash). Образец большого конфига (views, фильтры, виджеты) —
+# scenarios/aurevia/dashboard.yaml.
+title: "Larch Valley Golf & Resort"
+note: демо-данные синтетические
+
+# Метрики карточек в порядке показа; higher_is_better и пороги (config.yaml) — в cfg_metric для статусов.
+metrics:
+  revenue: {name: Выручка}
+  checks: {name: Чеки}
+  avg_check: {name: Средний чек}
+
+periods: {month: Месяц, quarter: Квартал, ytd: YTD, mat: MAT}

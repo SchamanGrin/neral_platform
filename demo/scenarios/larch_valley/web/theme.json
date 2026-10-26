@@ -1,0 +1,5 @@
+{
+  "$description": "Токены темы сценария (W3C DTCG): переопределяют CSS-переменные платформы (web/frontend/src/tokens.css). Пересборка web не нужна.",
+  "accent": {"$value": "#b5542b"},
+  "accent-soft": {"$value": "#f6e4da"}
+}
