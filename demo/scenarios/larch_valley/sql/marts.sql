@@ -22,15 +22,15 @@ INSERT INTO {mart}.meta
 SELECT 'period', jsonb_build_object('min', min(d), 'max', max(d)) FROM {raw}.fact_sale;
 
 -- ---------------------------------------------------------------- выручка
--- день × позиция × сегмент × формат гостя визита (аддитивно)
+-- день × позиция × сегмент гостя визита (аддитивно)
 CREATE TABLE {mart}.sale_day AS
-SELECT s.d, s.item_id, i.object, i.direction, i.kind, v.segment, v.format,
+SELECT s.d, s.item_id, i.object, i.direction, i.kind, v.segment,
        sum(s.amount) AS amount, sum(s.qty)::int AS qty, count(*)::int AS lines,
        count(s.guest_id)::int AS linked
 FROM {raw}.fact_sale s
 JOIN {mart}.item i USING (item_id)
 JOIN {raw}.fact_visit v USING (visit_id)
-GROUP BY s.d, s.item_id, i.object, i.direction, i.kind, v.segment, v.format;
+GROUP BY s.d, s.item_id, i.object, i.direction, i.kind, v.segment;
 CREATE INDEX ON {mart}.sale_day (d, direction);
 CREATE INDEX ON {mart}.sale_day (object, d);
 
@@ -48,18 +48,18 @@ SELECT visit_id, d, 'leisure', object FROM {raw}.fact_session
 UNION
 SELECT visit_id, d, 'golf', 'course' FROM {raw}.fact_start;
 
--- день × срез (all | направление | объект) × сегмент × формат → гости
+-- день × срез (all | направление | объект) × сегмент → гости
 CREATE TABLE {mart}.guest_day AS
-SELECT v.d, 'all'::text AS scope, v.segment, v.format, count(*)::int AS guests
-FROM {raw}.fact_visit v GROUP BY v.d, v.segment, v.format
+SELECT v.d, 'all'::text AS scope, v.segment, count(*)::int AS guests
+FROM {raw}.fact_visit v GROUP BY v.d, v.segment
 UNION ALL
-SELECT a.d, 'dir:' || a.direction, v.segment, v.format, count(DISTINCT a.visit_id)::int
+SELECT a.d, 'dir:' || a.direction, v.segment, count(DISTINCT a.visit_id)::int
 FROM {mart}.visit_activity a JOIN {raw}.fact_visit v USING (visit_id)
-GROUP BY a.d, a.direction, v.segment, v.format
+GROUP BY a.d, a.direction, v.segment
 UNION ALL
-SELECT a.d, 'obj:' || a.object, v.segment, v.format, count(DISTINCT a.visit_id)::int
+SELECT a.d, 'obj:' || a.object, v.segment, count(DISTINCT a.visit_id)::int
 FROM {mart}.visit_activity a JOIN {raw}.fact_visit v USING (visit_id)
-GROUP BY a.d, a.object, v.segment, v.format;
+GROUP BY a.d, a.object, v.segment;
 CREATE INDEX ON {mart}.guest_day (d, scope);
 
 -- ---------------------------------------------------------------- загрузка

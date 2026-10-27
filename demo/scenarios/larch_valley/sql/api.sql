@@ -25,20 +25,20 @@ END $fn$;
 
 -- ---------------------------------------------------------------- выручка: общие куски
 -- выручка направлений по дням периода с фильтром гостя
-CREATE OR REPLACE FUNCTION {mart}._rev(a date, b date, seg text, fmt text)
+CREATE OR REPLACE FUNCTION {mart}._rev(a date, b date, seg text)
 RETURNS TABLE (d date, direction text, object text, kind text, item_id smallint, amount numeric, qty integer,
                lines integer, linked integer)
 LANGUAGE sql STABLE AS $$
     SELECT d, direction, object, kind, item_id, sum(amount), sum(qty)::int, sum(lines)::int, sum(linked)::int
     FROM {mart}.sale_day
-    WHERE d BETWEEN a AND b AND (seg IS NULL OR segment = seg) AND (fmt IS NULL OR format = fmt)
+    WHERE d BETWEEN a AND b AND (seg IS NULL OR segment = seg)
     GROUP BY d, direction, object, kind, item_id
 $$;
 
-CREATE OR REPLACE FUNCTION {mart}._guests(a date, b date, p_scope text, seg text, fmt text) RETURNS integer
+CREATE OR REPLACE FUNCTION {mart}._guests(a date, b date, p_scope text, seg text) RETURNS integer
 LANGUAGE sql STABLE AS $$
     SELECT coalesce(sum(guests), 0)::int FROM {mart}.guest_day
-    WHERE d BETWEEN a AND b AND scope = p_scope AND (seg IS NULL OR segment = seg) AND (fmt IS NULL OR format = fmt)
+    WHERE d BETWEEN a AND b AND scope = p_scope AND (seg IS NULL OR segment = seg)
 $$;
 
 CREATE OR REPLACE FUNCTION {mart}._pct(cur numeric, base numeric) RETURNS numeric
@@ -54,7 +54,7 @@ LANGUAGE sql STABLE AS $$
 $$;
 
 -- главная метрика плитки направления на день y (числа; подписи — страница)
-CREATE OR REPLACE FUNCTION {mart}._dir_metric(p_dir text, y date, seg text, fmt text) RETURNS jsonb
+CREATE OR REPLACE FUNCTION {mart}._dir_metric(p_dir text, y date, seg text) RETURNS jsonb
 LANGUAGE plpgsql STABLE SET jit = off AS $fn$   -- JIT: оценка стоимости завышена, компиляция дольше запроса
 DECLARE r jsonb;
 BEGIN
@@ -68,14 +68,14 @@ BEGIN
         INTO r FROM {mart}.starts_hour WHERE d = y;
     ELSIF p_dir = 'leisure' THEN
         SELECT jsonb_agg(jsonb_build_object('object', o.object, 'name', o.name,
-                                            'visits', {mart}._guests(y, y, 'obj:' || o.object, seg, fmt),
+                                            'visits', {mart}._guests(y, y, 'obj:' || o.object, seg),
                                             'peak', {mart}._peak(o.object, y)) ORDER BY o.object)
         INTO r FROM {mart}.object o
         WHERE o.direction = 'leisure' AND {mart}.is_open(o.object, y);
         r := jsonb_build_object('objects', coalesce(r, '[]'::jsonb));
     ELSIF p_dir = 'fnb' THEN
-        WITH c AS (SELECT * FROM {mart}._rev(y, y, seg, fmt) WHERE direction = 'fnb'),
-             l AS (SELECT * FROM {mart}._rev(y - 364, y - 364, seg, fmt) WHERE direction = 'fnb')
+        WITH c AS (SELECT * FROM {mart}._rev(y, y, seg) WHERE direction = 'fnb'),
+             l AS (SELECT * FROM {mart}._rev(y - 364, y - 364, seg) WHERE direction = 'fnb')
         SELECT jsonb_build_object('checks', (SELECT coalesce(sum(lines), 0) FROM c),
                                   'avg_check', (SELECT round(sum(amount) / nullif(sum(lines), 0)) FROM c),
                                   'avg_check_yoy', {mart}._pct((SELECT sum(amount) / nullif(sum(lines), 0) FROM c),
@@ -109,21 +109,19 @@ DECLARE
     y date;
     s0 date;
     seg text;
-    fmt text;
     filtered boolean;
 BEGIN
-    PERFORM {mart}._keys(p, ARRAY['date', 'segment', 'format'], 'rev_overview');
+    PERFORM {mart}._keys(p, ARRAY['date', 'segment'], 'rev_overview');
     dt := {mart}._date(p, 'date', 'rev_overview');
     IF dt IS NULL THEN
         RAISE EXCEPTION 'rev_overview: date обязателен' USING ERRCODE = 'invalid_parameter_value';
     END IF;
     seg := {mart}._enum(p ->> 'segment', ARRAY['member', 'resident', 'guest'], 'segment', 'rev_overview');
-    fmt := {mart}._enum(p ->> 'format', ARRAY['family', 'couple', 'solo', 'corporate'], 'format', 'rev_overview');
-    filtered := seg IS NOT NULL OR fmt IS NOT NULL;
+    filtered := seg IS NOT NULL;
     y := dt - 1;
     s0 := {mart}.season_start(y);
     RETURN (
-    WITH r AS (SELECT * FROM {mart}._rev(least(s0, y - 13) - 364, y, seg, fmt)),
+    WITH r AS (SELECT * FROM {mart}._rev(least(s0, y - 13) - 364, y, seg)),
     dirs AS (SELECT direction, name FROM {mart}.direction),
     day_dir AS (SELECT d, direction, sum(amount) AS amount FROM r GROUP BY d, direction),
     tot AS (
@@ -156,14 +154,12 @@ BEGIN
                sum(gr.amount) FILTER (WHERE gr.d BETWEEN s0 - 364 AND y - 364) AS ly
         FROM {mart}.guest_revenue gr JOIN {mart}.guest g USING (guest_id)
         WHERE (gr.d BETWEEN s0 AND y OR gr.d BETWEEN s0 - 364 AND y - 364) AND (seg IS NULL OR g.segment = seg)
-          AND (fmt IS NULL OR g.format = fmt)
         GROUP BY gr.direction),
     wn AS (
         SELECT count(DISTINCT gr.guest_id) FILTER (WHERE gr.d BETWEEN s0 AND y) AS cur,
                count(DISTINCT gr.guest_id) FILTER (WHERE gr.d BETWEEN s0 - 364 AND y - 364) AS ly
         FROM {mart}.guest_revenue gr JOIN {mart}.guest g USING (guest_id)
-        WHERE (gr.d BETWEEN s0 AND y OR gr.d BETWEEN s0 - 364 AND y - 364) AND (seg IS NULL OR g.segment = seg)
-          AND (fmt IS NULL OR g.format = fmt)),
+        WHERE (gr.d BETWEEN s0 AND y OR gr.d BETWEEN s0 - 364 AND y - 364) AND (seg IS NULL OR g.segment = seg)),
     linked AS (SELECT sum(linked)::numeric / nullif(sum(lines), 0) AS share FROM r
                WHERE d BETWEEN s0 AND y AND direction = 'fnb')
     SELECT jsonb_build_object(
@@ -175,13 +171,13 @@ BEGIN
             'season', tot.s_rev, 'season_plan', pl.s_plan,
             'season_plan_pct', round(tot.s_rev * 100 / nullif(pl.s_plan, 0), 1),
             'season_yoy', {mart}._pct(tot.s_rev, tot.ls_rev),
-            'guests', {mart}._guests(y, y, 'all', seg, fmt),
-            'guests_yoy', {mart}._pct({mart}._guests(y, y, 'all', seg, fmt), {mart}._guests(y - 364, y - 364, 'all', seg, fmt))),
+            'guests', {mart}._guests(y, y, 'all', seg),
+            'guests_yoy', {mart}._pct({mart}._guests(y, y, 'all', seg), {mart}._guests(y - 364, y - 364, 'all', seg))),
         'tiles', (SELECT jsonb_agg(jsonb_build_object(
                       'direction', t.direction, 'name', t.name, 'revenue', t.rev, 'yoy', {mart}._pct(t.rev, t.ly),
                       'season_share', round(t.s_rev * 100 / nullif((SELECT s_rev FROM tot), 0), 1),
                       'open_objects', coalesce(t.open_objects, '[]'::jsonb), 'alert', t.alert, 'spark', t.spark,
-                      'metric', {mart}._dir_metric(t.direction, y, seg, fmt))
+                      'metric', {mart}._dir_metric(t.direction, y, seg))
                   ORDER BY t.s_rev DESC, t.rev DESC) FROM tiles t),
         'days', (SELECT jsonb_agg(g::date ORDER BY g) FROM generate_series(y - 13, y, interval '1 day') g),
         'daily', (SELECT jsonb_object_agg(t.direction, t.spark) FROM tiles t),
@@ -223,18 +219,16 @@ DECLARE
     s0 date;
     dir text;
     seg text;
-    fmt text;
     main_obj text;
     cap numeric;
 BEGIN
-    PERFORM {mart}._keys(p, ARRAY['date', 'direction', 'segment', 'format'], 'rev_direction');
+    PERFORM {mart}._keys(p, ARRAY['date', 'direction', 'segment'], 'rev_direction');
     dt := {mart}._date(p, 'date', 'rev_direction');
     dir := {mart}._enum(p ->> 'direction', (SELECT array_agg(direction) FROM {mart}.direction), 'direction', 'rev_direction');
     IF dt IS NULL OR dir IS NULL THEN
         RAISE EXCEPTION 'rev_direction: date и direction обязательны' USING ERRCODE = 'invalid_parameter_value';
     END IF;
     seg := {mart}._enum(p ->> 'segment', ARRAY['member', 'resident', 'guest'], 'segment', 'rev_direction');
-    fmt := {mart}._enum(p ->> 'format', ARRAY['family', 'couple', 'solo', 'corporate'], 'format', 'rev_direction');
     y := dt - 1;
     s0 := {mart}.season_start(y);
     -- объект с почасовой загрузкой: поле (старты) или работающий объект отдыха с вместимостью
@@ -243,7 +237,7 @@ BEGIN
                                                   AND capacity IS NOT NULL AND {mart}.is_open(object, y) LIMIT 1) END;
     cap := CASE WHEN dir = 'golf' THEN 5 ELSE (SELECT capacity FROM {mart}.object WHERE object = main_obj) END;
     RETURN (
-    WITH r AS (SELECT * FROM {mart}._rev(least(s0, y - 6) - 364, y, seg, fmt) WHERE direction = dir),
+    WITH r AS (SELECT * FROM {mart}._rev(least(s0, y - 6) - 364, y, seg) WHERE direction = dir),
     k AS (SELECT kind,
                  coalesce(sum(amount) FILTER (WHERE d = y), 0) AS y_rev,
                  coalesce(sum(amount) FILTER (WHERE d BETWEEN y - 6 AND y), 0) AS w_rev,
@@ -253,7 +247,7 @@ BEGIN
     tot AS (SELECT sum(amount) FILTER (WHERE d = y) AS y_rev, sum(amount) FILTER (WHERE d = y - 364) AS ly_rev,
                    sum(amount) FILTER (WHERE d BETWEEN s0 AND y) AS s_rev FROM r),
     pl AS (SELECT sum(amount) AS s_plan FROM {mart}.plan_day WHERE direction = dir AND d BETWEEN s0 AND y
-             AND seg IS NULL AND fmt IS NULL),
+             AND seg IS NULL),
     load AS (
         SELECT g::date AS d, h AS hour,
                CASE WHEN dir = 'golf' THEN (SELECT starts FROM {mart}.starts_hour sh WHERE sh.d = g::date AND sh.hour = h)
@@ -280,7 +274,7 @@ BEGIN
         SELECT o.object, o.name, {mart}.is_open(o.object, y) AS open,
                (SELECT sum(amount) FROM r WHERE r.object = o.object AND r.d = y) AS y_rev,
                (SELECT sum(amount) FROM r WHERE r.object = o.object AND r.d = y - 364) AS ly_rev,
-               {mart}._guests(y, y, 'obj:' || o.object, seg, fmt) AS visits,
+               {mart}._guests(y, y, 'obj:' || o.object, seg) AS visits,
                (SELECT rating FROM {mart}.rating_day rd WHERE rd.object = o.object AND rd.d = y) AS rating,
                o.capacity IS NOT NULL AND o.object NOT IN ('course', 'houses') AS has_detail
         FROM {mart}.object o WHERE o.direction = dir)
@@ -290,8 +284,8 @@ BEGIN
         'kpi', jsonb_build_object('revenue', tot.y_rev, 'revenue_yoy', {mart}._pct(tot.y_rev, tot.ly_rev),
                                   'season', tot.s_rev, 'season_plan', pl.s_plan,
                                   'season_plan_pct', round(tot.s_rev * 100 / nullif(pl.s_plan, 0), 1),
-                                  'guests', {mart}._guests(y, y, 'dir:' || dir, seg, fmt),
-                                  'metric', {mart}._dir_metric(dir, y, seg, fmt)),
+                                  'guests', {mart}._guests(y, y, 'dir:' || dir, seg),
+                                  'metric', {mart}._dir_metric(dir, y, seg)),
         'items', (SELECT jsonb_agg(jsonb_build_object('kind', kind, 'yesterday', y_rev, 'week', w_rev, 'season', s_rev,
                                                       'season_yoy', {mart}._pct(s_rev, ls_rev)) ORDER BY s_rev DESC)
                   FROM k WHERE s_rev > 0 OR w_rev > 0),
@@ -333,7 +327,7 @@ BEGIN
                                                   ELSE extract(year FROM y)::int - 1 END))
                                  FROM {mart}.membership))
                  WHEN dir = 'events' THEN _dir_metric_events.v END)
-    FROM tot, pl, LATERAL (SELECT {mart}._dir_metric('events', y, seg, fmt) AS v) _dir_metric_events);
+    FROM tot, pl, LATERAL (SELECT {mart}._dir_metric('events', y, seg) AS v) _dir_metric_events);
 END $fn$;
 
 -- ---------------------------------------------------------------- rev_object: детализация объекта
@@ -357,7 +351,7 @@ BEGIN
     sat := dt + ((6 - extract(isodow FROM dt)::int + 7) % 7);     -- ближайшая суббота с даты отчёта
     IF sat = dt THEN sat := dt + 7; END IF;
     RETURN (
-    WITH r AS (SELECT * FROM {mart}._rev(y - 364, y, seg, NULL) WHERE object = obj),
+    WITH r AS (SELECT * FROM {mart}._rev(y - 364, y, seg) WHERE object = obj),
     fc AS (SELECT target, temp_c FROM {mart}.forecast WHERE issued = (SELECT max(issued) FROM {mart}.forecast WHERE issued <= dt)
              AND target IN (sat, sat + 1)),
     fit AS (   -- пик загрузки выходных дней от температуры (прошлые выходные, объект работал)
@@ -373,8 +367,8 @@ BEGIN
         'kpi', jsonb_build_object(
             'revenue', (SELECT sum(amount) FROM r WHERE d = y),
             'revenue_yoy', {mart}._pct((SELECT sum(amount) FROM r WHERE d = y), (SELECT sum(amount) FROM r WHERE d = y - 364)),
-            'visits', {mart}._guests(y, y, 'obj:' || obj, seg, NULL),
-            'visits_yoy', {mart}._pct({mart}._guests(y, y, 'obj:' || obj, seg, NULL), {mart}._guests(y - 364, y - 364, 'obj:' || obj, seg, NULL)),
+            'visits', {mart}._guests(y, y, 'obj:' || obj, seg),
+            'visits_yoy', {mart}._pct({mart}._guests(y, y, 'obj:' || obj, seg), {mart}._guests(y - 364, y - 364, 'obj:' || obj, seg)),
             'peak', {mart}._peak(obj, y),
             'rating', (SELECT rating FROM {mart}.rating_day WHERE object = obj AND d = y),
             'rating_3d_ago', (SELECT rating FROM {mart}.rating_day WHERE object = obj AND d = y - 3),

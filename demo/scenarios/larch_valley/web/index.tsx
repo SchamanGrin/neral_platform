@@ -14,7 +14,6 @@ export interface Route {
   view: "revenue" | "marketing";
   date: string;               // дата отчёта утреннего дашборда
   seg: string | null;
-  fmt: string | null;
   dir: string | null;
   obj: string | null;
   to: string;                 // конец периода маркетинга
@@ -25,13 +24,13 @@ export interface Route {
 }
 
 const KEYS: Record<keyof Route, string> = {
-  view: "v", date: "date", seg: "seg", fmt: "fmt", dir: "dir", obj: "obj", to: "to", per: "per", b2x: "b2x",
+  view: "v", date: "date", seg: "seg", dir: "dir", obj: "obj", to: "to", per: "per", b2x: "b2x",
   interest: "int", ch: "ch",
 };
 
 function defaults(c: Config): Route {
   const preset = c.presets.find((p) => p.key === c.default_preset) ?? c.presets[0];
-  return { view: "revenue", date: preset.date, seg: null, fmt: null, dir: null, obj: null, to: c.marketing.default_to,
+  return { view: "revenue", date: preset.date, seg: null, dir: null, obj: null, to: c.marketing.default_to,
     per: c.marketing.default_period, b2x: "all", interest: null, ch: null };
 }
 
@@ -156,10 +155,6 @@ function Dashboard({ client, config, meta }: ScenarioProps & { config: Config; m
             <button className={`lv-chip ${!route.seg ? "on" : ""}`} onClick={() => go({ seg: null })}>Все</button>
             {Object.entries(config.segments).map(([k, v]) => (
               <button key={k} className={`lv-chip ${route.seg === k ? "on" : ""}`} onClick={() => go({ seg: route.seg === k ? null : k })}>{v}</button>
-            ))}
-            <span className="lv-sep" />
-            {Object.entries(config.formats).map(([k, v]) => (
-              <button key={k} className={`lv-chip ${route.fmt === k ? "on" : ""}`} onClick={() => go({ fmt: route.fmt === k ? null : k })}>{v}</button>
             ))}
             <span className="lv-filters-aside lv-muted">Все юрлица вместе · 1С Фитнес + iiko + бронирования</span>
           </div>

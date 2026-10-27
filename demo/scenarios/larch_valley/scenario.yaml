@@ -15,7 +15,6 @@ api:
     params: &guest
       date: {type: string, required: true}
       segment: {type: string, enum: [member, resident, guest]}
-      format: {type: string, enum: [family, couple, solo, corporate]}
   signals:
     params:
       date: {type: string, required: true}

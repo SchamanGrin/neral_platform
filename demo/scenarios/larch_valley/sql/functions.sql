@@ -83,7 +83,7 @@ $$;
 --   revenue  value ₽; yoy % к тем же дням год назад (−364); short_term % к плану (курорт и направления, без фильтров);
 --   guests   value — уникальные визиты (сумма по дням периода); yoy %.
 -- status: yoy ≥ 0 — positive, иначе negative; нет базы — no_data. trend не используется (flat).
--- filters: segment, format.
+-- filters: segment.
 CREATE OR REPLACE FUNCTION {mart}.metric_values(
     p_node text, p_scope text, p_period text, p_month date, p_filters jsonb DEFAULT '{}')
 RETURNS TABLE (node_id text, node_name text, node_type text, level smallint, level_name text, metric text,
@@ -94,9 +94,8 @@ DECLARE
     y date := p_month - 1;
     a date;
     seg text := p_filters ->> 'segment';
-    fmt text := p_filters ->> 'format';
 BEGIN
-    PERFORM {mart}._keys(p_filters, ARRAY['segment', 'format'], 'metric_values');
+    PERFORM {mart}._keys(p_filters, ARRAY['segment'], 'metric_values');
     a := CASE p_period WHEN 'day' THEN y WHEN 'week' THEN y - 6 WHEN 'season' THEN {mart}.season_start(y) END;
     IF a IS NULL THEN
         RAISE EXCEPTION 'metric_values: period — day | week | season' USING ERRCODE = 'invalid_parameter_value';
@@ -113,18 +112,18 @@ BEGIN
         FROM t JOIN {mart}.sale_day sd
           ON t.id = 'resort' OR t.id = 'dir:' || sd.direction OR t.id = 'obj:' || sd.object
         WHERE (sd.d BETWEEN a AND y OR sd.d BETWEEN a - 364 AND y - 364)
-          AND (seg IS NULL OR sd.segment = seg) AND (fmt IS NULL OR sd.format = fmt)
+          AND (seg IS NULL OR sd.segment = seg)
         GROUP BY t.id),
     pl AS (
         SELECT t.id, sum(p.amount) AS plan FROM t JOIN {mart}.plan_day p
           ON t.id = 'resort' OR t.id = 'dir:' || p.direction
-        WHERE p.d BETWEEN a AND y AND seg IS NULL AND fmt IS NULL GROUP BY t.id),
+        WHERE p.d BETWEEN a AND y AND seg IS NULL GROUP BY t.id),
     g AS (
         SELECT t.id, sum(gd.guests) FILTER (WHERE gd.d BETWEEN a AND y) AS cur,
                sum(gd.guests) FILTER (WHERE gd.d BETWEEN a - 364 AND y - 364) AS ly
         FROM t JOIN {mart}.guest_day gd ON gd.scope = CASE WHEN t.id = 'resort' THEN 'all' ELSE t.id END
         WHERE (gd.d BETWEEN a AND y OR gd.d BETWEEN a - 364 AND y - 364)
-          AND (seg IS NULL OR gd.segment = seg) AND (fmt IS NULL OR gd.format = fmt)
+          AND (seg IS NULL OR gd.segment = seg)
         GROUP BY t.id),
     v AS (
         SELECT t.id, t.name, t.lvl, t.lname, 'revenue'::text AS m, coalesce(s.cur, 0) AS val, s.ly,

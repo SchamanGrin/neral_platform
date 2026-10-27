@@ -60,8 +60,8 @@ def run(conn, cfg, raw, mart, log=print) -> list[CheckResult]:
         and _in(r_before, sc["R3"]["rating_before"]) and _in(po["negative_3d"], sc["R3"]["negative"]), sc["R3"],
         {"rating": po["rating"], "rating_before": r_before, "negative": po["negative_3d"]})
     a, b = map(_d, sc["R4"]["days"])
-    cur = c.one("SELECT sum(lines), sum(amount) FROM {mart}._rev(%s, %s, NULL, NULL) WHERE direction = 'fnb'", a, b)
-    ly = c.one("SELECT sum(lines), sum(amount) FROM {mart}._rev(%s, %s, NULL, NULL) WHERE direction = 'fnb'",
+    cur = c.one("SELECT sum(lines), sum(amount) FROM {mart}._rev(%s, %s, NULL) WHERE direction = 'fnb'", a, b)
+    ly = c.one("SELECT sum(lines), sum(amount) FROM {mart}._rev(%s, %s, NULL) WHERE direction = 'fnb'",
                a - timedelta(days=364), b - timedelta(days=364))
     g = (cur[0] / ly[0] - 1) * 100
     ac = (float(cur[1]) / cur[0] / (float(ly[1]) / ly[0]) - 1) * 100
@@ -103,7 +103,7 @@ def run(conn, cfg, raw, mart, log=print) -> list[CheckResult]:
         {"rating_before": rr[0], "rating": rr[1], "negative": neg, "visits_wow": round(wow, 1)})
 
     def wk(item, a, b):
-        return c.one("SELECT coalesce(sum(qty), 0) FROM {mart}._rev(%s, %s, NULL, NULL) r JOIN {mart}.item i "
+        return c.one("SELECT coalesce(sum(qty), 0) FROM {mart}._rev(%s, %s, NULL) r JOIN {mart}.item i "
                      "USING (item_id) WHERE i.item = %s", a, b, item)
     sk = (wk("skis", y - timedelta(days=6), y) / wk("skis", y - timedelta(days=13), y - timedelta(days=7)) - 1) * 100
     st = (wk("skates", y - timedelta(days=6), y) / wk("skates", y - timedelta(days=13), y - timedelta(days=7)) - 1) * 100

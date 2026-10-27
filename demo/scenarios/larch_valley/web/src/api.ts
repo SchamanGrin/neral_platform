@@ -10,7 +10,6 @@ export interface Config {
   default_preset: string;
   marketing: { default_to: string; periods: Record<string, { name: string; days?: number }>; default_period: string };
   segments: Record<string, string>;
-  formats: Record<string, string>;
   directions: Record<string, { name: string; color: string }>;
 }
 

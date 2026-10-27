@@ -18,7 +18,6 @@ const DETAIL_OBJECTS = new Set(["pool", "rink"]);
 function guestParams(route: Route) {
   const p: Record<string, unknown> = { date: route.date };
   if (route.seg) p.segment = route.seg;
-  if (route.fmt) p.format = route.fmt;
   return p;
 }
 

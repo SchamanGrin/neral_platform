@@ -25,7 +25,6 @@ marketing:
 
 # Фильтры гостя на утреннем отчёте (значения — коды dim_guest)
 segments: {member: "Члены клуба", resident: "Резиденты", guest: "Гости курорта"}
-formats: {family: Семья, couple: Пара, solo: Один, corporate: Корпоратив}
 
 # Цвета направлений в графиках (порядок плиток задаёт доля в выручке сезона — функция rev_overview)
 directions:
