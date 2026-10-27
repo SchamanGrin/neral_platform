@@ -1,48 +1,50 @@
-"""Интерфейс сценария для платформы (neral_core.pipeline). ctx: cfg, conn, raw, mart (имена схем: staging при
-сборке, рабочие при verify), geo_dir, seed, dashboard, log. Схемы не придумывать — только из ctx."""
+"""Интерфейс сценария Larch Valley для платформы (neral_core.pipeline). ctx: cfg, conn, raw, mart (имена схем:
+staging при сборке, рабочие при verify), geo_dir, seed, dashboard, log. Схемы не придумывать — только из ctx."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
-import numpy as np
 from neral_core import db
 from neral_core.checks import CheckResult, from_legacy
 
-from . import model
+from . import model, signals, stories
 
 SQL = Path(__file__).resolve().parent.parent / "sql"
+
+# Таблицы сырого слоя в порядке загрузки и индексы после загрузки
+INDEXES = [
+    "fact_sale (d, item_id)", "fact_sale (guest_id)", "fact_sale (visit_id)", "fact_visit (visit_id)",
+    "fact_visit (d)", "fact_session (d, object)", "fact_start (d)", "fact_contact (d)", "fact_contact (guest_id)",
+    "fact_review (object, d)", "fact_ad_cost (d)", "fact_plan (d)",
+]
 
 
 def generate(ctx) -> list[CheckResult]:
     seed = ctx.seed if ctx.seed is not None else ctx.cfg["seed"]
-    ds = model.build(ctx.cfg, np.random.default_rng(seed))
-    ctx.log(f"  модель: {len(ds.stores)} магазинов, {len(ds.sales)} строк факта, seed {seed}")
+    ds, scale, it = model.calibrate(ctx.cfg, seed, log=ctx.log)
+    ctx.log(f"  модель: seed {seed}, подгонка сюжетных дней — {it} итераций")
     db.run_sql(ctx.conn, SQL / "raw.sql", schema=ctx.raw)
-    db.copy_df(ctx.conn, ctx.raw, "dim_region", ds.regions)
-    db.copy_df(ctx.conn, ctx.raw, "dim_store", ds.stores)
-    db.copy_df(ctx.conn, ctx.raw, "dim_category", ds.categories)
-    db.copy_df(ctx.conn, ctx.raw, "fact_sales_monthly", ds.sales)
+    for name, df in ds.tables.items():
+        db.copy_df(ctx.conn, ctx.raw, name, df)
+        ctx.log(f"  {name}: {len(df):,} строк")
+    with ctx.conn.cursor() as cur:
+        for ix in INDEXES:
+            cur.execute(f"CREATE INDEX ON {ctx.raw}.{ix}")
+        for t in ("fact_sale", "fact_visit", "fact_session", "fact_contact"):
+            cur.execute(f"ANALYZE {ctx.raw}.{t}")
     return from_legacy(model.checks(ds, ctx.cfg))
 
 
 def build_marts(ctx):
-    """Витрины (sql/marts.sql) уже собраны платформой; здесь — пороги метрик из config.yaml."""
-    thr = ctx.cfg["metrics"]
+    """Витрины sql/marts.sql уже собраны платформой; здесь — рейтинг объектов (окно из config.yaml) и лента
+    сигналов по правилам config.yaml → signals на каждую дату отчёта."""
     with ctx.conn.cursor() as cur:
-        for m, d in ctx.dashboard["metrics"].items():
-            cur.execute(f"INSERT INTO {ctx.mart}.cfg_metric VALUES (%s, %s, %s, %s)",
-                        (m, d.get("higher_is_better", True), thr["status_threshold_pp"][m], thr["trend_threshold_pp"][m]))
+        cur.execute(f"INSERT INTO {ctx.mart}.meta VALUES ('seasons', %s::jsonb)",
+                    (json.dumps({k: {"from": v["from"], "to": v["to"]} for k, v in ctx.cfg["seasons"].items()}),))
+    signals.build(ctx.conn, ctx.cfg, ctx.mart, log=ctx.log)
 
 
 def checks(ctx) -> list[CheckResult]:
-    """Независимый пересчёт: выручка сети за последний месяц по сырому слою = значению metric_values."""
-    with ctx.conn.cursor() as cur:
-        cur.execute(f"SELECT max(month_start) FROM {ctx.raw}.fact_sales_monthly")
-        month = cur.fetchone()[0]
-        cur.execute(f"SELECT sum(revenue) FROM {ctx.raw}.fact_sales_monthly WHERE month_start = %s", (month,))
-        raw = float(cur.fetchone()[0])
-        cur.execute(f"SELECT value FROM {ctx.mart}.metric_values('co', 'self', 'month', %s) WHERE metric = 'revenue'",
-                    (month,))
-        mart = float(cur.fetchone()[0])
-    return [CheckResult("RECALC_revenue", f"Выручка сети за {month}: витрина = сырой слой", "scenario",
-                        abs(raw - mart) < 0.01, round(raw, 2), round(mart, 2))]
+    """Сюжеты брифа через функции страницы и независимый пересчёт по сырому слою."""
+    return stories.run(ctx.conn, ctx.cfg, ctx.raw, ctx.mart, log=ctx.log)

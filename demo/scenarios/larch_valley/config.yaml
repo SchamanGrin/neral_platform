@@ -1,27 +1,293 @@
-# Параметры модели сценария. Все числа модели — здесь, в коде генератора их нет.
+# Параметры модели Larch Valley. Все числа модели — здесь, в коде генератора их нет. Цены гольфа — по прайсу
+# pinecreek.ru (2026), остальное — допущения брифа (BRIEF.md, «Открытые вопросы»).
 seed: 42
-start_month: "2024-01-01"
-months: 24
+start: "2024-05-01"
+end: "2026-06-14"            # последний день данных = «вчера» летнего утра 15.06.2026
+weather_tail_days: 14        # погода и прогноз за концом данных — для «следующих выходных»
 
-# Регионы и магазины: выручка магазина в месяц, ₽ — логнормально вокруг base_revenue региона
-regions:
-  - {name: Центр, stores: 5, base_revenue: 5200000}
-  - {name: Волга, stores: 4, base_revenue: 3900000}
-  - {name: Юг, stores: 4, base_revenue: 3600000}
-store_sigma: 0.25
+# ---------------------------------------------------------------- календарь и погода (Свердловская обл.)
+holidays: ["01-01", "01-02", "01-03", "01-04", "01-05", "01-06", "01-07", "01-08", "02-23", "03-08", "05-01",
+           "05-09", "06-12", "11-04"]
+weather:
+  mean_c: 3.0                # среднегодовая температура дня
+  amp_c: 16.5                # амплитуда сезонного хода (июль ≈ +19,5, январь ≈ −13,5)
+  peak_doy: 200              # день года с максимумом
+  ar: 0.75                   # автокорреляция отклонений
+  sigma_c: 3.2
+  snow_from_c: -2.0          # снег лежит, если 7-дневная средняя ниже
+  overrides:                 # сюжетная погода (максимум дня, °C)
+    - {from: "2026-06-01", to: "2026-06-11", temp: 22.5}
+    - {from: "2026-06-12", to: "2026-06-14", temp: 29.5}
+    - {from: "2026-06-19", to: "2026-06-21", temp: 29.0}
+    - {from: "2025-06-12", to: "2025-06-15", temp: 29.0}
+  forecast_sigma_c: 1.0
 
-categories: {Кофе: 0.55, Выпечка: 0.30, Десерты: 0.15}   # доля категории в выручке
-seasonality: [0.92, 0.9, 0.97, 1.0, 1.03, 1.05, 1.07, 1.08, 1.02, 1.0, 0.97, 1.09]
-growth_per_year: 0.09          # рост выручки сети год к году
-avg_check: 640                 # средний чек первого месяца, ₽
-check_inflation_per_year: 0.07
-noise_sigma: 0.03
+# Сезоны курорта: с начала сезона считаются KPI «сезон» и план
+seasons:
+  summer: {from: "05-01", to: "10-15", name: "летний сезон"}
+  winter: {from: "12-01", to: "03-31", name: "зимний сезон"}
 
-# Сюжеты: множитель выручки региона во втором году (1.0 — без изменений)
+# ---------------------------------------------------------------- направления и объекты
+directions:
+  golf: {name: Гольф, legal: sport}
+  leisure: {name: "Отдых на территории", legal: sport}
+  fnb: {name: "Ресторан и кафе", legal: fnb}
+  events: {name: Ивенты, legal: sport}
+  houses: {name: "Гостевые дома", legal: sport}
+
+legal:
+  sport: {name: "ООО «Лиственничная долина»", system: "1С Фитнес"}
+  fnb: {name: "ООО «ЛД Ресторан»", system: iiko}
+
+objects:   # open: месяц-день работы (через Новый год — from > to); capacity — одновременно или в сутки
+  course:     {name: "Гольф-поле, 18 лунок", direction: golf, open: ["05-01", "10-15"], capacity: 64, unit: "стартов в день"}
+  academy:    {name: "Гольф-академия", direction: golf, open: ["05-01", "10-15"]}
+  range:      {name: "Драйвинг-рейндж", direction: golf, open: ["05-01", "10-15"]}
+  membership: {name: "Членство в клубе", direction: golf, open: ["01-01", "12-31"]}
+  pool:       {name: "Бассейн", direction: leisure, open: ["05-30", "08-31"], capacity: 180, unit: "человек одновременно"}
+  rink:       {name: "Каток", direction: leisure, open: ["12-15", "03-15"], capacity: 220, unit: "человек одновременно"}
+  trails:     {name: "Лыжные трассы", direction: leisure, open: ["12-01", "03-31"]}
+  restaurant: {name: "Ресторан клубного дома", direction: fnb, open: ["01-01", "12-31"]}
+  grill:      {name: "Grill & Lounge", direction: fnb, open: ["01-01", "12-31"]}
+  pool_bar:   {name: "Бар у бассейна", direction: fnb, open: ["05-30", "08-31"]}
+  houses:     {name: "Гостевые дома", direction: houses, open: ["01-01", "12-31"], capacity: 5, unit: "домов"}
+  venues:     {name: "Площадки мероприятий", direction: events, open: ["01-01", "12-31"]}
+
+# ---------------------------------------------------------------- спрос (на объект в день)
+# Множитель дня: месяц × день недели × праздник × погода × рост год к году (от 2024) × шум × сюжеты.
+dow: [0.62, 0.58, 0.64, 0.72, 0.95, 1.30, 1.20]      # пн … вс
+holiday_dow: 6                 # праздник — как суббота (день недели 1–7)
+noise_sigma: 0.08
+growth_per_year: {golf: 0.14, leisure: 0.06, fnb: 0.14, events: 0.10, houses: 0.05}
+
+golf:
+  starts_peak: 29.5                       # стартов в день при множителе 1 (июнь–август)
+  month: {5: 0.62, 6: 1.0, 7: 1.0, 8: 0.95, 9: 0.75, 10: 0.38}
+  start_limit_hour: 5                   # стартов в час
+  hours: [7, 19]                        # первый и последний час стартов
+  hour_profile: [0.35, 0.45, 0.55, 0.70, 0.85, 0.95, 1.0, 0.95, 0.90, 0.85, 0.75, 0.55, 0.35]
+  member_share: 0.58
+  nine_holes_share: 0.25
+  green_fee:   {weekday: 11500, weekend: 13800, nine_weekday: 9200, nine_weekend: 11000}
+  buggy:       {price: 8000, member_price: 6000, share: 0.30}
+  clubs:       {price: 3000, share: 0.22}            # доля гостей (не членов)
+  range:       {price: 4500, per_start: 0.55, member_share: 0.35, extra_peak: 6}
+  academy:
+    lessons_peak: 9                     # занятий в день при множителе 1
+    lesson_mix: [[8000, 0.65], [12800, 0.20], [10000, 0.15]]
+    trials_per_week_peak: 20
+    trial_price: 5000
+    abonement_price: 38400
+    convert_days: 14
+    conversion: 0.37                    # базовая конверсия пробного в абонемент
+  membership:
+    members_2024: 132
+    family_share: 0.25
+    price: {individual: 400000, family: 635000}
+    renew_price: {individual: 370000, family: 520000}
+    renew_rate: 0.86
+    renew_window: ["12-01", "05-15"]    # продления на следующий сезон
+    renew_by_jan25_share: 0.52          # доля продлений, сделанных к 25 января (фон)
+    new_per_season: 22                  # новые членства май–июль
+    persons: {individual: 1, family: 2.3}
+
+leisure:
+  pool:
+    base_visits: 255                    # посещений в день при +25 °C и множителе 1
+    temp_ref: 25.0
+    temp_slope: 0.09                    # +9% посещений на каждый градус выше опорной
+    min_factor: 0.15
+    child_share: 0.28
+    price: {adult: 1500, child: 800, package: 2000}
+    package_from: "2026-05-15"          # пакет «Выходной день» (кампания Директа)
+    package_share_weekend: 0.17
+    package_uplift: 1.05                # пакет добавляет посещений по выходным
+    cabanas: {count: 6, price: 12000, weekend_share: 0.95, weekday_share: 0.35}
+    entry_hour: {mean: 12.5, sd: 2.8}
+    stay_hours: {mean: 3.0, sd: 1.0}
+    open_hours: [9, 20]
+    identified_share: 0.14
+  rink:
+    base_visits: 330
+    month: {12: 0.9, 1: 1.0, 2: 0.95, 3: 0.6}
+    price: 300
+    skates: {price: 400, share: 0.58}
+    entry_hour: {mean: 14.5, sd: 2.2}
+    stay_hours: {mean: 1.6, sd: 0.5}
+    open_hours: [10, 22]
+    identified_share: 0.08
+  trails:
+    base_visits: 230
+    month: {12: 0.85, 1: 1.0, 2: 1.0, 3: 0.75}
+    skis: {price: 700, share: 0.42}
+    entry_hour: {mean: 12.0, sd: 2.0}
+    stay_hours: {mean: 2.2, sd: 0.7}
+    open_hours: [9, 18]
+    identified_share: 0.10
+
+fnb:
+  restaurant: {base_checks: 70, per_golfer: 0.55, per_house_night: 1.2, avg_check: 2400, sigma: 0.45, hours: [11, 23]}
+  grill:      {base_checks: 18, per_winter_visit: 0.16, per_pool_visit: 0.0, avg_check: 1300, sigma: 0.40, hours: [11, 22]}
+  pool_bar:   {per_pool_visit: 0.44, avg_check: 650, sigma: 0.35, hours: [10, 20]}
+  linked_share_identified: 0.92         # чек гостя с картой / бронью сопоставлен с ним
+  event_restaurant_per_participant: 0.45
+
+houses:
+  count: 5
+  price_night: {summer: 32000, winter: 29000, shoulder: 24000}
+  occupancy: {summer_weekend: 0.92, summer_weekday: 0.48, winter_weekend: 0.80, winter_weekday: 0.30,
+              shoulder_weekend: 0.55, shoulder_weekday: 0.18, new_year: 1.0}
+  nights: [[1, 0.45], [2, 0.40], [3, 0.10], [5, 0.05]]
+  lead_days_mean: 11
+  travel_share: 0.42                    # брони через travel-сервисы
+  travel_commission: 0.15
+
+events:    # частные и корпоративные мероприятия — сделки из обращений (marketing), свои — из календаря
+  private:   {per_month: {5: 2, 6: 6, 7: 7, 8: 7, 9: 4, 12: 1}, value: [110000, 260000], guests: [40, 120], dow: [4, 5]}   # dow: 0 = пн
+  corporate: {per_month: {1: 2, 2: 3, 3: 3, 4: 3, 5: 7, 6: 9, 7: 9, 8: 8, 9: 7, 10: 4, 11: 5, 12: 14},
+              value: [480000, 980000], guests: [30, 150], dow: [3, 4, 5]}
+  lead_days: [20, 90]                   # от заявки до даты мероприятия
+  own:
+    - {name: "Гастрономический ужин", every_month: true, day: 3rd_sat, value: 140000, guests: 45}
+
+tournaments:   # участники, взнос с участника; эффект на ресторан задаёт приток участников и их гостей
+  - {name: "Открытие сезона", dates: ["2024-05-31", "2025-05-30", "2026-05-30"], level: club, players: 96, fee: 4000}
+  - {name: "Ural Tour, этап 1", dates: ["2024-06-02", "2025-05-25", "2026-05-24"], level: regional, players: 54, fee: 5000}
+  - {name: "Ural Tour, этап 2", dates: ["2024-06-16", "2025-06-08", "2026-06-07"], level: regional, players: 58, fee: 5000}
+  - {name: "Кубок капитана", dates: ["2024-06-15", "2025-06-14", "2026-06-13"], level: club, players: 64, fee: 8000}
+  - {name: "Family and Friends", dates: ["2024-06-22", "2025-06-21", "2026-06-20"], level: club, players: 72, fee: 6000}
+  - {name: "Larch Golf Challenge", dates: ["2024-07-06", "2025-07-05"], level: federal, players: 110, fee: 12000}
+  - {name: "Ural Tour, этап 3", dates: ["2024-07-21", "2025-07-20"], level: regional, players: 56, fee: 5000}
+  - {name: "Чемпионат области", dates: ["2024-08-31", "2025-08-30"], level: regional, players: 90, fee: 9000}
+  - {name: "Клубный чемпионат", dates: ["2024-09-07", "2025-09-06"], level: club, players: 70, fee: 7000}
+  - {name: "Final Swing", dates: ["2024-09-28", "2025-09-27"], level: club, players: 48, fee: 5000}
+  - {name: "Лиственничная сотня (лыжи)", dates: ["2025-02-22", "2026-02-21"], level: regional, players: 640, fee: 2500, direction: leisure}
+tournament:
+  restaurant_per_player: 0.25
+  houses_full: true                     # в выходные турнира уровня club+ дома заняты
+  registration_days: [7, 45]            # регистрация — равномерно за 7–45 дней до старта
+
+# ---------------------------------------------------------------- гости
+guests:
+  residents: 280
+  regulars: 2100                        # идентифицированные гости с картой 1С Фитнес до начала данных
+  formats: {family: 0.38, couple: 0.27, solo: 0.25, corporate: 0.10}
+  resident_visit_rate: 0.035            # доля резидентов на территории в день при множителе 1
+  regular_return: 0.55                  # доля идентифицированных среди гостей-гольфистов
+
+# ---------------------------------------------------------------- маркетинг
+# Обращения по каналу в день = база × сезонный индекс × день недели × шум; база — для пикового лета.
+# known — доля обращений, у которых источник виден (свой номер, UTM, бронь); остальные — «не определён».
+marketing:
+  season_index: {1: 0.50, 2: 0.45, 3: 0.40, 4: 0.45, 5: 0.80, 6: 1.0, 7: 1.0, 8: 0.90, 9: 0.65, 10: 0.40,
+                 11: 0.45, 12: 0.75}
+  kinds: {call: 0.73, form: 0.18, messenger: 0.09}
+  missed: {weekday: 0.08, weekend: 0.20}
+  callback: 0.33                        # пропущенный, по которому перезвонили в течение суток
+  channels:
+    direct: {name: "Яндекс Директ"}
+    maps:   {name: "Яндекс Карты и 2ГИС", contacts_day: 8.2, lead: 0.56, paid: 0.58, budget_month: 29000}
+    recommend: {name: Рекомендации, contacts_day: 1.5, lead: 0.80, paid: 0.68}
+    site:   {name: "Сайт, органика", contacts_day: 4.2, lead: 0.60, paid: 0.46}
+    travel: {name: "Travel-сервисы (дома)"}
+    vk:     {name: ВКонтакте, contacts_day: 3.0, lead: 0.44, paid: 0.38, budget_month: 182000}
+    tg:     {name: Telegram, contacts_day: 1.65, lead: 0.52, paid: 0.50, budget_month: 58000}
+  unknown: {contacts_day: 17.9, lead: 0.42, paid: 0.46}
+  # Кампании Директа: бюджет в месяц, цена клика, обращения на клик, конверсии, направление интереса, месяцы
+  campaigns:
+    golf_broad:   {name: "Гольф — широкие запросы", interest: golf, budget_month: 356000, cpc: 125, cr: 0.0141, lead: 0.29, paid: 0.18, months: [4, 5, 6, 7, 8, 9]}
+    pool_weekend: {name: "Бассейн — выходной день", interest: leisure, budget_month: 140000, cpc: 70, cr: 0.0343, lead: 0.52, paid: 0.55, months: [5, 6, 7, 8], from: "2026-05-15"}
+    weddings:     {name: "Свадьбы и банкеты", interest: events, budget_month: 101000, cpc: 160, cr: 0.0704, lead: 0.54, paid: 0.27, months: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]}
+    academy:      {name: "Академия — «СТАРТАП»", interest: golf_academy, budget_month: 68000, cpc: 82, cr: 0.0374, lead: 0.52, paid: 0.50, months: [4, 5, 6, 7, 8]}
+    houses:       {name: "Аренда домов", interest: houses, budget_month: 34000, cpc: 78, cr: 0.0440, lead: 0.39, paid: 0.43, months: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]}
+    rink:         {name: "Каток и лыжи", interest: leisure, budget_month: 72000, cpc: 60, cr: 0.0220, lead: 0.30, paid: 0.40, months: [12, 1, 2]}
+  # Направление интереса обращения по каналу (без кампаний)
+  interest: {golf: 0.24, golf_academy: 0.08, leisure: 0.30, houses: 0.14, events: 0.14, fnb: 0.10}
+  # Новый гость: первая покупка по интересу (гольф — грин-фи на группу, бассейн или каток — билеты на группу,
+  # академия — «СТАРТАП», ресторан — чек), затем повторные визиты в течение 90 дней (среднее число).
+  group_size: [2, 5]
+  startup_price: [34500, 46000]
+  pay_lag_days: [0, 6]
+  repeat_visits_90d: {golf: 1.6, golf_academy: 2.5, leisure: 1.4, fnb: 1.2}
+  # Брони домов и сделки мероприятий рождаются из обращений: канал первого обращения по виду
+  booking_channels: {site: 0.24, maps: 0.20, recommend: 0.14, direct: 0.10, vk: 0.05, tg: 0.05, unknown: 0.22}
+  deal_channels:
+    private: {direct: 0.45, site: 0.14, recommend: 0.20, maps: 0.10, vk: 0.06, tg: 0.02, unknown: 0.14}
+    corporate: {recommend: 0.34, site: 0.24, direct: 0.04, maps: 0.0, vk: 0.0, tg: 0.0, unknown: 0.38}
+  deal_win: 0.40
+  deposit_share: 0.60
+  deposit_lag_days: [2, 12]
+
+# ---------------------------------------------------------------- отзывы на картах
+reviews:
+  per_100_visits: 0.9
+  base_rating: {pool: 4.72, rink: 4.55, restaurant: 4.55, grill: 4.6, course: 4.8, houses: 4.75}
+  window: 60                            # рейтинг = среднее последних N отзывов
+  platforms: {"Яндекс Карты": 0.62, "2ГИС": 0.38}
+
+# ---------------------------------------------------------------- план (Excel): прошлый год + рост
+plan:
+  growth: {golf: 0.14, leisure: 0.12, fnb: 0.12, events: 0.10, houses: 0.03}
+  winter_extra: -0.11                   # план зимы-2025/26 — с ростом выше фактического
+  window_days: 10                       # план дня = средняя за ±N дней прошлого года × вес дня недели направления
+
+# ---------------------------------------------------------------- сюжеты (множители на срез и период)
 stories:
-  Юг: 0.86
+  pool_overload: {from: "2026-06-12", to: "2026-06-14", visits: [640, 670, 650]}   # посещений по дням
+  pool_last_year: {from: "2025-06-13", to: "2025-06-15", visits: [470, 520, 500]}  # прошлым летом тоже было тесно
+  pool_reviews: {from: "2026-06-12", to: "2026-06-14", negative: 9, rating: 3.45}
+  restaurant_check: {from: "2026-06-01", to: "2026-06-14", mult: 0.82, checks_mult: 1.20}
+  houses_free: {from: "2026-06-19", to: "2026-06-21", booked_max: 2}
+  academy_conversion: {from: "2026-05-01", to: "2026-06-14", conversion: 0.13}
+  rink_ice: {from: "2026-01-19", to: "2026-01-25", visits_mult: 0.62}
+  rink_reviews: {from: "2026-01-21", to: "2026-01-25", negative: 16, rating: 2.0}
+  trails_shift: {from: "2026-01-19", to: "2026-01-25", visits_mult: 1.15, skis_share: 0.49}
+  renewals_lag: {season: 2026, by_jan25_share: 0.22}
+  winter_weak: {from: "2025-12-01", to: "2026-03-31", mult: {leisure: 1.0, fnb: 1.0, houses: 1.0}}
+  # Сюжетные дни R1, R8 и W4: выручка курорта к прошлому году и к плану (цели — середина коридора брифа).
+  # Останов подгонки — все значения в коридорах брифа; шаг по направлению — с затуханием (мало стартов — шумно).
+  pinned_days:
+    - {date: "2026-06-14", yoy: 18, plan: 6, yoy_range: [14, 22], plan_range: [3, 9], ly_directions: [leisure, fnb],
+       direction_yoy: {golf: {target: 14, range: [10, 18]}}}
+    - {date: "2026-01-25", yoy: -7, plan: -12, yoy_range: [-10, -4], plan_range: [-15, -9], ly_directions: [leisure, fnb]}
+  calibration_damping: 0.6
+  calibration_iterations: 8
 
-# Пороги статуса и стрелки (YoY, %): |YoY| ≤ status — neutral; |T| ≤ trend — стрелка →
-metrics:
-  status_threshold_pp: {revenue: 1.0, checks: 1.0, avg_check: 1.0}
-  trend_threshold_pp: {revenue: 0.5, checks: 0.5, avg_check: 0.5}
+# ---------------------------------------------------------------- лента сигналов: пороги правил
+signals:
+  capacity: {min_pct: 100}
+  rating_drop: {min_drop: 0.3, days: 5}
+  avg_check: {max_yoy: -7.0, guests_min_yoy: 0.0}
+  free_on_event: {min_players: 50, min_free: 3, horizon_days: 7}
+  revenue_dev: {max_pct: -15.0, min_rub: 100000, directions: [golf, leisure, fnb]}
+  rental_shift: {min_pct: 30.0}
+  renewals_lag: {max_ratio: 0.75}
+  conversion: {max_ratio: 0.60}
+  missed_calls: {min_pct: 15.0}
+  limit: 5
+
+# ---------------------------------------------------------------- проверки сюжетов (коридоры брифа, BRIEF.md)
+# Проверяют то, что видит зритель: hooks.checks вызывает функции страницы (sql/api*.sql) на датах показа.
+story_checks:
+  summer_date: "2026-06-15"
+  winter_date: "2026-01-26"
+  marketing: {from: "2026-05-18", to: "2026-06-14"}
+  R1: {yoy: [14, 22], vs_plan: [3, 9]}
+  R2: {days: ["2026-06-12", "2026-06-13", "2026-06-14"], peak_pct: [135, 150], before: ["2026-06-01", "2026-06-11"], before_max: 100}
+  R3: {rating: [4.35, 4.45], rating_before: [4.65, 4.75], before_date: "2026-06-11", negative: [8, 10]}
+  R4: {days: ["2026-06-08", "2026-06-14"], checks_yoy: [18, 26], avg_check_yoy: [-11, -7]}
+  R5: {event: "Family and Friends", booked_max: 2, registrations: [65, 80]}
+  R6: {event: "Кубок капитана", fnb_effect: [30, 45], houses: 5}
+  R7: {conversion: [12, 16], conversion_ly: [28, 34]}
+  R8: {yoy: [10, 18], load_pct: [70, 75]}
+  W1: {before_date: "2026-01-20", rating_before: [4.5, 4.7], rating: [3.8, 4.0], negative: [12, 16], days: ["2026-01-21", "2026-01-25"], visits_wow: [-35, -25]}
+  W2: {skis_wow: [30, 50], skates_wow: [-45, -30]}
+  W3: {done: [28, 34], done_ly: [48, 56]}
+  W4: {yoy: [-10, -4], vs_plan: [-15, -9], season_plan_pct: [85, 91]}
+  M1: {budget_share: [62, 68], revenue_share: [14, 20], revenue_per_rub: [1.2, 1.6]}
+  M2: {contacts_share_known: [27, 31], revenue_per_rub_min: 40}
+  M3: {campaign: golf_broad, budget_share: [30, 36], paid_max: 3}
+  M4: {unknown_pct: [36, 42]}
+  M5: {missed_pct: [10, 12], missed_weekend_pct: [16, 20], no_callback: [60, 70]}
+  M6: {deals: [8, 10], ratio: [15, 25]}
+  signals: {summer_top: [capacity, avg_check, free_on_event], winter_top: [rating_drop, rental_shift, renewals_lag]}

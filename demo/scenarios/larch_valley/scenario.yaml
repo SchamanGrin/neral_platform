@@ -1,36 +1,74 @@
-# Манифест демосценария (скелет из scenarios/_template: neral new <id> [название]).
-# Схемы в базе выводятся из id: larch_valley_raw, larch_valley_mart (+ _staging). Адрес дашборда — /larch-valley/.
+# Манифест демосценария Larch Valley Golf & Resort (вымышленный курорт по мотивам встречи с Pine Creek).
+# Схемы: larch_valley_raw, larch_valley_mart (+ _staging). Адрес — /larch-valley/. Бриф — BRIEF.md, контракт — docs/contract.md.
 id: larch_valley
 slug: larch-valley
-title: "Larch Valley Golf & Resort"
+title: "Larch Valley Golf & Resort — утренний отчёт и маркетинг"
 version: 0.1.0
 
-# SQL сценария исполняет платформа по порядку, подставляя {mart} и {raw} — имена схем сборки.
-# Витрины — на staging; функции — на staging и заново после подмены (plpgsql хранит имена схем текстом).
 marts: [sql/marts.sql]
-functions: [sql/interfaces.sql]
+functions: [sql/functions.sql, sql/api.sql, sql/api_marketing.sql]
 
-# API: функции витрины (p jsonb) RETURNS jsonb, открытые фронтенду ручкой /api/<slug>/fn/<имя>. Платформа
-# проверяет параметры по объявлению (type, required, enum), держит тайм-аут и кэширует ответ до пересборки.
+# Функции страницы: /api/larch-valley/fn/<имя>. Даты — YYYY-MM-DD; date — дата отчёта («вчера» = date − 1).
 api:
-  summary:
+  meta: {}
+  rev_overview:
+    params: &guest
+      date: {type: string, required: true}
+      segment: {type: string, enum: [member, resident, guest]}
+      format: {type: string, enum: [family, couple, solo, corporate]}
+  signals:
     params:
-      month: {type: string}
-      period: {type: string, enum: [month, quarter, ytd, mat]}
+      date: {type: string, required: true}
+      limit: {type: integer}
+  rev_direction:
+    params:
+      <<: *guest
+      direction: {type: string, required: true, enum: [golf, leisure, fnb, events, houses]}
+  rev_object:
+    params:
+      date: {type: string, required: true}
+      object: {type: string, required: true}
+      segment: {type: string, enum: [member, resident, guest]}
+  mkt_overview:
+    params: &mkt
+      from: {type: string, required: true}
+      to: {type: string, required: true}
+      b2x: {type: string, enum: [all, b2c, b2b]}
+      interest: {type: string, enum: [golf, golf_academy, leisure, fnb, houses, events]}
+  mkt_channel:
+    params:
+      <<: *mkt
+      channel: {type: string, required: true}
 
-# Образцы вызовов для neral smoke: ответ 200, время и размер — в отчёт.
+# Образцы вызовов для neral smoke: экраны обеих дат показа и самый тяжёлый срез (маркетинг за сезон).
 smoke:
-  - {fn: summary, name: "сводка YTD", params: {period: ytd}}
+  - {fn: meta, params: {}}
+  - {fn: rev_overview, name: "летнее утро", params: {date: "2026-06-15"}}
+  - {fn: rev_overview, name: "зимнее утро, члены клуба", params: {date: "2026-01-26", segment: member}}
+  - {fn: signals, params: {date: "2026-06-15"}}
+  - {fn: rev_direction, name: "гольф", params: {date: "2026-06-15", direction: golf}}
+  - {fn: rev_object, name: "бассейн", params: {date: "2026-06-15", object: pool}}
+  - {fn: mkt_overview, name: "4 недели", params: {from: "2026-05-18", to: "2026-06-14"}}
+  - {fn: mkt_overview, name: "сезон", params: {from: "2026-05-01", to: "2026-06-14"}}
+  - {fn: mkt_channel, name: "Директ", params: {from: "2026-05-18", to: "2026-06-14", channel: direct}}
 
-# Декларативные проверки смысла (типы — core/neral_core/checks.py), выполняются на staging до подмены.
-# Каждый сюжет брифа — expect_kpi через metric_values: то, что видит зритель. Единицы YoY — %.
+# Декларативные проверки (типы — core/neral_core/checks.py): выручка через metric_values — то, что на карточках.
+# period: day — вчера от даты отчёта (month), week — 7 дней, season — с начала сезона. short_term — % к плану.
+# Остальные сюжеты брифа (R2–R7, W1–W3, M1–M6, лента) — hooks.checks (generator/stories.py) через функции страницы.
 checks:
-  - {type: expect_kpi, id: story_south, name: "Юг: выручка падает к прошлому году", node: "r:3", period: ytd,
-     month: 2025-12-01, expect: {revenue: {yoy: [-15, -3], status: negative}}}
-  - {type: expect_kpi, id: story_total, name: "Сеть в целом растёт", node: co, period: ytd, month: 2025-12-01,
-     expect: {revenue: {yoy: [2, 20], status: positive}}}
-  - {type: rollup, id: revenue, name: "Выручка и чеки магазинов в сумме = региону и сети", nodes: [co, "r:1"],
-     metrics: [revenue, checks], period: month, month: 2025-12-01}
-  - {type: row_count, table: fact_sales_monthly, layer: raw, range: [100, 100000]}
-  - {type: unique, table: fact_sales_monthly, layer: raw, columns: [month_start, store_id, category_id]}
-  - {type: relationships, table: fact_sales_monthly, layer: raw, column: store_id, to: dim_store.store_id}
+  - {type: expect_kpi, id: R1, name: "R1 Курорт растёт и выше плана (вчера)", node: resort, period: day, month: 2026-06-15,
+     expect: {revenue: {yoy: [14, 22], short_term: [3, 9], status: positive}}}
+  - {type: expect_kpi, id: R8, name: "R8 Гольф к прошлому году (вчера)", node: "dir:golf", period: day, month: 2026-06-15,
+     expect: {revenue: {yoy: [10, 18]}}}
+  - {type: expect_kpi, id: W4, name: "W4 Зима ниже прошлого года и плана (вчера)", node: resort, period: day, month: 2026-01-26,
+     expect: {revenue: {yoy: [-10, -4], short_term: [-15, -9], status: negative}}}
+  - {type: rollup, id: day, name: "Выручка: направления = курорт, объекты = направление (вчера)",
+     nodes: [resort, "dir:golf", "dir:leisure", "dir:fnb"], metrics: [revenue], period: day, month: 2026-06-15}
+  - {type: rollup, id: season, name: "Выручка: направления = курорт (зимний сезон)", nodes: [resort], metrics: [revenue],
+     period: season, month: 2026-01-26}
+  - {type: row_count, table: fact_sale, layer: raw, range: [100000, 3000000]}
+  - {type: not_null, table: fact_sale, layer: raw, columns: [d, item_id, amount, visit_id]}
+  - {type: relationships, table: fact_sale, layer: raw, column: item_id, to: dim_item.item_id}
+  - {type: relationships, table: fact_sale, layer: raw, column: visit_id, to: fact_visit.visit_id}
+  - {type: unique, table: fact_visit, layer: raw, columns: [visit_id]}
+  - {type: range, table: fact_sale, layer: raw, column: amount, range: [0, null]}
