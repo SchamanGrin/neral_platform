@@ -1,3 +1,1 @@
-/* Стили сценария — слой scenario, побеждает стили платформы без !important. Опирайтесь на публичные части
-   виджетов (data-widget, data-part, data-status), а не на внутренние классы. Пересборка web не нужна. */
-[data-widget="kpi_cards"] [data-part="kpi-title"] { letter-spacing: 0.02em; }
+/* Правки стилей Larch Valley без пересборки web — слой scenario, побеждает стили страницы (web/src/styles.css). */

@@ -4,7 +4,7 @@
 
 -- ---------------------------------------------------------------- meta: справочники страницы
 CREATE OR REPLACE FUNCTION {mart}.meta(p jsonb) RETURNS jsonb
-LANGUAGE plpgsql STABLE AS $fn$
+LANGUAGE plpgsql STABLE SET jit = off AS $fn$   -- JIT: оценка стоимости завышена, компиляция дольше запроса
 BEGIN
     PERFORM {mart}._keys(p, ARRAY[]::text[], 'meta');
     RETURN jsonb_build_object(
@@ -55,7 +55,7 @@ $$;
 
 -- главная метрика плитки направления на день y (числа; подписи — страница)
 CREATE OR REPLACE FUNCTION {mart}._dir_metric(p_dir text, y date, seg text, fmt text) RETURNS jsonb
-LANGUAGE plpgsql STABLE AS $fn$
+LANGUAGE plpgsql STABLE SET jit = off AS $fn$   -- JIT: оценка стоимости завышена, компиляция дольше запроса
 DECLARE r jsonb;
 BEGIN
     IF p_dir = 'golf' THEN
@@ -103,7 +103,7 @@ END $fn$;
 
 -- ---------------------------------------------------------------- rev_overview: обзор утреннего отчёта
 CREATE OR REPLACE FUNCTION {mart}.rev_overview(p jsonb) RETURNS jsonb
-LANGUAGE plpgsql STABLE AS $fn$
+LANGUAGE plpgsql STABLE SET jit = off AS $fn$   -- JIT: оценка стоимости завышена, компиляция дольше запроса
 DECLARE
     dt date;
     y date;
@@ -198,7 +198,7 @@ END $fn$;
 
 -- ---------------------------------------------------------------- signals: лента на дату отчёта
 CREATE OR REPLACE FUNCTION {mart}.signals(p jsonb) RETURNS jsonb
-LANGUAGE plpgsql STABLE AS $fn$
+LANGUAGE plpgsql STABLE SET jit = off AS $fn$   -- JIT: оценка стоимости завышена, компиляция дольше запроса
 DECLARE dt date; lim int;
 BEGIN
     PERFORM {mart}._keys(p, ARRAY['date', 'limit'], 'signals');
@@ -216,7 +216,7 @@ END $fn$;
 
 -- ---------------------------------------------------------------- rev_direction: детализация направления
 CREATE OR REPLACE FUNCTION {mart}.rev_direction(p jsonb) RETURNS jsonb
-LANGUAGE plpgsql STABLE AS $fn$
+LANGUAGE plpgsql STABLE SET jit = off AS $fn$   -- JIT: оценка стоимости завышена, компиляция дольше запроса
 DECLARE
     dt date;
     y date;
@@ -338,7 +338,7 @@ END $fn$;
 
 -- ---------------------------------------------------------------- rev_object: детализация объекта
 CREATE OR REPLACE FUNCTION {mart}.rev_object(p jsonb) RETURNS jsonb
-LANGUAGE plpgsql STABLE AS $fn$
+LANGUAGE plpgsql STABLE SET jit = off AS $fn$   -- JIT: оценка стоимости завышена, компиляция дольше запроса
 DECLARE
     dt date;
     y date;
@@ -391,8 +391,9 @@ BEGIN
                                sum(amount) FILTER (WHERE d = y - 364) AS ly
                         FROM r GROUP BY item_id) x JOIN {mart}.item i USING (item_id) WHERE x.amount > 0),
         'reviews', (SELECT jsonb_agg(jsonb_build_object('date', d, 'hour', hour, 'platform', platform, 'rating', rating,
-                                                        'body', body) ORDER BY d DESC, review_id DESC)
-                    FROM (SELECT * FROM {mart}.review WHERE object = obj AND d <= y ORDER BY d DESC, review_id DESC LIMIT 3) z),
+                                                        'body', body) ORDER BY rating, d DESC, hour DESC)
+                    FROM (SELECT * FROM {mart}.review WHERE object = obj AND d BETWEEN y - 2 AND y
+                          ORDER BY rating, d DESC, hour DESC LIMIT 4) z),
         'forecast', (SELECT jsonb_build_object('days', jsonb_agg(jsonb_build_object('date', target, 'temp', temp_c) ORDER BY target),
                                                'temp_max', max(temp_c),
                                                'expected_peak_pct', CASE WHEN (SELECT n FROM fit) >= 8

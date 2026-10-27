@@ -25,7 +25,7 @@ LANGUAGE sql STABLE AS $$
 $$;
 
 CREATE OR REPLACE FUNCTION {mart}._mkt_params(p jsonb, fn text, OUT a date, OUT b date, OUT bx text, OUT intr text)
-LANGUAGE plpgsql STABLE AS $fn$
+LANGUAGE plpgsql STABLE SET jit = off AS $fn$   -- JIT: оценка стоимости завышена, компиляция дольше запроса
 BEGIN
     a := {mart}._date(p, 'from', fn);
     b := {mart}._date(p, 'to', fn);
@@ -39,7 +39,7 @@ END $fn$;
 
 -- ---------------------------------------------------------------- mkt_overview
 CREATE OR REPLACE FUNCTION {mart}.mkt_overview(p jsonb) RETURNS jsonb
-LANGUAGE plpgsql STABLE AS $fn$
+LANGUAGE plpgsql STABLE SET jit = off AS $fn$   -- JIT: оценка стоимости завышена, компиляция дольше запроса
 DECLARE a date; b date; bx text; intr text;
 BEGIN
     PERFORM {mart}._keys(p, ARRAY['from', 'to', 'b2x', 'interest'], 'mkt_overview');
@@ -105,7 +105,7 @@ END $fn$;
 
 -- ---------------------------------------------------------------- mkt_channel: канал → кампании
 CREATE OR REPLACE FUNCTION {mart}.mkt_channel(p jsonb) RETURNS jsonb
-LANGUAGE plpgsql STABLE AS $fn$
+LANGUAGE plpgsql STABLE SET jit = off AS $fn$   -- JIT: оценка стоимости завышена, компиляция дольше запроса
 DECLARE a date; b date; bx text; intr text; chn text;
 BEGIN
     PERFORM {mart}._keys(p, ARRAY['from', 'to', 'channel', 'b2x', 'interest'], 'mkt_channel');
@@ -153,7 +153,7 @@ BEGIN
                           'budget_share', round(budget * 100 / nullif(t.budget, 0), 1),
                           'buys', (SELECT jsonb_agg(jsonb_build_object('direction', direction, 'amount', amount)
                                                     ORDER BY amount DESC) FROM buys WHERE buys.campaign = camps.campaign))
-                      ORDER BY budget DESC NULLS LAST) FROM camps), '[]'::jsonb),
+                      ORDER BY budget DESC NULLS LAST) FROM camps WHERE budget > 0 OR contacts > 0), '[]'::jsonb),
         'buys', (SELECT jsonb_agg(jsonb_build_object('direction', direction, 'amount', amount) ORDER BY amount DESC)
                  FROM (SELECT direction, sum(amount) AS amount FROM buys GROUP BY direction) z))
     FROM k, t);
