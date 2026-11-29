@@ -1,46 +1,58 @@
-# Agent instructions — Neral BI Lab
+# AGENTS.md — Neral BI Lab
 
-## Context
+## Назначение и источники
 
-Code First / AI Native BI assessment playground. Read README.md and docs/requirements.md, docs/architecture.md, docs/decisions.md and docs/roadmap.md before changing architecture or scope.
+BI Lab — модуль Neral Platform для практических заданий и оценки BI-разработки.
+Перед изменением предметных требований прочитай README.md и нужные разделы
+docs/requirements.md, docs/architecture.md, docs/decisions.md, docs/roadmap.md, docs/sandbox.md.
 
-## Platform boundaries
+Задачи функционала должны давать рабочий проверенный код. Исследование конкретной неизвестности —
+промежуточный шаг, не замена реализации. Не называй выбранный компонент проверенным без фактов.
 
-BI Lab is a functional module of Neral Platform. Read docs/sandbox.md as well. neral-devops owns cloud/network/security and shared compute lifecycle; neral-e2e owns test execution and existing trusted stand; neral-demo owns synthetic scenarios; BI Lab owns assignments, Gitea, grading and results. Prefer reuse of stand/a2/a2.py and stand.sh through a minimal shared contract; do not copy/fork orchestration or refactor the whole stand before a proven need. Cross-repository changes require separate linked issues in the owning repositories.
+## Границы
 
-## Working rules
+- devops владеет облаком, сетями и общим compute lifecycle; e2e — сквозными проверками;
+  demo — синтетическими сценариями; BI Lab — заданиями, Gitea, оценкой и результатами.
+- Переиспользуй stand/a2/a2.py и stand.sh только в пригодной части. Не копируй provisioning
+  и не переписывай стенд целиком ради первого потребителя.
+- Gitea, ClickHouse, Airflow и dbt — согласованные предметные решения. Не строй свой портал,
+  универсальный Sandbox-сервис или лишние абстракции.
+- Кандидатские шаблоны отделены от платформы и частных эталонов; доставка ограничена allowlist.
+- Только синтетические данные. Реквизиты кандидатов, личные данные и секреты не коммитятся.
 
-- Prefer the smallest reproducible solution. Reuse existing components; no custom portal or orchestration platform in MVP.
-- Gitea is the candidate Git service; the platform source repository is currently GitHub. ClickHouse, Airflow and dbt are agreed requirements.
-- Treat proposed components as hypotheses until verified. Record evidence and update ADR status when appropriate. Do not invent experiment results.
-- Prefer pinned dependencies, executable examples, repeatable tests and code-based configuration.
-- Never commit secrets, real client data, candidate credentials or personal data. Use synthetic fixtures and safe placeholders.
-- Trusted and Untrusted execution profiles must use separate cloud/network/security boundaries. Untrusted quotas, expiry and cleanup are enforced outside the guest; no candidate VM can reach other assignments, internal platform networks, cloud metadata or privileged credentials. Treat candidate outputs as untrusted; browser checks run in a disposable restricted environment with no privileged secrets. No external pilot before E03 isolation and end-to-end gates pass.
-- Candidate code is untrusted. Never execute it on the control plane or with administrative/cloud credentials. Never expose private evaluator or reference solutions to candidate repositories. Use an isolated runtime and validate webhooks and permissions.
-- Keep lifecycle operations idempotent and preserve resource IDs on errors for cleanup. Do not silently destroy archives or resources outside the target assignment.
-- Separate templates distributed to candidates from platform code and private evaluation assets. Validate the allowlist of files copied to a candidate repo.
-- Document design changes and test results. Run relevant tests before claiming success; report limitations and failures explicitly.
-- Keep docs in Russian; identifiers, code and paths in English. Follow existing conventions.
+## Недоверенное исполнение
 
-## Issue-first workflow
+- Trusted и Untrusted разделены облачными/сетевыми/доверительными границами.
+  Код кандидата не запускается в управляющем контуре или с административными credentials.
+- В госте нет ключей облака, общих секретов, закрытых тестов и эталонов.
+- Запрет доступа к соседним заданиям, внутренним сетям и metadata действует вне гостя.
+  Квоты, абсолютный TTL и очистка тоже внешние; heartbeat не продлевает deadline.
+- Известные ID сохраняются для адресной очистки. Повтор lifecycle-операции не создаёт дубликаты
+  и не теряет состояние при ошибке. Чужие ресурсы и архивы не удаляются молча.
+- Выходы кандидата недоверенные. Браузерные проверки и опасные форматы обрабатываются в
+  одноразовой ограниченной среде без privileged credentials и доступа к внутренней сети.
+- Webhooks, доступы и отзыв реквизитов проверяются в соответствующих задачах.
+  Внешнего пилота нет до успешной E03-изоляции и применимых сквозных проверок.
+  Новые правила процесса не засчитывают непроверенные критерии E03.
 
-All project work must be tracked in a GitHub issue, including implementation, documentation, research, experiments, bug fixes and refactoring. No task without an issue.
+Приоритет — рабочая изоляция E03 на минимальной нагрузке. Предметный E01 можно вести параллельно
+на собственном доверенном коде; Gitea, деплой, evaluator и общий finish — задачи E02/E04–E06.
 
-1. Before starting work, search existing issues and reuse the relevant issue or create a new one. Do not duplicate tasks. If a task originates in chat, transfer its requirements into the issue.
-2. Before implementation, ensure the issue contains the goal and context, scope and constraints, a step-by-step implementation plan, and explicit, verifiable acceptance criteria. Use Markdown checklists for the plan and acceptance criteria. Link related ADRs, requirements, experiments and dependencies when applicable. Define criteria before writing code or changing documents; do not lower them after implementation merely to pass.
-3. Use the issue as the source of truth for the task. Record material scope/plan changes, decisions, blockers and progress in the issue. Split unrelated work into separate linked issues.
-4. Reference the issue number (#N) in relevant commits and pull requests. Follow the repository's existing branch and review rules.
-5. Before completion, verify each acceptance criterion, record actual test commands/results or other evidence, link the commit/PR and relevant artifacts, and explicitly report unmet criteria and limitations.
-6. Close the issue as completed only when all acceptance criteria are satisfied and the result is committed/merged into the intended target branch; otherwise leave it open and record the remaining work or blocker. Never claim unperformed checks passed.
+## Задачи
 
-### Required issue structure
+Работа отслеживается в GitHub issue. Найди существующее или создай одно для самостоятельной задачи.
+В основном issue достаточно цели, границ, короткого плана, критериев и результата проверки.
+Решения и прогресс — комментариями; не нужно зеркалировать всё в отдельные spec/journal/acceptance.
+Связанные issues соседних проектов нужны для самостоятельных работ их владельцев,
+не автоматически для каждого изменённого файла.
 
-- **Цель и контекст** — expected outcome and why the task is needed.
-- **Границы и зависимости** — scope, constraints, related issues/ADRs (when applicable).
-- **План реализации** — actionable checklist.
-- **Критерии приёмки** — independently verifiable checklist, with expected results.
-- **Результат и проверка** — completed work, evidence, commit/PR references, remaining limitations; fill during execution and before closing.
+Если исполнителю передаётся только issue, включи в него необходимый контекст и пути;
+не заставляй его восстанавливать скрытые решения из чата. Не поручай повторное планирование
+вместо записи кода. Закрывай issue только после выполнения критериев и согласованного
+применения изменений; иначе явно оставь открытый результат или блокер.
 
-## Current priority
+## Общий порядок
 
-E03: first infrastructure experiment, Untrusted Runtime Isolation, with minimal workloads and reuse assessment; E01 may proceed in parallel using an existing demo case and early internal trial. E02 (Gitea), E04 (deployment), E05 (evaluation), E06 (lifecycle integration). No external candidate before all applicable gates pass. Do not build a generic Sandbox service/repository or abstractions beyond the current experiment.
+Роли GPT-6.1/GLM-5.3 Flash, короткий цикл разработки, проверки, Git, секреты и расходы —
+в корневом AGENTS.md Neral Platform; вход — dev-pipeline.
+В worktree найди основную копию платформы, не рассчитывай на ../AGENTS.md.
