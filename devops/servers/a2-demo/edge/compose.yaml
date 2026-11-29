@@ -1,0 +1,21 @@
+# neral-edge — общий вход демо-машины: Caddy держит 80/443 и TLS (Let's Encrypt) для всех проектов,
+# маршрутизирует по домену на сервисы, опубликованные только на 127.0.0.1 (решение владельца 2026-10-09).
+# Сеть хоста — сервисы не входят в сети compose друг друга. Данные Caddy (сертификаты) — /srv/edge/data.
+# Применить правку Caddyfile без простоя: docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile
+name: neral-edge
+
+services:
+  caddy:
+    image: caddy:2.11.7-alpine@sha256:d8542f48d34a9cf4e4c11a478865229840e87e4c96ea3f439101f31a5d35f75f
+    container_name: neral-edge-caddy
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./data:/data
+      - ./config:/config
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

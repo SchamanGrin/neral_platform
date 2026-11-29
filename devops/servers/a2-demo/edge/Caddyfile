@@ -1,0 +1,37 @@
+# Вход демо-машины. Маршруты — таблица «Договорённости» (README.md репозитория): домен → 127.0.0.1:<порт>, только
+# публичные пути сервиса, прочее — 404. Гарантии входа сервисам (contract.md, раздел 2):
+# - TLS и сертификаты — здесь (Let's Encrypt), HTTP → HTTPS — автоматически Caddy;
+# - X-Forwarded-For — адрес клиента: без trusted_proxies Caddy заменяет присланный клиентом заголовок адресом
+#   источника; X-Forwarded-Proto и Host — по умолчанию Caddy. Не добавлять trusted_proxies и header_up X-Forwarded-*;
+# - таймаута ответа нет, потоки SSE — без буферизации (flush_interval -1);
+# - пока сервис не поднят — 502; сертификаты выдаются независимо от него.
+
+demo.neral.tech {
+	reverse_proxy 127.0.0.1:8080
+}
+
+# reports: публичные пути таблицы; прочее (в т. ч. /metrics) — 404
+reports.neral.tech {
+	@public path /health /v1/* /widget/* /embed/* /r/* /documents/* /static/* /author/*
+	handle @public {
+		reverse_proxy 127.0.0.1:8090 {
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 404
+	}
+}
+
+# шлюз: наружу — только /health и /v1/* (спека infra-deploy R5)
+gw.neral.tech {
+	@public path /health /v1/*
+	handle @public {
+		reverse_proxy 127.0.0.1:8100 {
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 404
+	}
+}
