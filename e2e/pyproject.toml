@@ -1,0 +1,25 @@
+[project]
+name = "neral-e2e"
+version = "0.1.0"
+description = "Сквозные приёмочные тесты платформы Neral"
+requires-python = ">=3.12"
+# Версии закрепляются при первой задаче (этап 2 infra-deploy) по ресерчу.
+dependencies = ["pytest", "httpx"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "--import-mode=importlib -ra"
+# ход прогона — в терминале сразу: шаги тестов («── …»), команды и вывод долгих (lib/sh.py)
+log_cli = true
+log_cli_level = "INFO"
+log_cli_format = "%(asctime)s %(message)s"
+log_cli_date_format = "%H:%M:%S"
+markers = [
+    "local: только локальный стенд",
+    "destructive: ломает или пересоздаёт данные — только локально",
+    "server: допустим против боевого сервера, данные не меняет",
+    "live: обращается к платной внешней модели — только по команде владельца (E2E_LIVE=1)",
+    "exclusive: монопольный тест (пороги времени) — стенд гоняет его отдельным проходом после параллельного (stand-speed R12)",
+    "cloud: создаёт платные ресурсы облака A2 (временные ВМ); запускает агент, после теста ресурсов не остаётся",
+]
