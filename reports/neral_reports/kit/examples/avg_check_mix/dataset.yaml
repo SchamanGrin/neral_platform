@@ -1,0 +1,23 @@
+datasets:
+  - name: orders
+    source: ex_check.orders
+    primary_key: [period, tenant, channel]
+    fields:
+      - {name: period, expression: period, datatype: string, label: Месяц, dimension: {is_time: true}}
+      - {name: tenant, expression: tenant, datatype: string}
+      - {name: channel, expression: channel, datatype: string, label: Канал}
+metrics:
+  - {name: revenue, expression: sum(revenue), label: Выручка, unit: rub, format: {decimals: 0}, additive: true}
+  - {name: orders, expression: sum(orders), label: Заказы, format: {decimals: 0}, additive: true}
+  - name: avg_check
+    expression: sum(revenue) / nullif(sum(orders), 0)
+    label: Средний чек
+    unit: rub
+    format: {decimals: 0}
+    additive: false
+    description: отношение сумм, а не среднее средних по каналам
+period: period
+scope: {scope_tenant: tenant}
+ai_context: >-
+  Заказы магазина по месяцам (YYYY-MM) и каналам: выручка (руб.) и число заказов. Средний чек = выручка / заказы.
+  Каналы сильно различаются чеком: в приложении он выше, в магазине — ниже.

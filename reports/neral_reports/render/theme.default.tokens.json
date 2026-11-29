@@ -1,0 +1,29 @@
+{
+  "$description": "Тема default модуля отчётов (DTCG 2025.10): токены → CSS-переменные --nr-<путь через дефис>",
+  "color": {
+    "$type": "color",
+    "ink": {"$value": "#1c2330"},
+    "muted": {"$value": "#5c6577"},
+    "line": {"$value": "#d7dce4"},
+    "paper": {"$value": "#ffffff"},
+    "desk": {"$value": "#e9ecf1"},
+    "accent": {"$value": "#1f5fbf"},
+    "accent-soft": {"$value": "#e8eef9"},
+    "up": {"$value": "#1d7a4c"},
+    "down": {"$value": "#b3261e"}
+  },
+  "font": {
+    "$type": "fontFamily",
+    "body": {"$value": "\"Golos Text\", \"Segoe UI\", Arial, sans-serif"}
+  },
+  "size": {
+    "$type": "dimension",
+    "text": {"$value": "10.5pt"},
+    "small": {"$value": "8.5pt"},
+    "h1": {"$value": "20pt"},
+    "h2": {"$value": "13pt"},
+    "kpi": {"$value": "20pt"},
+    "margin": {"$value": "16mm"},
+    "gap": {"$value": "4mm"}
+  }
+}

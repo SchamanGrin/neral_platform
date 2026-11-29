@@ -1,0 +1,71 @@
+# Локальный стенд (make up): свой Caddy с внутренним CA на localhost (на сервере вход — площадки), данные — в
+# именованных томах, S3 — Versity.
+# Модель и источники тестов — на машине: host.docker.internal. Серверный ключ стенда «ci» — его SHA-256 в
+# REPORTS_KEY_CI_SHA256 (make up создаёт ключ в .env.stand). Ключи Versity — только для стенда, наружу он не виден.
+# Опасные команды — только профиль tools: docker compose -f compose.yaml -f compose.local.yaml run --rm db-reset
+services:
+  # Вход стенда: наружу только публичные пути сервиса, прочее — 404 (как вход площадки, deploy/caddy/Caddyfile)
+  caddy:
+    image: caddy:2.11.7-alpine@sha256:d8542f48d34a9cf4e4c11a478865229840e87e4c96ea3f439101f31a5d35f75f
+    restart: unless-stopped
+    ports:
+      - "${REPORTS_HTTPS_PORT:-8444}:443"
+      - "${REPORTS_HTTP_PORT:-8082}:80"
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - reports
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2019/config/"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  reports:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      REPORTS_KEY_CI_SHA256: ${REPORTS_KEY_CI_SHA256:-}
+
+  worker:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  versity:
+    image: versity/versitygw:v1.8.0@sha256:30292fc2eeacc67a36993b01f7a7a5e3361a19cced0e80c1d71cfa2a4b0a2499
+    restart: unless-stopped
+    command: ["--port", ":7070", "posix", "/data"]
+    environment:
+      ROOT_ACCESS_KEY: ${S3_ACCESS_KEY:-local-stand}
+      ROOT_SECRET_KEY: ${S3_SECRET_KEY:-local-stand-secret}
+    volumes:
+      - s3data:/data
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "7070"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  rclone:
+    environment:
+      RCLONE_CONFIG_S3_ENDPOINT: http://versity:7070
+      RCLONE_CONFIG_S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY:-local-stand}
+      RCLONE_CONFIG_S3_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:-local-stand-secret}
+
+  # Сброс базы локального стенда: удаляет все данные сервиса. Только вручную.
+  db-reset:
+    image: postgres:18@sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336
+    profiles: [tools]
+    environment:
+      PGHOST: postgres
+      PGUSER: reports
+      PGDATABASE: reports
+      PGPASSWORD: ${PGPASSWORD:?не задан PGPASSWORD}
+    command: ["psql", "-v", "ON_ERROR_STOP=1", "-c", "DROP SCHEMA IF EXISTS reports CASCADE; DROP TABLE IF EXISTS public.schema_migrations;"]
+
+volumes:
+  s3data:
+  caddy_data:
+  caddy_config:

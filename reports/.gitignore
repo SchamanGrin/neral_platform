@@ -1,0 +1,10 @@
+.env
+__pycache__/
+*.pyc
+node_modules/
+dist/
+.venv/
+/vendor/
+wheels/
+/build/
+.env.stand

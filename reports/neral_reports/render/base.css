@@ -1,0 +1,44 @@
+/* База модуля: листы A4, блоки, печать. Оформление — только через переменные --nr-* (тема), пакет переопределяет
+   print.css, подключённым последним. Печать: один лист экрана = одна страница PDF. */
+@page { size: A4; margin: 0; }
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: var(--nr-color-desk, #e9ecf1); }
+body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.nr-report { font-family: var(--nr-font-body); font-size: var(--nr-size-text); color: var(--nr-color-ink);
+  line-height: 1.45; padding: 8mm 0; display: flex; flex-direction: column; align-items: center; gap: 8mm; }
+.nr-sheet { width: 210mm; height: 297mm; background: var(--nr-color-paper); position: relative; overflow: hidden;
+  box-shadow: 0 1mm 4mm rgba(0, 0, 0, .15); flex: none; }
+.nr-sheet.nr-landscape { width: 297mm; height: 210mm; }
+.nr-sheet__header { position: absolute; top: 7mm; left: var(--nr-size-margin); right: var(--nr-size-margin);
+  font-size: var(--nr-size-small); color: var(--nr-color-muted); display: flex; justify-content: space-between; gap: 4mm; }
+.nr-sheet__body { position: absolute; top: calc(var(--nr-size-margin) + 4mm); bottom: calc(var(--nr-size-margin) + 2mm);
+  left: var(--nr-size-margin); right: var(--nr-size-margin); display: flex; flex-direction: column; gap: var(--nr-size-gap); }
+.nr-sheet__footer { position: absolute; bottom: 7mm; left: var(--nr-size-margin); right: var(--nr-size-margin);
+  font-size: var(--nr-size-small); color: var(--nr-color-muted); display: flex; justify-content: space-between; }
+.nr-title { font-size: var(--nr-size-h1); font-weight: 700; margin: 0; line-height: 1.2; }
+.nr-report h2 { font-size: var(--nr-size-h2); font-weight: 600; margin: 2mm 0 0; color: var(--nr-color-ink);
+  border-bottom: 0.3mm solid var(--nr-color-line); padding-bottom: 1mm; }
+.nr-block { flex: none; }
+.nr-text p { margin: 0 0 2mm; }
+.nr-text p:last-child { margin-bottom: 0; }
+.nr-fact { font-weight: 600; white-space: nowrap; }
+.nr-kpi-row { display: flex; gap: 4mm; flex-wrap: wrap; }
+.nr-kpi { border: 0.3mm solid var(--nr-color-line); border-radius: 1.5mm; padding: 3mm 4mm; min-width: 45mm; }
+.nr-kpi__label { font-size: var(--nr-size-small); color: var(--nr-color-muted); }
+.nr-kpi__value { font-size: var(--nr-size-kpi); font-weight: 700; color: var(--nr-color-accent);
+  font-variant-numeric: tabular-nums; }
+.nr-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.nr-table th { text-align: left; font-weight: 600; color: var(--nr-color-muted); font-size: var(--nr-size-small);
+  border-bottom: 0.3mm solid var(--nr-color-line); padding: 1mm 2mm; }
+.nr-table td { border-bottom: 0.2mm solid var(--nr-color-line); padding: 1mm 2mm; }
+.nr-table td.nr-num { text-align: right; white-space: nowrap; }
+.nr-chart svg { display: block; max-width: 100%; height: auto; }
+.nr-method { color: var(--nr-color-muted); }
+.nr-block-error { border: 0.3mm dashed var(--nr-color-down); color: var(--nr-color-down); padding: 2mm 3mm;
+  font-size: var(--nr-size-small); }
+@media print {
+  html, body { background: none; }
+  .nr-report { padding: 0; gap: 0; display: block; }
+  .nr-sheet { box-shadow: none; break-after: page; }
+  .nr-sheet:last-child { break-after: auto; }
+}

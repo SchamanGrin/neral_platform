@@ -1,0 +1,43 @@
+# Оповещения сервиса отчётов (спека reports-service R36; service-contract R12): доступность сервиса и его базы,
+# прогоны — доля неудачных и очередь. Диск хоста и срок сертификата — забота площадки (neral-devops contract.md).
+# Порог доли неудачных выбран агентом (решение владельца 2026-10-08).
+groups:
+  - name: reports-infra
+    rules:
+      - alert: ReportsDown
+        expr: up{job="reports"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Сервис отчётов не отвечает больше минуты
+
+      - alert: PostgresDown
+        expr: pg_up == 0 or up{job="postgres"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Postgres сервиса отчётов недоступен больше минуты
+
+  - name: reports-runs
+    rules:
+      # Доля failed среди завершённых за час; при меньше чем 5 завершённых — молчит (единичный сбой — не тренд)
+      - alert: RunsFailingHigh
+        expr: |
+          (
+            sum(increase(reports_runs_total{status="failed"}[1h]))
+              / sum(increase(reports_runs_total{status=~"succeeded|failed|cancelled"}[1h])) > 0.2
+          )
+          and sum(increase(reports_runs_total{status=~"succeeded|failed|cancelled"}[1h])) >= 5
+        labels:
+          severity: warning
+        annotations:
+          summary: "Больше 20% прогонов за час завершились ошибкой"
+
+      - alert: RunQueueStuck
+        expr: reports_queue_oldest_seconds > 300
+        labels:
+          severity: warning
+        annotations:
+          summary: Прогон ждёт в очереди дольше 5 минут

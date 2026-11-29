@@ -1,0 +1,1176 @@
+openapi: 3.2.0
+info:
+  title: Neral reports — сервис отчётов
+  version: 1.1.0
+  description: |
+    Ручка запроса отчёта, статус и события прогона, документы и версии, слоты встроенного блока, коды доступа,
+    публикация пакетов (спека задачи reports-service, R2). Ошибки — `application/problem+json` с полем `code`.
+    Область данных — только из токена встраивания, не из тела запроса. Изменение контракта после 1.0.0 — новая
+    версия и прогон потребителей (semver).
+
+    1.1.0 (author-workspace): ручки автора `/v1/author/*` по ключу автора (раздел `authors` конфига инсталляции),
+    код доступа `author` в `/v1/codes`, страница поставки и страница черновика `/author/*`, `engine_version` в
+    `/health`. Формат пакета не меняется.
+servers:
+  - url: /
+security:
+  - embedToken: []
+tags:
+  - name: runs
+  - name: documents
+  - name: access
+  - name: admin
+  - name: author
+  - name: service
+
+paths:
+  /health:
+    get:
+      tags: [service]
+      summary: Здоровье сервиса и версия сборки
+      security: []
+      responses:
+        "200":
+          description: База доступна
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Health"}
+        "503":
+          description: База сервиса недоступна
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Health"}
+  /metrics:
+    get:
+      tags: [service]
+      summary: Метрики Prometheus (только внутренняя сеть, наружу не публикуется)
+      security: []
+      responses:
+        "200":
+          description: Текстовый формат Prometheus
+          content:
+            text/plain: {schema: {type: string}}
+  /openapi.yaml:
+    get:
+      tags: [service]
+      summary: Этот контракт
+      security: []
+      responses:
+        "200":
+          description: OpenAPI 3.2
+          content:
+            application/yaml: {schema: {type: string}}
+
+  /v1/runs:
+    post:
+      tags: [runs]
+      summary: Запуск прогона опубликованного пакета
+      description: |
+        Повтор того же запроса, пока прежний такой же прогон `queued` или `running`, возвращает его `run_id`;
+        после завершения — новый прогон. Ключ повтора — инсталляция, хэш версии пакета, канонические `params` и
+        `context`, `slot`, область токена, `sub`. Параметры проверяются по JSON Schema пакета до постановки в очередь.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/RunRequest"}
+      responses:
+        "202":
+          description: Прогон в очереди (или уже идущий такой же)
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RunRef"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "422": {$ref: "#/components/responses/Invalid"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/runs/{run_id}:
+    get:
+      tags: [runs]
+      summary: Статус прогона
+      parameters: [{$ref: "#/components/parameters/RunId"}]
+      responses:
+        "200":
+          description: Прогон
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Run"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /v1/runs/{run_id}/events:
+    get:
+      tags: [runs]
+      summary: События прогона (SSE)
+      description: |
+        События `status {status}`, `step {name, n, total}`, `done {document_id, version}`, `error {code, message}`;
+        у каждого — `id`; переподключение с заголовком `Last-Event-ID` продолжает поток без потерь. Поток
+        закрывается после `done`, `error` или `status: cancelled`.
+      parameters:
+        - {$ref: "#/components/parameters/RunId"}
+        - name: Last-Event-ID
+          in: header
+          required: false
+          schema: {type: string}
+      responses:
+        "200":
+          description: Поток событий
+          content:
+            text/event-stream:
+              itemSchema: {$ref: "#/components/schemas/RunEvent"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /v1/runs/{run_id}:cancel:
+    post:
+      tags: [runs]
+      summary: Отмена прогона (флаг, проверяется между шагами)
+      parameters: [{$ref: "#/components/parameters/RunId"}]
+      responses:
+        "202":
+          description: Отмена принята
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Run"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /v1/runs/{run_id}/trace:
+    get:
+      tags: [runs]
+      summary: Трейс прогона (роль debugger)
+      parameters: [{$ref: "#/components/parameters/RunId"}]
+      responses:
+        "200":
+          description: Трейс механизма (шаги, вызовы модели и тулов, токены, стоимость)
+          content:
+            application/json: {schema: {type: object}}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/documents/{document_id}:
+    get:
+      tags: [documents]
+      summary: Метаданные документа и список версий
+      parameters: [{$ref: "#/components/parameters/DocumentId"}]
+      responses:
+        "200":
+          description: Документ
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Document"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /v1/documents/{document_id}/versions:
+    put:
+      tags: [documents]
+      summary: Сохранение правки — новая неизменяемая версия `edited` (роль editor)
+      description: |
+        Документ проверяется по схеме (`invalid_document`); правится только содержимое блоков — состав, порядок, типы
+        и прочие поля берутся из `base_version`. Журнал правок пишется в одной транзакции с версией. Листы
+        раскладывает заново исполнитель (API ждёт до `REPORTS_LAYOUT_WAIT_S`, по умолчанию 60 с, иначе 503); блок,
+        не помещающийся в лист, — `layout_overflow` с `block_id`.
+      parameters: [{$ref: "#/components/parameters/DocumentId"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/EditRequest"}
+      responses:
+        "201":
+          description: Новая версия
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Version"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "422": {$ref: "#/components/responses/Invalid"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/documents/{document_id}/versions/{version}:
+    get:
+      tags: [documents]
+      summary: Версия документа (JSON)
+      parameters:
+        - {$ref: "#/components/parameters/DocumentId"}
+        - {$ref: "#/components/parameters/Version"}
+      responses:
+        "200":
+          description: Версия
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Version"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    delete:
+      tags: [documents]
+      summary: Удаление версии (роль editor); удаление последней версии удаляет документ и слепок
+      parameters:
+        - {$ref: "#/components/parameters/DocumentId"}
+        - {$ref: "#/components/parameters/Version"}
+      responses:
+        "204": {description: Удалено}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /v1/documents/{document_id}/versions/{version}/html:
+    get:
+      tags: [documents]
+      summary: Листы A4 версии (рендер механизма, из артефакта версии пакета)
+      parameters:
+        - {$ref: "#/components/parameters/DocumentId"}
+        - {$ref: "#/components/parameters/Version"}
+      responses:
+        "200":
+          description: HTML листов
+          content:
+            text/html: {schema: {type: string}}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /v1/documents/{document_id}/edits:
+    get:
+      tags: [documents]
+      summary: Журнал правок — разница версий по block_id
+      parameters: [{$ref: "#/components/parameters/DocumentId"}]
+      responses:
+        "200":
+          description: Журнал
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Edits"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /v1/snapshots/{snapshot_id}:
+    get:
+      tags: [documents]
+      summary: Метаданные слепка данных (роль debugger)
+      parameters:
+        - name: snapshot_id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: Слепок
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Snapshot"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /v1/slots:
+    get:
+      tags: [documents]
+      summary: Последний документ слота встроенного блока (модель не вызывается)
+      parameters:
+        - {name: report, in: query, required: true, schema: {type: string}}
+        - name: context
+          in: query
+          required: false
+          description: JSON-объект контекста дашборда
+          schema: {type: string}
+        - name: slot
+          in: query
+          required: false
+          schema: {type: string, enum: [personal, shared], default: personal}
+      responses:
+        "200":
+          description: Документ слота и история
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Slot"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/public/token:
+    post:
+      tags: [access]
+      summary: Токен анонима для инсталляции в режиме public
+      security: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                installation: {type: string}
+                sub: {type: string, description: "метка виджета pub_ + ≥ 22 символа base64url"}
+      responses:
+        "200":
+          description: Токен
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, sub]
+                properties:
+                  token: {type: string}
+                  sub: {type: string}
+                  expires_at: {type: string, format: date-time}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+  /v1/codes:
+    post:
+      tags: [access]
+      summary: Код доступа (session — сеанс страницы, link — ссылка на чтение документа, author — страница черновика)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind]
+              properties:
+                kind: {type: string, enum: [session, link, author]}
+                document_id: {type: string}
+                report:
+                  type: string
+                  description: "для author — отчёт страницы черновика; только ключ автора, код ≤ 2 мин, одноразовый"
+      responses:
+        "201":
+          description: Код (хранится только хэшем)
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Code"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /v1/codes/{code_id}:
+    delete:
+      tags: [access]
+      summary: Отзыв ссылки (роль editor)
+      parameters:
+        - {name: code_id, in: path, required: true, schema: {type: string}}
+      responses:
+        "204": {description: Отозвано}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /v1/codes:exchange:
+    post:
+      tags: [access]
+      summary: Обмен кода на токен сеанса сервиса (атомарный)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: {type: string}
+      responses:
+        "200":
+          description: Токен сеанса (Bearer к API), срок ≤ 15 мин
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, expires_at]
+                properties:
+                  token: {type: string}
+                  expires_at: {type: string, format: date-time}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "409": {$ref: "#/components/responses/Conflict"}
+
+  /v1/author/whoami:
+    get:
+      tags: [author]
+      summary: Автор, ключ, права, отчёты, источники, срок ключа
+      security: [{authorKey: []}]
+      responses:
+        "200":
+          description: Автор
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AuthorWhoami"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+  /v1/author/sources:
+    get:
+      tags: [author]
+      summary: Источники инсталляции, открытые ключу (без DSN)
+      security: [{authorKey: []}]
+      responses:
+        "200":
+          description: Источники
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [name, schemas]
+                  properties:
+                    name: {type: string}
+                    kind: {type: string}
+                    schemas: {type: array, items: {type: string}}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+  /v1/author/sources/{name}/tables:
+    get:
+      tags: [author]
+      summary: Таблицы и представления рабочих схем источника (роль источника, область ключа)
+      security: [{authorKey: []}]
+      parameters:
+        - {$ref: "#/components/parameters/SourceName"}
+      responses:
+        "200":
+          description: Таблицы
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [schema, name, kind]
+                  properties:
+                    schema: {type: string}
+                    name: {type: string}
+                    kind: {type: string, enum: [table, view]}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/author/sources/{name}/tables/{table}:
+    get:
+      tags: [author]
+      summary: Столбцы таблицы — имя, тип, допускает ли пустые; значений строк нет
+      security: [{authorKey: []}]
+      parameters:
+        - {$ref: "#/components/parameters/SourceName"}
+        - {$ref: "#/components/parameters/TableName"}
+      responses:
+        "200":
+          description: Столбцы
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema, name, columns]
+                properties:
+                  schema: {type: string}
+                  name: {type: string}
+                  columns:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, type, nullable]
+                      properties:
+                        name: {type: string}
+                        type: {type: string}
+                        nullable: {type: boolean}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/author/sources/{name}/tables/{table}/profile:
+    get:
+      tags: [author]
+      summary: Сводки таблицы в области ключа — без значений столбцов
+      description: |
+        Число строк, доля пустых, min / max числовых, покрытие дат, число различных. Если строк в области меньше
+        `limits.profile_min_rows` (5), сводки, раскрывающие значения, не отдаются: `suppressed: too_few_rows`.
+      security: [{authorKey: []}]
+      parameters:
+        - {$ref: "#/components/parameters/SourceName"}
+        - {$ref: "#/components/parameters/TableName"}
+        - {name: column, in: query, required: false, schema: {type: string}}
+      responses:
+        "200":
+          description: Сводки
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Profile"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/author/drafts:
+    post:
+      tags: [author]
+      summary: Черновик — проверка пакета, версия, прогон на данных инсталляции, PNG листов и lint
+      description: |
+        Файлы пакета — base64, ≤ 10 МБ. Ошибки validate — 422 `{errors}`. Версия — по хэшу пакета (тот же хэш — та
+        же версия). Параметры — `params`, иначе случай `case`, иначе первый случай `cases`, иначе `default`.
+        Повтор с теми же версией, параметрами и областью — тот же черновик.
+      security: [{authorKey: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [report, files]
+              properties:
+                report: {type: string}
+                files: {type: object, additionalProperties: {type: string, contentEncoding: base64}}
+                params: {type: object}
+                case: {type: string}
+      responses:
+        "202":
+          description: Черновик принят
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [draft_id, version, run_id, url]
+                properties:
+                  draft_id: {type: string}
+                  version: {type: integer}
+                  run_id: {type: string}
+                  url: {type: string}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "422": {$ref: "#/components/responses/Invalid"}
+        "507": {$ref: "#/components/responses/InsufficientStorage"}
+  /v1/author/drafts/{draft_id}:
+    get:
+      tags: [author]
+      summary: Состояние и итог черновика
+      security: [{authorKey: []}]
+      parameters:
+        - {$ref: "#/components/parameters/DraftId"}
+      responses:
+        "200":
+          description: Черновик
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Draft"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "410": {$ref: "#/components/responses/Gone"}
+  /v1/author/drafts/{draft_id}/events:
+    get:
+      tags: [author]
+      summary: События прогона черновика (SSE); `done` — после PNG и lint; права — на каждом опросе
+      security: [{authorKey: []}]
+      parameters:
+        - {$ref: "#/components/parameters/DraftId"}
+        - {name: Last-Event-ID, in: header, required: false, schema: {type: string}}
+      responses:
+        "200":
+          description: Поток событий
+          content:
+            text/event-stream: {schema: {type: string}}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "410": {$ref: "#/components/responses/Gone"}
+  /v1/author/drafts/{draft_id}/artifacts/{name}:
+    get:
+      tags: [author]
+      summary: Артефакт черновика — document, facts или trace
+      security: [{authorKey: []}]
+      parameters:
+        - {$ref: "#/components/parameters/DraftId"}
+        - {name: name, in: path, required: true, schema: {type: string, enum: [document, facts, trace]}}
+      responses:
+        "200":
+          description: JSON артефакта
+          content:
+            application/json: {schema: {type: object}}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "410": {$ref: "#/components/responses/Gone"}
+  /v1/author/drafts/{draft_id}/pages/{n}.png:
+    get:
+      tags: [author]
+      summary: Картинка листа n черновика
+      security: [{authorKey: []}]
+      parameters:
+        - {$ref: "#/components/parameters/DraftId"}
+        - {name: n, in: path, required: true, schema: {type: integer, minimum: 1}}
+      responses:
+        "200":
+          description: PNG
+          content:
+            image/png: {schema: {type: string, contentEncoding: binary}}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "410": {$ref: "#/components/responses/Gone"}
+  /v1/author/reports/{report}/versions:
+    get:
+      tags: [author]
+      summary: Версии отчёта — статус, источник, автор и ключ, хэш, итог проверок
+      security: [{authorKey: []}]
+      parameters:
+        - {$ref: "#/components/parameters/Report"}
+      responses:
+        "200":
+          description: Версии (новые сверху)
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: "#/components/schemas/PackageVersion"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+  /v1/author/reports/{report}/versions/{n}/files:
+    get:
+      tags: [author]
+      summary: Файлы версии пакета (n — номер или published)
+      security: [{authorKey: []}]
+      parameters:
+        - {$ref: "#/components/parameters/Report"}
+        - {name: n, in: path, required: true, schema: {oneOf: [{type: integer, minimum: 1}, {const: published}]}}
+      responses:
+        "200":
+          description: Файлы (base64)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [report, version, hash, files]
+                properties:
+                  report: {type: string}
+                  version: {type: integer}
+                  hash: {type: string}
+                  files: {type: object, additionalProperties: {type: string, contentEncoding: base64}}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "410": {$ref: "#/components/responses/Gone"}
+  /v1/author/reports/{report}:publish:
+    post:
+      tags: [author]
+      summary: Сделать версию боевой (по умолчанию — последний черновик автора); откат — прежний номер
+      description: |
+        Нужен допуск версии — успешный черновик с чистым lint (иначе 409 draft_not_ready). Отчёт каталога пакетов —
+        409 report_owned_by_directory. Ответ — фрагменты встраивания.
+      security: [{authorKey: []}]
+      parameters:
+        - {$ref: "#/components/parameters/Report"}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                version: {type: integer, minimum: 1}
+      responses:
+        "200":
+          description: Опубликовано
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [report, version, hash, embed]
+                properties:
+                  report: {type: string}
+                  version: {type: integer}
+                  hash: {type: string}
+                  embed:
+                    type: object
+                    required: [web_component, iframe]
+                    properties:
+                      web_component: {type: string}
+                      iframe: {type: string}
+                      link: {type: [string, "null"]}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+
+  /author/:
+    get:
+      tags: [author]
+      summary: Страница поставки — колесо CLI автора, SHA-256, команды установки, скилл
+      security: []
+      responses:
+        "200":
+          description: HTML
+          content:
+            text/html: {schema: {type: string}}
+  /author/skill.tar.gz:
+    get:
+      tags: [author]
+      summary: Архив скилла create-ai-report
+      security: []
+      responses:
+        "200":
+          description: tar.gz
+          content:
+            application/gzip: {schema: {type: string, contentEncoding: binary}}
+  /author/{wheel}:
+    get:
+      tags: [author]
+      summary: Колесо CLI автора neral_reports-<версия>-py3-none-any.whl
+      security: []
+      parameters:
+        - {name: wheel, in: path, required: true, schema: {type: string, pattern: "^neral_reports-.+\\.whl$"}}
+      responses:
+        "200":
+          description: Колесо
+          content:
+            application/zip: {schema: {type: string, contentEncoding: binary}}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /author/{installation}/{report}:
+    get:
+      tags: [author]
+      summary: Страница последнего черновика автора (также /v/{n} и /d/{draft_id})
+      description: |
+        `?code=` — одноразовый код вида author: обмен на сессию (cookie HttpOnly, SameSite=Strict, Secure вне
+        loopback, ≤ 8 ч, путь — страница отчёта) и 303 на адрес без кода. Сессия перепроверяет ключ на каждом
+        запросе; нет сессии — 404.
+      security: []
+      parameters:
+        - {name: installation, in: path, required: true, schema: {type: string}}
+        - {$ref: "#/components/parameters/Report"}
+        - {name: code, in: query, required: false, schema: {type: string}}
+      responses:
+        "200":
+          description: HTML
+          content:
+            text/html: {schema: {type: string}}
+        "303": {description: "Код обменян: переход на адрес без кода"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/admin/packages:sync:
+    post:
+      tags: [admin]
+      summary: Публикация каталога пакетов инсталляции (только ключ инсталляции)
+      description: |
+        Задача очереди в worker: validate каждого пакета и проверка роли источника. API ждёт итог до
+        `REPORTS_SYNC_WAIT_S` и отвечает 200, иначе 202 с `sync_id`; пока прежний sync не завершён — тот же `sync_id`.
+      security: [{serverKey: []}]
+      responses:
+        "200":
+          description: Итог публикации по пакетам
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sync"}
+        "202":
+          description: Задача ещё идёт
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sync"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+  /v1/admin/syncs/{sync_id}:
+    get:
+      tags: [admin]
+      summary: Состояние задачи sync
+      security: [{serverKey: []}]
+      parameters:
+        - {name: sync_id, in: path, required: true, schema: {type: string}}
+      responses:
+        "200":
+          description: Задача
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sync"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+components:
+  securitySchemes:
+    embedToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWS
+      description: |
+        Токен встраивания — JWS compact, alg Ed25519 (или устаревший синоним EdDSA), ключ по kid из конфига
+        инсталляции; claims installation, sub, roles, scope, reports, aud=reports, iat, exp (срок ≤ 15 мин), nbf;
+        или токен сеанса сервиса из /v1/codes:exchange.
+    serverKey:
+      type: http
+      scheme: bearer
+      description: Ключ инсталляции для вызовов «сервер — сервер»; в конфиге — SHA-256 ключа.
+    authorKey:
+      type: http
+      scheme: bearer
+      description: |
+        Ключ автора (раздел `authors` конфига инсталляции: права draft / publish, отчёты, источники, область; у ключа —
+        SHA-256 в окружении и срок). Конфиг перечитывается на каждом запросе — отзыв действует сразу.
+  parameters:
+    RunId:
+      name: run_id
+      in: path
+      required: true
+      schema: {type: string}
+    DocumentId:
+      name: document_id
+      in: path
+      required: true
+      schema: {type: string}
+    Version:
+      name: version
+      in: path
+      required: true
+      schema: {type: integer, minimum: 1}
+    SourceName:
+      name: name
+      in: path
+      required: true
+      schema: {type: string}
+    TableName:
+      name: table
+      in: path
+      required: true
+      schema: {type: string, pattern: "^[A-Za-z_][A-Za-z0-9_]*\\.[A-Za-z_][A-Za-z0-9_]*$"}
+    DraftId:
+      name: draft_id
+      in: path
+      required: true
+      schema: {type: string}
+    Report:
+      name: report
+      in: path
+      required: true
+      schema: {type: string}
+  responses:
+    Unauthenticated:
+      description: Нет действующего токена (code unauthenticated)
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+    Forbidden:
+      description: Нет прав (code forbidden)
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+    NotFound:
+      description: Нет объекта или пакета (code not_found, report_not_found)
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+    Conflict:
+      description: Конфликт (code version_conflict, code_used)
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+    Invalid:
+      description: Неверный запрос (code invalid_params, invalid_document, layout_overflow)
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+    RateLimited:
+      description: Превышен лимит (code rate_limited)
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+    Unavailable:
+      description: База сервиса недоступна или проверка раскладки не успела (code unavailable)
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+    Gone:
+      description: Черновик удалён по сроку или версия удалена (code gone)
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+    PayloadTooLarge:
+      description: Файлы пакета больше 10 МБ (code payload_too_large)
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+    InsufficientStorage:
+      description: Квота хранения инсталляции исчерпана (code storage_quota_exceeded)
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+  schemas:
+    Problem:
+      type: object
+      description: RFC 9457
+      required: [status, code]
+      properties:
+        type: {type: string}
+        title: {type: string}
+        status: {type: integer}
+        detail: {type: string}
+        code:
+          type: string
+          description: |
+            unauthenticated, forbidden, not_found, report_not_found, invalid_params, invalid_document,
+            layout_overflow, version_conflict, code_used, rate_limited, unavailable, config_error, bad_request;
+            автор (1.1): package_invalid, report_id_mismatch, source_config, source_forbidden, report_owned_by_directory,
+            draft_not_ready, gone, payload_too_large, storage_quota_exceeded
+        errors:
+          type: array
+          description: "для package_invalid — ошибки validate: [{file, path, code, message, hint}]"
+          items: {type: object}
+        block_id: {type: string, description: "для layout_overflow — блок, не влезающий в лист"}
+        blocks:
+          type: array
+          description: "для layout_overflow — все нарушения: [{rule, block, page, detail}]"
+          items: {type: object}
+    Health:
+      type: object
+      required: [status, version, db]
+      properties:
+        status: {type: string, enum: [ok, degraded]}
+        version: {type: string, description: "тег образа (git SHA)"}
+        api: {type: string}
+        engine_version: {type: string, description: "версия механизма neral_reports = версия CLI автора и комплекта"}
+        db: {type: string, enum: [ok, down]}
+    RunRequest:
+      type: object
+      required: [report]
+      properties:
+        report: {type: string, description: "id опубликованного пакета"}
+        params: {type: object, description: "по JSON Schema params пакета; без поля — значения default схемы пакета"}
+        context: {type: object, description: "контекст дашборда (ключ слота)"}
+        slot: {type: string, enum: [personal, shared]}
+        scope: {type: object, description: "область прогона — только для ключа инсталляции (R18); у токена игнорируется"}
+    RunRef:
+      type: object
+      required: [run_id, status, events]
+      properties:
+        run_id: {type: string}
+        status: {$ref: "#/components/schemas/RunStatus"}
+        document_id: {type: [string, "null"]}
+        events: {type: string}
+    RunStatus:
+      type: string
+      enum: [queued, running, succeeded, failed, cancelled]
+    Run:
+      type: object
+      required: [run_id, report, status, steps, tokens, cost]
+      properties:
+        run_id: {type: string}
+        report: {type: string}
+        status: {$ref: "#/components/schemas/RunStatus"}
+        params: {type: object}
+        context: {type: object}
+        slot: {type: [string, "null"]}
+        attempts: {type: integer}
+        steps:
+          type: array
+          items:
+            type: object
+            properties:
+              name: {type: string}
+              n: {type: integer}
+              total: {type: integer}
+              at: {type: number}
+        tokens:
+          type: object
+          properties:
+            input: {type: integer}
+            output: {type: integer}
+            llm_calls: {type: integer}
+        cost: {type: [number, "null"], description: "USD"}
+        error:
+          type: [object, "null"]
+          properties:
+            code:
+              type: string
+              description: "tool_timeout, source_unsafe, model_budget_exhausted, attempts_exhausted, cancelled или код механизма"
+            message: {type: string}
+        document_id: {type: [string, "null"]}
+        version: {type: [integer, "null"]}
+        created_at: {type: string, format: date-time}
+        started_at: {type: [string, "null"], format: date-time}
+        finished_at: {type: [string, "null"], format: date-time}
+        events: {type: string}
+    RunEvent:
+      type: object
+      required: [event, data]
+      properties:
+        event: {type: string, enum: [status, step, done, error]}
+        id: {type: string}
+        data: {type: object}
+    Document:
+      type: object
+      required: [id, report, versions]
+      properties:
+        id: {type: string}
+        report: {type: string}
+        slot: {type: [string, "null"]}
+        context: {type: object}
+        run_id: {type: [string, "null"]}
+        created_at: {type: string, format: date-time}
+        versions:
+          type: array
+          items:
+            type: object
+            properties:
+              version: {type: integer}
+              status: {type: string, enum: [generated, edited]}
+              snapshot_id: {type: string}
+              author: {type: [string, "null"]}
+              created_at: {type: string, format: date-time}
+    Version:
+      type: object
+      required: [version, status, snapshot_id, document]
+      properties:
+        document_id: {type: string}
+        version: {type: integer}
+        status: {type: string, enum: [generated, edited]}
+        snapshot_id: {type: string}
+        author: {type: [string, "null"]}
+        created_at: {type: string, format: date-time}
+        document: {type: object, description: "документ механизма (формат document 1.0)"}
+    EditRequest:
+      type: object
+      required: [base_version, document]
+      properties:
+        base_version: {type: integer}
+        document: {type: object, description: "документ по схеме neral_reports/schemas/document.schema.json"}
+    Edits:
+      type: object
+      required: [edits]
+      properties:
+        edits:
+          type: array
+          items:
+            type: object
+            properties:
+              version: {type: integer}
+              author: {type: string}
+              at: {type: string, format: date-time}
+              changes:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    block_id: {type: string}
+                    before: {}
+                    after: {}
+                    had_fact: {type: boolean}
+                    fact_link_broken: {type: boolean}
+    Snapshot:
+      type: object
+      required: [id, document_id]
+      properties:
+        id: {type: string}
+        document_id: {type: string}
+        content_hash: {type: string}
+        size_bytes: {type: integer}
+        created_at: {type: string, format: date-time}
+    Slot:
+      type: object
+      required: [document_id, version, history]
+      properties:
+        document_id: {type: string}
+        version: {type: integer}
+        slot: {type: string}
+        report: {type: string}
+        created_at: {type: string, format: date-time}
+        data: {type: [object, "null"], description: "метка данных: версия и время снятия"}
+        history:
+          type: array
+          items:
+            type: object
+            properties:
+              document_id: {type: string}
+              version: {type: integer}
+              created_at: {type: string, format: date-time}
+    Code:
+      type: object
+      required: [id, code]
+      properties:
+        id: {type: string}
+        code: {type: string}
+        expires_at: {type: [string, "null"], format: date-time}
+    Sync:
+      type: object
+      required: [sync_id, status]
+      properties:
+        sync_id: {type: string}
+        installation: {type: string}
+        status: {type: string, enum: [queued, running, succeeded, failed]}
+        created_at: {type: string, format: date-time}
+        finished_at: {type: [string, "null"], format: date-time}
+        result:
+          type: object
+          properties:
+            packages:
+              type: array
+              items:
+                type: object
+                properties:
+                  report: {type: string}
+                  dir: {type: string}
+                  status: {type: string, enum: [published, unchanged, error]}
+                  hash: {type: string}
+                  errors:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        code: {type: string}
+                        file: {type: string}
+                        path: {type: string}
+                        message: {type: string}
+    AuthorWhoami:
+      type: object
+      required: [installation, author, key_id, rights, reports, sources, expires]
+      properties:
+        installation: {type: string}
+        author: {type: string}
+        key_id: {type: string}
+        rights: {type: array, items: {type: string, enum: [draft, publish]}}
+        reports: {type: array, items: {type: string}, description: "id или префикс*"}
+        sources: {type: array, items: {type: string}}
+        expires: {type: string, format: date}
+    Profile:
+      type: object
+      required: [source, table, rows, columns]
+      properties:
+        source: {type: string}
+        table: {type: string}
+        rows: {type: integer}
+        suppressed: {type: [string, "null"], enum: [too_few_rows, null]}
+        min_rows: {type: integer}
+        columns:
+          type: array
+          items:
+            type: object
+            required: [name, type, kind, null_share]
+            properties:
+              name: {type: string}
+              type: {type: string}
+              kind: {type: string, enum: [number, date, text, other]}
+              null_share: {type: number}
+              distinct: {type: integer}
+              min: {}
+              max: {}
+              first: {type: string}
+              last: {type: string}
+              gaps_days: {type: integer}
+    Draft:
+      type: object
+      required: [draft_id, report, status, version, errors]
+      properties:
+        draft_id: {type: string}
+        report: {type: string}
+        status: {type: string, enum: [queued, running, ready, failed]}
+        version: {type: integer}
+        run_id: {type: [string, "null"]}
+        params: {type: object}
+        scope: {type: object}
+        author: {type: string}
+        key_id: {type: string}
+        errors: {type: array, items: {type: object}, description: "ошибки проверки пакета (при создании — 422)"}
+        error:
+          type: [object, "null"]
+          description: "сбой прогона: {code, message, hint}"
+        checks: {type: [object, "null"], description: "{ok, failed: [{check, block, message}]}"}
+        lint: {type: [object, "null"], description: "{ok, issues, warnings} или {ok: false, error}"}
+        pages: {type: array, items: {type: string}}
+        url: {type: string}
+        created_at: {type: string, format: date-time}
+    PackageVersion:
+      type: object
+      required: [version, status, hash]
+      properties:
+        version: {type: integer}
+        status: {type: string, enum: [published, previous, draft]}
+        hash: {type: string}
+        source: {type: [string, "null"]}
+        author: {type: [string, "null"]}
+        key_id: {type: [string, "null"]}
+        created_at: {type: string, format: date-time}
+        published_at: {type: [string, "null"], format: date-time}
+        checks: {type: [object, "null"]}

@@ -1,0 +1,93 @@
+# promtool test rules (make check): каждое правило срабатывает на своём ряду и молчит ниже порога.
+rule_files:
+  - ../rules/reports.yml
+
+evaluation_interval: 15s
+
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'up{job="reports", instance="reports:8080"}'
+        values: "1 1 1 0 0 0 0 0 0 0"
+      - series: 'pg_up{job="postgres", instance="postgres-exporter:9187"}'
+        values: "1 1 1 1 1 1 1 1 1 1"
+      - series: 'up{job="postgres", instance="postgres-exporter:9187"}'
+        values: "1 1 1 1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: ReportsDown
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ReportsDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: reports, instance: "reports:8080"}
+            exp_annotations: {summary: Сервис отчётов не отвечает больше минуты}
+      - eval_time: 2m
+        alertname: PostgresDown
+        exp_alerts: []
+
+  - interval: 15s
+    input_series:
+      - series: 'pg_up{job="postgres", instance="postgres-exporter:9187"}'
+        values: "0x10"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PostgresDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: postgres, instance: "postgres-exporter:9187"}
+            exp_annotations: {summary: Postgres сервиса отчётов недоступен больше минуты}
+
+  # доля неудачных: 50% при 24 завершённых за час — срабатывает
+  - interval: 5m
+    input_series:
+      - series: 'reports_runs_total{job="reports", status="succeeded"}'
+        values: "0+1x15"
+      - series: 'reports_runs_total{job="reports", status="failed"}'
+        values: "0+1x15"
+      - series: 'reports_runs_total{job="reports", status="cancelled"}'
+        values: "0x15"
+    alert_rule_test:
+      - eval_time: 65m
+        alertname: RunsFailingHigh
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: {summary: "Больше 20% прогонов за час завершились ошибкой"}
+
+  # доля неудачных ниже порога (1 из 13) — молчит
+  - interval: 5m
+    input_series:
+      - series: 'reports_runs_total{job="reports", status="succeeded"}'
+        values: "0+1x15"
+      - series: 'reports_runs_total{job="reports", status="failed"}'
+        values: "0x12 1 1 1"
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: RunsFailingHigh
+        exp_alerts: []
+
+  # все неудачные, но завершённых за час меньше 5 — молчит
+  - interval: 5m
+    input_series:
+      - series: 'reports_runs_total{job="reports", status="succeeded"}'
+        values: "0x15"
+      - series: 'reports_runs_total{job="reports", status="failed"}'
+        values: "0x12 2 2 2"
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: RunsFailingHigh
+        exp_alerts: []
+
+  # очередь: самый старый прогон ждёт 4 минуты — молчит, 6 минут — срабатывает
+  - interval: 1m
+    input_series:
+      - series: 'reports_queue_oldest_seconds{job="reports", instance="reports:8080"}'
+        values: "0+60x10"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: RunQueueStuck
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: RunQueueStuck
+        exp_alerts:
+          - exp_labels: {severity: warning, job: reports, instance: "reports:8080"}
+            exp_annotations: {summary: Прогон ждёт в очереди дольше 5 минут}

@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:neral-reports:report:1",
+  "title": "report.yaml — паспорт отчёта (формат 1.0–1.1; source.name и public — с 1.1)",
+  "type": "object",
+  "required": ["format_version", "id", "title", "source", "params", "model"],
+  "additionalProperties": false,
+  "properties": {
+    "format_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+$"},
+    "extends": {"type": "string"},
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+    "title": {"type": "string", "minLength": 1},
+    "locale": {"type": "string"},
+    "source": {
+      "type": "object", "required": ["adapter"], "additionalProperties": false,
+      "properties": {"adapter": {"enum": ["postgres"]}, "consistency": {"enum": ["strict", "version", "none"]},
+                     "name": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_-]*$"}}
+    },
+    "public": {"type": "boolean"},
+    "params": {"$ref": "#/$defs/objectSchema"},
+    "scope": {"$ref": "#/$defs/objectSchema"},
+    "model": {
+      "type": "object", "required": ["id", "provider"], "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "provider": {"type": "object"},
+        "temperature": {"type": "number", "minimum": 0},
+        "seed": {"type": "integer"},
+        "parallel_tool_calls": {"type": "boolean"},
+        "max_tokens": {"type": "integer", "minimum": 1}
+      }
+    },
+    "gateway_key": {"type": "string"},
+    "tools": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "prepare": {
+      "type": "array",
+      "items": {
+        "type": "object", "required": ["as", "tool", "args"], "additionalProperties": false,
+        "properties": {
+          "as": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+          "tool": {"type": "string"},
+          "args": {"type": "object"}
+        }
+      }
+    },
+    "steps": {"type": "array", "items": {"enum": ["prepare", "agent", "write", "render", "check"]}},
+    "claims": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "fields": {"type": "object", "additionalProperties": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "values": {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": true},
+            "buckets": {"type": "object", "additionalProperties": {
+              "type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}}
+          }
+        }},
+        "kinds": {"type": "object", "additionalProperties": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "$preset": {"type": "string"},
+            "causal": {"type": "boolean"},
+            "predicates": {"type": "array", "items": {"type": "object"}}
+          }
+        }},
+        "rules": {"type": "object", "additionalProperties": {
+          "type": "object", "additionalProperties": false, "required": ["predicates"],
+          "properties": {"predicates": {"type": "array", "items": {"type": "object"}}, "description": {"type": "string"}}
+        }},
+        "causal_lexicon": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "layout": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "extends": {"type": "string"},
+        "page": {"type": "object", "properties": {
+          "size": {"enum": ["A4"]}, "orientation": {"enum": ["portrait", "landscape"]},
+          "header": {"type": "object"}, "footer": {"type": "object"}}},
+        "edits": {"enum": ["mark", "footnote", "none"]},
+        "sections": {"type": "array", "items": {
+          "type": "object", "required": ["slot"], "additionalProperties": false,
+          "properties": {
+            "slot": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+            "title": {"type": "string"},
+            "required": {"type": "boolean"},
+            "blocks": {"type": "array", "items": {"$ref": "#/$defs/block"}}
+          }
+        }}
+      }
+    },
+    "checks": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "allow_numbers": {"type": "array", "items": {"type": "string"}},
+        "number_words": {"type": "array", "items": {"type": "string"}},
+        "identity_tolerance": {"type": "number", "exclusiveMinimum": 0}
+      }
+    },
+    "cases": {"type": "array", "items": {
+      "type": "object", "required": ["name"], "additionalProperties": false,
+      "properties": {
+        "name": {"type": "string"},
+        "params": {"type": "object"},
+        "scope": {"type": "object"},
+        "expected": {"type": ["object", "null"], "additionalProperties": false, "properties": {
+          "claims": {"type": "array", "items": {"type": "object"}},
+          "main": {"type": "integer", "minimum": 0}}}
+      }
+    }},
+    "theme": {"type": "string"}
+  },
+  "$defs": {
+    "objectSchema": {"type": "object", "properties": {"type": {"const": "object"}, "properties": {"type": "object"}}},
+    "block": {
+      "type": "object", "required": ["type"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]*$"},
+        "type": {"type": "string"},
+        "variant": {"type": "string"},
+        "ref": {"type": "string"},
+        "refs": {"type": "array", "items": {"type": "string"}},
+        "table": {"type": "string"},
+        "source": {"type": "string"},
+        "props": {"type": "object"},
+        "style": {"type": "object"}
+      }
+    }
+  }
+}

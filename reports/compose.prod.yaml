@@ -1,0 +1,22 @@
+# Сервер (make deploy) по контракту площадки (neral-devops contract.md): API — только на 127.0.0.1:${REPORTS_PORT}
+# (туда шлёт запросы общий вход площадки; TLS, домен и 80/443 — его забота), постоянные данные — только в ${DATA_DIR}.
+# Конфиг инсталляций, пакеты и файлы секретов — ${DATA_DIR}/config (готовит владелец, deploy/README.md). Проект
+# compose — COMPOSE_PROJECT (deploy/remote.sh).
+services:
+  reports:
+    ports:
+      - "127.0.0.1:${REPORTS_PORT:?не задан REPORTS_PORT}:8080"
+    volumes:
+      - ${DATA_DIR:?не задан DATA_DIR}/config:/config:ro
+
+  worker:
+    volumes:
+      - ${DATA_DIR:?не задан DATA_DIR}/config:/config:ro
+
+volumes:
+  pgdata:
+    driver_opts: {type: none, o: bind, device: "${DATA_DIR:?не задан DATA_DIR}/postgres"}
+  prom_data:
+    driver_opts: {type: none, o: bind, device: "${DATA_DIR:?не задан DATA_DIR}/prometheus"}
+  am_data:
+    driver_opts: {type: none, o: bind, device: "${DATA_DIR:?не задан DATA_DIR}/alertmanager"}
