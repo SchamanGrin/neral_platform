@@ -1,0 +1,35 @@
+# Конфиг страницы Larch Valley (web/index.tsx читает его через client.config()). Платформе нужны title и note;
+# остальное — сценария: два дашборда (views), даты показа, справочники фильтров. Данные — функции api
+# (scenario.yaml), числа модели — config.yaml.
+title: "Larch Valley Golf & Resort"
+note: "Larch Valley Golf & Resort — вымышленный курорт. Все показатели синтетические и созданы для демонстрации"
+
+views:
+  revenue: {name: "Выручка · утро"}
+  marketing: {name: "Маркетинг и источники"}
+
+# Готовые даты показа утреннего отчёта: «сегодня» = дата отчёта, «вчера» — день перед ней.
+presets:
+  - {key: summer, name: "Летнее утро", date: "2026-06-15"}
+  - {key: winter, name: "Зимнее утро", date: "2026-01-26"}
+default_preset: summer
+
+# Период маркетингового дашборда по умолчанию и варианты (дней до даты конца включительно)
+marketing:
+  default_to: "2026-06-14"
+  periods:
+    week: {name: Неделя, days: 7}
+    four_weeks: {name: "4 недели", days: 28}
+    season: {name: Сезон}
+  default_period: four_weeks
+
+# Фильтры гостя на утреннем отчёте (значения — коды dim_guest)
+segments: {member: "Члены клуба", resident: "Резиденты", guest: "Гости курорта"}
+
+# Цвета направлений в графиках (порядок плиток задаёт доля в выручке сезона — функция rev_overview)
+directions:
+  golf: {name: Гольф, color: "#2E5E46"}
+  leisure: {name: "Отдых на территории", color: "#4FA3A5"}   # летом — бассейн, зимой — каток, трассы, прокат
+  fnb: {name: "Ресторан и кафе", color: "#C9822B"}
+  events: {name: Ивенты, color: "#8E6BB0"}
+  houses: {name: "Гостевые дома", color: "#6B8FB8"}

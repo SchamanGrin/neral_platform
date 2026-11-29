@@ -1,0 +1,27 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "resolveJsonModule": true,
+    "types": ["vite/client", "geojson"],
+    "baseUrl": ".",
+    "paths": {
+      "@platform": ["src/platform/index.ts"],
+      "react": ["node_modules/@types/react"],
+      "react/jsx-runtime": ["node_modules/@types/react/jsx-runtime"],
+      "react-dom": ["node_modules/@types/react-dom"],
+      "maplibre-gl": ["node_modules/maplibre-gl"],
+      "supercluster": ["node_modules/supercluster"]
+    }
+  },
+  "include": ["src", "../../scenarios/*/web/**/*.ts", "../../scenarios/*/web/**/*.tsx"]
+}

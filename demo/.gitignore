@@ -1,0 +1,14 @@
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+logs/
+node_modules/
+web/frontend/dist/
+web/data/
+docker/wheels/*
+!docker/wheels/.gitkeep
+
+# браузерные тесты: отчёты и артефакты прогонов
+core/e2e/results/*
+!core/e2e/results/.gitkeep

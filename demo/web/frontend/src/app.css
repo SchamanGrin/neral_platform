@@ -1,0 +1,45 @@
+/* Стили платформы: основа страницы, состояния загрузки и список сценариев — в слое platform. Страница сценария
+   (scenarios/<id>/web/src) приносит свои стили в слое page, overrides.css сценария — в слое scenario. */
+@layer platform {
+* { box-sizing: border-box; }
+html, body, #root { height: 100%; margin: 0; }
+body {
+  font-family: var(--font);
+  font-size: var(--fs-md);
+  color: var(--ink);
+  background: var(--bg-page);
+  -webkit-font-smoothing: antialiased;
+}
+button, select { font: inherit; color: inherit; }
+
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 1100px;
+  padding: 0 var(--gap-xl) var(--gap-lg);
+  gap: var(--gap-md);
+}
+
+.spinner { width: 28px; height: 28px; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.error { background: var(--status-negative-soft); color: var(--status-negative); padding: 8px 12px; border-radius: var(--radius-sm); }
+
+/* ---------------------------------------------------------------- список сценариев */
+.landing { max-width: 1100px; margin: 0 auto; padding: var(--gap-xl); }
+.landing__title { font-size: 24px; margin: var(--gap-lg) 0 var(--gap-xs); }
+.landing__note, .landing__empty { color: var(--ink-3); font-size: var(--fs-sm); margin: 0 0 var(--gap-xl); }
+.landing__grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: var(--gap-md); }
+.landing__card {
+  position: relative; display: block; padding: var(--gap-lg);
+  background: var(--bg-surface); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow-card);
+}
+.landing__card:hover { border-color: var(--accent); }
+.landing__link { display: block; text-decoration: none; color: inherit; }
+.landing__name { font-size: var(--fs-lg); font-weight: var(--fw-bold); }
+.landing__desc { color: var(--ink-2); margin-top: 4px; }
+.landing__views { color: var(--ink-2); font-size: var(--fs-sm); margin-top: var(--gap-sm); }
+.landing__meta { color: var(--ink-3); font-size: var(--fs-xs); margin-top: var(--gap-sm); }
+.landing__warn { color: var(--status-negative); }
+}

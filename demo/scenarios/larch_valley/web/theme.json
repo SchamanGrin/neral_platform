@@ -1,0 +1,5 @@
+{
+  "$description": "Токены темы Larch Valley (W3C DTCG): переопределяют CSS-переменные платформы (web/frontend/src/tokens.css). Пересборка web не нужна.",
+  "accent": {"$value": "#2E5E46"},
+  "accent-soft": {"$value": "#E4EAE6"}
+}

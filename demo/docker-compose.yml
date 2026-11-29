@@ -1,0 +1,103 @@
+# Neral demo platform: PostgreSQL, сервис визуализации web и генератор gen (запуск по требованию).
+# Демосценарии — scenarios/<id>/, у каждого свои схемы <id>_raw и <id>_mart.
+# Развёртывание с нуля — ./deploy.sh. Настройки — .env (шаблон .env.example); без .env обязателен только PGPASSWORD.
+name: neral-demo
+
+x-pg-env: &pg-env
+  PGHOST: postgres
+  PGPORT: 5432
+  PGDATABASE: ${PGDATABASE:-neral}
+  PGUSER: ${PGUSER:-neral}
+  PGPASSWORD: ${PGPASSWORD:?не задан PGPASSWORD — запустите ./deploy.sh или создайте .env из .env.example}
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:16}
+    container_name: ${COMPOSE_PROJECT_NAME:-neral-demo}-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${PGDATABASE:-neral}
+      POSTGRES_USER: ${PGUSER:-neral}
+      POSTGRES_PASSWORD: ${PGPASSWORD}
+    ports:
+      - "${PGPORT:-5433}:5432"
+    command: >
+      postgres -c shared_buffers=512MB -c maintenance_work_mem=512MB
+               -c max_wal_size=4GB -c checkpoint_timeout=15min
+               -c synchronous_commit=off
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  # Сервис визуализации (web/): API + фронтенд для всех сценариев из реестра platform.scenario: / — список,
+  # /<slug>/ — дашборд. Сборка: docker compose build web (нужна при изменении web/ или виджетов сценариев);
+  # тема, overrides.css сценария и геометрия карты подхватываются без пересборки. Postgres не перезапускается.
+  web:
+    build:
+      context: ./web
+      additional_contexts:
+        scenarios: ./scenarios
+    image: ${COMPOSE_PROJECT_NAME:-neral-demo}-web
+    container_name: ${COMPOSE_PROJECT_NAME:-neral-demo}-web
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *pg-env
+      PGUSER: ${WEB_PGUSER:-neral_web}          # роль только на чтение витрин (создаёт neral build)
+      PGPASSWORD: ${WEB_PGPASSWORD:?не задан WEB_PGPASSWORD — запустите ./deploy.sh или добавьте его в .env}
+      NERAL_ADMIN_TOKEN: ${NERAL_ADMIN_TOKEN:-}  # ручка DELETE /api/admin/scenarios/<id>; пусто — выключена
+    ports:
+      - "${WEB_PORT:-8080}:8080"
+    volumes:
+      - geodata:/app/data/geo                  # запись — только удаление файлов снятого сценария
+      - ./scenarios:/app/scenarios:ro
+  # Генератор платформы. Не стартует с up, только по требованию:
+  # docker compose run --rm gen neral build <id> (Ауревия ~12 мин), neral list, neral verify <id>, neral --help
+  gen:
+    build:
+      context: .
+      additional_contexts:
+        wheels: ${GEN_WHEELS_DIR:-docker/wheels}
+    image: ${COMPOSE_PROJECT_NAME:-neral-demo}-gen
+    profiles: [tools]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *pg-env
+      WEB_PGUSER: ${WEB_PGUSER:-neral_web}      # роль web: neral build выдаёт ей права на чтение витрин
+      WEB_PGPASSWORD: ${WEB_PGPASSWORD:-}
+      NERAL_WEB_URL: http://web:8080            # neral smoke — через работающий web
+    volumes:
+      - ./core:/app/core               # платформа и сценарии — из репозитория: правки без пересборки образа
+      - ./scenarios:/app/scenarios
+      - ./pytest.ini:/app/pytest.ini:ro
+      - geodata:/app/web/data/geo
+  # Браузерные тесты платформы (Playwright, core/e2e): все развёрнутые сценарии, скриншоты-эталоны в
+  # scenarios/<id>/tests/visual/. Не стартует с up: docker compose run --rm e2e [--update-snapshots | -g <текст>].
+  # Тесты, конфиг и сценарии монтируются — правки без пересборки; отчёт — core/e2e/results/report/index.html.
+  e2e:
+    build: ./core/e2e
+    image: ${COMPOSE_PROJECT_NAME:-neral-demo}-e2e
+    profiles: [tools]
+    depends_on:
+      web:
+        condition: service_healthy
+    user: "${UID:-1000}:${GID:-1000}"          # эталоны и отчёты в репозитории — от владельца, не от root
+    ipc: host                                 # Chromium в контейнере: общая память, иначе падает на больших страницах
+    environment:
+      BASE_URL: http://web:8080
+    volumes:
+      - ./scenarios:/repo/scenarios
+      - ./core/e2e/specs:/repo/core/e2e/specs:ro
+      - ./core/e2e/lib:/repo/core/e2e/lib:ro
+      - ./core/e2e/playwright.config.ts:/repo/core/e2e/playwright.config.ts:ro
+      - ./core/e2e/results:/repo/core/e2e/results
+volumes:
+  pgdata:
+  geodata:

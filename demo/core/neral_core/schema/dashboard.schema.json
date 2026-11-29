@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "neral/dashboard.schema.json",
+  "title": "dashboard.yaml демосценария Neral demo platform: поля, которые нужны платформе",
+  "description": "Остальное — конфиг страницы сценария; его схема — scenarios/<id>/dashboard.schema.json.",
+  "type": "object",
+  "required": [
+    "title",
+    "note"
+  ],
+  "properties": {
+    "title": {
+      "type": "string",
+      "description": "Название сценария: заголовок вкладки, карточка списка"
+    },
+    "note": {
+      "type": "string",
+      "description": "Дисклеймер о синтетических данных — обязателен в интерфейсе"
+    }
+  }
+}
