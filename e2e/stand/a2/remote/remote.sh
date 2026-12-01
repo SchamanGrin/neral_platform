@@ -19,7 +19,21 @@ HOST_PKGS=(make python3.12-venv git curl ca-certificates jq
 info() { printf '%s\n' "$*"; }
 
 # путь рабочего дерева репозитория на ВМ
-tree() { echo "$RUN/$1"; }
+# монорепо: один клон $RUN/mono, рабочее дерево на ветку — $RUN/wt/<ветка>; проект — подкаталог рабочего дерева
+# (e2e — $E2E_SUBTREE внутри него); отдельные бандлы (probe) — как раньше
+tree() {
+  if [[ -n ${MONO_REPO:-} && $1 != probe ]]; then
+    case $1 in
+      e2e-main) echo "$RUN/wt/main/${E2E_SUBTREE:+$E2E_SUBTREE/}" ;;
+      e2e) echo "$(wt_dir "$TESTS_BRANCH")/${E2E_SUBTREE:+$E2E_SUBTREE/}" ;;
+      *) echo "$(wt_dir "${BRANCH[$1]:-main}")/$1" ;;
+    esac
+    return
+  fi
+  echo "$RUN/$1"
+}
+# каталог рабочего дерева ветки монорепо: $RUN/wt/<ветка>, `/` в имени ветки — `__`
+wt_dir() { echo "$RUN/wt/${1//\//__}"; }
 
 # рецепт проекта: функции prepare, build, check, test_env (необязательные)
 load_recipe() {
@@ -44,6 +58,10 @@ keep_args() {
 step_code() {
   # повтор шага после обрыва (R19) — с чистого места
   local repo
+  if [[ -n ${MONO_REPO:-} ]]; then
+    step_code_mono
+    return
+  fi
   for repo in "${REPOS[@]}"; do rm -rf "$(tree "$repo")"; done
   rm -rf "$(tree e2e-main)" "$(tree e2e)"
   for repo in "${REPOS[@]}"; do
@@ -69,13 +87,51 @@ step_code() {
   info "e2e: $(git -C "$(tree e2e-main)" log -1 --format='%h %s') (main)"
 }
 
+# монорепо: одно голое хранилище $RUN/mono из mono.bundle (все ветки бандла — в refs/heads), рабочие дерева
+# $RUN/wt/<ветка> — на ветки проектов, тестов и main; внешние репозитории (probe) — клоны, как раньше
+step_code_mono() {
+  local repo branch b="$RUN/bundles/mono.bundle"
+  rm -rf "$RUN/mono" "$RUN/wt"
+  git bundle list-heads "$b" >/dev/null
+  git clone -q --bare "$b" "$RUN/mono"
+  mkdir -p "$RUN/wt"
+  mono_worktree main
+  for repo in "${REPOS[@]}"; do
+    [[ $repo == probe || $repo == e2e ]] && continue
+    branch=${BRANCH[$repo]}
+    mono_worktree "$branch"
+    info "$repo: $(git -C "$(tree "$repo")" log -1 --format='%h %s') ($branch)"
+  done
+  [[ $TESTS_BRANCH == main ]] || mono_worktree "$TESTS_BRANCH"
+  info "e2e: $(git -C "$(tree e2e-main)" log -1 --format='%h %s') (main)"
+  for repo in "${REPOS[@]}"; do
+    [[ $repo == probe ]] || continue
+    b="$RUN/bundles/$repo.bundle"
+    git bundle list-heads "$b" >/dev/null
+    branch=${BRANCH[$repo]}
+    rm -rf "$(tree "$repo")"
+    git clone -q -b "$branch" "$b" "$(tree "$repo")"
+    [[ $branch == main ]] || git -C "$(tree "$repo")" branch -q main origin/main
+    info "$repo: $(git -C "$(tree "$repo")" log -1 --format='%h %s')"
+  done
+}
+# рабочее дерево ветки монорепо из голого хранилища (если его ещё нет)
+mono_worktree() {
+  local wt
+  wt=$(wt_dir "$1")
+  [[ -d $wt ]] && return 0
+  git -C "$RUN/mono" worktree add -q "$wt" "$1"
+}
+
 # инкремент (R3): бандлы run/bundles/inc/<метка>.bundle — метка репозитория проекта, `e2e` (ветка тестов) или
-# `e2e-main`; fetch в refs/stand/*, рабочее дерево — на новую голову, чистка без сохраняемых каталогов
+# `e2e-main`; в монорепо — `mono` (все изменившиеся ветки разом) и `probe`. fetch в refs/stand/*, рабочее дерево —
+# на новую голову, чистка без сохраняемых каталогов
 step_sync() {
   local b label dir branch
   for b in "$RUN"/bundles/inc/*.bundle; do
     [[ -e $b ]] || continue
     label=$(basename "$b" .bundle)
+    if [[ $label == mono ]]; then step_sync_mono "$b"; continue; fi
     case $label in
       e2e-main) dir=$(tree e2e-main) branch=main ;;
       e2e) dir=$(tree e2e-main) branch=$TESTS_BRANCH ;;
@@ -98,6 +154,29 @@ step_sync() {
     info "$label: $(git -C "$dir" log -1 --format='%h %s' "refs/stand/$branch")"
     rm -f "$b"
   done
+}
+
+# инкремент монорепо: бандл — в refs/stand/* клона; каждое рабочее дерево ветки — на новую голову. Чистка всего
+# дерева с сохраняемыми каталогами относительно проекта задачи (KEEP рецепта — в <проект>/), venv и build e2e — тоже
+step_sync_mono() {
+  local b=$1 branch wt repo k
+  git -C "$RUN/mono" fetch -q -f "$b" 'refs/heads/*:refs/stand/*'
+  local -a keep=(-e "${E2E_SUBTREE:+$E2E_SUBTREE/}.venv" -e "${E2E_SUBTREE:+$E2E_SUBTREE/}build")
+  while IFS= read -r k; do [[ -n $k ]] && keep+=(-e "$PROJECT/$k"); done < <(mono_keep "$PROJECT")
+  for wt in "$RUN"/wt/*; do
+    branch=$(git -C "$wt" symbolic-ref -q --short HEAD 2>/dev/null) || continue
+    git -C "$RUN/mono" rev-parse -q --verify "refs/stand/$branch" >/dev/null || continue
+    git -C "$wt" checkout -q -f -B "$branch" "refs/stand/$branch"
+    git -C "$wt" clean -q -fdx "${keep[@]}"
+    info "$branch: $(git -C "$wt" log -1 --format='%h %s')"
+  done
+  rm -f "$b"
+}
+# KEEP рецепта проекта — путь на строке (монорепо: clean идёт от корня дерева, step_sync_mono добавляет <проект>/)
+mono_keep() {
+  local -a KEEP=()
+  [[ -f $RUN/stand/recipes/$1.sh ]] && KEEP=($(. "$RUN/stand/recipes/$1.sh"; printf '%s\n' "${KEEP[@]}"))
+  printf '%s\n' "${KEEP[@]}"
 }
 
 # SHA на ВМ (R3, В8): `<репо> <ветка> <SHA>`, ветки тестов — `e2e <ветка> <SHA>`
@@ -242,11 +321,11 @@ fakehost_dir() {
   [[ -d $lib ]] || lib=$(tree e2e-main)/lib/fakehost
   echo "$lib"
 }
-# хеш дерева lib/fakehost — признак «образ надо пересобрать» (R4)
+# хеш дерева lib/fakehost — признак «образ надо пересобрать» (R4); путь в репозитории — с префиксом e2e монорепо
 fakehost_tree() {
   local lib
   lib=$(fakehost_dir)
-  git -C "$lib" rev-parse "HEAD:lib/fakehost" 2>/dev/null || echo none
+  git -C "$lib" rev-parse "HEAD:${E2E_SUBTREE:+$E2E_SUBTREE/}lib/fakehost" 2>/dev/null || echo none
 }
 
 step_fakehost() {
@@ -280,10 +359,11 @@ step_pull() {
   info "Docker Hub: остаток анонимного лимита после pull — $(hub_remaining)"
 }
 
-# окружение тестов: пути репозиториев на ВМ и переменные рецепта
+# окружение тестов: пути репозиториев на ВМ и переменные рецепта (в монорепо проекты — подкаталоги дерева main,
+# ветки этих проектов в `run` всё равно main: cmd_run/cmd_up добавляют devops и demo с main)
 test_env() {
-  REPORTS_REPO=$RUN/reports DEVOPS_REPO=$RUN/devops DEMO_REPO=$RUN/demo GATEWAY_REPO=$RUN/gw
-  E2E_REPO=$RUN/$TASK_TREE
+  REPORTS_REPO=$(tree reports) DEVOPS_REPO=$(tree devops) DEMO_REPO=$(tree demo) GATEWAY_REPO=$(tree gw)
+  E2E_REPO=$(tree "$TASK_TREE")
   export REPORTS_REPO DEVOPS_REPO DEMO_REPO GATEWAY_REPO E2E_REPO
   load_recipe
   # платный прогон: stand.sh --live-env кладёт LLM_* и E2E_LIVE_* в файл на ВМ
