@@ -1,13 +1,13 @@
-# CLAUDE.md
+# CLAUDE.md — адаптер среды
 
-Общие инструкции проекта — в AGENTS.md (единый файл для всех агентов), проект платформы — в
-docs/platform-design.md.
+Правил здесь нет. Общие инструкции проекта — AGENTS.md (единый файл для всех агентов),
+проект платформы — docs/platform-design.md.
 
 @AGENTS.md
 
-## Специфика Claude Code
+Специфика Claude Code:
 
-- Скиллы проекта — `.claude/skills/` (`create-demo-scenario`, `remove-demo-scenario`), вызываются через Skill tool
-  (перечень — раздел «Скиллы проекта» в AGENTS.md).
-- Визуальную проверку дашборда (`http://localhost:8080/<slug>/`) делай в браузере через claude-in-chrome:
-  скриншот каждого view после сборки сценария.
+- `.claude/skills` — симлинк на `.agents/skills` (`create-demo-scenario`, `remove-demo-scenario`),
+  вызываются через Skill tool; перечень — раздел «Скиллы проекта» в AGENTS.md.
+- Визуальную проверку дашборда (`http://localhost:8080/<slug>/`) делай через claude-in-chrome:
+  скриншот каждого view после сборки сценария. В другой среде — любой доступный браузерный инструмент.

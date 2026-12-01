@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/tasks_index.py",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR\"/.agents/hooks/tasks_index.py",
             "timeout": 10
           }
         ]
@@ -28,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/guard_env.py",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR\"/.agents/hooks/guard_env.py",
             "timeout": 5
           }
         ]

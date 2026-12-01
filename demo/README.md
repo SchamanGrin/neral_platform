@@ -7,7 +7,7 @@
 > Все данные демосценариев синтетические и созданы исключительно для демонстрационных целей.
 
 Проект платформы — [docs/platform-design.md](docs/platform-design.md); правила для AI-агентов — [AGENTS.md](AGENTS.md);
-сквозное создание сценария агентом — скилл [create-demo-scenario](.claude/skills/create-demo-scenario/SKILL.md).
+сквозное создание сценария агентом — скилл [create-demo-scenario](.agents/skills/create-demo-scenario/SKILL.md).
 
 | Сценарий | Адрес | Что показывает |
 | --- | --- | --- |
@@ -60,7 +60,7 @@ docker compose run --rm gen python -m pytest -q               # тесты пл�
 ## Удаление сценария
 
 Для агентов и администраторов — кнопки в интерфейсе нет. Порядок действий — скилл
-[remove-demo-scenario](.claude/skills/remove-demo-scenario/SKILL.md).
+[remove-demo-scenario](.agents/skills/remove-demo-scenario/SKILL.md).
 
 | Способ | Что удаляется |
 | --- | --- |
@@ -120,4 +120,4 @@ docker compose up -d web          # http://localhost:8080 (порт — WEB_PORT
 - `web/` — API, фронтенд (список сценариев, хост страницы, `src/platform` — SDK страниц сценариев), Dockerfile.
 - `docker-compose.yml` — PostgreSQL, `web`, `gen`; `Dockerfile` — образ генератора; `deploy.sh` — развёртывание
   с нуля; `.env.example` — шаблон настроек (`.env` в git не хранится).
-- `AGENTS.md`, `CLAUDE.md`, `.claude/skills/` — инструкции и скиллы для AI-агентов.
+- `AGENTS.md`, `.agents/skills/` — инструкции и скиллы для AI-агентов (`CLAUDE.md`, `.claude/` — адаптер среды).
