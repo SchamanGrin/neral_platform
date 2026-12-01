@@ -1,88 +1,94 @@
-# Архитектура MVP v0.2
+# Архитектура MVP v0.3
 
-Статус: согласованный базовый стек; способ деплоя, изоляция и BI — рабочие гипотезы.
+Статус: согласованный стек и решения владельца 2026-12-01 (эпик [neral_platform#1](https://github.com/SchamanGrin/neral_platform/issues/1)); сетевая топология и выбор BI — открытые вопросы.
 
 ## Место в Neral Platform
 
-BI Lab отвечает за предметный жизненный цикл задания, а не за универсальное управление инфраструктурой. neral-devops владеет общим слоем облака, сетей, политик и lifecycle VM; neral-e2e — тестами и существующим стендом Trusted; neral-demo — сценариями и генераторами; BI Lab — Gitea, шаблонами, эталонами, методикой и результатами. Подробный контракт: [Sandbox](sandbox.md).
+BI Lab отвечает за предметный жизненный цикл задания, а не за универсальное управление инфраструктурой. `devops/` — облако, сети, паспорта машин; `e2e/` — стенд `e2e/stand/a2` и проверки; `demo/` — сценарии и генераторы; `lab/` — Gitea, шаблоны, платформенный runtime задания, эталоны, методика и результаты. Контракт границы: [Sandbox](sandbox.md).
 
-Предлагается использовать A2 и наработки neral-e2e `stand/a2` (`a2.py`, `stand.sh`, recipes); точка выделения общего кода определяется после E03. Не копировать provisioning в BI Lab и не переписывать существующий стенд целиком. Trusted/Untrusted — разные профили и границы доверия, не флаг на одной VM/сети.
+Lifecycle ВМ — минимальное расширение `e2e/stand/a2/a2.py` профилем untrusted; provisioning не копируется в `lab/`, стенд целиком не переписывается.
 
 ## Контуры
 
 ~~~mermaid
 flowchart TD
-  subgraph Trusted["Доверенный контур Neral Platform"]
-    A[Lab CLI / assignment state] --> C[Lab controller]
-    C --> P[Shared compute lifecycle / devops]
-    E[Trusted evaluator / neral-e2e] --> O[Results and archive]
-    T[Templates and reference data / BI Lab]
-    T --> E
+  subgraph Test["Neral_test (Trusted, тестовый этап)"]
+    C["lab-ctl: CLI lab, state, опрос Gitea, deploy, evaluator, reaper, архив"]
+    T["Шаблоны, эталон, скрытые наборы, ожидаемые значения"]
+    G["Gitea (отдельная ВМ)"]
+    T --> C
   end
-  subgraph Sandbox["Untrusted cloud boundary"]
-    G[Dedicated external Gitea]
-    subgraph V["VM per assignment"]
-      R[ClickHouse raw] --> D[dbt marts] --> B[BI / API]
+  subgraph Sandbox["Neral_sandbox (Untrusted)"]
+    subgraph V["ВМ задания: compose платформы"]
+      P["Caddy: страница задания, /airflow, /bi, ClickHouse HTTP"]
+      R[ClickHouse raw] --> D[dbt marts] --> B[BI]
       F[Airflow] --> D
-      S[Optional source emulators] --> R
     end
   end
-  U[Candidate IDE and AI] -->|push main| G
-  G -->|signed event via restricted endpoint| C
-  P -->|provision and destroy| V
-  C -->|deploy exact SHA| V
-  E -->|restricted external checks| B
-  E -->|read outputs| D
+  U[Кандидат: IDE и AI] -->|push main| G
+  U -->|пароль| P
+  C -->|опрос SHA main, статус коммита| G
+  C -->|create / destroy через API A2| V
+  C -->|ssh: каталоги решения на точном SHA, страница| V
+  C -->|проверки извне| P
 ~~~
 
-Control plane: доверенное управление заданиями, шаблоны, эталоны, состояние, ограниченный приём событий и архивы. Gitea для внешних пользователей размещается отдельно от управляющего контура и VM. Ключи облачного API, административные токены и скрытые тесты никогда не попадают в VM. SQLite/Python CLI — возможный минимум, только если существующих средств недостаточно.
+Control plane (`lab-ctl`): CLI и state, опрос Gitea, деплой, генерация страницы задания, evaluator, reaper, архивы, приватные эталоны. Входящих портов, кроме ssh владельца, нет. Ключ API `Neral_sandbox`, admin-токен Gitea и ssh-ключ ВМ заданий — только здесь, вне git.
 
-Runtime: отдельная временная VM на задание (обязательная граница MVP; конкретная реализация E03), Docker Compose, ClickHouse, Airflow с LocalExecutor и PostgreSQL, dbt Core, BI, Python; FastAPI источники позже. Отдельный облачный контур, сетевой default deny, запрет доступа к metadata и внутренним сервисам, внешние квоты/TTL/удаление. Предлагаемый a2-sandbox отделён от a2-demo и a2-test; при недостаточной изоляции внутри тенанта — отдельный тенант или иной провайдер. Не считать изоляцию доказанной до E03.
+Runtime: отдельная ВМ `m1.medium` (4 vCPU / 8 ГБ) на задание в `Neral_sandbox`. Платформенный Docker Compose с закреплёнными образами: ClickHouse, Airflow (LocalExecutor + PostgreSQL), dbt Core, BI, Caddy. Кандидат видит только сервисы через Caddy по паролю; ssh, Docker и compose ему недоступны. Сетевые правила — по отдельному решению ([sandbox.md](sandbox.md), «Сети»).
+
+На этапе пилота `lab-ctl` и Gitea переносятся на ВМ в `Neral_analytics`; ВМ заданий остаются в `Neral_sandbox`.
 
 ## Стек
 
 | Слой | Инструмент | Статус |
 |---|---|---|
-| Git | Gitea self-hosted, REST API | принят |
+| Git | Gitea self-hosted, REST API, без webhooks и Actions | принят |
 | DWH | ClickHouse | принят |
-| Оркестрация | Apache Airflow | принят |
+| Оркестрация | Apache Airflow, LocalExecutor, PostgreSQL метаданных | принят |
 | Трансформации | dbt Core + dbt-clickhouse | принят |
-| Runtime | Docker Compose, VM на задание, Untrusted | граница принята; реализация E03 |
-| Deploy | подписанный webhook, Python deployment script/SSH | предложение |
-| CLI | минимальный адаптер существующего стенда; Python/Typer при необходимости | предложение |
-| State | SQLite | предложение |
-| TLS/Proxy | выделенный внешний вход Sandbox, Caddy — кандидат | предложение |
-| Airflow metadata | PostgreSQL, LocalExecutor | предложение |
-| BI | существующий FastAPI/React/TypeScript или Evidence; Superset позже | гипотеза, reuse-first |
-| Данные | адаптация neral-demo, raw ClickHouse | предложение |
-| Источники | FastAPI (после raw пилота) | предложение |
-| Проверка | neral-e2e/Pytest/SQL assertions, dbt tests, изолированный Playwright | предложение |
-| Архив | защищённое локальное хранилище + backup; S3 позже | предложение |
+| Runtime | Docker Compose платформы, ВМ на задание в `Neral_sandbox`, `m1.medium` | принят; сеть — открытый вопрос |
+| Deploy | опрос Gitea раз в 30 с с `lab-ctl`, выгрузка каталогов решения по ssh | принят |
+| Вход кандидата | Caddy на ВМ задания, страница задания под паролем | принят; на тесте — самоподписанный сертификат |
+| CLI | Python, `lab` поверх `a2.py` и скриптов `lab/scripts` | предложение |
+| State | SQLite на `lab-ctl` | предложение |
+| BI | существующий FastAPI/React из `demo/web` или Evidence | гипотеза, выбор в B2 |
+| Данные | генератор → CSV/Parquet + `manifest.json` → ClickHouse raw | предложение, выбор кейса в B1 |
+| Источники | FastAPI (после raw-пилота) | позже |
+| Проверка | pytest/SQL на `lab-ctl`, dbt tests, Playwright в одноразовом контейнере | предложение |
+| Архив | каталог на `lab-ctl` + резервная копия; S3 позже | предложение |
 
-Не используем встроенные Gitea Actions для исполнения недоверенного кода на общем runner. Coolify — альтернатива скрипту деплоя, не обязательная зависимость. Версии компонентов зафиксировать после проверки совместимости.
+Версии компонентов фиксируются по результатам B2.
 
 ## Git и жизненный цикл
 
-Gitea private org assignments, локальные аккаунты кандидатов. Техническая идентичность для создания аккаунтов (admin API) и отдельные ограниченные токены для репозиториев и чтения на деплое, если поддерживается выбранной версией. Отключить самостоятельную регистрацию; кандидат — write только своего репозитория, не admin. Сгенерировать одноразовые реквизиты безопасно; проверить отзыв сессий/ключей. GitHub-репозиторий платформы не является Gitea runtime.
+Gitea: org assignments, локальные аккаунты кандидатов, регистрация отключена, кандидат — write только своего репозитория. Admin-токен — только на `lab-ctl`. Репозиторий кандидата создаётся из версии шаблона.
 
-Состояния: provisioning → ready → deploying → ready/deploy_failed → finishing → archived → destroyed; provision_failed и cleanup_failed сохраняют идентификаторы ресурсов для повторной очистки. Идентификатор задания связывает пользователя, репозиторий, VM, срок, версию шаблона, seed, deployed SHA и отчёты.
+Сроки: `submit_deadline` — окончание сдачи (таймер на `lab-ctl` вызывает `finish`); `vm_deadline = submit_deadline + запас` (по умолчанию 24 ч) — удаление ВМ reaper'ом.
 
-CLI: lab create --candidate ID --template retail --role fullstack --level middle --ttl 72h; lab list/status/deploy/evaluate/report/finish/destroy. Finish блокирует новые деплои, отзывает доступ, архивирует результат; destroy удаляет runtime после успешного сохранения (или явного административного решения). TTL проверяется периодически.
+Состояния: provisioning → ready → deploying → ready/deploy_failed → finishing → archived → destroyed; provision_failed и cleanup_failed сохраняют идентификаторы ресурсов. Идентификатор задания связывает кандидата (псевдоним), репозиторий, ВМ, сроки, версию шаблона, seed, deployed SHA и отчёты.
+
+CLI: `lab create --candidate ID --template retail --role fullstack --level middle --duration 72h`; `lab list/status/deploy/evaluate/report/finish/destroy`. `finish`: блок деплоя → отзыв записи → финальная оценка → архив → удаление ВМ. Пароль страницы задания записывается в файл 600 на `lab-ctl`, владелец передаёт его кандидату сам.
 
 ## Деплой
 
-1. Webhook: проверить подпись, repository ID, ref refs/heads/main, commit SHA, состояние задания. Не доверять URL из тела события.
-2. Записать событие/задачу, дедуплицировать; сериализовать по assignment ID.
-3. По доверенной конфигурации получить код на VM с repo-scoped read-only доступом; не передавать admin/cloud credentials. Сборка и запуск только на VM.
-4. Compose обновляет приложения; данные и конфигурация сохраняются в рамках задания. Airflow запускает DAG, dbt build, затем сборку/обновление BI по контракту. Healthcheck и статус с SHA.
-5. Evaluator извне проверяет именно развернутую версию; не исполняет кандидатский код в доверенном процессе. Браузер/парсеры недоверенных ответов запускаются в ограниченной одноразовой среде без привилегированных секретов. Не считать кандидатские логи/статус тестов доказательством корректности. Скрытые входы и эталонные выходы формируются отдельно.
+1. Опрос: раз в 30 с `lab-ctl` читает SHA `main` каждого активного задания через API Gitea. Новый SHA и деплой не идёт — запуск; во время деплоя новые SHA ждут, затем разворачивается последний.
+2. `lab-ctl` выгружает каталоги решения (`airflow/dags/`, `dbt/`, `bi/`) на точном SHA по allowlist и передаёт по ssh. Остальные файлы репозитория (в т. ч. свой compose/Dockerfile) на ВМ не попадают.
+3. На ВМ каталоги заменяются в смонтированных томах, перезапускаются затронутые сервисы, запускается DAG (load raw → `dbt build` → обновление BI). Код решения не собирается в образы; пакеты — только из образов платформы.
+4. Статус `ready`/`deploy_failed` с хвостом лога: в state, статус коммита в Gitea, страница задания.
+5. Evaluator проверяет развёрнутую версию извне; финальная оценка загружает скрытые наборы, перестраивает данные развёрнутым DAG и сравнивает с эталоном, рассчитанным в Trusted.
 
 ## Структура (план)
 
-controller/, providers/gitea.py, webhooks/, infrastructure/candidate-runtime/, templates/, evaluator/, tests/, config/, docs/. Общий облачный адаптер и lifecycle принадлежат neral-devops; BI Lab вызывает минимальный контракт, не содержит собственного providers/compute.py. Сценарии/генераторы адаптировать из neral-demo; движок тестов — neral-e2e. Конкретная структура уточняется после E03/E01.
+- `lab/runtime/` — платформа ВМ задания: compose, Dockerfile'ы, конфиги ClickHouse/Airflow/Caddy, загрузка и пересчёт.
+- `lab/reference/` — эталонное решение (`airflow/dags/`, `dbt/`, `bi/`).
+- `lab/template/` — шаблон кандидата; `lab/private/` — закрытые проверки (структура).
+- `lab/scripts/` — provision, deploy, gitea_api, build_template; `lab/gitea/` — compose и README Gitea.
+- `lab/docs/experiments/` — отчёты опытов.
+- Lifecycle и reaper — в `e2e/stand/a2/`; паспорта машин — `devops/servers/{lab-ctl,neral-sandbox}/`.
 
-Шаблон кандидата: README.md, AGENTS.md, assignment.yaml, airflow/dags/, dbt/models/{staging,core,marts}/, dbt/tests/, bi/, ingestion/ (по роли), tests/, docker-compose.yml (для локального запуска). Инфраструктурная конфигурация и секреты управляющего сервера никогда не копируются в шаблон.
+Шаблон кандидата: `README.md`, `AGENTS.md`, `assignment.yaml`, `airflow/dags/`, `dbt/models/{staging,core,marts}/`, `dbt/tests/`, `bi/`, открытые проверки `tests/`. Без `docker-compose.yml`: кандидат работает со своей ВМ через страницу задания, локальный стек не нужен. Конфигурация платформы и секреты в шаблон не попадают.
 
 ## Открытые вопросы
 
-A2 Cloud — первый кандидат (существующие наработки); проверить изоляцию сети/тенанта, права API, внешние TTL/квоты и очистку, размер VM и стоимость. Также проверить версии Airflow/dbt, выбор BI (reuse neral-demo vs Evidence), внешний доступ к Airflow и ClickHouse, политику хранения/восстановления, точный интерфейс evaluator. Все проверить экспериментами, не считать реализованными.
+Сетевая топология Sandbox (группа `default`, egress, вход кандидата), выбор BI, атомарность полей при создании ВМ в A2, вынос браузерных проверок на отдельную ВМ, длительность задания и рубрика, политика хранения. Проверяются в задачах эпика, не считаются решёнными.
