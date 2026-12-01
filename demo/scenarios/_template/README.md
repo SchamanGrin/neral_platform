@@ -18,7 +18,7 @@ docker compose run --rm e2e -g __ID__              # браузер: общие 
 
 | Файл | Что в нём |
 | --- | --- |
-| `BRIEF.md` | бриф: назначение, роли, метрики, сюжеты (шаблон — `.claude/skills/create-demo-scenario/brief-template.md`) |
+| `BRIEF.md` | бриф: назначение, роли, метрики, сюжеты (шаблон — `.agents/skills/create-demo-scenario/brief-template.md`) |
 | `scenario.yaml` | манифест: SQL-части (`marts`, `functions`), функции для страницы (`api`), образцы вызовов (`smoke`), декларативные проверки сюжетов (`checks`) |
 | `config.yaml` | параметры модели |
 | `dashboard.yaml` | конфиг страницы: название, дисклеймер (обязательны платформе), метрики, периоды |
