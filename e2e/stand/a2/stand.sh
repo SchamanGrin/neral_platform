@@ -999,20 +999,22 @@ do_code_inc() {
   remote_step code bash run/stand/remote/remote.sh sync
 }
 
-# инкремент монорепо: один бандл run/bundles/inc/mono.bundle с изменившимися ref'ами (<старый>..<ветка>);
-# переписанная история ветки — полный ref; строки `bundle <метка> …` — по каждому ref'у, метки как в shas
+# инкремент монорепо: один бандл run/bundles/inc/mono.bundle с изменившимися ветками (<старый>..<ветка>; переписанная
+# история — полный ref). Ветки проектов и main — один ref на ветку в монорепо, поэтому старый SHA ветки берётся из
+# любой строки `shas` с ней; строки `bundle <метка> …` — по каждой строке shas, чей SHA изменился (метки как в shas)
 send_mono() {
-  local vmshas=$1 repo branch new old line changed=0
+  local vmshas=$1 repo label branch new old line changed=0
   local -a revs=()
-  for repo in "${REPOS[@]}" e2e; do
-    if [[ $repo == e2e ]]; then
-      branch=main; label=e2e-main
-    else
-      branch=${BRANCH[$repo]}; label=$repo
-    fi
+  # уникальные (ветка, метка): репозитории проекта, e2e main, e2e <ветка тестов>
+  local -a seen=()
+  while read -r repo label branch; do
     [[ $repo == probe ]] && continue
+    local key=$branch found=''
+    local k; for k in "${seen[@]}"; do [[ $k == "$key" ]] && found=1; done
+    [[ -n $found ]] && continue
+    seen+=("$key")
     new=$(git -C "$MONO_REPO" rev-parse "refs/heads/$branch")
-    old=$(awk -v r="$repo" -v b="$branch" '$1 == r && $2 == b {print $3}' <<<"$vmshas")
+    old=$(awk -v b="$branch" '$2 == b {print $3; exit}' <<<"$vmshas")
     [[ $old == "$new" ]] && continue
     if [[ -n $old ]] && git -C "$MONO_REPO" merge-base --is-ancestor "$old" "$new" 2>/dev/null; then
       revs+=("refs/heads/$branch" "^$old"); line="$old..$new"
@@ -1021,20 +1023,9 @@ send_mono() {
     fi
     sl "bundle $label $line"
     changed=1
-  done
-  [[ $TESTS == main ]] || {
-    new=$(git -C "$MONO_REPO" rev-parse "refs/heads/$TESTS")
-    old=$(awk '$1 == "e2e" && $2 == t {print $3}' -v t="$TESTS" <<<"$vmshas")
-    if [[ $old != "$new" ]]; then
-      if [[ -n $old ]] && git -C "$MONO_REPO" merge-base --is-ancestor "$old" "$new" 2>/dev/null; then
-        revs+=("refs/heads/$TESTS" "^$old"); line="$old..$new"
-      else
-        revs+=("refs/heads/$TESTS"); line="full $new"
-      fi
-      sl "bundle e2e $line"
-      changed=1
-    fi
-  }
+  done < <(for repo in "${REPOS[@]}"; do [[ $repo == probe ]] && continue; echo "$repo $repo ${BRANCH[$repo]}"; done
+           echo "e2e e2e-main main"
+           [[ $TESTS == main ]] || echo "e2e e2e $TESTS")
   ((changed)) || return 0
   git -C "$MONO_REPO" bundle create - "${revs[@]}" 2>/dev/null | vm 'cat > run/bundles/inc/mono.bundle' ||
     { sl "бандл инкремента монорепо не доставлен"; return 2; }

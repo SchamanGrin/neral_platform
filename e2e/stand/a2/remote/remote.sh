@@ -24,8 +24,8 @@ info() { printf '%s\n' "$*"; }
 tree() {
   if [[ -n ${MONO_REPO:-} && $1 != probe ]]; then
     case $1 in
-      e2e-main) echo "$RUN/wt/main/${E2E_SUBTREE:+$E2E_SUBTREE/}" ;;
-      e2e) echo "$(wt_dir "$TESTS_BRANCH")/${E2E_SUBTREE:+$E2E_SUBTREE/}" ;;
+      e2e-main) echo "$RUN/wt/main/${E2E_SUBTREE:-.}" ;;
+      e2e) echo "$(wt_dir "$TESTS_BRANCH")/${E2E_SUBTREE:-.}" ;;
       *) echo "$(wt_dir "${BRANCH[$1]:-main}")/$1" ;;
     esac
     return
@@ -156,19 +156,33 @@ step_sync() {
   done
 }
 
-# инкремент монорепо: бандл — в refs/stand/* клона; каждое рабочее дерево ветки — на новую голову. Чистка всего
-# дерева с сохраняемыми каталогами относительно проекта задачи (KEEP рецепта — в <проект>/), venv и build e2e — тоже
+# инкремент монорепо: бандл — в refs/stand/* хранилища; каждое рабочее дерево ветки — на новую голову, новой ветке
+# проектов/тестов — новое рабочее дерево. Чистка всего дерева с сохраняемыми каталогами относительно проекта задачи
+# (KEEP рецепта — в <проект>/), venv и build e2e — тоже
 step_sync_mono() {
   local b=$1 branch wt repo k
   git -C "$RUN/mono" fetch -q -f "$b" 'refs/heads/*:refs/stand/*'
   local -a keep=(-e "${E2E_SUBTREE:+$E2E_SUBTREE/}.venv" -e "${E2E_SUBTREE:+$E2E_SUBTREE/}build")
   while IFS= read -r k; do [[ -n $k ]] && keep+=(-e "$PROJECT/$k"); done < <(mono_keep "$PROJECT")
+  # ветки круга, которых ещё нет в рабочих деревьях (смена --repo/--tests): ветка в хранилище — из refs/stand
+  for branch in "${BRANCH[@]}" "$TESTS_BRANCH"; do
+    [[ -d $(wt_dir "$branch") ]] && continue
+    git -C "$RUN/mono" rev-parse -q --verify "refs/heads/$branch" >/dev/null && continue
+    git -C "$RUN/mono" rev-parse -q --verify "refs/stand/$branch" >/dev/null || continue
+    git -C "$RUN/mono" update-ref "refs/heads/$branch" "refs/stand/$branch"
+  done
   for wt in "$RUN"/wt/*; do
     branch=$(git -C "$wt" symbolic-ref -q --short HEAD 2>/dev/null) || continue
     git -C "$RUN/mono" rev-parse -q --verify "refs/stand/$branch" >/dev/null || continue
     git -C "$wt" checkout -q -f -B "$branch" "refs/stand/$branch"
     git -C "$wt" clean -q -fdx "${keep[@]}"
     info "$branch: $(git -C "$wt" log -1 --format='%h %s')"
+  done
+  for branch in "${BRANCH[@]}" "$TESTS_BRANCH"; do
+    [[ $branch == main || -d $(wt_dir "$branch") ]] && continue
+    git -C "$RUN/mono" rev-parse -q --verify "refs/heads/$branch" >/dev/null || continue
+    mono_worktree "$branch"
+    info "$branch: $(git -C "$(wt_dir "$branch")" log -1 --format='%h %s') (новое рабочее дерево)"
   done
   rm -f "$b"
 }

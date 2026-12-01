@@ -31,15 +31,15 @@ stand/a2/stand.sh status    # ВМ проекта (имя, состояние, �
 Пример — этап 5 задачи `reports`:
 
 ```bash
-cd ~/project/Neral/neral_platform/e2e && stand/a2/stand.sh run --task <задача> --repo reports=feature/<задача> --tests test/<задача>
+cd ~/project/Neral/neral_monorepo/e2e && stand/a2/stand.sh run --task <задача> --repo reports=feature/<задача> --tests test/<задача>
 ```
 
 Круги исправления — сессией:
 
 ```bash
-cd ~/project/Neral/neral_platform/e2e && stand/a2/stand.sh up --task <задача> --repo reports=fix/<задача>-1 --tests test/<задача>
-cd ~/project/Neral/neral_platform/e2e && stand/a2/stand.sh test --task <задача> -- -k 'T3 or T40'   # круг; повторять после коммитов
-cd ~/project/Neral/neral_platform/e2e && stand/a2/stand.sh down --task <задача>
+cd ~/project/Neral/neral_monorepo/e2e && stand/a2/stand.sh up --task <задача> --repo reports=fix/<задача>-1 --tests test/<задача>
+cd ~/project/Neral/neral_monorepo/e2e && stand/a2/stand.sh test --task <задача> -- -k 'T3 or T40'   # круг; повторять после коммитов
+cd ~/project/Neral/neral_monorepo/e2e && stand/a2/stand.sh down --task <задача>
 ```
 
 - Первый `--repo` — проект задачи, его рецепт обязателен. `devops` и `demo` доставляются с `main`, если не заданы.
@@ -54,6 +54,15 @@ cd ~/project/Neral/neral_platform/e2e && stand/a2/stand.sh down --task <зада
   `exclusive` (пороги времени) идут вторым проходом, когда параллельные части всех наборов закончились.
 - Пути репозиториев — соседние каталоги корня, переопределяются `REPORTS_REPO`, `GW_REPO`, `DEVOPS_REPO`,
   `DEMO_REPO`, `E2E_REPO`. Ветки берутся из локальных репозиториев (коммиты, не рабочее дерево).
+- **Монорепо.** Если `e2e/` — подкаталог одного git-репозитория с проектами (`reports/`, `devops/`, `demo/`, `lab/`, …),
+  стенд работает в режиме монорепо: проект — `<корень>/<проект>`, `--repo <проект>=<ветка>` — любая ветка этого
+  репозитория; на ВМ доставляется **один бандл** (`main` + ветки проектов + ветка тестов, ≈10 МБ), одно голое
+  хранилище `run/mono` и рабочее дерево `run/wt/<ветка>` на каждую ветку (`/` в имени → `__`); проект на ВМ —
+  `run/wt/<ветка>/<проект>`, e2e — `run/wt/<ветка>/e2e`. Инкремент круга — один бандл изменившихся веток
+  (`bundle <проект> <старый>..<новый>`, новой ветке — полное рабочее дерево). `probe` (`PROBE_REPO`) остаётся внешним
+  репозиторием — доставляется отдельным бандлом и клоном, как раньше. Переменные `*_REPO` для тестов на ВМ
+  задаёт стенд (`REPORTS_REPO=run/wt/main/reports` и т. п.); локальные `REPORTS_REPO`/… задают только путь к
+  подкаталогу проекта для git (по умолчанию `<корень>/<проект>`).
 - Данные окружения — `$DEVOPS_REPO/servers/a2-test/inventory.env` (или `A2_TEST_INVENTORY`).
 - `--live-env <файл>` — платные тесты (`live`), только по команде владельца: из файла на ВМ уходят строки `LLM_*` и
   `E2E_LIVE_*` (файл с правами 600), включается `E2E_LIVE=1`, значения маскируются в выводе и итогах. У `test` флаг действует на один круг: без него
@@ -95,7 +104,7 @@ start|end|skip [код]`, `reconnect <n>`); `task.log`/`task.xml`, `regression.l
 | уборщик | удаляет ВМ проекта `e2e-…` старше срока или без пульса дольше простоя (кроме `lost=1`) и безымянные старше 10 мин; чужие не трогает |
 | `vm` | `POST /servers` (Ubuntu 24.04, SSD, сеть `e2e-net`, группа `e2e-ssh`, вход только ключом), сразу имя и `ttl`/`idle`/`beat` в комментарии; пульс `beat` — пока идёт команда |
 | `ready` | active + адрес → ssh (свой `known_hosts`, `accept-new`) → `shutdown -P +<мин>` на остаток срока → `cloud-init status --wait` → замок `dpkg` |
-| `code` | полные `git bundle` веток (+`main`) одним потоком по ssh, `clone`, `worktree` второй ветки `neral-e2e` |
+| `code` | полные `git bundle` веток (+`main`) одним потоком по ssh, `clone`, `worktree` второй ветки `neral-e2e`; в монорепо — один бандл, голое хранилище и рабочие деревья по веткам |
 | `prepare` | Docker CE закреплённой версии (`builder.gc` ограничивает кэш сборки), пакеты хоста, venv тестов (`pytest-xdist==3.8.0`); `prepare` рецепта |
 | `build`, `pull` | `build` рецепта, образ `fakehost` — если изменились с последней успешной сборки (`run/built/`); pull сторонних образов из кода (`remote/images.py`), которых нет на ВМ |
 | `clean` (круг сессии) | `reset` рецепта; контейнеры, сети, тома не из базового слепка `up`; каталоги `--basetemp`. `prune` не используется: кэш сборки живёт между кругами |
@@ -124,6 +133,8 @@ start|end|skip [код]`, `reconnect <n>`); `task.log`/`task.xml`, `regression.l
   в контейнерах проекта); тестам — `GATEWAY_TAG`, путь `GATEWAY_REPO` задаёт стенд; регрессия — `tests/gateway`.
 - `probe` — пробный проект стенда (`PROBE_REPO`): `build` — `docker build` по `Dockerfile` корня; приёмка механизмов
   стенда идёт на нём.
+- `lab` — BI Lab (`lab/` монорепо): реализация не начата, функций `build`/`check` нет — `build skip`, `check skip`;
+  регрессия — `tests/lab` (пока нет в `main` — `regression skip`).
 
 Сессия и данные: `reports` сохраняет `build/` (браузер); `demo` сохраняет `.env` и данные — **шага `reset` нет**,
 данные базы развёртывания демо круги сессии не откатывают.
