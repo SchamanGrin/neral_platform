@@ -1,6 +1,6 @@
-"""T12 (A14, R16): этапы 5–6 ведутся сессией (`up`/`test`/`down`), полный прогон — `run`; паспорт — тариф и сессии.
+"""T12 (A14, R16): круги отладки ведутся сессией (`up`/`test`/`down`), полный прогон — `run`; паспорт — тариф и сессии.
 
-`ROOT_REPO` — корневой репозиторий (по умолчанию — каталог над `neral-e2e`); `DEVOPS_REPO` — `neral-devops`.
+`ROOT_REPO` — корень платформы (по умолчанию — каталог над `e2e`); `DEVOPS_REPO` — каталог `devops`.
 """
 
 import os
@@ -18,7 +18,7 @@ def test_T12_process_uses_session():
     root = Path(os.environ.get("ROOT_REPO", E2E_ROOT.parent))
     devops = Path(os.environ.get("DEVOPS_REPO", E2E_ROOT.parent / "devops"))
     docs = {
-        "dev-test-fix": _text(root / ".claude/skills/dev-test-fix/SKILL.md"),
+        "dev-implement": _text(root / ".agents/skills/dev-implement/SKILL.md"),
         "README стенда": _text(e2e_repo() / "stand/a2/README.md"),
     }
     for name, text in docs.items():

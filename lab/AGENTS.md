@@ -62,6 +62,6 @@ docs/requirements.md, docs/architecture.md, docs/decisions.md, docs/roadmap.md, 
 
 ## Общий порядок
 
-Роли GPT-6.1/GLM-5.3 Flash, короткий цикл разработки, проверки, Git, секреты и расходы —
-в корневом AGENTS.md Neral Platform; вход — dev-pipeline.
-В worktree найди основную копию платформы, не рассчитывай на ../AGENTS.md.
+Роли ведущего и исполнителя, короткий цикл разработки, проверки, Git, секреты и расходы —
+в корневом AGENTS.md Neral Platform и docs/roles.md; вход — dev-pipeline.
+В worktree найди корень платформы, не рассчитывай на ../AGENTS.md.
