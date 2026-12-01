@@ -1,6 +1,6 @@
 # Архитектура MVP v0.3
 
-Статус: согласованный стек и решения владельца 2026-12-01 (эпик [neral_platform#1](https://github.com/SchamanGrin/neral_platform/issues/1)); выбор BI — открытый вопрос. Sandbox в Яндекс Облаке — предложение 2026-12-01 ([sandbox.md](sandbox.md)).
+Статус: согласованный стек и решения владельца 2026-12-01 (эпик [neral_platform#1](https://github.com/SchamanGrin/neral_platform/issues/1)); выбор BI — открытый вопрос. Sandbox — в Яндекс Облаке, каталог `neral-sanbox` (решение 2026-12-01, [sandbox.md](sandbox.md)).
 
 ## Место в Neral Platform
 
@@ -18,7 +18,7 @@ flowchart TD
     G["Gitea (отдельная ВМ)"]
     T --> C
   end
-  subgraph Sandbox["Яндекс Облако, каталог sandbox (Untrusted)"]
+  subgraph Sandbox["Яндекс Облако, каталог neral-sanbox (Untrusted)"]
     subgraph V["ВМ задания: preemptible, compose платформы"]
       P["Caddy: страница задания, /airflow, /bi, ClickHouse HTTP"]
       R[ClickHouse raw] --> D[dbt marts] --> B[BI]
@@ -26,19 +26,18 @@ flowchart TD
     end
   end
   U[Кандидат: IDE и AI] -->|push main| G
-  U -->|пароль| P
+  U -->|https + пароль страницы| C
   C -->|опрос SHA main, статус коммита| G
   C -->|API Яндекс Облака: create / start / destroy| V
-  C -->|ssh: каталоги решения на точном SHA, страница| V
-  C -->|реверс-прокси страницы задания| P
-  C -->|проверки извне| P
+  C -->|ssh 22: каталоги решения на точном SHA, страница| V
+  C -->|https 443: прокси страницы задания, проверки извне| P
 ~~~
 
-Control plane (`lab-ctl`): CLI и state, опрос Gitea, деплой, генерация страницы задания, evaluator, reaper, архивы, приватные эталоны. Входящих портов, кроме ssh владельца и https реверс-прокси страниц заданий, нет. Ключ SA Яндекс Облака (или API A2, пока Sandbox там), admin-токен Gitea и ssh-ключ ВМ заданий — только здесь, вне git.
+Control plane (`lab-ctl`): CLI и state, опрос Gitea, деплой, генерация страницы задания, evaluator, reaper, архивы, приватные эталоны. Входящих портов, кроме ssh владельца и https реверс-прокси страниц заданий, нет; публичный адрес постоянный. Ключ SA Яндекс Облака (роли только на каталог `neral-sanbox`), admin-токен Gitea и ssh-ключ ВМ заданий — только здесь, вне git.
 
-Runtime: отдельная ВМ Intel Ice Lake 4 vCPU / 8 ГБ на задание в каталоге `sandbox` Яндекс Облака, прерываемая, без сервисного аккаунта и публичного IP. Платформенный Docker Compose с закреплёнными образами: ClickHouse, Airflow (LocalExecutor + PostgreSQL), dbt Core, BI, Caddy. Кандидат видит только сервисы через `lab-ctl`-прокси по паролю; ssh, Docker и compose ему недоступны. Сетевые правила — [sandbox.md](sandbox.md), «Сети: Яндекс Облако».
+Runtime: отдельная ВМ Intel Ice Lake 4 vCPU / 8 ГБ на задание в каталоге `neral-sanbox` Яндекс Облака, прерываемая, без сервисного аккаунта, с динамическим публичным IP, открытым только для `lab-ctl` (ssh и https). Платформенный Docker Compose с закреплёнными образами: ClickHouse, Airflow (LocalExecutor + PostgreSQL), dbt Core, BI, Caddy. Кандидат видит только сервисы через `lab-ctl`-прокси по паролю; ssh, Docker и compose ему недоступны. Сетевые правила — [sandbox.md](sandbox.md), «Сети: Яндекс Облако».
 
-На этапе пилота `lab-ctl` и Gitea переносятся на ВМ в `Neral_analytics`; ВМ заданий остаются в каталоге `sandbox`.
+На этапе пилота `lab-ctl` и Gitea переносятся на ВМ в `Neral_analytics`; ВМ заданий остаются в каталоге `neral-sanbox`.
 
 ## Стек
 
@@ -48,7 +47,7 @@ Runtime: отдельная ВМ Intel Ice Lake 4 vCPU / 8 ГБ на задан�
 | DWH | ClickHouse | принят |
 | Оркестрация | Apache Airflow, LocalExecutor, PostgreSQL метаданных | принят |
 | Трансформации | dbt Core + dbt-clickhouse | принят |
-| Runtime | Docker Compose платформы, ВМ на задание в Яндекс Облаке (каталог `sandbox`), preemptible 4/8 | предложение 2026-12-01; сеть — свойство провайдера + SG ([sandbox.md](sandbox.md)) |
+| Runtime | Docker Compose платформы, ВМ на задание в Яндекс Облаке (каталог `neral-sanbox`), preemptible 4/8 | принят 2026-12-01; сеть — свойство провайдера + группа `task-vm` ([sandbox.md](sandbox.md)) |
 | Deploy | опрос Gitea раз в 30 с с `lab-ctl`, выгрузка каталогов решения по ssh | принят |
 | Вход кандидата | Caddy на ВМ задания, страница задания под паролем | принят; на тесте — самоподписанный сертификат |
 | CLI | Python, `lab` поверх `a2.py` и скриптов `lab/scripts` | предложение |
@@ -86,10 +85,10 @@ CLI: `lab create --candidate ID --template retail --role fullstack --level middl
 - `lab/template/` — шаблон кандидата; `lab/private/` — закрытые проверки (структура).
 - `lab/scripts/` — provision, deploy, gitea_api, build_template; `lab/gitea/` — compose и README Gitea.
 - `lab/docs/experiments/` — отчёты опытов.
-- Lifecycle и reaper — клиент Яндекс Облака рядом с `e2e/stand/a2/` (точное место — задача A3; профиль untrusted для A2 сохраняется как справочный); паспорта машин — `devops/servers/{lab-ctl,neral-sandbox}/`.
+- Lifecycle и reaper — клиент Яндекс Облака рядом с `e2e/stand/a2/` (точное место — задача A3); паспорта машин и каталога — `devops/servers/{lab-ctl,neral-sanbox}/`.
 
 Шаблон кандидата: `README.md`, `AGENTS.md`, `assignment.yaml`, `airflow/dags/`, `dbt/models/{staging,core,marts}/`, `dbt/tests/`, `bi/`, открытые проверки `tests/`. Без `docker-compose.yml`: кандидат работает со своей ВМ через страницу задания, локальный стек не нужен. Конфигурация платформы и секреты в шаблон не попадают.
 
 ## Открытые вопросы
 
-Вход кандидата в Sandbox (прокси на `lab-ctl` против публичного IP), выбор BI, вынос браузерных проверок на отдельную ВМ, длительность задания и рубрика, политика хранения. Проверяются в задачах эпика, не считаются решёнными.
+Выбор BI, вынос браузерных проверок на отдельную ВМ, длительность задания и рубрика, политика хранения. Проверяются в задачах эпика, не считаются решёнными.
