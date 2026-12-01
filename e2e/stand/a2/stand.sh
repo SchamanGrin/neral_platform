@@ -30,12 +30,39 @@ export GW_REPO=${GW_REPO:-${GATEWAY_REPO:-$ROOT/gw}}
 export DEVOPS_REPO=${DEVOPS_REPO:-$ROOT/devops}
 export DEMO_REPO=${DEMO_REPO:-$ROOT/demo}
 
+# режим монорепо: e2e — подкаталог одного git-репозитория с проектами (reports/, devops/, …), а не сосед;
+# тогда ROOT — корень монорепо, проект — $ROOT/<проект>, на ВМ — один клон и рабочие деревья по веткам
+MONO_REPO=${MONO_REPO:-} E2E_SUBTREE=''
+detect_mono() {
+  [[ -n $MONO_REPO ]] && return 0
+  local top
+  top=$(git -C "$E2E_TREE" rev-parse --show-toplevel 2>/dev/null) || return 1
+  [[ $top == "$E2E_TREE" ]] && return 1
+  [[ -d $top/e2e && -d $top/reports ]] || return 1
+  MONO_REPO=$top
+  ROOT=$top
+  E2E_SUBTREE=${E2E_TREE#"$ROOT"/}
+}
+if detect_mono; then
+  export REPORTS_REPO=${REPORTS_REPO:-$ROOT/reports} GW_REPO=${GW_REPO:-$ROOT/gw}
+  export DEVOPS_REPO=${DEVOPS_REPO:-$ROOT/devops} DEMO_REPO=${DEMO_REPO:-$ROOT/demo}
+fi
+
 A2() { python3 -I "$HERE/a2.py" "$@"; }
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 say() { printf '%s\n' "$*" >&2; }
 die() { say "stand: $*"; [[ -n $OUT ]] && printf 'stand: %s\n' "$*" >>"$OUT/stand.log"; exit 2; }
 
 repo_path() {
+  if [[ -n $MONO_REPO ]]; then
+    # проект — подкаталог монорепо с рецептом; e2e — его дерево тестов; probe — внешний репозиторий как раньше
+    case $1 in
+      e2e) echo "$E2E_REPO" ;;
+      probe) [[ -n ${PROBE_REPO:-} ]] && echo "$PROBE_REPO" ;;
+      *) [[ -d $ROOT/$1 ]] && echo "$ROOT/$1" ;;
+    esac
+    return
+  fi
   case $1 in
     reports) echo "$REPORTS_REPO" ;;
     gw) echo "$GW_REPO" ;;
@@ -46,6 +73,8 @@ repo_path() {
     *) return 1 ;;
   esac
 }
+# git-репозиторий, откуда брать ветки проекта (в монорепо — один на все проекты)
+repo_git() { if [[ -n $MONO_REPO && $1 != probe ]]; then echo "$MONO_REPO"; else echo "$(repo_path "$1")"; fi; }
 
 ttl_minutes() {
   case $1 in
@@ -439,8 +468,8 @@ check_branches() {
   local repo branch
   for repo in "${REPOS[@]}"; do
     for branch in "${BRANCH[$repo]}" main; do
-      git -C "$(repo_path "$repo")" rev-parse -q --verify "refs/heads/$branch" >/dev/null ||
-        die "$repo: нет локальной ветки $branch ($(repo_path "$repo"))"
+      git -C "$(repo_git "$repo")" rev-parse -q --verify "refs/heads/$branch" >/dev/null ||
+        die "$repo: нет локальной ветки $branch ($(repo_git "$repo"))"
     done
   done
   for branch in "$TESTS" main; do
@@ -449,7 +478,14 @@ check_branches() {
 }
 
 # код ветки проекта отличается от main (без документов задачи) — проект затронут (R17)
-touched() { ! git -C "$(repo_path "$1")" diff --quiet "refs/heads/main...refs/heads/${BRANCH[$1]}" -- . ':!tasks'; }
+touched() {
+  if [[ -n $MONO_REPO && $1 != probe ]]; then
+    # в монорепо проект — подкаталог; e2e в роли проекта не бывает
+    ! git -C "$MONO_REPO" diff --quiet "refs/heads/main...refs/heads/${BRANCH[$1]}" -- "$1/" ":!$1/tasks"
+  else
+    ! git -C "$(repo_path "$1")" diff --quiet "refs/heads/main...refs/heads/${BRANCH[$1]}" -- . ':!tasks'
+  fi
+}
 
 # состав регрессии и проверок (R17): явный --regression — как задан; иначе каждый затронутый проект, чей каталог
 # регрессии есть в main neral-e2e; проверки — проект задачи и затронутые, у кого рецепт их задаёт
@@ -471,7 +507,7 @@ plan_sets() {
         continue
       fi
       dir=$(reg_dir "$p")
-      if ! git -C "$E2E_REPO" cat-file -e "refs/heads/main:$dir" 2>/dev/null; then
+      if ! git -C "$E2E_REPO" cat-file -e "refs/heads/main:${E2E_SUBTREE:+$E2E_SUBTREE/}$dir" 2>/dev/null; then
         PLAN_NOTES+=("regression skip $p: нет $dir в main neral-e2e")
         continue
       fi
@@ -498,8 +534,8 @@ write_env() {
     declare -p BRANCH
     local -a ALL=("${REPOS[@]}" e2e)
     printf 'REPOS=(%s)\n' "${ALL[*]}"
-    printf 'PROJECT=%q\nTESTS_BRANCH=%q\nTASK_TREE=%q\nTASK_TESTS=%q\nFLAVOR=%q\nWORKERS=%q\nDEADLINE=%q\n' \
-      "$PROJECT" "$TESTS" "$task_tree" "$TASK_TESTS" "$FLAVOR" "$WORKERS" "$DEADLINE"
+    printf 'PROJECT=%q\nTESTS_BRANCH=%q\nTASK_TREE=%q\nTASK_TESTS=%q\nFLAVOR=%q\nWORKERS=%q\nDEADLINE=%q\nMONO_REPO=%q\nE2E_SUBTREE=%q\n' \
+      "$PROJECT" "$TESTS" "$task_tree" "$TASK_TESTS" "$FLAVOR" "$WORKERS" "$DEADLINE" "${MONO_REPO:+$MONO_REPO}" "$E2E_SUBTREE"
     declare -p REG_DIRS CHECK_PROJECTS PYTEST_ARGS | sed 's/^declare -a/declare -ga/'
   } | vm 'cat > run/env'
 }
@@ -520,6 +556,31 @@ do_code_full() {
   ship_stand || return
   local repo sha
   local -a refs
+  if [[ -n $MONO_REPO ]]; then
+    # один бандл монорепо: ветки проектов (каждая с main), ветка тестов и main (~10 МБ)
+    refs=()
+    for repo in "${REPOS[@]}"; do
+      [[ $repo == probe ]] && continue
+      refs+=("refs/heads/${BRANCH[$repo]}")
+    done
+    [[ $TESTS == main ]] || refs+=("refs/heads/$TESTS")
+    refs+=(refs/heads/main)
+    mapfile -t refs < <(printf '%s\n' "${refs[@]}" | awk '!s[$0]++')
+    git -C "$MONO_REPO" bundle create - "${refs[@]}" 2>/dev/null | vm 'cat > run/bundles/mono.bundle' ||
+      { sl "бандл монорепо не доставлен"; return 2; }
+    sl "bundle mono full $(git -C "$MONO_REPO" rev-parse refs/heads/main)"
+    if [[ -n ${BRANCH[probe]:-} ]]; then
+      refs=("refs/heads/${BRANCH[probe]}")
+      [[ ${BRANCH[probe]} == main ]] || refs+=(refs/heads/main)
+      git -C "$(repo_path probe)" bundle create - "${refs[@]}" 2>/dev/null | vm 'cat > run/bundles/probe.bundle' ||
+        { sl "бандл probe не доставлен"; return 2; }
+      sl "bundle probe full $(git -C "$(repo_path probe)" rev-parse "refs/heads/${BRANCH[probe]}")"
+    fi
+    write_env || return
+    ship_live || return
+    remote_step code bash run/stand/remote/remote.sh code
+    return
+  fi
   for repo in "${REPOS[@]}"; do
     refs=("refs/heads/${BRANCH[$repo]}")
     [[ ${BRANCH[$repo]} == main ]] || refs+=(refs/heads/main)
@@ -747,7 +808,7 @@ cmd_run() {
   # SHA доставляемых веток (R7 стенда)
   : >"$OUT/shas"
   for repo in "${REPOS[@]}"; do
-    printf '%s %s %s\n' "$repo" "${BRANCH[$repo]}" "$(git -C "$(repo_path "$repo")" rev-parse "refs/heads/${BRANCH[$repo]}")" >>"$OUT/shas"
+    printf '%s %s %s\n' "$repo" "${BRANCH[$repo]}" "$(git -C "$(repo_git "$repo")" rev-parse "refs/heads/${BRANCH[$repo]}")" >>"$OUT/shas"
   done
   local branch
   for branch in $(printf '%s\n' "$TESTS" main | sort -u); do
@@ -805,7 +866,7 @@ cmd_up() {
   sl "ВМ $VM_NAME: тариф $FLAVOR, срок жизни $TTL_MIN мин, простой $IDLE_MIN мин; итоги — $OUT"
   : >"$OUT/shas"
   for repo in "${REPOS[@]}"; do
-    printf '%s %s %s\n' "$repo" "${BRANCH[$repo]}" "$(git -C "$(repo_path "$repo")" rev-parse "refs/heads/${BRANCH[$repo]}")" >>"$OUT/shas"
+    printf '%s %s %s\n' "$repo" "${BRANCH[$repo]}" "$(git -C "$(repo_git "$repo")" rev-parse "refs/heads/${BRANCH[$repo]}")" >>"$OUT/shas"
   done
 
   provision || return 2
@@ -923,14 +984,51 @@ do_code_inc() {
   vmshas=$(timeout --foreground 60 ssh "${SSH_OPTS[@]}" "e2e@$IP" 'bash run/stand/remote/remote.sh shas') || return
   vm 'rm -rf run/bundles/inc && mkdir -p run/bundles/inc' || return
   local repo
-  for repo in "${REPOS[@]}"; do
-    send_ref "$repo" "$(repo_path "$repo")" "${BRANCH[$repo]}" "$repo" "$vmshas" || return
-  done
-  send_ref e2e "$E2E_REPO" main e2e-main "$vmshas" || return
-  [[ $TESTS == main ]] || { send_ref e2e "$E2E_REPO" "$TESTS" e2e "$vmshas" || return; }
+  if [[ -n $MONO_REPO ]]; then
+    send_mono "$vmshas" || return
+    [[ -z ${BRANCH[probe]:-} ]] || { send_ref probe "$(repo_path probe)" "${BRANCH[probe]}" probe "$vmshas" || return; }
+  else
+    for repo in "${REPOS[@]}"; do
+      send_ref "$repo" "$(repo_path "$repo")" "${BRANCH[$repo]}" "$repo" "$vmshas" || return
+    done
+    send_ref e2e "$E2E_REPO" main e2e-main "$vmshas" || return
+    [[ $TESTS == main ]] || { send_ref e2e "$E2E_REPO" "$TESTS" e2e "$vmshas" || return; }
+  fi
   write_env || return
   ship_live || return
   remote_step code bash run/stand/remote/remote.sh sync
+}
+
+# инкремент монорепо: один бандл run/bundles/inc/mono.bundle с изменившимися ветками (<старый>..<ветка>; переписанная
+# история — полный ref). Ветки проектов и main — один ref на ветку в монорепо, поэтому старый SHA ветки берётся из
+# любой строки `shas` с ней; строки `bundle <метка> …` — по каждой строке shas, чей SHA изменился (метки как в shas)
+send_mono() {
+  local vmshas=$1 repo label branch new old line changed=0
+  local -a revs=()
+  # уникальные (ветка, метка): репозитории проекта, e2e main, e2e <ветка тестов>
+  local -a seen=()
+  while read -r repo label branch; do
+    [[ $repo == probe ]] && continue
+    local key=$branch found=''
+    local k; for k in "${seen[@]}"; do [[ $k == "$key" ]] && found=1; done
+    [[ -n $found ]] && continue
+    seen+=("$key")
+    new=$(git -C "$MONO_REPO" rev-parse "refs/heads/$branch")
+    old=$(awk -v b="$branch" '$2 == b {print $3; exit}' <<<"$vmshas")
+    [[ $old == "$new" ]] && continue
+    if [[ -n $old ]] && git -C "$MONO_REPO" merge-base --is-ancestor "$old" "$new" 2>/dev/null; then
+      revs+=("refs/heads/$branch" "^$old"); line="$old..$new"
+    else
+      revs+=("refs/heads/$branch"); line="full $new"
+    fi
+    sl "bundle $label $line"
+    changed=1
+  done < <(for repo in "${REPOS[@]}"; do [[ $repo == probe ]] && continue; echo "$repo $repo ${BRANCH[$repo]}"; done
+           echo "e2e e2e-main main"
+           [[ $TESTS == main ]] || echo "e2e e2e $TESTS")
+  ((changed)) || return 0
+  git -C "$MONO_REPO" bundle create - "${revs[@]}" 2>/dev/null | vm 'cat > run/bundles/inc/mono.bundle' ||
+    { sl "бандл инкремента монорепо не доставлен"; return 2; }
 }
 send_ref() {
   local repo=$1 path=$2 branch=$3 label=$4 vmshas=$5 old new
