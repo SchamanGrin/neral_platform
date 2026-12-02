@@ -33,12 +33,11 @@
 в документы и комментарии — не копировать).
 
 ```bash
-cd <корень монорепо>
-yc resource-manager folder get neral-sanbox --format json      # id каталога и id облака — в inventory.env, не в документы
+cd /home/grin/project/Neral/neral_monorepo && yc resource-manager folder get neral-sanbox --format json      # id каталога и id облака — в inventory.env, не в документы
 yc iam service-account create lab-ctl --folder-id <id каталога neral-sanbox> \
   --description "BI Lab: управление ВМ заданий в neral-sanbox"   # id SA — в следующую команду
 # роли на каталог — без ролей IAM (SA не сможет привязать SA к ВМ и выдать себе прав):
-for role in compute.editor vpc.publicAdmin vpc.securityGroups.admin; do
+cd /home/grin/project/Neral/neral_monorepo && for role in compute.editor vpc.publicAdmin vpc.securityGroups.admin; do
   yc resource-manager folder add-access-binding <id каталога neral-sanbox> \
     --subject serviceAccount:<id SA lab-ctl> --role "$role"
 done
@@ -56,12 +55,12 @@ chmod 600 <путь вне git>/sa-lab-ctl.json
 ## Запуск
 
 ```bash
-cd <корень монорепо>/devops/servers/neral-sanbox
-export NERAL_SANBOX_INVENTORY="$PWD/inventory.env"
-python3 -I infra.py status      # 0 — контур в нужном состоянии; 3 — расхождение (что лишнее, чего не хватает); 2 — ошибка
-python3 -I infra.py apply       # создать группу, правила привести к ожидаемым; повтор — только чтение
-python3 -I infra.py status      # после apply — 0
+cd /home/grin/project/Neral/neral_monorepo/devops/servers/neral-sanbox && python3 -I infra.py status      # 0 — контур в нужном состоянии; 3 — расхождение (что лишнее, чего не хватает); 2 — ошибка
+cd /home/grin/project/Neral/neral_monorepo/devops/servers/neral-sanbox && python3 -I infra.py apply       # создать группу, правила привести к ожидаемым; повтор — только чтение
+cd /home/grin/project/Neral/neral_monorepo/devops/servers/neral-sanbox && python3 -I infra.py status      # после apply — 0
 ```
+
+`inventory.env` берётся рядом со скриптом (права 600); другой путь — `NERAL_SANBOX_INVENTORY=<путь>` перед командой.
 
 `infra.py` работает только через `yc` CLI (проверен 1.29.0) с `--format json`: весь CLI идёт через одну точку (`run`),
 которая запускает `yc` с `HOME=<временный каталог>` — конфиг и логи CLI лежат в `<HOME>/.config/yandex-cloud/`,
@@ -88,6 +87,16 @@ fields is required»), хотя его справка говорит, что `po
 подсетей нет; группы нет; группа не в сети каталога; правило лишнее или его не хватает. Код 3 — текст «что лишнее, чего
 не хватает» в stdout.
 
+**Безопасный вывод.** `status` и `apply` печатают только имена объектов (`default`, `default-ru-central1-a`, `task-vm`), зоны и
+правила — направление, протокол, порты и **роль** цели вместо адреса: `lab-ctl` (адрес из `inventory.env`), `любой адрес`
+(`0.0.0.0/0`), `подсеть каталога <зона>`, `Self` (своя группа), `другая группа безопасности`, `другой CIDR`, `IPv6`. Адрес `lab-ctl`,
+CIDR подсетей, ID сети, подсетей, групп и правил, ID каталога и облака, пути ключа и `inventory.env` в вывод не попадают — ни в
+stdout, ни в stderr, ни при ошибке, — поэтому вывод можно сохранять в логи и CI; fake-тест проверяет это с подставными значениями.
+Ошибка CLI — тоже без сырого stderr (в нём бывают все эти данные): `ОШИБКА: yc <команда>: код <выхода>, <код gRPC>`. По коду:
+`PermissionDenied` — роли SA («Что делает владелец»), `ResourceExhausted` — квота («Квоты облака»); код 1 без кода gRPC — ошибка
+формы запроса CLI или объект не найден, её точный текст смотрите сами через `yc` на чтение своим профилем владельца:
+`yc vpc security-group get task-vm --format json`.
+
 Проверка изоляции SA (ISO-04, часть): `yc` с ключом SA на чтение каталога `default` не находит его — `folder with id or name
 "default" not found`, код 1 (`resource-manager folder get default`, `vpc network list --folder-name default`, `compute instance
 list --folder-name default`), а `resource-manager folder list` возвращает только `neral-sanbox`. Отказ не 403, а «не найдено»:
@@ -103,12 +112,12 @@ Fake-тест без облака: фиктивный слой подменяе�
 из PATH (`yc config set` — локальная запись, без облака; если `yc` нет — тест пропускается) и подставным `HOME`.
 
 ```bash
-cd <корень монорепо>/e2e && uv run --offline --no-project --with pytest python -m pytest tests/platform/lab-sandbox -q -p no:cacheprovider
-cd <корень монорепо> && python3 -m py_compile devops/servers/neral-sanbox/infra.py
+cd /home/grin/project/Neral/neral_monorepo/e2e && uv run --offline --no-project --with pytest python -m pytest tests/platform/lab-sandbox -q -p no:cacheprovider
+cd /home/grin/project/Neral/neral_monorepo && python3 -m py_compile devops/servers/neral-sanbox/infra.py
 ```
 
 `pytest` в окружении отдельно не установлен и venv `e2e` нет — команда выше запускает его из локального кэша `uv`,
-без скачиваний; при наличии venv `e2e` — `cd e2e && .venv/bin/pytest tests/platform/lab-sandbox -q`.
+без скачиваний; при наличии venv `e2e` — `cd /home/grin/project/Neral/neral_monorepo/e2e && .venv/bin/pytest tests/platform/lab-sandbox -q`.
 
 Реальная приёмка в `neral-sanbox` (блок 2, 2026-12-02): `status` до `apply` → 3 (группы нет); `apply` создал только
 `task-vm` с тремя правилами; повторный `apply` — ни одного изменяющего вызова, `status` → 0; лишнее правило, внесённое

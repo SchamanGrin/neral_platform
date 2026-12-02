@@ -10,8 +10,10 @@
 кладёт конфиг в `<HOME>/.config/yandex-cloud/`. Профиль создаётся из ключа SA (`yc config set service-account-key`);
 конфиг владельца `~/.config/yandex-cloud/config.yaml` не читается и не меняется, временный каталог удаляется по
 завершении команды. Весь CLI — через одну точку `run`. Данные окружения — `inventory.env` этого каталога
-(`NERAL_SANBOX_INVENTORY`, по умолчанию рядом со скриптом); ключ и ID облака в вывод не печатаются, в документах
-и отчётах — только имена.
+(`NERAL_SANBOX_INVENTORY`, по умолчанию рядом со скриптом). Вывод безопасен для логов и CI: печатаются только имена
+объектов, зоны и правила (направление, протокол, порты, роль цели); адрес `lab-ctl`, CIDR подсетей, ID ресурсов, каталога
+и облака, пути ключа и inventory в вывод не попадают. Ошибка CLI — команда, код выхода и код gRPC, без сырого stderr
+(в нём бывают все эти данные). В документах и отчётах — только имена.
 
 Правила `task-vm` (ADR-036, `lab/docs/sandbox.md`, «Сети»): ingress tcp 22 и tcp 443 только с адреса `lab-ctl`
 (`LAB_CTL_ADDR/32`), egress — любой на 0.0.0.0/0; без правила Self, без ссылок на группы, без ICMP.
@@ -28,6 +30,7 @@
 import ipaddress
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -47,12 +50,39 @@ def die(msg: str, code: int = 2) -> None:
 # --- точка подмены в fake-тесте: единственный запуск `yc` (и единственное место, где выбирается каталог конфига)
 def run(cmd: list[str], home: Path) -> str:
     """Запуск `yc` с `HOME=<временный каталог>`: конфиг CLI — `<home>/.config/yandex-cloud/config.yaml`, конфиг владельца не трогается.
-    Не нулевой код — исключение с текстом ошибки (без «тихого» продолжения)."""
+    Не нулевой код — исключение `yc_error` (без «тихого» продолжения, без сырого stderr в выводе)."""
     env = dict(os.environ, HOME=str(home), YC_CONFIG_PATH=str(home / "config.yaml"))   # YC_CONFIG_PATH — про запас: старшие версии CLI его уважают
+    code, out, err = spawn(cmd, env)
+    if code != 0:
+        raise yc_error(cmd, code, err, out)
+    return out
+
+
+def spawn(cmd: list[str], env: dict) -> tuple[int, str, str]:
+    """Процесс `yc` → (код выхода, stdout, stderr). Отдельно от `run`, чтобы тест мог подставить ответ процесса и проверить
+    настоящий `run` — в том числе что сырой stderr не уходит в вывод."""
     p = subprocess.run(cmd, capture_output=True, text=True, env=env)
-    if p.returncode != 0:
-        raise RuntimeError(f"yc: код {p.returncode}: {(p.stderr or p.stdout).strip()[:400]}")
-    return p.stdout
+    return p.returncode, p.stdout, p.stderr
+
+
+GRPC_CODES = frozenset(("Cancelled", "Unknown", "InvalidArgument", "DeadlineExceeded", "NotFound", "AlreadyExists", "PermissionDenied",
+                        "ResourceExhausted", "FailedPrecondition", "Aborted", "OutOfRange", "Unimplemented", "Internal", "Unavailable",
+                        "DataLoss", "Unauthenticated"))
+YC_WORDS = frozenset(("config", "set", "vpc", "network", "subnet", "security-group", "list", "create", "get", "update-rules"))
+
+
+def yc_error(cmd: list[str], code: int, err: str, out: str) -> RuntimeError:
+    """Ошибка CLI для вывода. Сырой stderr не передаётся: в нём бывают ID ресурсов, путь ключа, адреса. Только команда `yc`
+    (первые слова из словаря её подкоманд — значения аргументов не печатаются), код выхода и код gRPC (`code = …` в тексте
+    `yc`, из известного набора)."""
+    op = []
+    for w in cmd[1:]:
+        if w not in YC_WORDS:
+            break
+        op.append(w)
+    m = re.search(r"\bcode = (\w+)", err) or re.search(r"\bcode = (\w+)", out)
+    grpc = m.group(1) if m and m.group(1) in GRPC_CODES else None
+    return RuntimeError(f"{' '.join(['yc', *op])}: код {code}" + (f", {grpc}" if grpc else ""))
 
 
 def load_inventory(path: Path) -> dict:
@@ -115,16 +145,29 @@ def wanted_rules(addr: str) -> list[tuple]:
     ]
 
 
-def rule_str(k: tuple) -> str:
+ANY_V4 = "0.0.0.0/0"
+
+
+def rule_str(k: tuple, a: dict) -> str:
+    """Правило для вывода: направление, протокол, порты и роль цели. Адрес lab-ctl, CIDR подсетей каталога и ID групп не печатаются.
+    Роли — по данным сверки `a` (`addr` — адрес lab-ctl, `subnets` — подсети каталога, `group` — наша группа)."""
     direction, proto, pmin, pmax, v4, v6, sg, pre = k
-    ports = "" if pmin is None else str(pmin) if pmin == pmax else f" {pmin}-{pmax}"
-    c = ",".join(v4 + v6) or "-"
-    s = f"{direction} {proto}{ports} {'к' if direction == 'egress' else 'от'} {c}"
+    ports = "" if pmin is None else str(pmin) if pmin == pmax else f"{pmin}-{pmax}"
+    zones = {c: s.get("zone_id") for s in a["subnets"] for c in (s.get("v4_cidr_blocks") or [])}
+    own = (a.get("group") or {}).get("id")
+    roles = []
+    for c in v4:
+        role = "lab-ctl" if a["addr"] and c == f"{a['addr']}/32" else "любой адрес" if c == ANY_V4 \
+            else f"подсеть каталога {zones[c]}" if c in zones else "другой CIDR"
+        if role not in roles:
+            roles.append(role)
+    if v6:
+        roles.append("IPv6")
     if sg:
-        s += f" (группы: {','.join(sg)})"
+        roles.append("Self" if list(sg) == [own] else "другая группа безопасности")
     if pre:
-        s += f" (predefined={pre})"
-    return s
+        roles.append(f"predefined={pre}")
+    return f"{direction} {proto}{ports} → {', '.join(roles) or '-'}"
 
 
 def plan_rules(actual: list[dict], wanted: list[tuple]) -> tuple[list[str], list[tuple]]:
@@ -201,10 +244,6 @@ def net_subnets(subs: list[dict], net_id: str | None) -> list[dict]:
     return sorted((s for s in subs if net_id and s.get("network_id") == net_id), key=lambda s: s.get("zone_id") or "")
 
 
-def subnet_line(s: dict) -> str:
-    return f"{s.get('zone_id')} {'/'.join(s.get('v4_cidr_blocks') or [])}"
-
-
 def find_group(runner, home: Path, folder: str) -> dict | None:
     groups = yc(runner, home, "vpc", "security-group", "list", "--folder-id", folder) or []
     found = [g for g in groups if g.get("name") == SG]
@@ -223,7 +262,8 @@ def audit(runner, home: Path, folder: str, addr: str) -> dict:
     if group:
         g = yc(runner, home, "vpc", "security-group", "get", "--id", group["id"]) or {}
         rules = g.get("rules") or []
-    problems: list[str] = []
+    a = {"net": net, "subnets": subs, "group": group, "rules": rules, "addr": addr, "problems": []}
+    problems = a["problems"]
     if not net:
         problems.append("сети в каталоге нет — сверьтесь с владельцем: infra.py сеть не создаёт")
     elif not subs:
@@ -234,21 +274,21 @@ def audit(runner, home: Path, folder: str, addr: str) -> dict:
         problems.append(f"группа {SG} в другой сети (не {net['name'] if net else 'сеть каталога'}) — сверьтесь с владельцем")
     else:
         to_delete, to_add = plan_rules(rules, wanted_rules(addr))
-        problems += [f"правило лишнее: {rule_str(rule_key(r))}" for r in rules if r["id"] in to_delete]
-        problems += [f"правила не хватает: {rule_str(w)}" for w in to_add]
-    return {"net": net, "subnets": subs, "group": group, "rules": rules, "problems": problems}
+        problems += [f"правило лишнее: {rule_str(rule_key(r), a)}" for r in rules if r["id"] in to_delete]
+        problems += [f"правила не хватает: {rule_str(w, a)}" for w in to_add]
+    return a
 
 
 def print_state(a: dict) -> None:
     net = a["net"]
     print(f"сеть каталога: {net['name'] if net else 'нет'}")
     for s in a["subnets"]:
-        print(f"  подсеть {s.get('name')}: {subnet_line(s)}")
+        print(f"  подсеть {s.get('name')}: {s.get('zone_id')}")          # CIDR подсетей — данные окружения, не печатаем
     if net and not a["subnets"]:
         print("  подсетей нет")
     print(f"группа {SG}: {'есть' if a['group'] else 'нет'}")
     for r in a["rules"]:
-        print(f"  правило: {rule_str(rule_key(r))}")
+        print(f"  правило: {rule_str(rule_key(r), a)}")
 
 
 def cmd_apply(inv: dict) -> int:
@@ -263,22 +303,21 @@ def cmd_apply(inv: dict) -> int:
         if a["group"] and a["group"].get("network_id") != a["net"]["id"]:
             die(f"группа {SG} в другой сети — вторую не создаю, сверьтесь с владельцем")
         if a["group"]:
-            gid = a["group"]["id"]
             print(f"группа {SG}: есть")
         else:
-            g = yc(run, home, "vpc", "security-group", "create", SG, "--folder-id", cfg["folder"], "--network-id", a["net"]["id"],
-                   "--description", "Sandbox BI Lab: ВМ заданий — 22/443 только с lab-ctl, egress в интернет")
-            gid = g["id"]
+            a["group"] = yc(run, home, "vpc", "security-group", "create", SG, "--folder-id", cfg["folder"], "--network-id", a["net"]["id"],
+                             "--description", "Sandbox BI Lab: ВМ заданий — 22/443 только с lab-ctl, egress в интернет")
             print(f"группа {SG}: создана")
+        gid = a["group"]["id"]
         rules = (yc(run, home, "vpc", "security-group", "get", "--id", gid) or {}).get("rules") or []
         to_delete, to_add = plan_rules(rules, wanted_rules(cfg["addr"]))
         for r in rules:
             if r["id"] in to_delete:
                 yc(run, home, "vpc", "security-group", "update-rules", "--id", gid, "--delete-rule-id", r["id"])
-                print(f"группа {SG}: снято лишнее правило {rule_str(rule_key(r))}")
+                print(f"группа {SG}: снято лишнее правило {rule_str(rule_key(r), a)}")
         for w in to_add:
             yc(run, home, "vpc", "security-group", "update-rules", "--id", gid, *add_rule_args(w))
-            print(f"группа {SG}: добавлено правило {rule_str(w)}")
+            print(f"группа {SG}: добавлено правило {rule_str(w, a)}")
         left = audit(run, home, cfg["folder"], cfg["addr"])["problems"]
         if left:
             for p in left:
@@ -305,20 +344,21 @@ def cmd_status(inv: dict) -> int:
 def main(argv: list[str]) -> int:
     inv_path = Path(os.environ.get("NERAL_SANBOX_INVENTORY") or HERE / "inventory.env")
     if not inv_path.is_file():
-        die(f"нет inventory.env ({inv_path}) — см. inventory.env.example")
-    cmd = argv[1] if len(argv) > 1 else ""
-    if cmd == "apply":
-        try:
-            return cmd_apply(load_inventory(inv_path))
-        except RuntimeError as e:
-            die(str(e))
-    if cmd == "status":
-        try:
-            return cmd_status(load_inventory(inv_path))
-        except RuntimeError as e:
-            die(str(e))
-    print(__doc__.strip(), file=sys.stderr)
-    return 2
+        die("нет inventory.env (NERAL_SANBOX_INVENTORY или рядом с infra.py) — см. inventory.env.example")   # путь не печатаем
+    fn = {"apply": cmd_apply, "status": cmd_status}.get(argv[1] if len(argv) > 1 else "")
+    if not fn:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    try:
+        inv = load_inventory(inv_path)
+    except OSError as e:                    # путь к inventory в сообщении не печатаем
+        die(f"inventory.env не читается ({type(e).__name__}) — проверьте файл и права")
+    try:
+        return fn(inv)
+    except RuntimeError as e:               # ошибка CLI — текст уже без сырого stderr
+        die(str(e))
+    except OSError as e:                    # yc не найден или не запускается, ключ SA недоступен — без пути из сообщения
+        die(f"ошибка окружения ({type(e).__name__}): yc не запускается или ключ SA недоступен")
 
 
 if __name__ == "__main__":
