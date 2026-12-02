@@ -141,10 +141,12 @@ def plan_rules(actual: list[dict], wanted: list[tuple]) -> tuple[list[str], list
 
 
 def add_rule_args(rule: tuple) -> list[str]:
+    """Спека `--add-rule` в форме CLI 1.29.0: без портов (ANY) — обязательно `port=any`, иначе CLI отвергает
+    «for rule spec port or [from/to]-port fields is required» (справка CLI говорит, что `port` только для tcp/udp —
+    расхождение подтверждено на реальном облаке, блок 2)."""
     direction, proto, pmin, pmax, v4, _v6, _sg, _pre = rule
     s = f"direction={direction},protocol={proto}"
-    if pmin is not None:
-        s += f",from-port={pmin},to-port={pmax}"
+    s += f",from-port={pmin},to-port={pmax}" if pmin is not None else ",port=any"
     s += ",v4-cidrs=" + ",".join(v4)
     return ["--add-rule", s]
 

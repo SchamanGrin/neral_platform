@@ -107,6 +107,9 @@ def load_infra(monkeypatch, tmp_path):
                     g["rules"] = [r for r in g["rules"] if r["id"] != a[i + 1]]
                 elif x == "--add-rule":
                     kv = dict(p.split("=", 1) for p in a[i + 1].split(","))
+                    # реальный CLI 1.29.0 отвергает спека без портов (проверено в блоке 2): для ANY нужно port=any
+                    if "from-port" not in kv and "port" not in kv:
+                        raise RuntimeError("yc: код 1: ERROR: for rule spec port or [from/to]-port fields is required")
                     # форма ответа CLI (VPC SecurityGroupRule, snake_case, заглавные, порты строками) — как в реальном `get`
                     r = {"id": f"r{len(cloud['calls'])}", "direction": kv["direction"].upper(),
                          "protocol_name": kv["protocol"].upper(), "protocol_number": {"tcp": "6", "udp": "17", "icmp": "1"}.get(kv["protocol"], "-1"),
@@ -212,6 +215,25 @@ def test_apply_fixes_rules_and_status_detects_drift(monkeypatch, tmp_path):
     assert added == [f"direction=ingress,protocol=tcp,from-port=443,to-port=443,v4-cidrs={CTL}/32"]
     assert group_rules(cloud) == set(WANTED)
     assert cli(mod, "status") == 0
+
+
+def test_rule_spec_form_matches_real_cli(monkeypatch, tmp_path, capsys):
+    """Исходящая спека `--add-rule` — в форме, которую принимает реальный CLI 1.29.0 (проверено в блоке 2): ANY — с `port=any`,
+    иначе CLI отвергает правило; tcp — диапазоном from-port/to-port. Fake отвергает то же, что и облако (в `run`)."""
+    mod, cloud = load_infra(monkeypatch, tmp_path)
+    assert cli(mod, "apply") == 0, "спека ANY без port=any — облако отвергает, здесь должно пройти"
+    specs = [c[c.index("--add-rule") + 1] for c in cloud["calls"] if "--add-rule" in c]
+    assert specs == [f"direction=ingress,protocol=tcp,from-port=22,to-port=22,v4-cidrs={CTL}/32",
+                     f"direction=ingress,protocol=tcp,from-port=443,to-port=443,v4-cidrs={CTL}/32",
+                     "direction=egress,protocol=any,port=any,v4-cidrs=0.0.0.0/0"]
+    g = task_vm(cloud)
+    g["rules"] = [r for r in g["rules"] if r["direction"] != "EGRESS"]          # egress нужно добавить — спека ANY
+    cloud["calls"].clear()
+    monkeypatch.setattr(mod, "add_rule_args", lambda rule: ["--add-rule", f"direction={rule[0]},protocol={rule[1]},v4-cidrs={rule[4][0]}"])
+    with pytest.raises(SystemExit) as e:
+        cli(mod, "apply")
+    assert e.value.code == 2 and "port or [from/to]-port" in capsys.readouterr().err, \
+        "fake отвергает ANY без port — как облако; старая спека (без port) здесь падает"
 
 
 def test_strangers_untouched(monkeypatch, tmp_path):
