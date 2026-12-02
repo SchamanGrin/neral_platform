@@ -47,6 +47,7 @@ DISK_GB = 40
 CTL_NAME, CTL_GROUP = "lab-ctl", "lab-ctl"
 CTL_DISK_GB = 40
 CTL_PORTS = (8443, 8452)                 # вход кандидатов: https-прокси и порт на задание (Caddy — в C1)
+CTL_SSH_KEY_NAME = "neral-e2e-test-vm"    # имя ключа lab-ctl в кабинете (вносит владелец; переопределяется LAB_CTL_SSH_KEY)
 DEFAULT_TTL_MIN = 180                    # ВМ `e2e-…` без срока в комментарии
 ORPHAN_S = 600                           # безымянная ВМ старше — сирота с потерянным ответом создания
 
@@ -277,11 +278,11 @@ def find_image(a: A2) -> str:
     raise StandError(f"образ {IMAGE} не найден в GET /images")
 
 
-def find_ssh_key(a: A2) -> int:
+def find_ssh_key(a: A2, name: str = SSH_KEY_NAME) -> int:
     for k in a.call("GET", "/ssh-keys"):
-        if k.get("name") == SSH_KEY_NAME:
+        if k.get("name") == name:
             return k["id"]
-    raise StandError(f"ssh-ключ {SSH_KEY_NAME} не внесён в кабинет A2 (паспорт servers/a2-test)")
+    raise StandError(f"ssh-ключ {name} не внесён в кабинет A2 (паспорт servers/a2-test)")
 
 
 def find_volume_type(a: A2):
@@ -521,6 +522,7 @@ def cmd_ctl_infra(a: A2):
 
 def cmd_ctl_create(a: A2, state: Path):
     name, flavor = os.environ.get("LAB_CTL_NAME", CTL_NAME), os.environ.get("LAB_CTL_FLAVOR", "m1.2small")
+    key_name = os.environ.get("LAB_CTL_SSH_KEY", CTL_SSH_KEY_NAME)
     net, _ = find_infra(a)                       # сеть e2e-net общая с тестовыми ВМ; группа — своя
     if any(s.get("name") == name for s in a.servers()):
         raise StandError(f"ВМ {name} уже есть в проекте — повторное создание запрещено (сверьтесь с владельцем)")
@@ -533,12 +535,12 @@ def cmd_ctl_create(a: A2, state: Path):
             "username": VM_USER, "hostname": name, "extra_disks": [disk],
             "network_ids": [net["openstack_network_id"]], "security_group_ids": [g["id"]],
             "assign_public_ip": True, "password_auth": False, "public_key_auth": True,
-            "ssh_key_ids": [find_ssh_key(a)]}
+            "ssh_key_ids": [find_ssh_key(a, key_name)]}
     srv = a.call("POST", "/servers", body)
     (state / "id").write_text(str(srv["id"]))          # id — сразу: потерянный ответ создания не повторять
     a.call("PATCH", f"/servers/{srv['id']}", {"name": name, "comment": "lab-ctl: управляющая ВМ, без срока"})
     (state / "name").write_text(name)
-    print(f"ВМ {name}: заказана ({flavor}, без срока; ключ — {SSH_KEY_NAME})")
+    print(f"ВМ {name}: заказана ({flavor}, без срока; ключ — {key_name})")
 
 
 def cmd_ctl_wait(a: A2, state: Path, timeout: float):
