@@ -168,6 +168,7 @@ def load(client, dataset: Path, label: str) -> None:
 def sql_metrics(client, first: str, last: str) -> dict:
     """Контракт case.md независимо от metrics.py: чистый SQL по raw."""
     q = lambda sql: client.execute(sql)[0][0]
+    qd = lambda v: v if v is not None else Decimal(0)  # sum по пустому набору — NULL
     completed_ids = (f"SELECT order_id FROM {DB}.raw_order WHERE status = 'completed' "
                      f"AND toDate(ordered_at) BETWEEN '{first}' AND '{last}'")
     in_period = f"BETWEEN '{first}' AND '{last}'"
@@ -176,16 +177,16 @@ def sql_metrics(client, first: str, last: str) -> dict:
                     f"FROM {DB}.raw_order_item WHERE order_id IN ({completed_ids})")
     completed = q(f"SELECT count() FROM {DB}.raw_order WHERE status = 'completed' "
                   f"AND toDate(ordered_at) {in_period}")
-    cogs = q(f"SELECT sum(toDecimal128(unit_cost, 2) * qty) FROM {DB}.raw_order_item "
-             f"WHERE order_id IN ({completed_ids})")
+    cogs = qd(q(f"SELECT sum(toDecimal128(unit_cost, 2) * qty) FROM {DB}.raw_order_item "
+                f"WHERE order_id IN ({completed_ids})"))
     refunds = (
-        q(f"SELECT sum(amount) FROM {DB}.raw_refund WHERE order_id IS NOT NULL AND order_id IN "
-          f"(SELECT order_id FROM {DB}.raw_order WHERE toDate(ordered_at) {in_period})")
-        + q(f"SELECT sum(amount) FROM {DB}.raw_refund WHERE order_id IS NULL "
-            f"AND toDate(refunded_at) {in_period}")
+        qd(q(f"SELECT sum(amount) FROM {DB}.raw_refund WHERE order_id IS NOT NULL AND order_id IN "
+             f"(SELECT order_id FROM {DB}.raw_order WHERE toDate(ordered_at) {in_period})"))
+        + qd(q(f"SELECT sum(amount) FROM {DB}.raw_refund WHERE order_id IS NULL "
+               f"AND toDate(refunded_at) {in_period}"))
     )
-    ad = q(f"SELECT sum(cost) FROM {DB}.raw_ad_spend WHERE spent_at {in_period}")
-    payments = q(f"SELECT sum(amount) FROM {DB}.raw_payment")
+    ad = qd(q(f"SELECT sum(cost) FROM {DB}.raw_ad_spend WHERE spent_at {in_period}"))
+    payments = qd(q(f"SELECT sum(amount) FROM {DB}.raw_payment"))
 
     def _round(v: Decimal, scale: Decimal) -> Decimal:
         return v.quantize(scale, rounding=ROUND_HALF_UP)
