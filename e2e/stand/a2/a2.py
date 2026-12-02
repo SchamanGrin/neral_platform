@@ -20,6 +20,11 @@
   reap                             удалить ВМ проекта: e2e-… старше срока или без пульса дольше простоя (кроме lost=1),
                                    безымянные старше 10 мин; прочие ВМ не трогает (R8)
   status                           ВМ проекта: имя, состояние, возраст, остаток простоя и срока; число публичных адресов
+  ctl-infra                        группа `lab-ctl` управляющей ВМ: найти или создать, правила — ssh только с адреса
+                                   владельца и tcp 8443–8452 от всех (адрес — LAB_CTL_SSH_FROM); группу e2e-ssh не трогает
+  ctl-create <state>               заказать управляющую ВМ `lab-ctl` ( тариф LAB_CTL_FLAVOR, без срока — уборщик её не трогает)
+  ctl-wait <state> <timeout_s>     ждать active/on и публичный адрес; адрес — в <state>/ip
+  ctl-delete <state>               удалить lab-ctl (с адресом и дисками) — только по решению владельца
 """
 
 import json
@@ -38,6 +43,11 @@ IMAGE = "Ubuntu 24.04"
 VM_USER = "e2e"
 SSH_KEY_NAME = "neral-e2e-test-vm"       # имя ключа тестовых ВМ в кабинете (вносит владелец)
 DISK_GB = 40
+# управляющая ВМ lab-ctl (паспорт devops/servers/lab-ctl): имя без префикса e2e- — уборщик её не трогает
+CTL_NAME, CTL_GROUP = "lab-ctl", "lab-ctl"
+CTL_DISK_GB = 40
+CTL_PORTS = (8443, 8452)                 # вход кандидатов: https-прокси и порт на задание (Caddy — в C1)
+CTL_SSH_KEY_NAME = "neral-e2e-test-vm"    # имя ключа lab-ctl в кабинете (вносит владелец; переопределяется LAB_CTL_SSH_KEY)
 DEFAULT_TTL_MIN = 180                    # ВМ `e2e-…` без срока в комментарии
 ORPHAN_S = 600                           # безымянная ВМ старше — сирота с потерянным ответом создания
 
@@ -268,11 +278,11 @@ def find_image(a: A2) -> str:
     raise StandError(f"образ {IMAGE} не найден в GET /images")
 
 
-def find_ssh_key(a: A2) -> int:
+def find_ssh_key(a: A2, name: str = SSH_KEY_NAME) -> int:
     for k in a.call("GET", "/ssh-keys"):
-        if k.get("name") == SSH_KEY_NAME:
+        if k.get("name") == name:
             return k["id"]
-    raise StandError(f"ssh-ключ {SSH_KEY_NAME} не внесён в кабинет A2 (паспорт servers/a2-test)")
+    raise StandError(f"ssh-ключ {name} не внесён в кабинет A2 (паспорт servers/a2-test)")
 
 
 def find_volume_type(a: A2):
@@ -465,6 +475,96 @@ def cmd_reap(a: A2):
     print(f"уборщик: удалено ВМ — {n}")
 
 
+# --- управляющая ВМ lab-ctl (команды ctl-*): своя группа, постоянная, без ttl/пульса
+def ctl_ssh_from() -> str:
+    """Адрес владельца для ssh — только из inventory (в вывод не печатается)."""
+    v = os.environ.get("LAB_CTL_SSH_FROM", "").strip()
+    if not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}(/\d{1,2})?", v):
+        die("LAB_CTL_SSH_FROM не задан или не адрес: нужен адрес владельца для ssh (inventory.env lab-ctl)")
+    return v
+
+
+def ctl_rule_is(r: dict, wanted_rule: tuple) -> bool:
+    """Фактическое правило — ровно нужное (протокол, remote, оба порта). Один предикат для «добавить» и «снять»:
+    правило с тем же нижним портом, но более широким диапазоном нужным не считается и снимается.
+    Адресная часть в ответе API — `remote_ip_prefix` (запрос принимает `remote_ip`)."""
+    proto, pmin, pmax, remote = wanted_rule
+    return (r.get("protocol") == proto and r.get("remote_ip_prefix", r.get("remote_ip")) == remote
+            and str(r.get("port_range_min")) == str(pmin) and str(r.get("port_range_max")) == str(pmax))
+
+
+def ctl_group(a: A2) -> dict:
+    """Группа безопасности lab-ctl с нужными правилами; лишние входящие снимает (как cmd_infra у e2e-ssh)."""
+    ssh_from = ctl_ssh_from()
+    groups = [g for g in a.groups() if g.get("name") == CTL_GROUP]
+    if groups:
+        g = groups[0]
+        print(f"группа {CTL_GROUP}: есть")
+    else:
+        g = a.call("POST", "/security-groups", {"project_id": a.project, "name": CTL_GROUP,
+                                                "description": "lab-ctl: ssh только с адреса владельца, 8443–8452 от всех"})
+        print(f"группа {CTL_GROUP}: создана")
+    g = a.call("GET", f"/security-groups/{g['id']}")
+    ingress = [r for r in g.get("rules", []) if r.get("direction") == "ingress"]
+    wanted = [("tcp", 22, 22, ssh_from), ("tcp", CTL_PORTS[0], CTL_PORTS[1], "0.0.0.0/0")]
+    for w in wanted:
+        proto, pmin, pmax, remote = w
+        if any(ctl_rule_is(r, w) for r in ingress):
+            continue
+        a.call("POST", f"/security-groups/{g['id']}/rules", {"direction": "ingress", "protocol": proto,
+                                                              "port_min": pmin, "port_max": pmax,
+                                                              "remote_ip": remote, "ethertype": "IPv4"})
+        print(f"группа {CTL_GROUP}: правило ingress {proto} {pmin}–{pmax} {'от владельца' if remote != '0.0.0.0/0' else 'от всех'}")
+    extra = [r for r in ingress if not any(ctl_rule_is(r, w) for w in wanted)]
+    for r in extra:
+        a.call("DELETE", f"/security-groups/{g['id']}/rules/{r['id']}")
+        print(f"группа {CTL_GROUP}: снято лишнее входящее правило")
+    return g
+
+
+def cmd_ctl_infra(a: A2):
+    ctl_group(a)
+
+
+def cmd_ctl_create(a: A2, state: Path):
+    name, flavor = os.environ.get("LAB_CTL_NAME", CTL_NAME), os.environ.get("LAB_CTL_FLAVOR", "m1.2small")
+    key_name = os.environ.get("LAB_CTL_SSH_KEY", CTL_SSH_KEY_NAME)
+    net, _ = find_infra(a)                       # сеть e2e-net общая с тестовыми ВМ; группа — своя
+    if any(s.get("name") == name for s in a.servers()):
+        raise StandError(f"ВМ {name} уже есть в проекте — повторное создание запрещено (сверьтесь с владельцем)")
+    g = ctl_group(a)
+    disk = {"size_gb": CTL_DISK_GB}
+    vt = find_volume_type(a)
+    if vt is not None:
+        disk["volume_type_id"] = vt
+    body = {"project_id": a.project, "tariff_id": find_tariff(a, flavor), "image_id": find_image(a),
+            "username": VM_USER, "hostname": name, "extra_disks": [disk],
+            "network_ids": [net["openstack_network_id"]], "security_group_ids": [g["id"]],
+            "assign_public_ip": True, "password_auth": False, "public_key_auth": True,
+            "ssh_key_ids": [find_ssh_key(a, key_name)]}
+    srv = a.call("POST", "/servers", body)
+    (state / "id").write_text(str(srv["id"]))          # id — сразу: потерянный ответ создания не повторять
+    a.call("PATCH", f"/servers/{srv['id']}", {"name": name, "comment": "lab-ctl: управляющая ВМ, без срока"})
+    (state / "name").write_text(name)
+    print(f"ВМ {name}: заказана ({flavor}, без срока; ключ — {key_name})")
+
+
+def cmd_ctl_wait(a: A2, state: Path, timeout: float):
+    cmd_wait(a, state, timeout)
+
+
+def cmd_ctl_delete(a: A2, state: Path):
+    name = os.environ.get("LAB_CTL_NAME", CTL_NAME)
+    if (state / "id").exists():
+        delete_server(a, (state / "id").read_text().strip(), f"ВМ {name}")
+        (state / "id").unlink()
+        return
+    vms = [s for s in a.servers() if s.get("name") == name]
+    if len(vms) != 1:
+        raise StandError(f"ВМ {name} в проекте: {len(vms)} — удаление по state/<id> или после сверки с владельцем")
+    delete_server(a, vms[0]["id"], f"ВМ {name}")
+
+
 def cmd_status(a: A2):
     srvs = a.servers()
     now = time.time()
@@ -516,6 +616,17 @@ def main(argv: list[str]):
             cmd_reap(a)
         elif cmd == "status":
             cmd_status(a)
+        elif cmd == "ctl-infra":
+            cmd_ctl_infra(a)
+        elif cmd == "ctl-create":
+            cmd_ctl_create(a, Path(args[0]))
+        elif cmd == "ctl-wait":
+            cmd_ctl_wait(a, Path(args[0]), float(args[1]))
+        elif cmd == "ctl-delete":
+            try:
+                cmd_ctl_delete(a, Path(args[0]))
+            except StandError as e:
+                die(str(e), 3)
         else:
             die(f"неизвестная команда {cmd}")
     except StandError as e:
