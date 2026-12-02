@@ -80,23 +80,25 @@ def start_clickhouse(dk: list[str]) -> str:
     subprocess.run([*dk, "rm", "-f", CONTAINER], capture_output=True)  # остаток сорванного круга
     pw = secrets.token_urlsafe(24)
     subprocess.run([*dk, "run", "-d", "--name", CONTAINER, "-p", f"127.0.0.1:{PORT}:9000",
-                    "-e", "TZ=UTC", "-e", f"CLICKHOUSE_PASSWORD={pw}", IMAGE],
+                    "-e", "TZ=UTC", "-e", "CLICKHOUSE_DB=" + DB, "-e", f"CLICKHOUSE_PASSWORD={pw}", IMAGE],
                    capture_output=True, text=True, timeout=1200, check=True)
     return pw
 
 def wait_clickhouse(dsn: str):
-    """Ждём готовности сервера; код 81 «Database does not exist» — база ещё не создана
-    скриптом инициализации контейнера, это тоже «ещё поднимается»."""
+    """Ждём готовности сервера и базы (её создаёт entrypoint контейнера, CLICKHOUSE_DB):
+    при старте возможны сброс соединения и отказ, пока база не создана, — повторяем всё
+    в пределах 180 с; устойчивая ошибка (например, неверный пароль) исчерпает срок ожидания."""
     deadline = time.monotonic() + 180
+    last = None
     while True:
         try:
             client = loader.connect(dsn)
             client.execute("SELECT 1")
             return client
         except Exception as e:
-            transient = "Database does not exist" in str(e)
-            if not transient or time.monotonic() > deadline:
-                raise RuntimeError(f"ClickHouse не ответил за 180 с: {type(e).__name__}: {e}") from e
+            last = e
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"ClickHouse не ответил за 180 с: {type(last).__name__}: {last}") from last
             time.sleep(3)
 
 
