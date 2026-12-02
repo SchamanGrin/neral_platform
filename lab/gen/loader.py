@@ -1,11 +1,12 @@
 """Загрузчик датасета retail_small в ClickHouse: полная идемпотентная замена raw.
 
 Порядок: manifest → sha256/строки CSV → открытые проверки → CREATE TABLE →
-ALTER DELETE старых строк → INSERT из CSV → сверка счётчиков. Разрушающая
-замена начинается только после того, как все проверки прошли; при отказе на
-любом шаге — ненулевой код выхода и явная ошибка без «тихой» частичной
-загрузки. Живой ClickHouse не проверялся (блок B2); клиент — clickhouse-driver
-(DB API-подобный execute), данные передаются параметрами.
+TRUNCATE + проверка пустости → INSERT с типизацией по schema.parse_column →
+сверка фактических счётчиков ClickHouse после записи. TRUNCATE в ClickHouse
+синхронный, в отличие от асинхронной мутации ALTER … DELETE. Разрушение
+начинается только после того, как все проверки прошли; при отказе на любом
+шаге — явная ошибка. Живой ClickHouse не проверялся (блок B2); клиент —
+clickhouse-driver (execute), данные передаются типизированными параметрами.
 """
 
 import argparse
@@ -15,7 +16,7 @@ import sys
 from pathlib import Path
 
 import verify
-from schema import DDL, TABLES, csv_name
+from schema import COLUMN_TYPES, DDL, TABLES, csv_name, parse_column
 
 
 def connect(dsn: str):
@@ -59,41 +60,65 @@ def load_dataset(client, dataset_dir: Path, db: str) -> dict:
     problems = verify.preflight_checks(dataset_dir, manifest)
     if problems:
         raise ValueError("проверки датасета не прошли:\n- " + "\n- ".join(problems))
+    return _load_verified(client, db, dataset_dir, manifest)
 
+
+def _load_verified(client, db: str, dataset_dir: Path, manifest: dict) -> dict:
+    """CREATE + TRUNCATE + INSERT + сверка; вызывается после проверок датасета."""
     client.execute(f"CREATE DATABASE IF NOT EXISTS {db}")
     for name in TABLES:  # порядок и состав — только из schema.TABLES
         client.execute(DDL[name].format(db=db, t=_quote_ident(name)))
 
-    # Разрушающая замена: сначала мутируем старые строки, потом пишем новые.
+    # Разрушающая замена: TRUNCATE в ClickHouse синхронный — после него таблица
+    # гарантированно пуста, в отличие от асинхронной мутации ALTER DELETE.
+    # Опустошение каждой таблицы перепроверяется SELECT count() непосредственно
+    # перед записью: остатки первого набора исключены. INSERT идёт по порядку
+    # TABLES (сначала справочники), поэтому проверка пустости всегда опережает
+    # запись той же таблицы.
     for name in TABLES:
-        client.execute(f"ALTER TABLE {db}.{name} DELETE WHERE 1")
-
-    counts = _insert_tables(client, db, dataset_dir)
-
+        client.execute(f"TRUNCATE TABLE {db}.{_quote_ident(name)}")
     for name in TABLES:
+        before = client.execute(f"SELECT count() FROM {db}.{_quote_ident(name)}")[0][0]
+        if before != 0:
+            raise RuntimeError(
+                f"{name}: перед записью в таблице {before} строк вместо 0; "
+                "замена не начата — устраните причину и перезапустите загрузку"
+            )
+        _insert_one(client, db, name, dataset_dir)
+
+    # Сверка с manifest — по фактическим счётчикам ClickHouse (SELECT count()),
+    # а не по числу строк CSV: часть вставок могла не дойти до БД.
+    counts = {}
+    for name in TABLES:
+        got = client.execute(f"SELECT count() FROM {db}.{_quote_ident(name)}")[0][0]
         expected = manifest["tables"][name]["rows"]
-        got = counts[name]
         if got != expected:
             raise RuntimeError(
-                f"{name}: после загрузки {got} строк, в manifest {expected}; "
+                f"{name}: после загрузки в таблице {got} строк, в manifest {expected}; "
                 "raw в состоянии частичной замены — устраните причину и перезапустите загрузку"
             )
+        counts[name] = got
     return {"manifest": manifest, "counts": counts}
 
 
-def _insert_tables(client, db: str, dataset_dir: Path) -> dict:
-    """Построчная параметризованная загрузка CSV (данные недоверенные)."""
-    counts = {}
-    for name in TABLES:
-        with open(dataset_dir / csv_name(name), newline="", encoding="utf-8") as f:
-            rows = list(csv.reader(f))
-        if rows:
-            client.execute(
-                f"INSERT INTO {db}.{name} ({', '.join(TABLES[name])}) VALUES",
-                rows,
-            )
-        counts[name] = len(rows)
-    return counts
+def _insert_one(client, db: str, name: str, dataset_dir: Path) -> int:
+    """Загрузка одной таблицы: строки разбираются по типам schema.parse_column.
+
+    Значения проходят проверку типов до INSERT (данные недоверенные): ошибка
+    формата прерывает загрузку до отправки таблицы в БД.
+    """
+    types = [t for _col, t in COLUMN_TYPES[name]]
+    with open(dataset_dir / csv_name(name), newline="", encoding="utf-8") as f:
+        typed = [
+            [parse_column(t, v) for t, v in zip(types, row)]
+            for row in csv.reader(f)
+        ]
+    if typed:
+        client.execute(
+            f"INSERT INTO {db}.{_quote_ident(name)} ({', '.join(TABLES[name])}) VALUES",
+            typed,
+        )
+    return len(typed)
 
 
 def main() -> int:

@@ -86,6 +86,36 @@ class ManifestTest(unittest.TestCase):
             problems = verify.preflight_checks(out, manifest)
             self.assertTrue(any("raw_refund" in p for p in problems), problems)
 
+    def test_preflight_detects_duplicate_order_key(self):
+        """Ревью п.4: primary key raw_order не выпадал из проверки."""
+        tables = generator.generate(11)
+        tables["raw_order"].append(list(tables["raw_order"][0]))
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "seed_11"
+            manifest = generator.write_dataset(tables, out, 11)
+            problems = verify.preflight_checks(out, manifest)
+            self.assertTrue(any("raw_order: дубли ключа" in p for p in problems), problems)
+
+    def test_preflight_detects_duplicate_ad_grain(self):
+        """Ревью п.4: грейн рекламы день × канал × кампания проверяется на дубли."""
+        tables = generator.generate(11)
+        tables["raw_ad_spend"].append(list(tables["raw_ad_spend"][0]))
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "seed_11"
+            manifest = generator.write_dataset(tables, out, 11)
+            problems = verify.preflight_checks(out, manifest)
+            self.assertTrue(any("raw_ad_spend: дубли ключа" in p for p in problems), problems)
+
+    def test_preflight_detects_bad_value_format(self):
+        """CSV с подправленным manifest: битый формат ловится до разрушения."""
+        tables = generator.generate(11)
+        tables["raw_order"][0][5] = "2026/10/01 12:00"  # не формат DateTime
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "seed_11"
+            manifest = generator.write_dataset(tables, out, 11)
+            problems = verify.preflight_checks(out, manifest)
+            self.assertTrue(any("не в формате" in p for p in problems), problems)
+
 
 class MetricsTest(unittest.TestCase):
     """Мини-набор с ручным расчётом ожидаемых значений."""
@@ -152,28 +182,98 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(r3["completed_orders"], 0)
         self.assertIsNone(r3["aov"])
 
+    def test_rounding_half_up(self):
+        """Точные половины: строка 0.005 → 0.01, ROAS 0.00125 → 0.0013.
+
+        quantize с HALF_EVEN дал бы 0.00 и 0.0012 — ревью п.5."""
+        t = self._mini_tables()
+        t["raw_order"] = [["104", "1", "web", "brand_core", "completed",
+                           "2026-10-01 12:00:00", "2026-10-01 12:05:00"]]
+        t["raw_order_item"] = [["104", "1", "1", "1", "0.01", "50"]]  # 0.01×1×50% = 0.005
+        t["raw_payment"] = [["104", "104", "2026-10-01 12:05:00", "0.01", "card"]]
+        t["raw_refund"] = []
+        r = metrics.compute_metrics(t, "2026-10-01", "2026-10-31")
+        self.assertEqual(r["gross_revenue"], metrics.DEC("0.01"))
+        self.assertEqual(r["aov"], metrics.DEC("0.01"))
+        t["raw_ad_spend"] = [["2026-10-01", "web", "brand_core", "8.00"]]
+        r2 = metrics.compute_metrics(t, "2026-10-01", "2026-10-31")
+        self.assertEqual(r2["roas"], metrics.DEC("0.0013"))  # 0.01/8 = 0.00125
+
+    def test_unlinked_refund_rule(self):
+        """Разорванный возврат — только в агрегате полного периода по дате
+        факта; в срезах по дню/кампании не атрибутируется (ревью п.3)."""
+        t = self._mini_tables()
+        full = metrics.compute_metrics(t, "2026-10-01", "2026-10-31")
+        self.assertEqual(full["refunds"], metrics.DEC("35.55"))  # 5.55 + 30.00
+        # подынтервал 2–3.10: связанный (владелец — заказ дня 1) вне периода,
+        # разорванный входит по дате факта 2026-10-03
+        sub = metrics.compute_metrics(t, "2026-10-02", "2026-10-03")
+        self.assertEqual(sub["refunds"], metrics.DEC("30.00"))
+        self.assertEqual(sub["net_revenue"], metrics.DEC("270.00"))
+        # срезы: связанный вычитается из кампании/дня владельца, разорванный — нет
+        rev_camp = metrics.revenue_by_campaign(t, "2026-10-01", "2026-10-31")
+        self.assertEqual(rev_camp, {"brand_core": metrics.DEC("316.00")})  # 321.55 − 5.55
+        rev_day = metrics.revenue_by_day(t, "2026-10-01", "2026-10-31")
+        self.assertEqual(rev_day, {
+            "2026-10-01": metrics.DEC("16.00"),   # 21.55 − 5.55 связанный
+            "2026-10-02": metrics.DEC("300.00"),  # разорванный 30.00 не входит
+        })
+        spend = metrics.ad_spend_by_campaign(t, "2026-10-01", "2026-10-31")
+        self.assertEqual(spend, {"brand_core": metrics.DEC("150.00")})
+
+    def test_generated_dataset_consistency(self):
+        """Контрольные суммы на сгенерированном наборе (семантика генератора)."""
+        tables = generator.generate(21)
+        period = (generator.FIRST_DAY.isoformat(), generator.LAST_DAY.isoformat())
+        r = metrics.compute_metrics(tables, *period)
+        self.assertEqual(r["payments_sum_check"], r["gross_revenue"])
+        self.assertGreater(r["net_revenue"], 0)
+        self.assertIsNotNone(r["roas"])
+
     def test_period_filter(self):
         t = self._mini_tables()
         r = metrics.compute_metrics(t, "2026-10-02", "2026-10-03")
         # заказ 101 (день 1) вне периода, заказ 103 (день 2) внутри;
-        # возвраты относятся к дню 1 (связанный — по владельцу, разорванный —
-        # по fallback к самому раннему оплаченному) и потому тоже вне периода
+        # связанный возврат (5.55) — по владельцу и вне периода; разорванный
+        # (30.00) — по дате факта 2026-10-03 и потому внутри подынтервала
         self.assertEqual(r["gross_revenue"], metrics.DEC("300.00"))
-        self.assertEqual(r["refunds"], metrics.DEC("0"))
+        self.assertEqual(r["refunds"], metrics.DEC("30.00"))
+        self.assertEqual(r["net_revenue"], metrics.DEC("270.00"))
         self.assertEqual(r["completed_orders"], 1)
+        self.assertEqual(r["aov"], metrics.DEC("270.00"))
         self.assertEqual(r["ad_spend"], metrics.DEC("50.00"))
 
 
 class LoaderTest(unittest.TestCase):
-    """Fake-клиент проверяет порядок команд, не живой ClickHouse."""
+    """Fake-клиент моделирует состояние таблиц ClickHouse (execute)."""
 
     def _fake_client(self):
         class FakeClient:
+            """Минимальная модель состояния: TRUNCATE опустошает, INSERT пишет."""
+
             def __init__(self):
                 self.executed = []
+                self.tables = {}
+                self.fail_next = None
 
             def execute(self, sql, params=None):
                 self.executed.append((sql, params))
+                if self.fail_next:
+                    cmd, t = self.fail_next
+                    if sql.startswith(cmd) and f"{t}" in sql:
+                        self.fail_next = None
+                        raise RuntimeError(f"fake: сбой на {sql}")
+                if sql.startswith("TRUNCATE TABLE "):
+                    self.tables[sql.split()[-1]] = []
+                elif sql.startswith("INSERT INTO "):
+                    table = sql.split()[2]
+                    self.tables.setdefault(table, [])
+                    self.tables[table].extend(params)
+                elif sql.startswith("SELECT count() FROM "):
+                    return [[len(self.tables.get(sql.split()[-1], []))]]
+
+            def count(self, table):
+                return len(self.tables.get(table, []))
 
         return FakeClient()
 
@@ -185,26 +285,73 @@ class LoaderTest(unittest.TestCase):
             loader._quote_ident("1bad")
 
     def test_load_dataset_replaces_via_fake(self):
+        # ситуация «в базе уже есть данные»: таблицы созданы и не пусты до загрузки
         tables = generator.generate(11)
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "seed_11"
             manifest = generator.write_dataset(tables, out, 11)
             fake = self._fake_client()
+            fake.tables["retail.raw_order"] = [["старая", "строка"]]
             summary = loader.load_dataset(fake, out, "retail")
             sqls = [s for s, _ in fake.executed]
             self.assertIn("CREATE DATABASE IF NOT EXISTS retail", sqls)
-            deletes = [i for i, s in enumerate(sqls) if s.endswith("DELETE WHERE 1")]
+            truncates = [i for i, s in enumerate(sqls) if s.startswith("TRUNCATE TABLE")]
             inserts = [i for i, s in enumerate(sqls) if s.startswith("INSERT INTO")]
-            self.assertEqual(len(deletes), len(TABLES))
+            counts_sel = [i for i, s in enumerate(sqls) if s == "SELECT count() FROM retail.raw_order"]
+            self.assertEqual(len(truncates), len(TABLES))
             self.assertEqual(len(inserts), len(TABLES))
-            # замена только после проверок: DELETE позже любого CREATE TABLE
+            self.assertEqual(len(counts_sel), 2)  # пустость и финальная сверка
+            # замена только после проверок: TRUNCATE позже любого CREATE TABLE
             creates = [i for i, s in enumerate(sqls) if s.startswith("CREATE TABLE")]
-            self.assertLess(max(creates), min(deletes))
+            self.assertLess(max(creates), min(truncates))
+            # первый count() после TRUNCATE вернул 0: остатки предыдущего
+            # набора удалены — иначе сработал бы RuntimeError до INSERT
+            first_insert = next(i for i, s in enumerate(sqls) if s.startswith("INSERT INTO"))
+            self.assertIn("TRUNCATE TABLE retail.raw_order", sqls[:first_insert])
+            self.assertEqual(fake.count("retail.raw_order"), manifest["tables"]["raw_order"]["rows"])
             self.assertEqual(summary["manifest"], manifest)
             self.assertEqual(
                 summary["counts"],
                 {n: manifest["tables"][n]["rows"] for n in TABLES},
             )
+
+    def test_seed1_then_seed2_without_leftovers(self):
+        """Контракт заменяемого raw: seed 1 → seed 2 в ту же базу без остатков."""
+        with tempfile.TemporaryDirectory() as tmp:
+            m1 = generator.write_dataset(generator.generate(1), Path(tmp) / "s1", 1)
+            m2 = generator.write_dataset(generator.generate(2), Path(tmp) / "s2", 2)
+            fake = self._fake_client()
+            loader.load_dataset(fake, Path(tmp) / "s1", "retail")
+            first = fake.count("retail.raw_order")
+            self.assertEqual(first, m1["tables"]["raw_order"]["rows"])
+            loader.load_dataset(fake, Path(tmp) / "s2", "retail")
+            self.assertEqual(fake.count("retail.raw_order"), m2["tables"]["raw_order"]["rows"])
+            total2 = sum(fake.count(f"retail.{n}") for n in TABLES)
+            self.assertEqual(total2, sum(t["rows"] for t in m2["tables"].values()))
+
+    def test_empty_check_catches_leftover_rows(self):
+        """Если после TRUNCATE в таблице остались строки, загрузка падает
+        с явной ошибкой до записи в затронутую таблицу; прочие таблицы к этому
+        моменту уже заменены (частичное состояние названо в сообщении ошибки)."""
+        tables = generator.generate(11)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "seed_11"
+            generator.write_dataset(tables, out, 11)
+            fake = self._fake_client()
+            fake.tables["retail.raw_order"] = [["остаток", "старого", "набора"]]
+            original_execute = fake.execute
+
+            def buggy_truncate(sql, params=None):
+                # имитация неисправного клиента: TRUNCATE raw_order не сработал
+                if not sql.startswith("TRUNCATE TABLE retail.raw_order"):
+                    return original_execute(sql, params)
+
+            fake.execute = buggy_truncate
+            with self.assertRaises(RuntimeError):
+                loader.load_dataset(fake, out, "retail")
+            order_inserts = [s for s, _ in fake.executed if s.startswith("INSERT INTO retail.raw_order")]
+            self.assertEqual(order_inserts, [], "в затронутую таблицу вставок нет")
+            self.assertEqual(fake.count("retail.raw_order"), 1)  # остался только «остаток»
 
     def test_load_dataset_refuses_broken_dataset(self):
         tables = generator.generate(11)
@@ -219,6 +366,21 @@ class LoaderTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 loader.load_dataset(fake, out, "retail")
             self.assertEqual(fake.executed, [], "при отказе команды в БД не уходят")
+
+    def test_db_failure_after_truncate_leaves_no_new_rows(self):
+        """Сбой INSERT после разрушения: raw частично заменён, ни одна строка
+        нового набора не вставлена в отказавшую таблицу; ошибка явная."""
+        tables = generator.generate(11)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "seed_11"
+            generator.write_dataset(tables, out, 11)
+            fake = self._fake_client()
+            fake.fail_next = ("INSERT INTO", "retail.raw_payment")
+            with self.assertRaises(RuntimeError):
+                loader.load_dataset(fake, out, "retail")
+            self.assertEqual(fake.count("retail.raw_payment"), 0)
+            self.assertGreater(fake.count("retail.raw_customer"), 0)
+            self.assertGreater(fake.count("retail.raw_product"), 0)
 
     def test_schema_complete(self):
         self.assertEqual(set(DDL), set(TABLES))
