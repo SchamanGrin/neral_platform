@@ -141,13 +141,21 @@ def norm(v) -> str:
     return str(v)
 
 
-def db_state(client, name: str) -> tuple[int, str]:
-    return _hash_rows(client.execute(f"SELECT * FROM {DB}.{name} ORDER BY {ORDER_BY[name]}"))
+def db_state(client, name: str, order: str) -> tuple[int, str]:
+    rows = client.execute(f"SELECT * FROM {DB}.{name}")
+    if order == "SET":
+        rows = sorted(rows, key=lambda r: tuple(norm(v) for v in r))
+    else:
+        rows = client.execute(f"SELECT * FROM {DB}.{name} ORDER BY {order}")
+    return _hash_rows(rows)
 
 
-def csv_state(dataset: Path, name: str) -> tuple[int, str]:
+def csv_state(dataset: Path, name: str, order: str) -> tuple[int, str]:
     with open(dataset / csv_name(name), newline="", encoding="utf-8") as f:
-        return _hash_rows([schema.read_row(name, r) for r in csv.reader(f)])
+        rows = [schema.read_row(name, r) for r in csv.reader(f)]
+    if order == "SET":  # порядок строк в CSV не задан контрактом — сравнение как мультимножество
+        rows = sorted(rows, key=lambda r: tuple(norm(v) for v in r))
+    return _hash_rows(rows)
 
 
 def assert_state(client, dataset: Path, label: str) -> None:
@@ -155,8 +163,12 @@ def assert_state(client, dataset: Path, label: str) -> None:
     manifest = verify.load_manifest(dataset)
     counts = []
     for name in TABLES:
-        n_db, fp_db = db_state(client, name)
-        n_csv, fp_csv = csv_state(dataset, name)
+        # raw_ad_spend: порядок строк CSV не совпадает с сортировкой MergeTree
+        # (генератор идёт по каналам, ORDER BY — (день, канал, кампания)); порядок
+        # строк контрактом не задан, содержимое сравниваем как мультимножество
+        order = "SET" if name == "raw_ad_spend" else ORDER_BY[name]
+        n_db, fp_db = db_state(client, name, order)
+        n_csv, fp_csv = csv_state(dataset, name, order)
         want = manifest["tables"][name]["rows"]
         counts.append(f"{name}={n_db}")
         check(f"{label}: {name}: строк {n_db} (manifest {want}, CSV {n_csv}), отпечаток = CSV",
