@@ -84,16 +84,18 @@ def start_clickhouse(dk: list[str]) -> str:
                    capture_output=True, text=True, timeout=1200, check=True)
     return pw
 
-
 def wait_clickhouse(dsn: str):
+    """Ждём готовности сервера; код 81 «Database does not exist» — база ещё не создана
+    скриптом инициализации контейнера, это тоже «ещё поднимается»."""
     deadline = time.monotonic() + 180
     while True:
         try:
             client = loader.connect(dsn)
             client.execute("SELECT 1")
             return client
-        except Exception as e:  # сервер ещё поднимается
-            if time.monotonic() > deadline:
+        except Exception as e:
+            transient = "Database does not exist" in str(e)
+            if not transient or time.monotonic() > deadline:
                 raise RuntimeError(f"ClickHouse не ответил за 180 с: {type(e).__name__}: {e}") from e
             time.sleep(3)
 
