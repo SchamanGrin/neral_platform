@@ -13,25 +13,41 @@ python3 -I yc_vm.py status <assignment_id>    # статус (state + API), бе
 python3 -I yc_vm.py start <assignment_id>     # включить STOPPED до vm_deadline, перечитать адрес
 python3 -I yc_vm.py destroy <assignment_id>   # удалить ВМ, дождаться 404; повтор безопасен
 python3 -I yc_vm.py list                      # все ВМ каталога с метками и остатком до vm_deadline
-python3 -I yc_vm.py find <assignment_id>      # найти ВМ по метке assignment_id → vm_id в state
 ```
 
-- `assignment_id` — 1–64 символа `[A-Za-z0-9._-]`. `vm_deadline` — абсолютное unix-время (UTC), срок
-  **удаления** ВМ (не срок сдачи задания; это забота C5/BI Lab).
-- Зона по умолчанию `ru-central1-a`, запасная `ru-central1-d` (только из реально существующих подсетей
-  `default`: `a`, `d`, `e`, `f` — ADR-038).
+- `assignment_id` — 1–64 символа `[a-z0-9._-]` в нижнем регистре (имя ВМ и метки YC). `vm_deadline` —
+  абсолютное unix-время (UTC), срок **удаления** ВМ (не срок сдачи задания; это забота C5/BI Lab);
+  create с истёкшим deadline отклоняется.
+- Зона задаётся флагом `--zone` (по умолчанию `ru-central1-a`, запасная `ru-central1-d`; допустимы
+  только зоны реально существующих подсетей `default`: `a`, `d`, `e`, `f` — ADR-038).
 - Имя ВМ — `task-<assignment_id>`, атомарно с созданием вместе с метками
   `lab=assignment`, `assignment_id=<id>`, `vm_deadline=<unix>` (в YC `name`/`labels` идут в `Instance.Create`;
   подход A2 с постфактум-метками здесь не переносится).
 
+## Неоднозначные состояния (код 3, `unknown`)
+
+Всё, что не доказало отсутствие ВМ, даёт `unknown` и **запрещает повторный Create** (иначе возможен
+дубль): потеря ответа Create (таймаут yc, не-JSON, вылет CLI), ошибка операции create при
+существующей ВМ, таймаут ожидания RUNNING, потеря ответа start. Любой следующий `create` при
+`unknown`/`creating` без подтверждённой ВМ — снова `unknown`. `failed` (Create отвергнут с
+доказанным отсутствием ВМ) тоже переводится в `unknown` при повторном запуске: после отказа
+ресурсы могли освободиться, но метки прошлой попытки уже могли уйти — сверка дешевле дубля.
+
 ## Параметры ВМ (фиксированы, #5 / ADR-034/039)
 
 `standard-v3`, 2 vCPU 100% / 8 ГБ, прерываемая (`--preemptible`), загрузочный network-ssd 40 ГБ из
-семейства `ubuntu-2204-lts` публичного каталога `standard-images` (`auto-delete=true` — диски удаляются
-вместе с ВМ; фактический `image_id` записывается в state), один интерфейс в подсети зоны, one-to-one NAT
-IPv4 (динамический), группа безопасности `task-vm`, **без** `service-account-id`;
-`metadata-options`: `gce-http-token=disabled`, `aws-v1-http-token=disabled`, `aws-v2-http-token=disabled`,
-`gce-http-endpoint=enabled`; `user-data` — cloud-init только с публичным ssh-ключом ВМ заданий, без секретов.
+семейства `ubuntu-2404-lts` публичного каталога `standard-images` (фактический `image_id` получается
+`get-latest-from-family` **до** Create и передаётся как `image-id` — state фиксирует именно тот образ,
+из которого ВМ реально создана; `auto-delete=true` — диски удаляются вместе с ВМ), один интерфейс
+в подсети зоны (`subnet-id` — реальный ID из `vpc subnet list`), one-to-one NAT IPv4 (динамический),
+группа безопасности `task-vm` по **ID** (yc принимает ID, не имена; `default-sg` не используется
+никогда), **без** `service-account-id`; `metadata-options`: `gce-http-token=disabled`,
+`aws-v1-http-token=disabled`, `aws-v2-http-token=disabled`, `gce-http-endpoint=enabled`;
+`user-data` — cloud-init только с публичным ssh-ключом ВМ заданий, без секретов.
+
+Сеть, подсеть и группа читаются перед Create (`vpc network/subnet/security-group list` — единственная
+сеть `default` каталога ADR-038, её подсеть зоны, группа `task-vm` той же сети); нет/неоднозначно —
+отказ до Create.
 
 ## Окружение
 
@@ -50,10 +66,14 @@ inventory.env, значение не коммитится (см. `devops/servers
 
 ## State
 
-`<YC_VM_STATE_DIR>/<assignment_id>.json`, права 600, вне git. Поля: `vm_id`, `name`, `zone`,
-`created_at`, `vm_deadline`, `status`, `public_ip` (только здесь, не в логи), `image_id`,
-`operation_id`, `last_error`. Запись атомарная (tmp+rename); `vm_id` и `operation_id` сохраняются сразу
-после ответа Create — state переживает падение процесса между шагами. Ошибка не стирает state.
+`<YC_VM_STATE_DIR>/<assignment_id>.json`, права 600 с первого файла (mkstemp + fsync + rename;
+каталог 700), вне git. Поля: `vm_id`, `name`, `zone`, `created_at`, `vm_deadline`, `status`,
+`public_ip` (только здесь, не в логи), `image_id`, `operation_id`, `last_error`. Запись атомарная;
+`vm_id` и `operation_id` сохраняются сразу после ответа Create (одним сохранением, до ожидания
+операции) — state переживает падение процесса между шагами. Ошибка не стирает state.
+
+Изменяющие команды (`create`/`start`/`destroy`) выполняются под `flock` на assignment: конкурентные
+запуски выстраиваются в очередь, а не теряют state друг у друга.
 
 Статусы: `creating`, `ready`, `stopped`, `unknown`, `destroying`, `destroyed`, `failed`.
 
@@ -70,13 +90,16 @@ inventory.env, значение не коммитится (см. `devops/servers
 
 1. `status <assignment_id>` — что в state и что видит API (статусы провайдера `RUNNING`/`STOPPED`/…).
 2. `list` — все ВМ каталога с метками: найти свою по `assignment_id`.
-3. Ровно одна ВМ по метке → `find <assignment_id>` (запишет `vm_id`) → `start`/`destroy`/`create`
-   (create усыновит и допишет метки). Ноль или больше одной → не создавать повторно: разобрать
-   вручную (reaper A4 трогает только ВМ со своими метками; чужие не удаляются никогда).
+3. Ровно одна ВМ по метке `lab=assignment` + `assignment_id` → `create` усыновит её (допишет
+   недостающие метки, `vm_id` в state) → `start`/`destroy`. Ноль или больше одной → не создавать
+   повторно: разобрать вручную (reaper A4 трогает только ВМ со своими метками; чужие не удаляются
+   никогда). ВМ с чужими метками (`lab` не `assignment`, чужой каталог) не усыновляется и не меняется.
 4. После ручного решения (например, ВМ удалена владельцем) — `destroy` допишет `destroyed` в state.
 
-Отказ по квоте/ресурсам допускает попытку в запасной зоне **только после доказанного завершения
-create без ВМ** (операция завершилась ошибкой `not enough resources`), не по неоднозначному таймауту.
+Отказ по квоте/ресурсам допускает попытку в запасной зоне **только после доказанного отказа без ВМ**
+(запрос Create или его операция завершились `ResourceExhausted`/`not enough resources`, ВМ не
+создана), не по неоднозначному таймауту. Код ошибки операции — числовой (`google.rpc.Status`,
+8 = ResourceExhausted) либо словесный — распознаются оба.
 
 ## Безопасный вывод
 
@@ -99,7 +122,12 @@ cd <корень>/e2e && /home/grin/project/Neral/neral_analitics/.venv/bin/pyth
   tests/platform/lab-sandbox -q -p no:cacheprovider
 ```
 
-Фиктивный слой подменяет единственную точку запуска `yc` (`yc_vm.run`) и держит каталог в памяти:
-усешный create и повтор, усыновление по метке, потеря ответа (ноль/две ВМ → `unknown`, без повторного
-Create), `not enough resources` → запасная зона → `failed`, перечитывание адреса при start, отказ start
-для просроченной ВМ, destroy с повтором и чужая ВМ без метки `lab`, атомарность state (600).
+Фиктивный слой подменяет единственную точку запуска `yc` (`yc_vm.run`) и держит каталог в памяти
+(сеть default, подсети зон, группа `task-vm` — как ADR-038): успешный create и повтор, усыновление
+по метке (с сохранением существующего deadline), потеря ответа Create — таймаут yc, не-JSON,
+ошибка CLI, вторая попытка — всё `unknown` без дубля; `failed` при повторе — тоже `unknown`;
+`not enough resources` (числовой код 8 и словесный) → запасная зона → `failed`; таймаут операции —
+`unknown` без запасной зоны; перечитывание адреса при start, отказ start для просроченной ВМ,
+потеря ответа start → `unknown`; destroy с повтором, потерей ответа и чужой ВМ (без `lab`, другой
+assignment, чужой каталог); каталог проверяется по имени до изменений; state — 600 с первого
+файла, fsync, каталог 700, конкурирующие процессы ждут flock.

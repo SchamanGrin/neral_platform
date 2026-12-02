@@ -6,29 +6,39 @@
 
 Атомарность `name`/`labels` в YC `Instance.Create` (ADR-035): имя `task-<assignment_id>` и метки
 `lab=assignment`, `assignment_id`, `vm_deadline` передаются **в самом создании** (в отличие от A2, где имя
-ставится PATCH после POST). Метка `assignment_id` видна в `instance list` сразу после ответа — по ней
-усыновляется потерянный Create. Диски: загрузочный network-ssd 40 ГБ из образа `ubuntu-2204-lts` (семейство
-публичного каталога standard-images), `auto-delete=true` — при удалении ВМ диски уходят вместе с ней.
+ставится PATCH после POST). Корреляция потерянного Create — только по `labels.assignment_id`, потому что
+имя и метки входят в сам Create. Диски: загрузочный network-ssd 40 ГБ из образа `ubuntu-2404-lts`
+(фактический `image_id` получается `get-latest-from-family` **до** Create и передаётся в `--create-boot-disk
+image-id=<id>` — state фиксирует именно тот образ, из которого ВМ реально создана), `auto-delete=true` —
+при удалении ВМ диски уходят вместе с ней.
+
+Сеть (ADR-038): перед Create читается единственная сеть `default` каталога (не одна — отказ), её подсеть
+зоны и группа `task-vm` той же сети; в `--network-interface` уходят реальные `subnet-id` и ID группы
+(yc принимает ID, а не имена; `default-sg` не используется никогда). `--folder-id` каталога передаётся явно
+и проверяется по имени (`neral-sanbox`) до любых изменений — см. `check_folder`.
 
 Безопасность: SA-токен в изолированном `HOME` на время команды (как `devops/servers/neral-sanbox/infra.py`),
-конфиг владельца не читается и не меняется, временный каталог удаляется в finally. Публичный адрес ВМ —
-только в state (600, вне git), в вывод/логи не попадает: там только assignment_id, имя ВМ, зоны, статусы и
-категория ошибки (без сырого stderr `yc`). Известные ID — тоже только в state.
+конфиг владельца не читается и не меняется, временный каталог удаляется в `finally` (без `ignore_errors`).
+Публичный адрес ВМ — только в state (600, вне git, fsync), в вывод/логи не попадает: там только assignment_id,
+имя ВМ, зоны, статусы и категория ошибки (без сырого stderr `yc`). Известные ID — тоже только в state.
+Изменения (create/start/destroy) идут под flock на assignment — конкурентные запуски не теряют state.
 
-Команды (`python3 -I yc_vm.py <команда> …`; env: `NERAL_SANBOX_INVENTORY` → inventory.env с
-YC_SA_KEY_FILE/YC_FOLDER_ID/YC_CLOUD_ID, `YC_VM_STATE_DIR` — каталог state вне git):
-  create <assignment_id> <vm_deadline> [--zone ru-central1-a]   заказать ВМ (имя task-<id>); метки, preemptible,
+Команды (env: `NERAL_SANBOX_INVENTORY` → inventory.env с YC_SA_KEY_FILE/YC_FOLDER_ID/YC_CLOUD_ID,
+`YC_VM_STATE_DIR` — каталог state вне git):
+
+  create <assignment_id> <vm_deadline> [--zone ru-central1-a]   заказать ВМ; метки, preemptible,
                                                                  2 vCPU/8 ГБ, task-vm, NAT IPv4, metadata без токенов
   status <assignment_id>   статус ВМ (API + state), без изменений и без адреса
   start <assignment_id>    включить STOPPED (до vm_deadline), перечитать адрес
   destroy <assignment_id>  удалить ВМ по vm_id (или по метке), дождаться 404
   list                     все ВМ каталога с метками и остатком до vm_deadline (reaper A4)
-  find <assignment_id>     найти ВМ по метке assignment_id: сохранить vm_id в state
 
 Коды выхода: 0 — успех; 1 — отказ без побочных эффектов; 2 — ошибка с остатками; 3 — `unknown`,
-ручная сверки (повторное создание запрещено). Ошибка не стирает state.
+ручная сверка (повторное создание запрещено). Ошибка не стирает state.
 """
 
+import argparse
+import fcntl
 import json
 import os
 import re
@@ -46,20 +56,24 @@ HERE = Path(__file__).resolve().parent
 PLATFORM = "standard-v3"                # Intel Ice Lake
 CORES, CORE_FRACTION, MEMORY = 2, 100, 8
 DISK_GB = 40
-IMAGE_FAMILY = "ubuntu-2204-lts"        # семейство публичного каталога standard-images; фактический image_id — в state
+IMAGE_FAMILY = "ubuntu-2404-lts"        # семейство публичного каталога standard-images (#5: Ubuntu 24.04)
 VM_USER = "ubuntu"
 SSH_PUBKEY_FILE = "task_vm_id_ed25519.pub"   # публичный ключ ВМ заданий, рядом со скриптом (или TASK_VM_SSH_PUBKEY)
 LABEL_LAB = "assignment"                # labels: lab=assignment, assignment_id=<id>, vm_deadline=<unix>
 SEC_GROUP = "task-vm"
-FOLDER_MUST = "neral-sanbox"            # каталог — только этот (п. 8 контракта)
+FOLDER_MUST = "neral-sanbox"            # каталог — только этот (п. 8 контракта), проверяется по имени до изменений
 ZONE_DEFAULT, ZONE_SPARE = "ru-central1-a", "ru-central1-d"
 ZONES = ("ru-central1-a", "ru-central1-d", "ru-central1-e", "ru-central1-f")   # зоны реальных подсетей default (ADR-038)
 MO_OPTS = {"gce-http-token": "disabled", "aws-v1-http-token": "disabled", "aws-v2-http-token": "disabled",
            "gce-http-endpoint": "enabled"}   # *HttpToken=DISABLED: metadata не отдаёт токены SA (ADR-037)
+CLI_TIMEOUT = 120.0                     # один вызов yc: hung-процесс не подвешивает ожидание операции
+OP_TIMEOUT, READY_TIMEOUT = 300.0, 300.0   # операции YC и выход ВМ в RUNNING
 
-GRPC_CODES = frozenset(("Cancelled", "Unknown", "InvalidArgument", "DeadlineExceeded", "NotFound", "AlreadyExists",
-                        "PermissionDenied", "ResourceExhausted", "FailedPrecondition", "Aborted", "OutOfRange",
-                        "Unimplemented", "Internal", "Unavailable", "DataLoss", "Unauthenticated"))
+GRPC_NUM = {1: "Cancelled", 2: "Unknown", 3: "InvalidArgument", 4: "DeadlineExceeded", 5: "NotFound",
+            6: "AlreadyExists", 7: "PermissionDenied", 8: "ResourceExhausted", 9: "FailedPrecondition",
+            10: "Aborted", 11: "OutOfRange", 12: "Unimplemented", 13: "Internal", 14: "Unavailable",
+            15: "DataLoss", 16: "Unauthenticated"}
+GRPC_CODES = frozenset(GRPC_NUM.values())
 
 
 class YcVmError(Exception):
@@ -76,24 +90,23 @@ def die(msg: str, code: int = 2) -> None:
 
 
 # --- изолированная сессия yc (как devops/servers/neral-sanbox/infra.py, без импорта его кода)
-def run(cmd: list[str], home: Path) -> str:
+def run(cmd: list[str], home: Path, timeout: float = CLI_TIMEOUT) -> str:
     """Запуск `yc` с HOME=временный каталог: конфиг — <home>/.config/yandex-cloud/, конфиг владельца не трогается.
-    Не 0 — исключение YcVmError: команда, код выхода, код gRPC — без сырого stderr (в нём бывают ID, пути, адреса)."""
+    Не 0 — исключение YcVmError; таймаут — тоже (неопределённый процесс не оставляет висеть ожидание).
+    Сырой stderr в сообщение не попадает (в нём бывают ID, пути, адреса)."""
     env = dict(os.environ, HOME=str(home), YC_CONFIG_PATH=str(home / "config.yaml"))  # YC_CONFIG_PATH — про запас
-    p = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise YcVmError("yc не ответил за лимит времени — состояние неопределённое", 3)
     if p.returncode != 0:
         raise YcVmError(cli_error(cmd, p.returncode, p.stderr, p.stdout))
     return p.stdout
 
 
-def spawn(cmd: list[str], env: dict) -> tuple[int, str, str]:
-    """Процесс yc → (код, stdout, stderr). Отделён от run для fake-теста подмены ответа процесса."""
-    p = subprocess.run(cmd, capture_output=True, text=True, env=env)
-    return p.returncode, p.stdout, p.stderr
-
-
-CLI_WORDS = frozenset(("config", "set", "compute", "instance", "image", "operation", "get", "list", "get-latest-from-family",
-                       "create", "start", "delete", "add-labels", "metadata", "options"))
+CLI_WORDS = frozenset(("config", "set", "compute", "instance", "image", "operation", "get", "list",
+                       "get-latest-from-family", "create", "start", "delete", "add-labels", "metadata",
+                       "options", "vpc", "network", "subnet", "security-group", "resource-manager", "folder"))
 
 
 def cli_error(cmd: list[str], code: int, err: str, out: str) -> str:
@@ -103,17 +116,31 @@ def cli_error(cmd: list[str], code: int, err: str, out: str) -> str:
         if w not in CLI_WORDS:
             break
         op.append(w)
-    m = re.search(r"\bcode = (\w+)", err) or re.search(r"\bcode = (\w+)", out)
-    grpc = m.group(1) if m and m.group(1) in GRPC_CODES else None
+    grpc = grpc_code(err) or grpc_code(out)
     if grpc == "ResourceExhausted":
         return f"yc {' '.join(op)}: код {code}, {grpc} — not enough resources"
     return f"yc {' '.join(op)}: код {code}" + (f", {grpc}" if grpc else "")
 
 
+def grpc_code(text: str) -> str | None:
+    """Код gRPC из текста ошибки yc: числовой (`code = 8`) или словесный (`code = ResourceExhausted`)."""
+    m = re.search(r"\bcode = (\w+)", text or "")
+    if not m:
+        return None
+    w = m.group(1)
+    if w.isdigit() and int(w) in GRPC_NUM:
+        return GRPC_NUM[int(w)]
+    return w if w in GRPC_CODES else None
+
+
 def yc(runner, home: Path, *args: str):
     """`yc <args> --format json` → JSON (пустой вывод — None)."""
     out = runner(["yc", *args, "--format", "json"], home).strip()
-    return json.loads(out) if out else None
+    try:
+        return json.loads(out) if out else None
+    except json.JSONDecodeError:
+        # ответ yc повреждён — состояние неопределённое; сырой текст не печатаем
+        raise YcVmError("yc вернул не-JSON ответ — состояние неопределённое", 3)
 
 
 def yc_home() -> Path:
@@ -128,13 +155,14 @@ def yc_profile(runner, home: Path, cfg: dict) -> None:
 
 @contextmanager
 def yc_session(cfg: dict):
-    """Изолированный HOME с профилем SA: удаляется в finally (профиль с путём к ключу не остаётся в /tmp)."""
+    """Изолированный HOME с профилем SA: удаляется в finally (профиль с путём к ключу не остаётся в /tmp).
+    Ошибки удаления видны — ignore_errors не используется."""
     home = yc_home()
     try:
         yc_profile(run, home, cfg)
         yield home
     finally:
-        shutil.rmtree(home, ignore_errors=True)
+        shutil.rmtree(home)   # ошибка удаления временного профиля — явный сбой, не глотать
 
 
 # --- инвентарь
@@ -151,7 +179,7 @@ def load_inventory(path: Path) -> dict:
 
 
 def check_inv(inv: dict) -> dict:
-    """Отказ до первого обращения к API: ключ SA (файл 600), каталог, облако; каталог — только `neral-sanbox`."""
+    """Отказ до первого обращения к API: ключ SA (файл 600), каталог, облако."""
     for k in ("YC_SA_KEY_FILE", "YC_FOLDER_ID", "YC_CLOUD_ID"):
         if not (inv.get(k) or "").strip():
             die(f"{k} не задан (inventory.env neral-sanbox)", 2)
@@ -164,9 +192,36 @@ def check_inv(inv: dict) -> dict:
     return {"key": str(key), "folder": inv["YC_FOLDER_ID"].strip(), "cloud": inv["YC_CLOUD_ID"].strip()}
 
 
-# --- state: <state_dir>/<assignment_id>.json, 600, вне git
+def check_folder(runner, home: Path, cfg: dict) -> None:
+    """Каталог по имени — только `neral-sanbox` (п. 8 контракта): проверяется по `folder get` **до изменений**.
+    Иначе профиль/инвентарь с чужим folder-id позволил бы усыновить/изменить соседнюю ВМ другого каталога."""
+    folder = yc(runner, home, "resource-manager", "folder", "get", "--id", cfg["folder"]) or {}
+    if folder.get("name") != FOLDER_MUST:
+        die(f"YC_FOLDER_ID — не каталог {FOLDER_MUST} (проверка по имени до обращений к ВМ)", 2)
+
+
+# --- state: <state_dir>/<assignment_id>.json, 600, вне git; запись под flock
 def state_path(state_dir: Path, aid: str) -> Path:
     return state_dir / f"{aid}.json"
+
+
+def state_lock(state_dir: Path, aid: str) -> Path:
+    """lock-файл полного цикла read/modify/write (flock, см. `locked`)."""
+    return state_dir / f".{aid}.lock"
+
+
+@contextmanager
+def locked(state_dir: Path, aid: str):
+    """Блокировка на весь цикл команды: конкурентные create/start/destroy для одного assignment
+    выстраиваются в очередь, а не теряют state друг у друга. Каталог 700 — state секретен (адрес ВМ)."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(state_dir, 0o700)
+    with open(state_lock(state_dir, aid), "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 def load_state(state_dir: Path, aid: str) -> dict | None:
@@ -177,23 +232,37 @@ def load_state(state_dir: Path, aid: str) -> dict | None:
 
 
 def save_state(state_dir: Path, aid: str, **kv) -> dict:
-    """Атомарная запись (tmp + rename) с правами 600: известные vm_id/operation_id сохраняются сразу,
-    между шагами state переживает падение процесса. Ошибка не стирает state."""
+    """Атомарная запись с 600 **с самого первого файла**: временный файл создаётся через mkstemp с 600
+    (umask процесса не делает его world-readable), затем fsync и replace. Ошибка не стирает state.
+    Известные vm_id/operation_id сохраняются сразу — state переживает падение процесса между шагами."""
     p = state_path(state_dir, aid)
     st = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
     st.update(kv)
     state_dir.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
-    tmp.chmod(0o600)
-    os.replace(tmp, p)
+    fd, tmp = tempfile.mkstemp(dir=state_dir, prefix=f".{aid}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(st, ensure_ascii=False, indent=1, sort_keys=True))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+        os.chmod(p, 0o600)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return st
 
 
-def drop_state(state_dir: Path, aid: str) -> None:
-    p = state_path(state_dir, aid)
-    if p.exists():
-        p.unlink()
+def patch_state(state_dir: Path, aid: str, **kv) -> dict:
+    """Запись в state без поднятия YcVmError до места вызова — но с сохранением статуса failed для не-unknown."""
+    try:
+        return save_state(state_dir, aid, **kv)
+    except OSError:
+        pass  # state не пишется: сообщение уже ушло в stderr, код 2/3 сохраняется ниже
+    return kv
 
 
 # --- операции yc
@@ -216,8 +285,10 @@ def vm_find(runner, home: Path, aid: str) -> list[dict]:
     return [v for v in vm_list(runner, home) if (v.get("labels") or {}).get("assignment_id") == aid]
 
 
-def op_wait(runner, home: Path, op_id: str, timeout: float) -> dict:
-    """Ожидание операции (ограничено): done → ответ; не done к таймауту → YcVmError (остатки — код 2)."""
+def op_wait(runner, home: Path, op_id: str, timeout: float = OP_TIMEOUT) -> dict:
+    """Ожидание операции (ограничено; каждый вызов yc — со своим timeout): done → ответ;
+    не done к таймауту → YcVmError код 2. Таймаут операции — не провал Create: состояние неопределённое
+    (см. cmd_create), запасная зона по нему не выбирается."""
     deadline = time.monotonic() + timeout
     while True:
         op = yc(runner, home, "operation", "get", "--id", op_id)
@@ -228,14 +299,16 @@ def op_wait(runner, home: Path, op_id: str, timeout: float) -> dict:
         time.sleep(5)
 
 
-def op_error(op: dict) -> str | None:
+def op_error(op: dict) -> tuple[str, bool] | None:
+    """(текст, ресурс_лимит?) ошибки операции или None. google.rpc.Status отдаёт **числовой** `code`
+    (8 = ResourceExhausted); словесный `code_name` встречается не всегда — берём оба."""
     err = op.get("error")
     if not err:
         return None
-    grpc = err.get("code_name") or ""
-    if grpc == "ResourceExhausted":
-        return "not enough resources (ResourceExhausted)"
-    return f"операция завершилась ошибкой {grpc}".strip()
+    num = err.get("code")
+    name = err.get("code_name") or (GRPC_NUM.get(num) if isinstance(num, int) else None) or str(num or "?")
+    limit = name == "ResourceExhausted"
+    return (f"not enough resources (ResourceExhausted)" if limit else f"операция завершилась ошибкой {name}", limit)
 
 
 def public_ip(vm: dict) -> str | None:
@@ -248,31 +321,94 @@ def public_ip(vm: dict) -> str | None:
     return None
 
 
-def ensure_labels(runner, home: Path, vm_id: str, aid: str, deadline: int) -> None:
-    """Дописать недостающие метки задания (после усыновления). Метка уже есть — команда не вызывается."""
-    vm = vm_get(runner, home, vm_id) or {}
-    labels = vm.get("labels") or {}
-    need = {k: v for k, v in (("lab", LABEL_LAB), ("assignment_id", aid), ("vm_deadline", str(deadline)))
-            if labels.get(k) != v}
-    if need:
-        yc(runner, home, "compute", "instance", "add-labels", "--id", vm_id,
-           "--labels", ",".join(f"{k}={v}" for k, v in need.items()))
+def add_labels(runner, home: Path, vm_id: str, labels: dict) -> None:
+    """Дописать метки задания (после усыновления, `add-labels` есть в yc 1.29.0). Метки уже есть — не вызывается."""
+    yc(runner, home, "compute", "instance", "add-labels", "--id", vm_id,
+       "--labels", ",".join(f"{k}={v}" for k, v in labels.items()))
 
 
-def image_id(runner, home: Path, cfg: dict) -> str:
-    """ID образа семейства IMAGE_FAMILY (каталог standard-images); фиксируется в state."""
+def net_ids(runner, home: Path, cfg: dict, zone: str) -> dict:
+    """Реальные ID подсети зоны и группы `task-vm` единственной сети `default` каталога (ADR-038).
+    `security-group-ids` и `subnet-id` в `Instance.Create` принимают только ID, имена не годятся;
+    `default-sg` не используется никогда. Нет/неоднозначно — отказ до Create."""
+    nets = [n for n in (yc(runner, home, "vpc", "network", "list", "--folder-id", cfg["folder"]) or [])
+            if n.get("name") == "default"]
+    if len(nets) != 1:
+        die(f"сетей default в каталоге {len(nets)} — ожидалась одна (ADR-038), Create не выполняю", 2)
+    net_id = nets[0]["id"]
+    subs = [s for s in (yc(runner, home, "vpc", "subnet", "list", "--folder-id", cfg["folder"]) or [])
+            if s.get("network_id") == net_id and s.get("zone_id") == zone]
+    if len(subs) != 1:
+        die(f"подсетей зоны {zone} в сети default: {len(subs)} — ожидалась одна, Create не выполняю", 2)
+    groups = [g for g in (yc(runner, home, "vpc", "security-group", "list", "--folder-id", cfg["folder"]) or [])
+              if g.get("name") == SEC_GROUP and g.get("network_id") == net_id]
+    if len(groups) != 1:
+        die(f"групп {SEC_GROUP} в сети default: {len(groups)} — ожидалась одна (инфраструктура A2), Create не выполняю", 2)
+    return {"subnet": subs[0]["id"], "sg": groups[0]["id"]}
+
+
+def image_id(runner, home: Path) -> str:
+    """ID последнего образа семейства IMAGE_FAMILY (каталог standard-images); передаётся в Create
+    как image-id и фиксируется в state — какой образ реально использован, а не только семейство."""
     return yc(runner, home, "compute", "image", "get-latest-from-family", IMAGE_FAMILY,
               "--folder-id", "standard-images")["id"]
 
 
 def user_data(pubkey: str) -> str:
     """cloud-init без секретов: только публичный ssh-ключ ВМ заданий (закрытая часть — на lab-ctl)."""
-    return f"#cloud-config\nssh_authorized_keys:\n  - {pubkey}\n"
+    return f"#cloud-config\nusers:\n  - name: {VM_USER}\n    ssh_authorized_keys:\n      - {pubkey}\n"
+
+
+# --- create
+def create_request(runner, home: Path, cfg: dict, aid: str, deadline: int, zone: str, name: str,
+                   pubkey: str) -> tuple[str, str, dict]:
+    """(vm_id, op_id, операция). `name`/`labels` — в самом Create (ADR-035). `vm_id` пишется в state
+    сразу после ответа; op_id — тоже (одним сохранением)."""
+    img = image_id(runner, home)
+    ids = net_ids(runner, home, cfg, zone)
+    op = yc(runner, home, "compute", "instance", "create", name,
+            "--folder-id", cfg["folder"],
+            "--zone", zone,
+            "--platform", PLATFORM,
+            "--cores", str(CORES), "--core-fraction", str(CORE_FRACTION), "--memory", str(MEMORY),
+            "--preemptible",
+            "--create-boot-disk", f"type=network-ssd,size={DISK_GB},image-id={img},auto-delete=true",
+            "--network-interface", f"subnet-id={ids['subnet']},security-group-ids={ids['sg']},nat-ip-version=ipv4",
+            "--metadata", f"user-data={user_data(pubkey)}",
+            "--metadata-options", ",".join(f"{k}={v}" for k, v in MO_OPTS.items()),
+            "--labels", f"lab={LABEL_LAB},assignment_id={aid},vm_deadline={deadline}",
+            "--async")
+    op_id = op.get("id")
+    meta = op.get("metadata") or {}
+    vm_id = meta.get("instance_id")
+    if not op_id or not vm_id:
+        # Create отправлен, ответ повреждён: ВМ может существовать — только unknown, без повторного запроса
+        raise YcVmError("Create отправлен, в ответе нет operation_id/instance_id — ручная сверка", 3)
+    return vm_id, op_id, {"image_id": img, "operation_id": op_id, "vm_id": vm_id, "zone": zone, "name": name}
+
+
+def wait_ready(runner, home: Path, state_dir: Path, aid: str, vm_id: str) -> None:
+    """RUNNING + адрес → ready. Таймаут — состояние неопределённое (unknown), не failed."""
+    deadline = time.monotonic() + READY_TIMEOUT
+    while True:
+        vm = vm_get(runner, home, vm_id) or {}
+        ip = public_ip(vm)
+        if vm.get("status") == "RUNNING" and ip:
+            save_state(state_dir, aid, status="ready", public_ip=ip, created_at=vm.get("created_at"), last_error=None)
+            z = (load_state(state_dir, aid) or {}).get("zone") or "?"
+            print(f"{aid}: ВМ готова (зона {z})")
+            return
+        if time.monotonic() >= deadline:
+            patch_state(state_dir, aid, status="unknown", last_error=f"ВМ не стала RUNNING за {READY_TIMEOUT:.0f} с")
+            die(f"{aid}: ВМ не стала RUNNING за {READY_TIMEOUT:.0f} с (статус {vm.get('status')}) — unknown, ручная сверка", 3)
+        time.sleep(5)
 
 
 def cmd_create(runner, home: Path, cfg: dict, state_dir: Path, aid: str, deadline: int, zone: str) -> int:
     if zone not in ZONES:
         die(f"зона {zone} не из существующих подсетей default ({', '.join(ZONES)})", 2)
+    if time.time() >= deadline:
+        die(f"{aid}: vm_deadline {deadline} уже истёк — Create не выполняю", 1)
     name = f"task-{aid}"
     pubkey_path = Path(os.environ.get("TASK_VM_SSH_PUBKEY") or HERE / SSH_PUBKEY_FILE)
     if not pubkey_path.is_file():
@@ -287,140 +423,125 @@ def cmd_create(runner, home: Path, cfg: dict, state_dir: Path, aid: str, deadlin
     # перед запросом — поиск ВМ с меткой assignment_id: найдена → усыновить, новой не создавать
     found = vm_find(runner, home, aid)
     if len(found) > 1:
-        save_state(state_dir, aid, status="unknown", last_error="ВМ с меткой assignment_id больше одной — ручная сверка")
+        patch_state(state_dir, aid, status="unknown", last_error="ВМ с меткой assignment_id больше одной — ручная сверка")
         die(f"{aid}: ВМ с меткой assignment_id больше одной — ручная сверка, ничего не делаю", 3)
     if found:
+        vm = found[0]
+        labels = vm.get("labels") or {}
+        if labels.get("lab") != LABEL_LAB:
+            # чужая ВМ: метка assignment_id совпала, но она не наша — не усыновляем, метки не перезаписываем
+            patch_state(state_dir, aid, status="unknown",
+                        last_error="ВМ с меткой assignment_id без lab=assignment — чужая, ручная сверка")
+            die(f"{aid}: ВМ с меткой assignment_id, но без lab={LABEL_LAB} — чужая, не усыновляю и метки не пишу", 3)
         if st.get("status") == "ready":
             print(f"{aid}: уже ready — без действий")
             return 0
-        vm = found[0]
+        # усыновление: дописываем только НЕДОСТАЮЩИЕ метки; существующий vm_deadline ВМ не продлевается
+        # аргументом create (значение уже есть — не перезаписываем)
+        effective_dl = vm_deadline_of(vm, st, deadline)
+        need = {k: v for k, v in (("lab", LABEL_LAB), ("assignment_id", aid),
+                                  ("vm_deadline", str(effective_dl))) if labels.get(k) != v}
         save_state(state_dir, aid, vm_id=vm["id"], name=vm.get("name") or name, zone=vm.get("zone_id") or zone,
-                   created_at=vm.get("created_at"), vm_deadline=deadline, status="creating", public_ip=public_ip(vm))
-        ensure_labels(runner, home, vm["id"], aid, deadline)
-        print(f"{aid}: усыновлена существующая ВМ (метки дописаны)")
-        vm_id = vm["id"]
-    elif st.get("vm_id"):
-        # state есть, ВМ по метке нет и GET не отвечает (без имени ВМ не бывает: name атомарен) → unknown, Create не повторяем
-        save_state(state_dir, aid, status="unknown", last_error="ВМ по метке не найдена, но в state есть vm_id — ручная сверка")
-        die(f"{aid}: в state есть vm_id, ВМ по метке не найдена — unknown, повторное создание запрещено", 3)
-    elif st.get("status") == "creating" and not st.get("vm_id"):
-        # ответ Create потерян: по метке ровно одна ВМ была бы усыновлена выше; ноль → unknown, Create запрещён
-        save_state(state_dir, aid, status="unknown", last_error="ответ Create потерян, ВМ по метке не найдена — ручная сверка")
-        die(f"{aid}: ответ Create потерян, ВМ по метке не найдена — unknown, повторный Create запрещён", 3)
-    else:
-        vm_id = None
+                   created_at=vm.get("created_at"), vm_deadline=effective_dl,
+                   status="creating", public_ip=public_ip(vm))
+        if need:
+            add_labels(runner, home, vm["id"], need)
+        print(f"{aid}: усыновлена существующая ВМ")
+        wait_ready(runner, home, state_dir, aid, vm["id"])
+        return 0
+    # ВМ по метке нет
+    if st.get("vm_id") or st.get("status") in ("creating", "failed", "unknown"):
+        # создавали, но по метке не найдено: ответ мог потеряться после отправки Create (ВМ без метки не бывает —
+        # метки атомарны). Повторный Create **запрещён**: возможен дубль. Ручная сверка.
+        patch_state(state_dir, aid, status="unknown",
+                    last_error="Create уже отправлялся, ВМ по метке не найдена — ручная сверка (повторный Create запрещён)")
+        die(f"{aid}: Create уже отправлялся, ВМ по метке не найдена — unknown, повторный Create запрещён", 3)
 
-    if vm_id is None:
-        # свежий Create: сначала основная зона, при not enough resources — одна попытка в запасной
-        for z in ((zone, ZONE_SPARE) if zone != ZONE_SPARE else (zone,)):
-            save_state(state_dir, aid, status="creating", vm_deadline=deadline, zone=z,
-                       name=name)                          # vm_id появится сразу после ответа Create
-            try:
-                img = image_id(runner, home, cfg)
-                op = yc(runner, home, "compute", "instance", "create", name,
-                        "--folder-id", cfg["folder"],
-                        "--zone", z,
-                        "--platform", PLATFORM,
-                        "--cores", str(CORES), "--core-fraction", str(CORE_FRACTION), "--memory", str(MEMORY),
-                        "--preemptible",
-                        "--create-boot-disk", f"type=network-ssd,size={DISK_GB},image-family={IMAGE_FAMILY},"
-                                              f"image-folder-id=standard-images,auto-delete=true",
-                        "--network-interface", f"security-group-ids={SEC_GROUP},nat-ip-version=ipv4",
-                        "--metadata", f"user-data={user_data(pubkey)}",
-                        "--metadata-options", ",".join(f"{k}={v}" for k, v in MO_OPTS.items()),
-                        "--labels", f"lab={LABEL_LAB},assignment_id={aid},vm_deadline={deadline}",
-                        "--async")
-            except YcVmError as e:
-                if "not enough resources" in str(e) and z != ZONE_SPARE and zone != ZONE_SPARE:
+    # свежий Create: основная зона, при not enough resources — одна попытка в запасной
+    for z in ((zone, ZONE_SPARE) if zone != ZONE_SPARE else (zone,)):
+        save_state(state_dir, aid, status="creating", vm_deadline=deadline, zone=z, name=name)
+        try:
+            vm_id, op_id, kv = create_request(runner, home, cfg, aid, deadline, z, name, pubkey)
+        except YcVmError as e:
+            if "ResourceExhausted" in str(e):
+                # доказанный отказ без ВМ (запрос отвергнут) — запасная зона допустима (п. 2 контракта)
+                if z != ZONE_SPARE and zone != ZONE_SPARE:
                     print(f"{aid}: not enough resources в зоне {z} — попытка в запасной {ZONE_SPARE}", flush=True)
                     continue
-                save_state(state_dir, aid, status="failed", last_error=str(e))
-                die(f"{aid}: {e} — ВМ не создана" + (" (обе зоны)" if z == ZONE_SPARE else ""), 1)
-            # operation_id и vm_id — сразу: state переживает падение между шагами
-            op_id = op.get("id")
-            meta = op.get("metadata") or {}
-            save_state(state_dir, aid, operation_id=op_id, image_id=img)
-            op = op_wait(runner, home, op_id, 300)
-            err = op_error(op)
-            if err:
-                vm = vm_get(runner, home, meta.get("instance_id")) if meta.get("instance_id") else None
-                if vm:
-                    save_state(state_dir, aid, vm_id=vm["id"], status="unknown",
-                               last_error=f"{err} — ВМ создана в состоянии {vm.get('status')}, ручная сверка")
-                    die(f"{aid}: {err} — ВМ в состоянии {vm.get('status')}, повторный Create запрещён (unknown)", 3)
-                if "not enough resources" in err and z != ZONE_SPARE and zone != ZONE_SPARE:
-                    print(f"{aid}: not enough resources в зоне {z} — попытка в запасной {ZONE_SPARE}", flush=True)
-                    continue
-                save_state(state_dir, aid, status="failed", last_error=err)
-                die(f"{aid}: {err} — ВМ не создана" + (" (обе зоны)" if z == ZONE_SPARE else ""), 1)
-            vm_id = (op.get("response") or {}).get("id") or meta.get("instance_id")
-            if not vm_id:
-                save_state(state_dir, aid, status="unknown", last_error="в ответе операции нет instance_id")
-                die(f"{aid}: в ответе операции нет instance_id — unknown, ручная сверка", 3)
-            save_state(state_dir, aid, vm_id=vm_id, zone=z)
-            break
-
-    # готовность: статус RUNNING + адрес
-    deadline_t = time.monotonic() + 300
-    z = (load_state(state_dir, aid) or {}).get("zone", zone)
-    while True:
-        vm = vm_get(runner, home, vm_id) or {}
-        ip = public_ip(vm)
-        if vm.get("status") == "RUNNING" and ip:
-            save_state(state_dir, aid, status="ready", public_ip=ip, created_at=vm.get("created_at"), last_error=None)
-            print(f"{aid}: ВМ готова (зона {z})")
-            return 0
-        if time.monotonic() >= deadline_t:
-            save_state(state_dir, aid, status="unknown", last_error=f"ВМ не стала RUNNING за 300 с ({vm.get('status')})")
-            die(f"{aid}: ВМ не стала RUNNING за 300 с (статус {vm.get('status')}) — ручная сверка", 3)
-        time.sleep(5)
+                patch_state(state_dir, aid, status="failed", last_error=str(e))
+                die(f"{aid}: {e} — ВМ не создана (обе зоны)", 1)
+            # не дождались ответа (timeout/не-JSON/вылет CLI) — Create мог уйти: unknown, не failed
+            patch_state(state_dir, aid, status="unknown", last_error=str(e))
+            die(f"{aid}: {e} — Create отправлен, ответ не получен; unknown, ручная сверка", 3)
+        # operation_id и vm_id — сразу одним сохранением, до ожидания операции
+        save_state(state_dir, aid, **kv)
+        try:
+            op = op_wait(runner, home, op_id)
+        except YcVmError as e:
+            patch_state(state_dir, aid, status="unknown", last_error=str(e))
+            die(f"{aid}: {e} — неизвестно, создана ли ВМ; ручная сверка (Create не повторяется)", 3)
+        err = op_error(op)
+        if err:
+            msg, limit = err
+            vm = vm_get(runner, home, vm_id) or None
+            if vm:
+                patch_state(state_dir, aid, vm_id=vm_id, status="unknown",
+                            last_error=f"{msg} — ВМ существует в состоянии {vm.get('status')}, ручная сверка")
+                die(f"{aid}: {msg} — ВМ в состоянии {vm.get('status')}, повторный Create запрещён (unknown)", 3)
+            if limit and z != ZONE_SPARE and zone != ZONE_SPARE:
+                print(f"{aid}: not enough resources в зоне {z} — попытка в запасной {ZONE_SPARE}", flush=True)
+                continue
+            patch_state(state_dir, aid, status="failed", last_error=msg)
+            die(f"{aid}: {msg} — ВМ не создана" + (" (обе зоны)" if z == ZONE_SPARE else ""), 1)
+        wait_ready(runner, home, state_dir, aid, vm_id)
+        return 0
+    return 1   # недостижимо: цикл всегда завершается die/return
 
 
-def cmd_status(runner, home: Path, cfg: dict, state_dir: Path, aid: str) -> int:
-    st = load_state(state_dir, aid)
-    if not st:
-        die(f"{aid}: state нет — сначала create или find", 1)
+def vm_deadline_of(vm: dict, st: dict, default: int) -> int:
+    """Существующий vm_deadline ВМ/state при усыновлении; 0 — нет нигде (тогда аргумент create)."""
+    for v in ((vm.get("labels") or {}).get("vm_deadline"), st.get("vm_deadline")):
+        if v is not None and str(v).isdigit() and int(v) > 0:
+            return int(v)
+    return default
+
+
+# --- start / destroy / status / list
+def vm_of_aid(runner, home: Path, st: dict, aid: str, for_change: bool) -> dict | None:
+    """ВМ задания для изменения: по метке; если по метке нет — по сохранённому vm_id. Любая найденная ВМ
+    обязана быть нашей: `lab=assignment` **и** `assignment_id=<aid>`, иначе — отказ (чужую не трогаем)."""
     found = vm_find(runner, home, aid)
-    vm = None
     if len(found) > 1:
-        print(f"{aid}: ВМ с меткой assignment_id — {len(found)} (unknown, ручная сверка); провайдер: не определён")
-        return 3
-    if found:
-        vm = found[0]
-    elif st.get("vm_id"):
-        vm = vm_get(runner, home, st["vm_id"])
-    print(f"{aid}: state={st.get('status')}, провайдер={vm.get('status') if vm else 'нет'}"
-          f"{' (destroyed, GET → 404)' if not vm and st.get('status') == 'destroyed' else ''}")
-    return 0
+        return None
+    vm = found[0] if found else ((vm_get(runner, home, st["vm_id"])) if st.get("vm_id") else None)
+    if vm is None:
+        return None
+    labels = vm.get("labels") or {}
+    if labels.get("lab") != LABEL_LAB or labels.get("assignment_id") != aid:
+        if for_change:
+            die(f"{aid}: ВМ найдена, но метки не наши (lab/assignment_id) — чужая, не трогаю", 1)
+        return None
+    return vm
 
 
-def cmd_find(runner, home: Path, cfg: dict, state_dir: Path, aid: str) -> int:
-    found = vm_find(runner, home, aid)
-    if len(found) != 1:
-        print(f"{aid}: ВМ по метке assignment_id — {len(found)} (ожидалась одна)")
-        return 3 if found else 1
-    vm = found[0]
-    save_state(state_dir, aid, vm_id=vm["id"], name=vm.get("name"), zone=vm.get("zone_id"),
-               created_at=vm.get("created_at"), status="creating", public_ip=public_ip(vm))
-    print(f"{aid}: найдена ВМ {vm.get('name')} ({vm.get('status')})")
-    return 0
+def more_than_one(runner, home: Path, aid: str, state_dir: Path, what: str) -> None:
+    if len(vm_find(runner, home, aid)) > 1:
+        patch_state(state_dir, aid, status="unknown", last_error="ВМ с меткой больше одной — ручная сверка")
+        die(f"{aid}: ВМ с меткой assignment_id больше одной — ручная сверка, {what}", 3)
 
 
 def cmd_start(runner, home: Path, cfg: dict, state_dir: Path, aid: str) -> int:
     st = load_state(state_dir, aid) or {}
     if st.get("status") == "destroyed":
         die(f"{aid}: ВМ уничтожена — start не имеет смысла", 1)
-    found = vm_find(runner, home, aid)
-    if len(found) > 1:
-        save_state(state_dir, aid, status="unknown", last_error="ВМ с меткой больше одной — ручная сверка")
-        die(f"{aid}: ВМ с меткой assignment_id больше одной — ручная сверка", 3)
-    vm = found[0] if found else (vm_get(runner, home, st["vm_id"]) if st.get("vm_id") else None)
+    more_than_one(runner, home, aid, state_dir, "start не запускаю")
+    vm = vm_of_aid(runner, home, st, aid, for_change=True)
     if not vm:
-        save_state(state_dir, aid, status="unknown", last_error="ВМ не найдена — ручная сверка")
-        die(f"{aid}: ВМ не найдена (state={'есть' if st else 'нет'}) — ручная сверка", 3)
-    if (vm.get("labels") or {}).get("lab") != LABEL_LAB:
-        die(f"{aid}: ВМ без метки lab={LABEL_LAB} — чужая, не трогаю", 1)
-    deadline = int(st.get("vm_deadline") or (vm.get("labels") or {}).get("vm_deadline") or 0)
+        patch_state(state_dir, aid, status="unknown", last_error="ВМ не найдена — ручная сверка")
+        die(f"{aid}: ВМ не найдена (state={'есть' if st else 'нет'}) — unknown, ручная сверка", 3)
+    vm_id = vm["id"]
+    save_state(state_dir, aid, vm_id=vm_id, zone=vm.get("zone_id"))
+    deadline = vm_deadline_of(vm, st, 0)
     if deadline and time.time() >= deadline:
         die(f"{aid}: vm_deadline истёк — ВМ просрочена, start не запускаю", 1)
     status = vm.get("status")
@@ -431,20 +552,30 @@ def cmd_start(runner, home: Path, cfg: dict, state_dir: Path, aid: str) -> int:
     if status != "STOPPED":
         die(f"{aid}: ВМ в состоянии {status} — start только для STOPPED", 1)
     try:
-        op = yc(runner, home, "compute", "instance", "start", "--id", vm["id"], "--async")
+        op = yc(runner, home, "compute", "instance", "start", "--id", vm_id, "--async")
     except YcVmError as e:
-        if "not enough resources" in str(e):
-            save_state(state_dir, aid, status="stopped", last_error=str(e))
+        if "ResourceExhausted" in str(e) or "not enough resources" in str(e):
+            patch_state(state_dir, aid, status="stopped", last_error=str(e))
             die(f"{aid}: {e} — ВМ остановлена, повторит reaper", 1)
-        raise
-    op_wait(runner, home, op.get("id"), 300)
-    vm = vm_get(runner, home, vm["id"]) or {}
+        patch_state(state_dir, aid, status="unknown", last_error=str(e))
+        die(f"{aid}: {e} — start не выполнен, состояние неизвестно", 3)
+    op_id = op.get("id")
+    if not op_id:
+        patch_state(state_dir, aid, last_error="start: в ответе нет operation_id")
+        die(f"{aid}: start: в ответе операции нет id — состояние неизвестно", 3)
+    save_state(state_dir, aid, operation_id=op_id, status="starting")
+    try:
+        op_wait(runner, home, op_id)
+    except YcVmError as e:
+        patch_state(state_dir, aid, status="unknown", last_error=str(e))
+        die(f"{aid}: {e} — неизвестно, запустилась ли ВМ; ручная сверка", 3)
+    vm = vm_get(runner, home, vm_id) or {}
     ip = public_ip(vm)
     if vm.get("status") == "RUNNING" and ip:
         save_state(state_dir, aid, status="ready", public_ip=ip, last_error=None)
         print(f"{aid}: ВМ запущена, адрес перечитан (зона {vm.get('zone_id')})")
         return 0
-    save_state(state_dir, aid, status="stopped", last_error=f"start: статус {vm.get('status')}")
+    patch_state(state_dir, aid, status="stopped", last_error=f"start: статус {vm.get('status')}")
     die(f"{aid}: start: ВМ в состоянии {vm.get('status')}", 2)
 
 
@@ -453,33 +584,50 @@ def cmd_destroy(runner, home: Path, cfg: dict, state_dir: Path, aid: str) -> int
     if st.get("status") == "destroyed":
         print(f"{aid}: уже destroyed — без действий")
         return 0
-    found = vm_find(runner, home, aid)
-    if len(found) > 1:
-        save_state(state_dir, aid, status="unknown", last_error="ВМ с меткой больше одной — ручная сверка")
-        die(f"{aid}: ВМ с меткой assignment_id больше одной — ручная сверка, ничего не удаляю", 3)
-    vm = found[0] if found else None
-    if vm is None and st.get("vm_id"):
-        vm = vm_get(runner, home, st["vm_id"])
-    if not vm:
+    more_than_one(runner, home, aid, state_dir, "ничего не удаляю")
+    vm = vm_of_aid(runner, home, st, aid, for_change=True)
+    if vm is None:
         if st.get("vm_id"):
             save_state(state_dir, aid, status="destroyed", public_ip=None, last_error=None)
             print(f"{aid}: ВМ уже нет — destroyed")
             return 0
         die(f"{aid}: state и ВМ по метке отсутствуют — удалять нечего", 1)
-    if (vm.get("labels") or {}).get("lab") != LABEL_LAB:
-        die(f"{aid}: ВМ без метки lab={LABEL_LAB} — чужая, не удаляю", 1)
-    save_state(state_dir, aid, vm_id=vm["id"], status="destroying")
+    vm_id = vm["id"]
+    save_state(state_dir, aid, vm_id=vm_id, status="destroying")
     try:
-        op = yc(runner, home, "compute", "instance", "delete", "--id", vm["id"], "--async")
+        op = yc(runner, home, "compute", "instance", "delete", "--id", vm_id, "--async")
     except YcVmError as e:
-        save_state(state_dir, aid, status="destroying", last_error=str(e))
+        patch_state(state_dir, aid, status="destroying", last_error=str(e))
         die(f"{aid}: {e} — повторите destroy или удалите вручную", 2)
-    op_wait(runner, home, op.get("id"), 300)
-    if vm_get(runner, home, vm["id"]) is not None:
-        save_state(state_dir, aid, status="destroying", last_error="ВМ не исчезла после операции delete")
+    op_id = op.get("id")
+    if not op_id:
+        patch_state(state_dir, aid, status="destroying", last_error="delete: в ответе нет operation_id")
+        die(f"{aid}: delete: в ответе операции нет id — повторите destroy", 2)
+    save_state(state_dir, aid, operation_id=op_id)
+    try:
+        op_wait(runner, home, op_id)
+    except YcVmError as e:
+        patch_state(state_dir, aid, status="destroying", last_error=str(e))
+        die(f"{aid}: {e} — повторите destroy или удалите вручную", 2)
+    if vm_get(runner, home, vm_id) is not None:
+        patch_state(state_dir, aid, status="destroying", last_error="ВМ не исчезла после операции delete")
         die(f"{aid}: ВМ не исчезла после delete — повторите destroy или удалите вручную", 2)
     save_state(state_dir, aid, status="destroyed", public_ip=None, last_error=None)
     print(f"{aid}: удалена (диски auto-delete)")
+    return 0
+
+
+def cmd_status(runner, home: Path, cfg: dict, state_dir: Path, aid: str) -> int:
+    st = load_state(state_dir, aid)
+    if not st:
+        die(f"{aid}: state нет — сначала create", 1)
+    found = vm_find(runner, home, aid)
+    if len(found) > 1:
+        print(f"{aid}: ВМ с меткой assignment_id — {len(found)} (unknown, ручная сверка); провайдер: не определён")
+        return 3
+    vm = found[0] if found else (vm_get(runner, home, st["vm_id"]) if st.get("vm_id") else None)
+    print(f"{aid}: state={st.get('status')}, провайдер={vm.get('status') if vm else 'нет'}"
+          f"{' (destroyed, GET → 404)' if not vm and st.get('status') == 'destroyed' else ''}")
     return 0
 
 
@@ -503,20 +651,38 @@ def cmd_list(runner, home: Path, cfg: dict) -> int:
 
 
 # --- аргументы
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(prog="yc_vm.py", description="lifecycle ВМ заданий Sandbox (yc)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("create", help="заказать ВМ задания")
+    c.add_argument("assignment_id")
+    c.add_argument("vm_deadline", help="unix-время (UTC) удаления ВМ")
+    c.add_argument("--zone", default=ZONE_DEFAULT, choices=ZONES, help=f"зона (по умолчанию {ZONE_DEFAULT})")
+    for cmd in ("status", "start", "destroy"):
+        c = sub.add_parser(cmd, help=f"{cmd} ВМ задания")
+        c.add_argument("assignment_id")
+    sub.add_parser("list", help="все ВМ каталога с метками (reaper A4)")
+    try:
+        return p.parse_args(argv)
+    except SystemExit:
+        die("аргументы команды не распознаны (yc_vm.py --help)", 2)
+
+
+AID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
 def main(argv: list[str]) -> int:
     inv_path = Path(os.environ.get("NERAL_SANBOX_INVENTORY")
                     or (HERE.parent.parent.parent / "devops" / "servers" / "neral-sanbox" / "inventory.env"))
     if not inv_path.is_file():
         die("нет inventory.env (NERAL_SANBOX_INVENTORY) — см. devops/servers/neral-sanbox/inventory.env.example", 2)
     state_dir = Path(os.environ.get("YC_VM_STATE_DIR") or os.path.expanduser("~/.local/state/neral-yc-vm"))
-    cmd = argv[1] if len(argv) > 1 else ""
-    aid = argv[2] if len(argv) > 2 else ""
-    if cmd in ("create", "status", "start", "destroy", "find") and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", aid or ""):
-        die("assignment_id: 1–64 символа [A-Za-z0-9._-], без слэшей и пробелов", 2)
-    if cmd == "create":
-        deadline_s = argv[3] if len(argv) > 3 else ""
-        if not re.fullmatch(r"\d{9,12}", deadline_s):
-            die(f"{aid}: vm_deadline должен быть unix-временем (UTC), получено «{deadline_s}»", 2)
+    args = parse_args(argv[1:])
+    aid = getattr(args, "assignment_id", "")
+    if aid and not (AID_RE.fullmatch(aid) and aid == aid.lower()):
+        die("assignment_id: 1–64 символа [a-z0-9._-] в нижнем регистре (имя/метки YC)", 2)
+    if args.cmd == "create" and not re.fullmatch(r"\d{9,12}", args.vm_deadline):
+        die("vm_deadline должен быть unix-временем (UTC) удаления ВМ", 2)
     try:
         inv = load_inventory(inv_path)
     except OSError as e:
@@ -524,24 +690,23 @@ def main(argv: list[str]) -> int:
     cfg = check_inv(inv)
     try:
         with yc_session(cfg) as home:
-            if cmd == "create":
-                return cmd_create(run, home, cfg, state_dir, aid, int(deadline_s),
-                                  argv[4] if len(argv) > 4 else ZONE_DEFAULT)
-            if cmd == "status":
-                return cmd_status(run, home, cfg, state_dir, aid)
-            if cmd == "start":
-                return cmd_start(run, home, cfg, state_dir, aid)
-            if cmd == "destroy":
-                return cmd_destroy(run, home, cfg, state_dir, aid)
-            if cmd == "find":
-                return cmd_find(run, home, cfg, state_dir, aid)
-            if cmd == "list":
+            check_folder(run, home, cfg)          # каталог = neral-sanbox, до любых обращений к ВМ
+            with locked(state_dir, aid):
+                if args.cmd == "create":
+                    return cmd_create(run, home, cfg, state_dir, aid, int(args.vm_deadline), args.zone)
+                if args.cmd == "status":
+                    return cmd_status(run, home, cfg, state_dir, aid)
+                if args.cmd == "start":
+                    return cmd_start(run, home, cfg, state_dir, aid)
+                if args.cmd == "destroy":
+                    return cmd_destroy(run, home, cfg, state_dir, aid)
                 return cmd_list(run, home, cfg)
     except YcVmError as e:
         die(str(e), e.code)
+    except json.JSONDecodeError:
+        die("state повреждён (не-JSON) — ручная сверка", 3)
     except OSError as e:
-        die(f"ошибка окружения ({type(e).__name__}): yc не запускается или ключ SA недоступен", 2)
-    print(__doc__.strip(), file=sys.stderr)
+        die(f"ошибка окружения ({type(e).__name__}): yc не запускается, ключ/state недоступны", 2)
     return 2
 
 
