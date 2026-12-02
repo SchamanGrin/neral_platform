@@ -5,23 +5,30 @@
 `default` с подсетями `ru-central1-a/d/e/f` и группой `task-vm`. Ответы операций — реалистичные: числовой
 `code` ошибки (8 = ResourceExhausted), `metadata.instance_id`, `--async` и последующий `operation get`.
 
-Проверяется контракт #5 и регрессии ревью 40dfaf1 (круг 1):
+Проверяется контракт #5 и регрессии ревью 40dfaf1/ce5a5d9 (круги 1–2):
 
 - успешный `create` (в теле запроса: preemptible, image-id, subnet-id и **ID** группы, metadata-options с
   disabled, labels, без service-account-id) и повтор при `ready` — без изменяющих вызовов;
 - потеря ответа Create (таймаут yc / не-JSON / процесс убит): **unknown (код 3), Create не повторяется** ни
-  сразу, ни вторым запуском; неизвестные ошибки CLI на Create — тоже unknown, не failed;
-- ВМ с меткой есть → усыновление; чужая ВМ (lab=foreign или чужой folder) не усыновляется, метки не пишутся;
-  две и больше → unknown без изменений; ноль при повторном create — unknown, без дубля;
+  сразу, ни вторым запуском; неизвестные ошибки CLI на Create — тоже unknown, не failed; неполный ответ
+  (только operation_id без instance_id, пустой JSON) — доступный идентификатор сохраняется, исход unknown;
+- ВМ с меткой есть → усыновление; чужая ВМ (lab=foreign, другой каталог, ВМ из state в чужом каталоге)
+  не усыновляется/не меняется, метки не пишутся; две и больше → unknown без изменений; ноль при
+  повторном create — unknown, без дубля;
 - `not enough resources` (числовой код 8 и словесный) → одна попытка в запасной зоне → `failed` (код 1);
-  запасная зона не выбирается по таймауту операции или произвольной ошибке;
-- `start`: перечитывает адрес, `not enough resources` → `stopped`; числовой ResourceExhausted в операции
-  start → `stopped`; просроченная ВМ не запускается; потеря ответа start → unknown;
+  запасная зона не выбирается по таймауту операции или произвольной ошибке; вторая сеть в каталоге —
+  отказ до Create;
+- `start`: перечитывает адрес, `not enough resources` → `stopped`; числовой ResourceExhausted в
+  **завершившейся операции** start → `stopped` (код 1) с категорией ошибки в state; просроченная ВМ
+  не запускается; потеря ответа start → unknown;
 - `destroy`: повтор безопасен, ошибка не стирает state, GET → 404 проверяется, ВМ без метки `lab=assignment`
   не удаляется; ВМ из state другого assignment (в чужом каталоге) не удаляется;
 - `status` не меняет state и не печатает адрес; `list` показывает метки и остаток до vm_deadline;
-- state: 600 с первого файла (включая временный), атомарность, fsync; каталог 700; запись под flock —
-  конкурентный процесс ждёт, а не теряет state; вывод не содержит адресов, ID, путей и сырого stderr.
+- state: 600 с первого файла (включая временный), атомарность, fsync; каталог 700; каталог внутри рабочей
+  копии git отклоняется до API; запись под flock — конкурентный процесс ждёт, а не теряет state;
+  ошибка записи state не глотается; вывод не содержит адресов, ID, путей и сырого stderr;
+- `--help` и разбор аргументов — до inventory/облака (завершается 0 без ключей); assignment_id —
+  ограничения имени ВМ YC (lowercase [a-z0-9-], длина с префиксом task- до 63).
 """
 
 import importlib.util
@@ -67,7 +74,8 @@ def load_vm(monkeypatch, tmp_path, keymod="a3_yc_vm"):
     # фиктивный каталог: сеть default, подсети a/d/e/f, группа task-vm (как ADR-038/A2)
     subnets = {z: f"sn-{z[-1]}" for z in ("ru-central1-a", "ru-central1-d", "ru-central1-e", "ru-central1-f")}
     cloud = {"seq": 100, "calls": [], "vms": {}, "ops": {}, "fail": None, "fail_n": 0, "op_fail": None,
-             "op_fail_n": 0, "zones_fail": set(), "subnets": subnets, "break_after": None}
+             "op_fail_n": 0, "zones_fail": set(), "subnets": subnets, "break_after": None,
+             "networks": None, "op_err": None}
 
     def opt(a, name):
         return a[a.index(name) + 1] if name in a else None
@@ -103,7 +111,11 @@ def load_vm(monkeypatch, tmp_path, keymod="a3_yc_vm"):
                 return json.dumps({"id": FOLDER, "name": "neral-sanbox", "cloud_id": CLOUD})
             return json.dumps({"id": OTHER_FOLDER, "name": "other-folder", "cloud_id": CLOUD})
         if a[:3] == ["vpc", "network", "list"]:
-            return json.dumps([{"id": "n-default", "name": "default", "folder_id": opt(a, "--folder-id")}])
+            # каталог neral-sanbox (ADR-038): единственная сеть — auto-созданная default;
+            # тест «две сети» подменяет список целиком через cloud['networks']
+            nets = cloud["networks"] if cloud["networks"] is not None else \
+                [{"id": "n-default", "name": "default", "folder_id": opt(a, "--folder-id")}]
+            return json.dumps(nets)
         if a[:3] == ["vpc", "subnet", "list"]:
             return json.dumps([{"id": sid, "name": f"default-{z}", "network_id": "n-default", "zone_id": z}
                                for z, sid in subnets.items()])
@@ -155,6 +167,10 @@ def load_vm(monkeypatch, tmp_path, keymod="a3_yc_vm"):
             v["status"] = "RUNNING"
             v["network_interfaces"][0]["primary_address"]["one_to_one_nat"]["address"] = PUB2
             op = {"id": f"op{cloud['seq'] + 1000}", "done": True}
+            if cloud["op_err"] == "start":
+                # операция start завершилась ошибкой (числовой код 8): ВМ осталась STOPPED
+                v["status"] = "STOPPED"
+                op["error"] = {"code": 8, "message": "quota exceeded"}
             cloud["ops"][op["id"]] = op
             return json.dumps(op)
         if a[:3] == ["compute", "instance", "delete"]:
@@ -180,6 +196,13 @@ def load_vm(monkeypatch, tmp_path, keymod="a3_yc_vm"):
 
 def cli(mod, *argv):
     return mod.main([sys.argv[0], *argv])
+
+
+def fakevm(id, name, zone="ru-central1-a", status="RUNNING", labels=None, ip=None, folder=FOLDER):
+    """ВМ для ручной раскладки каталога (усыновление/чужие ВМ): folder_id — как настоящий GET."""
+    ni = [{"primary_address": {"one_to_one_nat": {"address": ip}}} if ip else {}]
+    return {"id": id, "name": name, "folder_id": folder, "zone_id": zone, "status": status,
+            "created_at": "2026-12-02T12:00:00Z", "labels": labels or {}, "network_interfaces": ni}
 
 
 def state(tmp_path, aid=AID):
@@ -271,10 +294,20 @@ def test_create_expired_deadline_rejected(monkeypatch, tmp_path, capsys):
     assert_safe(shown(capsys), tmp_path)
 
 
-def test_create_rejects_uppercase_aid(monkeypatch, tmp_path):
+def test_create_rejects_uppercase_aid(monkeypatch, tmp_path, capsys):
+    """assignment_id не проходит ограничения имени ВМ YC — отказ до API (инвентарь/облако не читаются)."""
     mod, cloud = load_vm(monkeypatch, tmp_path)
-    assert code_of(lambda: cli(mod, "create", "AS01", str(DEADLINE))) == 2
+    # конфиг/инвентарь недоступны: если бы проверка шла после чтения inventory, тест бы упал с кодом 2 иным
+    for bad in ("AS01", "a.b", "a_b", "-ab", "ab-", "ab--cd--ef--gh--ij--kl--mn--op--qr--st--uv--wx--yz01x"):
+        inv = Path(os.environ["NERAL_SANBOX_INVENTORY"])
+        saved = inv.read_text()
+        inv.write_text("")                       # инвентарь пуст: аргументы обязаны отработать до него
+        try:
+            assert code_of(lambda: cli(mod, "create", bad, str(DEADLINE))) == 2, bad
+        finally:
+            inv.write_text(saved)
     assert not cloud["calls"]
+    assert_safe(shown(capsys), tmp_path)
 
 
 # --- create: потеря ответа
@@ -342,13 +375,62 @@ def test_create_state_failed_no_vm_is_unknown_on_retry(monkeypatch, tmp_path, ca
     assert state(tmp_path)["status"] == "unknown"
 
 
+# --- create: неполный/пустой ответ
+
+def test_create_op_id_only_response(monkeypatch, tmp_path, capsys):
+    """В ответе Create только operation_id (instance_id нет): известный operation_id сохраняется,
+    исход — unknown (ВМ может существовать), Create не повторяется."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    real_run = mod.run
+
+    def op_only_create(cmd, home, timeout=None):
+        cloud["calls"].append(list(cmd))
+        if cmd[1:4] == ["compute", "instance", "create"]:
+            return json.dumps({"id": "op99", "done": False})
+        return real_run(cmd, home)
+
+    monkeypatch.setattr(mod, "run", op_only_create)
+    assert code_of(lambda: cli(mod, "create", AID, str(DEADLINE))) == 3
+    st = state(tmp_path)
+    assert st["status"] == "unknown" and st["operation_id"] == "op99" and "vm_id" not in st
+    assert not cloud["vms"]
+    monkeypatch.setattr(mod, "run", real_run)
+    cloud["calls"].clear()
+    assert code_of(lambda: cli(mod, "create", AID, str(DEADLINE))) == 3   # повтор запрещён
+    assert not any(c[1:4] == ["compute", "instance", "create"] for c in cloud["calls"])
+    assert "op99" not in shown(capsys)
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_create_empty_json_response(monkeypatch, tmp_path, capsys):
+    """Пустой ответ Create (yc вернул пустой stdout/JSON null) — unknown без исключений/трейсбека,
+    известные идентификаторы (здесь — нет) не выдумываются, Create не повторяется."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    real_run = mod.run
+
+    def empty_create(cmd, home, timeout=None):
+        cloud["calls"].append(list(cmd))
+        if cmd[1:4] == ["compute", "instance", "create"]:
+            return ""
+        return real_run(cmd, home)
+
+    monkeypatch.setattr(mod, "run", empty_create)
+    assert code_of(lambda: cli(mod, "create", AID, str(DEADLINE))) == 3
+    assert state(tmp_path)["status"] == "unknown"
+    monkeypatch.setattr(mod, "run", real_run)
+    cloud["calls"].clear()
+    assert code_of(lambda: cli(mod, "create", AID, str(DEADLINE))) == 3
+    assert not any(c[1:4] == ["compute", "instance", "create"] for c in cloud["calls"])
+    out = shown(capsys)
+    assert "Traceback" not in out
+    assert_safe(out, tmp_path)
+
+
 # --- create: усыновление
 def test_create_adopts_vm_with_label(monkeypatch, tmp_path, capsys):
     """ВМ с меткой assignment_id есть (Create потерян, state пуст) → усыновление, дописывание меток, без Create."""
     mod, cloud = load_vm(monkeypatch, tmp_path)
-    cloud["vms"]["vm9"] = {"id": "vm9", "name": f"task-{AID}", "zone_id": "ru-central1-a", "status": "RUNNING",
-                           "created_at": "2026-12-02T12:00:00Z", "labels": {"lab": "assignment", "assignment_id": AID},
-                           "network_interfaces": [{"primary_address": {"one_to_one_nat": {"address": PUB1}}}]}
+    cloud["vms"]["vm9"] = fakevm("vm9", f"task-{AID}", labels={"lab": "assignment", "assignment_id": AID}, ip=PUB1)
     assert cli(mod, "create", AID, str(DEADLINE)) == 0
     assert not any(c[1:4] == ["compute", "instance", "create"] for c in cloud["calls"])
     assert any(c[1:4] == ["compute", "instance", "add-labels"] for c in cloud["calls"])
@@ -361,9 +443,8 @@ def test_create_adopts_vm_with_label(monkeypatch, tmp_path, capsys):
 def test_create_adopt_keeps_existing_deadline(monkeypatch, tmp_path, capsys):
     """Усыновление не продлевает существующий vm_deadline ВМ аргументом create."""
     mod, cloud = load_vm(monkeypatch, tmp_path)
-    cloud["vms"]["vm9"] = {"id": "vm9", "name": f"task-{AID}", "zone_id": "ru-central1-a", "status": "RUNNING",
-                           "labels": {"lab": "assignment", "assignment_id": AID, "vm_deadline": "1"},
-                           "network_interfaces": [{"primary_address": {"one_to_one_nat": {"address": PUB1}}}]}
+    cloud["vms"]["vm9"] = fakevm("vm9", f"task-{AID}",
+                                labels={"lab": "assignment", "assignment_id": AID, "vm_deadline": "1"}, ip=PUB1)
     assert code_of(lambda: cli(mod, "create", AID, str(DEADLINE))) == 0 or True
     # существующий deadline=1 давно истёк — ВМ просрочена, но create усыновляет и не переписывает метку
     assert cloud["vms"]["vm9"]["labels"].get("vm_deadline") == "1"
@@ -373,9 +454,7 @@ def test_create_adopt_keeps_existing_deadline(monkeypatch, tmp_path, capsys):
 def test_create_refuses_foreign_lab_vm(monkeypatch, tmp_path, capsys):
     """ВМ с assignment_id, но lab=foreign — не усыновляется, метки не перезаписываются."""
     mod, cloud = load_vm(monkeypatch, tmp_path)
-    cloud["vms"]["vm8"] = {"id": "vm8", "name": "task-foreign", "zone_id": "ru-central1-a", "status": "RUNNING",
-                           "labels": {"lab": "foreign", "assignment_id": AID},
-                           "network_interfaces": [{"primary_address": {"one_to_one_nat": {"address": PUB1}}}]}
+    cloud["vms"]["vm8"] = fakevm("vm8", "task-foreign", labels={"lab": "foreign", "assignment_id": AID}, ip=PUB1)
     assert code_of(lambda: cli(mod, "create", AID, str(DEADLINE))) == 3
     assert cloud["vms"]["vm8"]["labels"] == {"lab": "foreign", "assignment_id": AID}
     assert not any(c[1:4] == ["compute", "instance", "create"] for c in cloud["calls"])
@@ -387,20 +466,68 @@ def test_create_wrong_folder_rejected(monkeypatch, tmp_path, capsys):
     """YC_FOLDER_ID другого каталога (имя не neral-sanbox) — отказ до обращений к ВМ."""
     mod, cloud = load_vm(monkeypatch, tmp_path)
     inv = Path(os.environ["NERAL_SANBOX_INVENTORY"])
-    inv.write_text(inv.read_text().replace(FOLDER, OTHER_FOLDER))
-    assert code_of(lambda: cli(mod, "create", AID, str(DEADLINE))) == 2
-    assert not any(c[1:4] == ["compute", "instance"] for c in cloud["calls"] if c[3] != "list")
+    saved = inv.read_text()
+    inv.write_text(saved.replace(FOLDER, OTHER_FOLDER))
+    try:
+        assert code_of(lambda: cli(mod, "create", AID, str(DEADLINE))) == 2
+    finally:
+        inv.write_text(saved)
     assert not any(c[1:4] == ["compute", "instance", "create"] for c in cloud["calls"])
     assert state(tmp_path) is None
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_create_refuses_vm_in_foreign_folder(monkeypatch, tmp_path, capsys):
+    """ВМ с нашими метками, но folder_id другого каталога (SA получил права шире профиля) —
+    не усыновляется, метки не пишутся."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    cloud["vms"]["vm7"] = fakevm("vm7", f"task-{AID}", folder=OTHER_FOLDER,
+                                labels={"lab": "assignment", "assignment_id": AID}, ip=PUB1)
+    assert code_of(lambda: cli(mod, "create", AID, str(DEADLINE))) == 3
+    assert cloud["vms"]["vm7"]["labels"] == {"lab": "assignment", "assignment_id": AID}
+    assert not any(c[1:4] == ["compute", "instance", "create"] for c in cloud["calls"])
+    st = state(tmp_path)
+    assert st["status"] == "unknown" and st.get("vm_id") is None
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_start_refuses_vm_in_foreign_folder(monkeypatch, tmp_path, capsys):
+    """state указывает на ВМ с нашими метками, но в другом каталоге — не запускается."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    cloud["vms"]["vm7"] = fakevm("vm7", f"task-{AID}", folder=OTHER_FOLDER, status="STOPPED",
+                                labels={"lab": "assignment", "assignment_id": AID, "vm_deadline": str(DEADLINE)})
+    set_state(tmp_path, {"vm_id": "vm7", "vm_deadline": DEADLINE, "status": "stopped"})
+    assert code_of(lambda: cli(mod, "start", AID)) == 1
+    assert cloud["vms"]["vm7"]["status"] == "STOPPED"
+
+
+def test_destroy_refuses_vm_in_foreign_folder(monkeypatch, tmp_path, capsys):
+    """state указывает на ВМ с нашими метками, но в другом каталоге — не удаляется."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    cloud["vms"]["vm7"] = fakevm("vm7", f"task-{AID}", folder=OTHER_FOLDER,
+                                labels={"lab": "assignment", "assignment_id": AID, "vm_deadline": str(DEADLINE)})
+    set_state(tmp_path, {"vm_id": "vm7", "vm_deadline": DEADLINE, "status": "ready"})
+    assert code_of(lambda: cli(mod, "destroy", AID)) == 1
+    assert "vm7" in cloud["vms"]
+
+
+def test_create_two_networks_rejected(monkeypatch, tmp_path, capsys):
+    """В каталоге не одна сеть (квота/расширение A2) — Create не выполняется: единственность default
+    обязательна, вторая сеть не игнорируется."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    cloud["networks"] = [{"id": "n-default", "name": "default", "folder_id": FOLDER},
+                         {"id": "n-other", "name": "other-net", "folder_id": FOLDER}]
+    assert code_of(lambda: cli(mod, "create", AID, str(DEADLINE))) == 2
+    assert not any(c[1:4] == ["compute", "instance", "create"] for c in cloud["calls"])
+    assert state(tmp_path)["status"] == "creating"      # только status creating, записанный до net_ids
     assert_safe(shown(capsys), tmp_path)
 
 
 def test_create_two_vms_with_label_is_unknown_no_changes(monkeypatch, tmp_path, capsys):
     mod, cloud = load_vm(monkeypatch, tmp_path)
     for i in (1, 2):
-        cloud["vms"][f"vm{i}"] = {"id": f"vm{i}", "name": f"task-{AID}-{i}", "zone_id": "ru-central1-a",
-                                  "status": "RUNNING", "labels": {"lab": "assignment", "assignment_id": AID},
-                                  "network_interfaces": []}
+        cloud["vms"][f"vm{i}"] = fakevm(f"vm{i}", f"task-{AID}-{i}",
+                                        labels={"lab": "assignment", "assignment_id": AID})
     assert code_of(lambda: cli(mod, "create", AID, str(DEADLINE))) == 3
     assert not changing(cloud)
     assert state(tmp_path)["status"] == "unknown"
@@ -521,12 +648,28 @@ def test_start_lost_response_is_unknown(monkeypatch, tmp_path, capsys):
     assert_safe(shown(capsys), tmp_path)
 
 
+def test_start_op_async_error_numeric_code_is_stopped(monkeypatch, tmp_path, capsys):
+    """Завершившаяся операция start с числовым error.code=8 (ResourceExhausted) при STOPPED:
+    stopped/last_error=категория, код 1 — категория API не теряется (не код 2 без категории)."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    assert cli(mod, "create", AID, str(DEADLINE)) == 0
+    v = next(iter(cloud["vms"].values()))
+    v["status"] = "STOPPED"
+    cloud["op_err"] = "start"
+    assert code_of(lambda: cli(mod, "start", AID)) == 1
+    st = state(tmp_path)
+    assert st["status"] == "stopped"
+    assert "not enough resources" in st["last_error"]      # категория API сохранена в state
+    assert "not enough resources" in shown(capsys)
+    assert cloud["vms"][st["vm_id"]]["status"] == "STOPPED"
+    assert_safe(shown(capsys), tmp_path)
+
+
 def test_start_refuses_foreign_vm(monkeypatch, tmp_path, capsys):
     """ВМ из state с метками чужого assignment — не запускается."""
     mod, cloud = load_vm(monkeypatch, tmp_path)
-    cloud["vms"]["vm8"] = {"id": "vm8", "name": "task-other", "zone_id": "ru-central1-a", "status": "STOPPED",
-                           "labels": {"lab": "assignment", "assignment_id": "other"},
-                           "network_interfaces": []}
+    cloud["vms"]["vm8"] = fakevm("vm8", "task-other", status="STOPPED",
+                                labels={"lab": "assignment", "assignment_id": "other"})
     set_state(tmp_path, {"vm_id": "vm8", "vm_deadline": DEADLINE, "status": "stopped"})
     assert code_of(lambda: cli(mod, "start", AID)) == 1
     assert cloud["vms"]["vm8"]["status"] == "STOPPED"
@@ -570,8 +713,7 @@ def test_destroy_error_keeps_state(monkeypatch, tmp_path, capsys):
 def test_destroy_refuses_foreign_vm(monkeypatch, tmp_path, capsys):
     """ВМ с assignment_id, но без lab=assignment (подмена метки) — не удаляется."""
     mod, cloud = load_vm(monkeypatch, tmp_path)
-    cloud["vms"]["vm8"] = {"id": "vm8", "name": "task-foreign", "zone_id": "ru-central1-a", "status": "RUNNING",
-                           "labels": {"assignment_id": AID}, "network_interfaces": []}
+    cloud["vms"]["vm8"] = fakevm("vm8", "task-foreign", labels={"assignment_id": AID})
     set_state(tmp_path, {"vm_id": "vm8", "vm_deadline": DEADLINE, "status": "ready"})
     assert code_of(lambda: cli(mod, "destroy", AID)) == 1
     assert "vm8" in cloud["vms"]
@@ -580,9 +722,7 @@ def test_destroy_refuses_foreign_vm(monkeypatch, tmp_path, capsys):
 def test_destroy_refuses_vm_of_other_assignment(monkeypatch, tmp_path, capsys):
     """state указывает на ВМ другого assignment (из чужого каталога/задания) — не удаляется."""
     mod, cloud = load_vm(monkeypatch, tmp_path)
-    cloud["vms"]["vm8"] = {"id": "vm8", "name": "task-other", "zone_id": "ru-central1-a", "status": "RUNNING",
-                           "labels": {"lab": "assignment", "assignment_id": "other-aid"},
-                           "network_interfaces": []}
+    cloud["vms"]["vm8"] = fakevm("vm8", "task-other", labels={"lab": "assignment", "assignment_id": "other-aid"})
     set_state(tmp_path, {"vm_id": "vm8", "vm_deadline": DEADLINE, "status": "ready"})
     assert code_of(lambda: cli(mod, "destroy", AID)) == 1
     assert "vm8" in cloud["vms"]
@@ -625,14 +765,11 @@ def test_status_after_destroy(monkeypatch, tmp_path, capsys):
 
 def test_list_labels_and_deadline(monkeypatch, tmp_path, capsys):
     mod, cloud = load_vm(monkeypatch, tmp_path)
-    cloud["vms"]["vm1"] = {"id": "vm1", "name": "task-a1", "zone_id": "ru-central1-a", "status": "RUNNING",
-                           "labels": {"lab": "assignment", "assignment_id": "a1", "vm_deadline": str(10**12)},
-                           "network_interfaces": []}
-    cloud["vms"]["vm2"] = {"id": "vm2", "name": "task-old", "zone_id": "ru-central1-d", "status": "STOPPED",
-                           "labels": {"lab": "assignment", "assignment_id": "old", "vm_deadline": "1"},
-                           "network_interfaces": []}
-    cloud["vms"]["vm3"] = {"id": "vm3", "name": "someone-else", "zone_id": "ru-central1-a", "status": "RUNNING",
-                           "labels": {}, "network_interfaces": []}
+    cloud["vms"]["vm1"] = fakevm("vm1", "task-a1", labels={"lab": "assignment", "assignment_id": "a1",
+                                                          "vm_deadline": str(10**12)})
+    cloud["vms"]["vm2"] = fakevm("vm2", "task-old", zone="ru-central1-d", status="STOPPED",
+                                labels={"lab": "assignment", "assignment_id": "old", "vm_deadline": "1"})
+    cloud["vms"]["vm3"] = fakevm("vm3", "someone-else", labels={})
     assert cli(mod, "list") == 0
     out = shown(capsys)
     assert "task-a1" in out and "task-old" in out and "someone-else" in out
@@ -727,12 +864,60 @@ def test_zone_flag_only_main_zone(monkeypatch, tmp_path, capsys):
 def test_bad_args_rejected_before_api(monkeypatch, tmp_path, capsys):
     mod, cloud = load_vm(monkeypatch, tmp_path)
     monkeypatch.setattr(mod.time, "time", lambda: NOW)
-    for bad in ("create a/b 1796245046", "create as01 not-a-number", "create 1796245046", "status", "", "find x", "create"):
+    for bad in ("create as01 not-a-number", "create 1796245046", "status", "", "find x", "create"):
         with pytest.raises(SystemExit) as exc:
             mod.main([sys.argv[0], *bad.split()])
-        assert exc.value.code in (1, 2), bad     # пустой assignment_id → 1 (expired/отказ), мусор → 2
+        assert exc.value.code in (1, 2), bad     # мусор → 2, статус без state → 1 (аргументы валидны)
     assert not any(c[1:4] == ["compute", "instance", "create"] for c in cloud["calls"])  # Create не отправлялся
     assert_safe(shown(capsys), tmp_path)
+
+
+def test_help_exits_zero_without_inventory(monkeypatch, tmp_path, capsys):
+    """--help/разбор аргументов до inventory: завершается 0 без ключей и обращения к облаку."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    monkeypatch.delenv("NERAL_SANBOX_INVENTORY", raising=False)
+    with pytest.raises(SystemExit) as exc:
+        mod.main([sys.argv[0], "--help"])
+    assert exc.value.code == 0
+    out = shown(capsys)
+    assert "usage" in out and "create" in out
+    assert not cloud["calls"]
+    # инвентарь отсутствует — но --help уже отработал; дальше без аргументов — ошибка argparse (2), не трейс
+    with pytest.raises(SystemExit) as exc2:
+        mod.main([sys.argv[0]])
+    assert exc2.value.code == 2
+    assert not cloud["calls"]
+
+
+def test_state_dir_inside_git_rejected(monkeypatch, tmp_path, capsys):
+    """YC_VM_STATE_DIR внутри рабочей копии git — отказ до обращения к API (адрес ВМ в state не должен
+    попасть в репозиторий), без вывода путей."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    # рабочая копия git в tmp: .git (файл-ссылка или каталог — оба варианта)
+    wt = tmp_path / "worktree"
+    (wt / "sub").mkdir(parents=True)
+    (wt / ".git").write_text("gitdir: /tmp/nowhere\n")
+    monkeypatch.setenv("YC_VM_STATE_DIR", str(wt / "sub" / "state"))
+    assert code_of(lambda: cli(mod, "create", AID, str(DEADLINE))) == 2
+    assert not cloud["calls"]                           # API не вызывался: отказ до yc
+    out = shown(capsys)
+    assert "git" in out and str(wt) not in out
+    # каталог-ссылка .git не остаётся ловушкой для внешнего каталога
+    monkeypatch.setenv("YC_VM_STATE_DIR", str(tmp_path / "outside"))
+    (tmp_path / "outside").mkdir(exist_ok=True)
+    real_run = mod.run
+    calls = []
+
+    def first_calls_then_real(cmd, home, timeout=None):
+        calls.append(list(cmd))
+        return real_run(cmd, home)
+
+    monkeypatch.setattr(mod, "run", first_calls_then_real)
+    assert code_of(lambda: cli(mod, "status", AID)) == 1   # state нет — 1; главное: не отказ по state-dir
+    assert any(c[1:4] == ["resource-manager", "folder", "get"] for c in calls)  # yc вызывался — фильтр не сработал
+    (wt / ".git").unlink()                                 # .git убран — тот же путь теперь допустим
+    monkeypatch.setenv("YC_VM_STATE_DIR", str(wt / "sub" / "state"))
+    assert code_of(lambda: cli(mod, "status", AID)) == 1   # отказ за отсутствием state, не из-за git
 
 
 def test_run_timeout_raises_not_hang(monkeypatch, tmp_path):
