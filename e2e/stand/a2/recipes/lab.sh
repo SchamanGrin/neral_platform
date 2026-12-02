@@ -9,6 +9,9 @@
 # каталог регрессии lab в e2e (R17); пока тестов нет — run без --regression пропустит его со строкой skip
 REG_DIR=tests/lab
 
+# venv с clickhouse-driver переживает смену ветки в сессии: prepare в круге test не вызывается
+KEEP=(.venv)
+
 prepare() {
   python3 -m venv .venv
   .venv/bin/pip install -q clickhouse-driver==0.2.9
