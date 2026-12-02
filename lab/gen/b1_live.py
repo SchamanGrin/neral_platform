@@ -134,6 +134,10 @@ def norm(v) -> str:
         return v.strftime(schema.TS_FORMAT)
     if isinstance(v, date):
         return v.isoformat()
+    if isinstance(v, Decimal):
+        # деньги контракта — 2 знака: driver может вернуть Decimal без хвостового нуля
+        # («123.4» из «123.40»), отпечаток — по контрактному виду
+        return f"{v.quantize(Decimal('0.01')):f}"
     return str(v)
 
 
@@ -181,8 +185,9 @@ def sql_metrics(client, first: str, last: str) -> dict:
                     f"FROM {DB}.raw_order_item WHERE order_id IN ({completed_ids})")
     completed = q(f"SELECT count() FROM {DB}.raw_order WHERE status = 'completed' "
                   f"AND toDate(ordered_at) {in_period}")
-    cogs = qd(q(f"SELECT sum(toDecimal128(unit_cost, 2) * qty) FROM {DB}.raw_order_item "
-                f"WHERE order_id IN ({completed_ids})"))
+    cogs = qd(q(f"SELECT sum(toDecimal128(p.unit_cost, 2) * i.qty) FROM {DB}.raw_order_item i "
+                f"JOIN {DB}.raw_product p ON i.product_id = p.product_id "
+                f"WHERE i.order_id IN ({completed_ids})"))
     refunds = (
         qd(q(f"SELECT sum(amount) FROM {DB}.raw_refund WHERE order_id IS NOT NULL AND order_id IN "
              f"(SELECT order_id FROM {DB}.raw_order WHERE toDate(ordered_at) {in_period})"))
