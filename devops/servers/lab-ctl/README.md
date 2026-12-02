@@ -53,7 +53,8 @@ python3 -I stand/a2/a2.py ctl-infra                     # группа lab-ctl: 
 python3 -I stand/a2/a2.py ctl-create "$state"           # заказать ВМ lab-ctl (уже с именем — уборщик не тронет)
 python3 -I stand/a2/a2.py ctl-wait "$state" 600         # ждать active/on и публичный адрес; адрес — в $state/ip
 ssh -i "$KEYS_DIR/$LAB_CTL_KEY_FILE" e2e@"$(cat "$state/ip")" \
-  "sudo LAB_CTL_SSH_FROM=$LAB_CTL_SSH_FROM bash -s" < ../devops/servers/lab-ctl/setup.sh   # повтор безопасен
+  'sudo LAB_CTL_SSH_FROM=<адрес владельца> bash -c "$(cat)"' < ../devops/servers/lab-ctl/setup.sh   # повтор безопасен
+# (адрес владельца подставить из inventory.env; скрипт — аргументом, не `bash -s`: apt-get иначе съедает stdin)
 python3 -I stand/a2/a2.py status                        # lab-ctl в списке; stand.sh reap её не удаляет
 ```
 

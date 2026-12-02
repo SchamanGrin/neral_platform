@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Идемпотентная настройка управляющей ВМ lab-ctl (под root, повторный запуск безопасен и ничего не меняет).
 # Запуск с машины разработки (значения — inventory.env, вне git; адрес ВМ — из state после a2.py ctl-create):
-#   ssh -i "$KEYS_DIR/$LAB_CTL_KEY_FILE" e2e@<адрес ВМ> "sudo LAB_CTL_SSH_FROM=<адрес владельца> bash -s" < setup.sh
+#   ssh -i "$KEYS_DIR/$LAB_CTL_KEY_FILE" e2e@<адрес ВМ> 'sudo LAB_CTL_SSH_FROM=<адрес владельца> bash -c "$(cat)"' < setup.sh
+# Скрипт передаётся аргументом (`bash -c "$(cat)"`), а не через `bash -s`: иначе apt-get читает из того же stdin
+# остаток скрипта и обрывает его (проверено на ВМ, блок 2). Внутри скрипта stdin закрыт (`exec </dev/null`).
 # Секреты (ключ SA, токен Gitea, ssh-ключ заданий) скрипт не создаёт и не копирует — их вносит владелец
 # (README, «Что вносит владелец»). Сервисы — следующие issue; здесь только заготовки, выключенные.
 set -euo pipefail
+exec </dev/null
 export DEBIAN_FRONTEND=noninteractive
 
 # --- закреплённые версии и имена
@@ -55,7 +58,8 @@ SRC
   apt-get update -q
 fi
 if ! dpkg -s docker-ce >/dev/null 2>&1; then
-  DOCKER_PKG=$(apt-cache madison docker-ce | awk -v m="$DOCKER_MAJOR" -F'|' '$2 ~ "^5:"m"\\." {gsub(/ /, "", $2); print $2; exit}')
+  # версия 27.x из репозитория: apt-cache madison пишет поле версии с пробелами — убрать их до сравнения
+  DOCKER_PKG=$(apt-cache madison docker-ce | awk -v m="$DOCKER_MAJOR" -F'|' '{gsub(/ /, "", $2)} $2 ~ "^5:" m "\\." {print $2; exit}')
   [[ -n $DOCKER_PKG ]] || { echo "docker-ce ${DOCKER_MAJOR}.x нет в репозитории" >&2; exit 1; }
   apt-get install -y -q "docker-ce=$DOCKER_PKG" "docker-ce-cli=$DOCKER_PKG" containerd.io \
     docker-buildx-plugin docker-compose-plugin
@@ -79,11 +83,17 @@ fi
 systemctl enable docker >/dev/null 2>&1 || true
 systemctl is-active --quiet docker || systemctl start docker
 
-# --- yc CLI закреплённой версии (ставит в /usr/local/bin/yc)
-if ! command -v yc >/dev/null 2>&1 || [[ $(yc version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1) != "$YC_VERSION" ]]; then
+# --- yc CLI закреплённой версии. Установщик: версия — из CLI_VERSION (не из -v: так он молча ставит последнюю),
+# каталог — `-i`, `-n` — не трогать rc-файлы. После установки версия проверяется — иначе скрипт падает.
+YC_DIR=/usr/local/yandex-cloud
+YC_BIN=$YC_DIR/bin/yc
+yc_ver() { "$1" version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1; }
+if [[ $(yc_ver "$YC_BIN") != "$YC_VERSION" ]]; then
   curl -fsSL --retry 3 https://storage.yandexcloud.net/yandexcloud-yc/install.sh -o /tmp/yc-install.sh
-  bash /tmp/yc-install.sh -v "$YC_VERSION" >/dev/null
+  CLI_VERSION="$YC_VERSION" bash /tmp/yc-install.sh -i "$YC_DIR" -n >/dev/null
   rm -f /tmp/yc-install.sh
+  ln -sf "$YC_BIN" /usr/local/bin/yc
+  [[ $(yc_ver "$YC_BIN") == "$YC_VERSION" ]] || { echo "yc: ожидалась $YC_VERSION, установилась '$(yc_ver "$YC_BIN")'" >&2; exit 1; }
 fi
 
 # --- пользователь lab (сервисы, ssh-ключ заданий), без sudo; docker — через группу (Playwright в C4)
