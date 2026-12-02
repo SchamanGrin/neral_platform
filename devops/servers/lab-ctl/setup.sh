@@ -14,18 +14,31 @@ LAB_USER=lab
 LAB_HOME=/home/$LAB_USER
 : "${LAB_CTL_SSH_FROM:?нужен адрес владельца для ssh (inventory.env: LAB_CTL_SSH_FROM)}"
 
+# --- помощник: записать файл только если содержимое отличается (повторный запуск не трогает mtime и права)
+write_if_changed() {   # write_if_changed <файл> <права> <владелец> ; содержимое — stdin
+  local f=$1 mode=$2 owner=$3 tmp
+  tmp=$(mktemp "$(dirname "$f")/.lab-ctl.XXXXXX")
+  cat >"$tmp"
+  if [[ -f $f ]] && cmp -s "$f" "$tmp" && [[ $(stat -c '%a %U:%G' "$f") == "$mode $owner" ]]; then
+    rm -f "$tmp"; return 0
+  fi
+  chmod "$mode" "$tmp"; chown "$owner" "$tmp"; mv -f "$tmp" "$f"; return 1
+}
+
 # --- системные пакеты: python3, git, sqlite3, unattended-upgrades
 apt-get update -q
 apt-get install -y -q --no-install-recommends \
   python3 python3-venv python3-pip git sqlite3 ca-certificates curl gnupg jq rsync openssh-client \
   unattended-upgrades apt-listchanges
-cat >/etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+if write_if_changed /etc/apt/apt.conf.d/20auto-upgrades 644 root:root <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 EOF
-cat >/etc/apt/apt.conf.d/50lab-ctl-unattended <<'EOF'
+then :; fi   # rc=1 — файл создан/изменён, это не ошибка
+if write_if_changed /etc/apt/apt.conf.d/50lab-ctl-unattended 644 root:root <<'EOF'
 Unattended-Upgrade::Automatic-Reboot "false";
 EOF
+then :; fi   # rc=1 — файл создан/изменён, это не ошибка
 
 # --- Docker Engine + compose plugin закреплённой major-версии, из официального репозитория
 if ! apt-cache policy docker-ce 2>/dev/null | grep -q download.docker.com; then
@@ -51,27 +64,19 @@ fi
 # зеркала реестра (Docker Hub из РФ нестабилен) и ротация логов контейнеров — диск один; docker перезапускается
 # только если конфиг изменился (повторный запуск состояния не меняет)
 DOCKER_JSON=/etc/docker/daemon.json
-if ! cmp -s "$DOCKER_JSON" <<'JSON'
+if write_if_changed "$DOCKER_JSON" 644 root:root <<'JSON'
 {
   "registry-mirrors": ["https://mirror.gcr.io", "https://dockerhub.timeweb.cloud"],
   "log-driver": "local",
   "log-opts": { "max-size": "20m", "max-file": "3" }
 }
 JSON
-then
-  cat >"$DOCKER_JSON" <<'JSON'
-{
-  "registry-mirrors": ["https://mirror.gcr.io", "https://dockerhub.timeweb.cloud"],
-  "log-driver": "local",
-  "log-opts": { "max-size": "20m", "max-file": "3" }
-}
-JSON
+then :; else
   systemctl enable --now docker
   systemctl restart docker
-else
-  systemctl enable docker >/dev/null 2>&1 || true
-  systemctl is-active --quiet docker || systemctl start docker
 fi
+systemctl enable docker >/dev/null 2>&1 || true
+systemctl is-active --quiet docker || systemctl start docker
 
 # --- yc CLI закреплённой версии (ставит в /usr/local/bin/yc)
 if ! command -v yc >/dev/null 2>&1 || [[ $(yc version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1) != "$YC_VERSION" ]]; then
@@ -93,16 +98,19 @@ find /srv/lab/bin -type f -exec chmod 755 {} +
 
 # --- ssh только по ключу: пароль и root-вход запрещены; адрес владельца ограничивает группа безопасности
 install -m 0755 -d /etc/ssh/sshd_config.d
-cat >/etc/ssh/sshd_config.d/00-lab-ctl.conf <<'EOF'
+SSHD_CONF=/etc/ssh/sshd_config.d/00-lab-ctl.conf
+if write_if_changed "$SSHD_CONF" 644 root:root <<'EOF'
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin prohibit-password
 PubkeyAuthentication yes
 EOF
-sshd -t && systemctl reload-or-restart ssh
+then :; else
+  sshd -t && systemctl reload-or-restart ssh          # конфиг изменился — применяем; повтор — ничего не делает
+fi
 
 # --- ежедневная копия /srv/lab/state на самой ВМ (7 последних) + скрипт выноса копии (запускает владелец)
-cat >/usr/local/bin/lab-state-backup.sh <<'EOF'
+if write_if_changed /usr/local/bin/lab-state-backup.sh 755 root:root <<'EOF'
 #!/usr/bin/env bash
 # Ежедневная копия /srv/lab/state -> /srv/lab/archive/state-<дата>.tar.gz (владелец lab; хранятся 7 последних).
 set -euo pipefail
@@ -112,36 +120,48 @@ dest=/srv/lab/archive
 tar czf "$dest/state-$stamp.tar.gz" -C /srv/lab state
 ls -1t "$dest"/state-*.tar.gz 2>/dev/null | tail -n +8 | xargs -r rm -f --
 EOF
-chmod 755 /usr/local/bin/lab-state-backup.sh
-cat >/etc/cron.d/lab-state-backup <<'EOF'
+then :; fi   # rc=1 — создан/изменён, не ошибка
+if write_if_changed /etc/cron.d/lab-state-backup 644 root:root <<'EOF'
 17 4 * * * lab /usr/local/bin/lab-state-backup.sh
 EOF
-chown root:root /etc/cron.d/lab-state-backup
-chmod 644 /etc/cron.d/lab-state-backup
+then :; fi
 
-# --- заготовки systemd (выключены): таймеры reaper (A4) и опроса Gitea (C-трек); включают следующие issue
+# --- заготовки systemd (выключены): таймеры reaper (A4) и опроса Gitea (C-трек); наполняет и включает своя задача.
+# Юнит валиден (Type=oneshot, ExecStart=/bin/false), поэтому daemon-reload чист, а запуск ничего не делает.
 for u in lab-reaper lab-gitea-poll; do
-  install -m 0644 /dev/null "/etc/systemd/system/$u.service"
-  cat >"/etc/systemd/system/$u.service" <<UNIT
+  if write_if_changed "/etc/systemd/system/$u.service" 644 root:root <<UNIT
 [Unit]
-Description=lab-ctl: $u (заготовка, не включать до задачи A4/C-трек)
+Description=lab-ctl: $u (заготовка; ExecStart и расписание наполняет своя задача — A4 / C-трек)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
+Type=oneshot
 User=$LAB_USER
 Group=$LAB_USER
 WorkingDirectory=/srv/lab
-ExecStart=/srv/lab/bin/$u.sh
-Restart=on-failure
+ExecStart=/bin/false
 
 [Install]
 WantedBy=multi-user.target
 UNIT
+  then :; fi   # rc=1 — создан/изменён, не ошибка
+  if write_if_changed "/etc/systemd/system/$u.timer" 644 root:root <<UNIT
+[Unit]
+Description=lab-ctl: расписание $u (заготовка, не включена)
+
+[Timer]
+OnCalendar=hourly
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+UNIT
+  then :; fi
 done
 systemctl daemon-reload
-# заготовки не включены: ни enabled, ни active — проверка повторного запуска
-if systemctl is-enabled lab-reaper.service lab-gitea-poll.service 2>/dev/null | grep -q enabled; then
+# заготовки не включены: ни enabled, ни active — иначе повторный запуск не был бы «без изменений»
+if systemctl is-enabled lab-reaper.timer lab-gitea-poll.timer 2>/dev/null | grep -q enabled; then
   echo "заготовки systemd включены — это делает своя задача (A4, C-трек), не setup.sh" >&2
   exit 1
 fi
