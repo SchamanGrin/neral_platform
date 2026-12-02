@@ -29,7 +29,6 @@ YC_SA_KEY_FILE/YC_FOLDER_ID/YC_CLOUD_ID, `YC_VM_STATE_DIR` — каталог st
 ручная сверки (повторное создание запрещено). Ошибка не стирает state.
 """
 
-import importlib.util as _ilu
 import json
 import os
 import re
