@@ -31,7 +31,7 @@
 
 | Что | Где | Переменная inventory |
 | --- | --- | --- |
-| Закрытый ssh-ключ `lab-ctl` | машина разработки, `KEYS_DIR` | `LAB_CTL_KEY_FILE`; открытая часть — в кабинете A2 под именем `LAB_CTL_SSH_KEY` (`neral-lab-ctl-vm`) |
+| Закрытый ssh-ключ для входа на `lab-ctl` | машина разработки, `KEYS_DIR` | по умолчанию — тестовый ключ стенда (`VM_KEY_FILE` из `servers/a2-test`, в кабинете — `neral-e2e-test-vm`); отдельный ключ — `LAB_CTL_KEY_FILE` + `LAB_CTL_SSH_KEY` (`neral-lab-ctl-vm`), только после внесения владельцем |
 | Ключ сервисного аккаунта YC (`compute.editor`, `vpc.publicAdmin`, `vpc.securityGroups.admin` на каталог `neral-sanbox`) | на ВМ: `~lab/.secrets/sa-lab-ctl.json` | `LAB_CTL_YC_SA_KEY_FILE` (на ВМ — как `YC_SA_KEY_FILE`) |
 | Admin-токен Gitea | на ВМ: `~lab/.secrets/gitea-admin-token` | `LAB_CTL_GITEA_TOKEN_FILE` |
 | Ключ API проекта A2, ssh-ключ тестовых ВМ | как у `servers/a2-test` | `A2_TEST_INVENTORY` |
@@ -40,6 +40,9 @@ ssh-ключ, которым `lab-ctl` заходит на ВМ заданий, 
 закрытая часть ВМ не покидает; открытая — в `metadata` ВМ заданий. `setup.sh` секреты не создаёт и не копирует.
 
 ## Создание и настройка с нуля
+
+Ключ ssh по умолчанию — тестовый `neral-e2e-test-vm` (умолчание `a2.py`), поэтому `LAB_CTL_KEY_FILE` ниже —
+это `VM_KEY_FILE` из `servers/a2-test/inventory.env`, пока владелец не внесёт отдельный ключ.
 
 ```bash
 cd <корень монорепо>/e2e
@@ -64,6 +67,9 @@ python3 -I stand/a2/a2.py status                        # lab-ctl в списк�
 
 ## Известные ограничения
 
+- **Допущение (решение ведущего):** пользователь `lab` состоит в группе `docker` — это нужно для Playwright в C4
+  и равносильно правам root на этой ВМ (доступ к docker-socket). Допустимо, потому что `lab-ctl` — Trusted-машина:
+  код кандидата здесь не исполняется, он идёт только в контейнеры платформы на ВМ задания.
 - Группа `default` A2 пропускает входящие от ВМ тенанта: ВМ заданий в YC её не касаются, но `lab-ctl` видна другим ВМ
   проекта `Neral_test` по внутренним портам. Доступные извне порты определены группой `lab-ctl`.
 - Группа безопасности допускает ssh только с одного адреса (`LAB_CTL_SSH_FROM`); смена адреса владельца —
