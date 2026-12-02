@@ -63,8 +63,10 @@ if ! dpkg -s docker-ce >/dev/null 2>&1; then
   [[ -n $DOCKER_PKG ]] || { echo "docker-ce ${DOCKER_MAJOR}.x нет в репозитории" >&2; exit 1; }
   apt-get install -y -q "docker-ce=$DOCKER_PKG" "docker-ce-cli=$DOCKER_PKG" containerd.io \
     docker-buildx-plugin docker-compose-plugin
-  apt-mark hold docker-ce docker-ce-cli >/dev/null
 fi
+# закрепление major-версии — всегда, а не только при установке: apt-mark hold идемпотентен, без него unattended-upgrades
+# увёл бы docker на 28/29-x (в репозитории noble они уже есть)
+apt-mark hold docker-ce docker-ce-cli >/dev/null
 # зеркала реестра (Docker Hub из РФ нестабилен) и ротация логов контейнеров — диск один; docker перезапускается
 # только если конфиг изменился (повторный запуск состояния не меняет)
 DOCKER_JSON=/etc/docker/daemon.json
