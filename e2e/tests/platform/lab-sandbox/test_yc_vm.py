@@ -75,7 +75,7 @@ def load_vm(monkeypatch, tmp_path, keymod="a3_yc_vm"):
     subnets = {z: f"sn-{z[-1]}" for z in ("ru-central1-a", "ru-central1-d", "ru-central1-e", "ru-central1-f")}
     cloud = {"seq": 100, "calls": [], "vms": {}, "ops": {}, "fail": None, "fail_n": 0, "op_fail": None,
              "op_fail_n": 0, "zones_fail": set(), "subnets": subnets, "break_after": None,
-             "networks": None, "op_err": None}
+             "networks": None, "op_err": None, "empty_resp": None, "op_no_id": None}
 
     def opt(a, name):
         return a[a.index(name) + 1] if name in a else None
@@ -160,6 +160,10 @@ def load_vm(monkeypatch, tmp_path, keymod="a3_yc_vm"):
             return json.dumps(op)
         if a[:3] == ["compute", "instance", "start"]:
             v = cloud["vms"][opt(a, "--id")]
+            if cloud["empty_resp"] == "start":
+                return ""                       # yc вернул пусто/null — не-объект вместо операции
+            if cloud["op_no_id"] == "start":
+                return json.dumps({"done": False})   # объект без id — без AttributeError
             if cloud["op_fail"] == "start":
                 raise mod.YcVmError(mod.cli_error(cmd, 1, "code = 8\n…not enough resources", ""))
             if cloud["break_after"] == "start":
@@ -174,11 +178,21 @@ def load_vm(monkeypatch, tmp_path, keymod="a3_yc_vm"):
             cloud["ops"][op["id"]] = op
             return json.dumps(op)
         if a[:3] == ["compute", "instance", "delete"]:
+            vid = opt(a, "--id")
+            if cloud["empty_resp"] == "delete":
+                return ""                       # yc вернул пусто/null — ВМ остаётся
+            if cloud["op_no_id"] == "delete":
+                return json.dumps({"done": False})
             if cloud["break_after"] == "delete":
-                cloud["vms"].pop(opt(a, "--id"))
+                cloud["vms"].pop(vid)
                 return "GARBAGE-NOT-JSON"
-            cloud["vms"].pop(opt(a, "--id"))
-            op = {"id": f"op{cloud['seq'] + 2000}", "done": True}
+            if cloud["op_err"] == "delete":
+                # операция delete завершилась отказом (числовой код 9) — ВМ осталась
+                op = {"id": f"op{cloud['seq'] + 2000}", "done": True,
+                      "error": {"code": 9, "message": "failed precondition"}}
+            else:
+                cloud["vms"].pop(vid)
+                op = {"id": f"op{cloud['seq'] + 2000}", "done": True}
             cloud["ops"][op["id"]] = op
             return json.dumps(op)
         if a[:2] == ["operation", "get"]:
@@ -211,8 +225,10 @@ def state(tmp_path, aid=AID):
 
 
 def set_state(tmp_path, st, aid=AID):
-    (tmp_path / "state").mkdir(exist_ok=True)
-    (tmp_path / "state" / f"{aid}.json").write_text(json.dumps(st))
+    sd = tmp_path / "state"
+    sd.mkdir(exist_ok=True)
+    sd.chmod(0o700)                          # существующий каталог state обязан быть безопасным (700)
+    (sd / f"{aid}.json").write_text(json.dumps(st))
 
 
 def changing(cloud, since=0):
@@ -424,6 +440,62 @@ def test_create_empty_json_response(monkeypatch, tmp_path, capsys):
     out = shown(capsys)
     assert "Traceback" not in out
     assert_safe(out, tmp_path)
+
+
+def test_create_vm_id_only_response(monkeypatch, tmp_path, capsys):
+    """Ответ Create с instance_id, но без operation_id: известный vm_id сохраняется — одним
+    сохранением вместе с image/zone/name, исход unknown, повторного Create нет."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    real_run = mod.run
+
+    def vm_only_create(cmd, home, timeout=None):
+        cloud["calls"].append(list(cmd))
+        if cmd[1:4] == ["compute", "instance", "create"]:
+            # ВМ создана и видна по метке, но операция в ответе без id
+            vm = fakevm("vm77", f"task-{AID}", labels={"lab": "assignment", "assignment_id": AID}, ip=PUB1)
+            cloud["vms"]["vm77"] = vm
+            return json.dumps({"done": False, "metadata": {"instance_id": "vm77"}})
+        return real_run(cmd, home)
+
+    monkeypatch.setattr(mod, "run", vm_only_create)
+    assert code_of(lambda: cli(mod, "create", AID, str(DEADLINE))) == 3
+    st = state(tmp_path)
+    assert st["status"] == "unknown" and st["vm_id"] == "vm77" and "operation_id" not in st
+    assert st["image_id"] == "img-ubuntu-2404" and st["name"] == f"task-{AID}"
+    # повторный запуск: ВМ видна по метке → усыновление (не дубль), известный vm_id из state сохранён
+    monkeypatch.setattr(mod, "run", real_run)
+    cloud["calls"].clear()
+    assert cli(mod, "create", AID, str(DEADLINE)) == 0
+    assert st["vm_id"] == "vm77" and state(tmp_path)["status"] == "ready"
+    assert not any(c[1:4] == ["compute", "instance", "create"] for c in cloud["calls"])
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_create_full_response_ids_saved_before_wait_crash(monkeypatch, tmp_path, capsys):
+    """Crash сразу после полного ответа Create, до op_wait: vm_id и operation_id уже в state
+    одним сохранением — следующий запуск восстанавливается без дубля."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    real_run = mod.run
+
+    def crash_after_create(cmd, home, timeout=None):
+        cloud["calls"].append(list(cmd))
+        if cmd[1:3] == ["operation", "get"]:              # первый poll операции — «процесс убит» до ожидания
+            raise KeyboardInterrupt
+        return real_run(cmd, home)
+
+    monkeypatch.setattr(mod, "run", crash_after_create)
+    with pytest.raises((KeyboardInterrupt, SystemExit)) as exc:
+        mod.main([sys.argv[0], "create", AID, str(DEADLINE)])
+    assert not isinstance(exc.value, SystemExit) or exc.value.code == 3   # die-обёртка unknown — тоже корректно
+    st = state(tmp_path)
+    assert st["vm_id"] and st["operation_id"] and st["status"] == "creating"   # оба ID — одним сохранением
+    # следующий запуск усыновляет созданную ВМ по метке, Create не отправляется
+    monkeypatch.setattr(mod, "run", real_run)
+    cloud["calls"].clear()
+    assert cli(mod, "create", AID, str(DEADLINE)) == 0
+    assert not any(c[1:4] == ["compute", "instance", "create"] for c in cloud["calls"])
+    assert state(tmp_path)["status"] == "ready"
+    assert_safe(shown(capsys), tmp_path)
 
 
 # --- create: усыновление
@@ -675,6 +747,34 @@ def test_start_refuses_foreign_vm(monkeypatch, tmp_path, capsys):
     assert cloud["vms"]["vm8"]["status"] == "STOPPED"
 
 
+def test_start_empty_response_is_unknown(monkeypatch, tmp_path, capsys):
+    """yc вернул пусто/null на start — безопасный отказ unknown без AttributeError/трейсбека;
+    известный vm_id сохранён в state (написан до старта)."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    assert cli(mod, "create", AID, str(DEADLINE)) == 0
+    v = next(iter(cloud["vms"].values()))
+    v["status"] = "STOPPED"
+    cloud["empty_resp"] = "start"
+    assert code_of(lambda: cli(mod, "start", AID)) == 3
+    st = state(tmp_path)
+    assert st["status"] == "unknown" and st["vm_id"] == v["id"]
+    out = shown(capsys)
+    assert "Traceback" not in out and "AttributeError" not in out
+    assert_safe(out, tmp_path)
+
+
+def test_start_object_without_id_is_unknown(monkeypatch, tmp_path, capsys):
+    """Ответ start — объект без id: состояние неизвестно (unknown), а не вылет."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    assert cli(mod, "create", AID, str(DEADLINE)) == 0
+    v = next(iter(cloud["vms"].values()))
+    v["status"] = "STOPPED"
+    cloud["op_no_id"] = "start"
+    assert code_of(lambda: cli(mod, "start", AID)) == 3
+    assert state(tmp_path)["status"] == "unknown"
+    assert "Traceback" not in shown(capsys)
+
+
 # --- destroy
 def test_destroy_and_repeat(monkeypatch, tmp_path, capsys):
     mod, cloud = load_vm(monkeypatch, tmp_path)
@@ -737,6 +837,53 @@ def test_destroy_lost_response_keeps_destroying(monkeypatch, tmp_path, capsys):
     assert code_of(lambda: cli(mod, "destroy", AID)) == 2
     assert state(tmp_path)["status"] == "destroying"
     cloud["break_after"] = None
+    assert cli(mod, "destroy", AID) == 0
+    assert state(tmp_path)["status"] == "destroyed" and not cloud["vms"]
+
+
+def test_destroy_empty_response_keeps_destroying(monkeypatch, tmp_path, capsys):
+    """yc вернул пусто/null на delete — безопасный отказ destroying (код 2) без трейсбека;
+    известный vm_id сохранён; повтор завершает удаление."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    assert cli(mod, "create", AID, str(DEADLINE)) == 0
+    vm_id = state(tmp_path)["vm_id"]
+    cloud["empty_resp"] = "delete"
+    assert code_of(lambda: cli(mod, "destroy", AID)) == 2
+    st = state(tmp_path)
+    assert st["status"] == "destroying" and st["vm_id"] == vm_id
+    assert "Traceback" not in shown(capsys)
+    cloud["empty_resp"] = None
+    assert cli(mod, "destroy", AID) == 0
+    assert state(tmp_path)["status"] == "destroyed" and not cloud["vms"]
+
+
+def test_destroy_object_without_id_keeps_destroying(monkeypatch, tmp_path, capsys):
+    """Ответ delete — объект без id: безопасный отказ (код 2), повтор завершает удаление."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    assert cli(mod, "create", AID, str(DEADLINE)) == 0
+    cloud["op_no_id"] = "delete"
+    assert code_of(lambda: cli(mod, "destroy", AID)) == 2
+    assert state(tmp_path)["status"] == "destroying"
+    cloud["op_no_id"] = None
+    assert cli(mod, "destroy", AID) == 0
+    assert state(tmp_path)["status"] == "destroyed"
+
+
+def test_destroy_async_error_category_reported(monkeypatch, tmp_path, capsys):
+    """Операция delete завершилась отказом — категория ошибки (числовой код 9 → FailedPrecondition)
+    в state и выводе, а не только «ВМ не исчезла»; повтор завершает удаление."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    assert cli(mod, "create", AID, str(DEADLINE)) == 0
+    vm_id = state(tmp_path)["vm_id"]
+    cloud["op_err"] = "delete"
+    assert code_of(lambda: cli(mod, "destroy", AID)) == 2
+    st = state(tmp_path)
+    assert st["status"] == "destroying" and "FailedPrecondition" in st["last_error"]
+    assert vm_id in cloud["vms"]                            # ВМ осталась — остаток виден
+    out = shown(capsys)
+    assert "FailedPrecondition" in out and "не исчезла" not in out
+    assert "Traceback" not in out
+    cloud["op_err"] = None
     assert cli(mod, "destroy", AID) == 0
     assert state(tmp_path)["status"] == "destroyed" and not cloud["vms"]
 
@@ -904,7 +1051,9 @@ def test_state_dir_inside_git_rejected(monkeypatch, tmp_path, capsys):
     assert "git" in out and str(wt) not in out
     # каталог-ссылка .git не остаётся ловушкой для внешнего каталога
     monkeypatch.setenv("YC_VM_STATE_DIR", str(tmp_path / "outside"))
-    (tmp_path / "outside").mkdir(exist_ok=True)
+    outside = tmp_path / "outside"
+    outside.mkdir(exist_ok=True)
+    outside.chmod(0o700)                                 # существующий каталог обязан быть безопасным
     real_run = mod.run
     calls = []
 
@@ -918,6 +1067,62 @@ def test_state_dir_inside_git_rejected(monkeypatch, tmp_path, capsys):
     (wt / ".git").unlink()                                 # .git убран — тот же путь теперь допустим
     monkeypatch.setenv("YC_VM_STATE_DIR", str(wt / "sub" / "state"))
     assert code_of(lambda: cli(mod, "status", AID)) == 1   # отказ за отсутствием state, не из-за git
+
+
+def test_state_dir_symlink_to_worktree_rejected(monkeypatch, tmp_path, capsys):
+    """resolve() до обхода родителей: symlink на каталог рабочей копии git не маскирует её
+    (как и `..` в пути)."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    wt = tmp_path / "worktree"
+    wt.mkdir()
+    (wt / ".git").mkdir()
+    (wt / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    ln = tmp_path / "link-to-wt"
+    ln.symlink_to(wt)                                 # symlink каталога
+    monkeypatch.setenv("YC_VM_STATE_DIR", str(ln / "state"))
+    assert code_of(lambda: cli(mod, "create", AID, str(DEADLINE))) == 2
+    assert not cloud["calls"]
+    out = shown(capsys)
+    assert "git" in out and str(wt) not in out and str(ln) not in out
+    # и путь с ..: эквивалентен тому же symlink — тоже отклоняется (resolve до проверки)
+    monkeypatch.setenv("YC_VM_STATE_DIR", str(tmp_path / "deep" / ".." / "link-to-wt" / "state"))
+    assert code_of(lambda: cli(mod, "status", AID)) == 2
+    assert not [c for c in cloud["calls"] if c[1:2] == ["compute"]]  # обращений к ВМ не было
+
+
+def test_state_dir_with_dotdot_to_worktree_rejected(monkeypatch, tmp_path, capsys):
+    """`..` в пути, фактически ведущий в рабочую копию git — отклоняется (resolve до проверки)."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    inside = tmp_path / "wt" / "sub" / "deep"
+    inside.mkdir(parents=True)
+    (tmp_path / "wt" / ".git").mkdir()
+    (tmp_path / "wt" / ".git" / "HEAD").write_text("ref: refs/heads/x\n")
+    rel = os.path.relpath(inside, tmp_path / "outside\u0441")
+    monkeypatch.setenv("YC_VM_STATE_DIR", str(tmp_path / "outside\u0441" / rel / "state"))
+    assert code_of(lambda: cli(mod, "status", AID)) == 2
+    assert not cloud["calls"]
+
+
+def test_state_dir_existing_unsafe_rejected_no_chmod(monkeypatch, tmp_path, capsys):
+    """Существующий каталог с доступом group/other — отказ БЕЗ chmod чужих прав (п. 1 круга 3).
+    Новый (отсутствующий) каталог создаётся 700."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    sd = tmp_path / "homesd" / "open"
+    sd.mkdir(parents=True)
+    sd.chmod(0o755)                                       # существующий — «как HOME»
+    monkeypatch.setenv("YC_VM_STATE_DIR", str(sd))
+    assert code_of(lambda: cli(mod, "status", AID)) == 2
+    assert stat.S_IMODE(sd.stat().st_mode) == 0o755       # права НЕ изменились
+    assert not [c for c in cloud["calls"] if c[1:2] == ["compute"]]  # отказ до обращений к ВМ
+    out = shown(capsys)
+    assert "небезопасен" in out and str(sd) not in out
+    # отдельный новый dedicated каталог создаётся с 700
+    new = tmp_path / "newstate"
+    monkeypatch.setenv("YC_VM_STATE_DIR", str(new))
+    assert code_of(lambda: cli(mod, "status", AID)) == 1
+    assert stat.S_IMODE(new.stat().st_mode) == 0o700
+    # безопасный существующий (наш, 700) — принимается
+    assert code_of(lambda: cli(mod, "status", AID)) == 1
 
 
 def test_run_timeout_raises_not_hang(monkeypatch, tmp_path):

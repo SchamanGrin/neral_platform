@@ -21,7 +21,9 @@ image-id=<id>` — state фиксирует именно тот образ, из
 конфиг владельца не читается и не меняется, временный каталог удаляется в `finally` (без `ignore_errors`).
 Публичный адрес ВМ — только в state (600, вне git, fsync), в вывод/логи не попадает: там только assignment_id,
 имя ВМ, зоны, статусы и категория ошибки (без сырого stderr `yc`). Известные ID — тоже только в state.
-Каталог state отклоняется, если он внутри рабочей копии git (адрес ВМ не должен попадать в репозиторий).
+Каталог state отклоняется внутри рабочей копии git — путь разрешается (symlink, `..`) до проверки;
+существующий каталог принимается только с безопасными правами/владельцем (права чужого каталога
+не меняются), новый dedicated создаётся 700.
 Изменения (create/start/destroy) идут под flock на assignment — конкурентные запуски не теряют state.
 
 Команды (env: `NERAL_SANBOX_INVENTORY` → inventory.env с YC_SA_KEY_FILE/YC_FOLDER_ID/YC_CLOUD_ID,
@@ -205,10 +207,14 @@ def check_folder(runner, home: Path, cfg: dict) -> None:
 # --- state: <state_dir>/<assignment_id>.json, 600, вне git; запись под flock
 def check_state_dir(p: Path) -> None:
     """State содержит публичный адрес ВМ — каталог не должен попадать в git (вывод — без путей).
-    Признак рабочей копии — `.git`-файл (gitdir: …) или `.git`-каталог с HEAD; пустой `.git`-каталог
+    Путь **разрешается** (symlink, `..`) до обхода родителей: ссылка или обход не маскируют рабочую
+    копию. Признак рабочей копии — `.git`-файл (gitdir: …) или `.git`-каталог с HEAD; пустой `.git`-каталог
     (мусор в /tmp) репозиторием не считается. Внешний каталог остаётся на выбор владельца;
-    права файла/каталога state — в `save_state`/`locked` (600/700)."""
-    q = p if p.is_absolute() else Path.cwd() / p
+    права файла/каталога state — в `save_state`/`secure_state_dir` (600/700)."""
+    try:
+        q = p.resolve()
+    except OSError:
+        die("YC_VM_STATE_DIR: путь не разрешается (symlink/права) — проверьте вручную", 2)
     for d in (q, *q.parents):
         g = d / ".git"
         if g.is_file() or (g.is_dir() and (g / "HEAD").exists()):
@@ -224,12 +230,27 @@ def state_lock(state_dir: Path, aid: str) -> Path:
     return state_dir / f".{aid}.lock"
 
 
+def secure_state_dir(state_dir: Path) -> None:
+    """State секретен (публичный адрес ВМ): новый dedicated каталог — 700 (chmod после mkdir:
+    umask мог бы открыть group/other); существующий — только с нашим владельцем и без доступа
+    group/other. Права существующего каталога (HOME и т.п.) **не меняются** — небезопасный отвергается."""
+    fresh = not state_dir.exists()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    if fresh:
+        os.chmod(state_dir, 0o700)
+    st = state_dir.stat()
+    if not stat.S_ISDIR(st.st_mode):
+        die("YC_VM_STATE_DIR: это не каталог", 2)
+    if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) & 0o077:
+        die("YC_VM_STATE_DIR: существующий каталог небезопасен (владелец/права group/other) — "
+            "укажите dedicated каталог 700; права существующего не меняю", 2)
+
+
 @contextmanager
 def locked(state_dir: Path, aid: str):
     """Блокировка на весь цикл команды: конкурентные create/start/destroy для одного assignment
-    выстраиваются в очередь, а не теряют state друг у друга. Каталог 700 — state секретен (адрес ВМ)."""
-    state_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(state_dir, 0o700)
+    выстраиваются в очередь, а не теряют state друг у друга. Каталог — `secure_state_dir` (700)."""
+    secure_state_dir(state_dir)
     with open(state_lock(state_dir, aid), "a+") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
@@ -379,8 +400,9 @@ def user_data(pubkey: str) -> str:
 def create_request(runner, home: Path, cfg: dict, aid: str, deadline: int, zone: str, name: str,
                    pubkey: str, state_dir: Path) -> dict:
     """Словарь {vm_id, operation_id, image_id, zone, name}. `name`/`labels` — в самом Create (ADR-035).
-    Операция отправлена: любой доступный идентификатор (operation_id) сохраняется в state **до** проверки
-    полноты ответа — неизвестный исход Create теряет максимум меньше; `vm_id` неизвестен → unknown."""
+    Операция отправлена: все известные идентификаторы (vm_id и/или operation_id) — **одним** сохранением
+    в state до проверки полноты ответа (без промежуточного сохранения только operation_id); неполный
+    или пустой/не-объект ответ → unknown, повторного Create нет."""
     img = image_id(runner, home)
     ids = net_ids(runner, home, cfg, zone)
     op = yc(runner, home, "compute", "instance", "create", name,
@@ -395,14 +417,19 @@ def create_request(runner, home: Path, cfg: dict, aid: str, deadline: int, zone:
             "--metadata-options", ",".join(f"{k}={v}" for k, v in MO_OPTS.items()),
             "--labels", f"lab={LABEL_LAB},assignment_id={aid},vm_deadline={deadline}",
             "--async")
-    op = op or {}
-    if not isinstance(op, dict):
-        raise YcVmError("Create отправлен, ответ не распознан — ручная сверка", 3)
-    op_id = op.get("id")
-    vm_id = (op.get("metadata") or {}).get("instance_id")
+    # пустой/повреждённый/не-объект ответ — идентификаторов нет: сохраняется известное, исход unknown
+    resp = op if isinstance(op, dict) else {}
+    md = resp.get("metadata")
+    op_id = resp.get("id")
+    vm_id = md.get("instance_id") if isinstance(md, dict) else None
+    # все известные идентификаторы — одним сохранением ДО проверки полноты: полный ответ пишет
+    # vm_id+operation_id сразу, ответ только с vm_id (или только operation_id) — тоже не теряет его
+    known = {"image_id": img, "zone": zone, "name": name}
     if op_id:
-        # известный operation_id не теряется, даже если instance_id в ответе нет
-        save_state(state_dir, aid, operation_id=op_id, image_id=img, zone=zone, name=name)
+        known["operation_id"] = op_id
+    if vm_id:
+        known["vm_id"] = vm_id
+    save_state(state_dir, aid, **known)
     if not op_id or not vm_id:
         # Create отправлен, ответ неполный/повреждён: ВМ может существовать — только unknown, без повторного запроса
         raise YcVmError("Create отправлен, в ответе нет operation_id/instance_id — ручная сверка", 3)
@@ -500,9 +527,7 @@ def cmd_create(runner, home: Path, cfg: dict, state_dir: Path, aid: str, deadlin
             # не дождались ответа (timeout/не-JSON/вылет CLI) — Create мог уйти: unknown, не failed
             record(state_dir, aid, status="unknown", last_error=str(e))
             die(f"{aid}: {e} — Create отправлен, ответ не получен; unknown, ручная сверка", 3)
-        # vm_id и operation_id — одним сохранением, до ожидания операции (operation_id мог уйти раньше —
-        # из create_request при неполном ответе)
-        save_state(state_dir, aid, **kv)
+        # vm_id и operation_id уже сохранены одним сохранением в create_request — до ожидания операции
         op_id = kv["operation_id"]
         vm_id = kv["vm_id"]
         try:
@@ -595,10 +620,12 @@ def cmd_start(runner, home: Path, cfg: dict, state_dir: Path, aid: str) -> int:
             die(f"{aid}: {e} — ВМ остановлена, повторит reaper", 1)
         record(state_dir, aid, status="unknown", last_error=str(e))
         die(f"{aid}: {e} — start не выполнен, состояние неизвестно", 3)
+    op = op if isinstance(op, dict) else {}   # пустой/не-объект ответ — безопасный отказ без трейсбека
     op_id = op.get("id")
     if not op_id:
-        record(state_dir, aid, last_error="start: в ответе нет operation_id")
-        die(f"{aid}: start: в ответе операции нет id — состояние неизвестно", 3)
+        # ответ пуст/повреждён, операция могла уйти: unknown (известный vm_id уже сохранён)
+        record(state_dir, aid, status="unknown", last_error="start: в ответе нет operation_id")
+        die(f"{aid}: start: в ответе операции нет id — состояние неизвестно, ручная сверка", 3)
     save_state(state_dir, aid, operation_id=op_id, status="starting")
     try:
         op = op_wait(runner, home, op_id)
@@ -645,16 +672,23 @@ def cmd_destroy(runner, home: Path, cfg: dict, state_dir: Path, aid: str) -> int
     except YcVmError as e:
         record(state_dir, aid, status="destroying", last_error=str(e))
         die(f"{aid}: {e} — повторите destroy или удалите вручную", 2)
+    op = op if isinstance(op, dict) else {}   # пустой/не-объект ответ — безопасный отказ без трейсбека
     op_id = op.get("id")
     if not op_id:
         record(state_dir, aid, status="destroying", last_error="delete: в ответе нет operation_id")
         die(f"{aid}: delete: в ответе операции нет id — повторите destroy", 2)
     save_state(state_dir, aid, operation_id=op_id)
     try:
-        op_wait(runner, home, op_id)
+        op = op_wait(runner, home, op_id)
     except YcVmError as e:
         record(state_dir, aid, status="destroying", last_error=str(e))
         die(f"{aid}: {e} — повторите destroy или удалите вручную", 2)
+    err = op_error(op)
+    if err:
+        # операция delete завершилась отказом: категория ошибки, а не только «ВМ не исчезла»
+        msg, _ = err
+        record(state_dir, aid, status="destroying", last_error=msg)
+        die(f"{aid}: {msg} — повторите destroy или удалите вручную", 2)
     if vm_get(runner, home, vm_id) is not None:
         record(state_dir, aid, status="destroying", last_error="ВМ не исчезла после операции delete")
         die(f"{aid}: ВМ не исчезла после delete — повторите destroy или удалите вручную", 2)
