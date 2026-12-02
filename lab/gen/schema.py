@@ -144,13 +144,44 @@ def parse_column(col_type: str, value: str):
             raise ValueError(f"значение {value!r} вне диапазона {col_type}")
         return n
     if col_type == "Date":
+        if len(value) != 10:
+            raise ValueError(f"значение {value!r} не в формате YYYY-MM-DD")
         return date.fromisoformat(value)
     if col_type == "DateTime":
+        # только strptime недостаточно: он принимает варианты с одним знаком
+        # в месяце/дне, а контракт задаёт ровно «YYYY-MM-DD HH:MM:SS»
+        if len(value) != len(TS_FORMAT) + 2 or value[4] != "-" or value[7] != "-" \
+                or value[10] != " " or value[13] != ":" or value[16] != ":":
+            raise ValueError(f"значение {value!r} не в формате YYYY-MM-DD HH:MM:SS")
         return datetime.strptime(value, TS_FORMAT)
     if col_type.startswith("Decimal("):
-        d = Decimal(value)
-        # деньги контракта — копейки; больший масштаб или NaN/Inf не вставляются
-        if not d.is_finite() or -d.as_tuple().exponent > 2:
+        try:
+            d = Decimal(value)
+        except ArithmeticError as e:  # InvalidOperation: NaN-подобные, мусор
+            raise ValueError(f"значение {value!r} не подходит под {col_type}") from e
+        # деньги контракта — копейки; NaN/Inf, больший масштаб и переполнение
+        # целой части Decimal(12, 2) (значения ≥ 10^10) не вставляются
+        if not d.is_finite() or -d.as_tuple().exponent > 2 \
+                or d.copy_abs() >= Decimal(10) ** 10:
             raise ValueError(f"значение {value!r} не подходит под {col_type}")
         return d
     raise ValueError(f"неизвестный тип колонки: {col_type}")
+
+
+def read_row(name: str, row: list[str]) -> list:
+    """Строка CSV таблицы → список значений в типах Python.
+
+    Единый разбор для preflight-проверки verify и вставки loader: проверка
+    перед заменой проверяет ровно то, что потом уйдёт в БД. Ошибка — ValueError
+    с именем таблицы, колонкой и значением.
+    """
+    cols = COLUMN_TYPES[name]
+    if len(row) != len(cols):
+        raise ValueError(
+            f"{name}: колонок {len(row)}, в контракте {len(cols)}"
+        )
+    try:
+        return [parse_column(t, v) for (_c, t), v in zip(cols, row)]
+    except ValueError as e:
+        col = cols[min(len(row), len(cols)) - 1][0]
+        raise ValueError(f"{name}, колонка {col}: {e}") from e

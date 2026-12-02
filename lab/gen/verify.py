@@ -3,14 +3,11 @@
 import csv
 import hashlib
 import json
-from datetime import date, datetime, timedelta
-from decimal import Decimal
+from datetime import date, timedelta
 from pathlib import Path
 
 import schema
-from schema import COLUMN_TYPES, GRAIN, TABLES, TS_FORMAT, csv_name, report_check
-
-_UINT_TYPES = set(schema._UINT_MAX)
+from schema import GRAIN, TABLES, csv_name, report_check
 
 REQUIRED_MANIFEST_KEYS = ("case", "seed", "generator_version", "period", "tables")
 GRACE_DAYS = 7  # допустимый выход оплат/возвратов за конец периода (horizon_gap)
@@ -93,48 +90,32 @@ def _check_keys(rows) -> list[str]:
 
 
 def _check_value_formats(rows) -> list[str]:
-    """Поля дат/времени и разорванной ссылки — в формате контракта (schema).
+    """Все поля всех колонок разбираются schema.read_row — той же функцией,
+    которой loader типизирует строки перед INSERT.
 
-    Ловит CSV с подправленным manifest: без этого некорректные значения дошли
-    бы до разбора типов в загрузчике или, что хуже, в БД кандидата.
+    Единый разбор гарантирует: preflight ловит ровно то, что отклонил бы INSERT
+    (отрицательные/переполненные UInt, NaN/Inf, переполнение целой части
+    Decimal, лишние/недостающие колонки, битые даты), — CSV с подправленным
+    manifest не доходит ни до TRUNCATE, ни до БД. Для компактного отчёта
+    считается только первая плохая строка каждой таблицы.
     """
     problems = []
-    for name, cols in COLUMN_TYPES.items():
-        for idx, (col, ctype) in enumerate(cols):
-            if ctype.startswith("Nullable("):
-                inner = ctype[len("Nullable("):-1]
-                bad = [r[idx] for r in rows[name]
-                       if r[idx] != "" and not _value_matches(inner, r[idx])]
-            else:
-                bad = [r[idx] for r in rows[name] if not _value_matches(ctype, r[idx])]
-            if bad:
-                problems.append(f"{name}: колонка {col} — {len(bad)} значений не в формате {ctype}")
+    for name in TABLES:
+        first_bad = None
+        bad_count = 0
+        for row in rows[name]:
+            try:
+                schema.read_row(name, row)
+            except ValueError as e:
+                bad_count += 1
+                if first_bad is None:
+                    first_bad = str(e)
+        if bad_count:
+            problems.append(
+                f"{name}: {bad_count} строк не проходят разбор контракта, "
+                f"первая ошибка: {first_bad}"
+            )
     return problems
-
-
-def _value_matches(ctype: str, value: str) -> bool:
-    if ctype in ("String", "LowCardinality(String)"):
-        return True
-    if ctype in _UINT_TYPES:
-        return value.isdigit()
-    if ctype == "Date":
-        return len(value) == 10 and _safe(lambda: date.fromisoformat(value))
-    if ctype == "DateTime":
-        return len(value) == len("YYYY-MM-DD HH:MM:SS") and _safe(
-            lambda: datetime.strptime(value, TS_FORMAT)
-        )
-    if ctype.startswith("Decimal("):
-        return _safe(lambda: Decimal(value))
-    return False
-
-
-def _safe(fn) -> bool:
-    """fn — ленивый вызов (lambda без аргументов): True, если он не бросил."""
-    try:
-        fn()
-        return True
-    except (ValueError, ArithmeticError, TypeError):
-        return False
 
 
 def _check_order_refs(rows) -> list[str]:

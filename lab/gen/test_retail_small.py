@@ -11,8 +11,9 @@ from pathlib import Path
 import generator
 import loader
 import metrics
+import schema
 import verify
-from schema import DDL, TABLES
+from schema import COLUMN_TYPES, DDL, TABLES
 
 
 def read_tables(dataset_dir: Path) -> dict:
@@ -114,7 +115,63 @@ class ManifestTest(unittest.TestCase):
             out = Path(tmp) / "seed_11"
             manifest = generator.write_dataset(tables, out, 11)
             problems = verify.preflight_checks(out, manifest)
-            self.assertTrue(any("не в формате" in p for p in problems), problems)
+            self.assertTrue(any("не проходят разбор контракта" in p for p in problems), problems)
+
+    def test_preflight_detects_uint_and_decimal_violations(self):
+        """Ревью (2-й круг, п.1): отрицательный/переполненный UInt, NaN и 3+ знака
+        Decimal ловятся preflight — до TRUNCATE, ноль команд в БД."""
+        cases = [
+            ("raw_order_item", 3, "-5"),                       # отрицательный UInt16
+            ("raw_order_item", 3, "99999"),                    # переполнение UInt16
+            ("raw_payment", 3, "NaN"),                         # не число
+            ("raw_payment", 3, "1.234"),                       # 3 знака после запятой
+            ("raw_payment", 3, "99999999999.00"),              # переполнение целой части Decimal(12,2)
+            ("raw_payment", 3, ""),                            # пустая строка в не-Nullable колонке
+            ("raw_order_item", 4, "2026-10-01"),               # Decimal вместо цены
+        ]
+        for table, col, value in cases:
+            with self.subTest(table=table, col=col, value=value):
+                tables = generator.generate(11)
+                tables[table][0][col] = value
+                with tempfile.TemporaryDirectory() as tmp:
+                    out = Path(tmp) / "seed_11"
+                    manifest = generator.write_dataset(tables, out, 11)
+                    problems = verify.preflight_checks(out, manifest)
+                    self.assertTrue(problems, "нарушение формата не поймано")
+                    fake = LoaderTest()._fake_client()
+                    with self.assertRaises(ValueError):
+                        loader.load_dataset(fake, out, "retail")
+                    self.assertEqual(fake.executed, [], "команды в БД не должны уходить")
+
+    def test_preflight_detects_wrong_column_count(self):
+        """Число колонок строки проверяется явно тем же разбором schema.read_row."""
+        tables = generator.generate(11)
+        tables["raw_payment"][0].append("лишняя")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "seed_11"
+            manifest = generator.write_dataset(tables, out, 11)
+            problems = verify.preflight_checks(out, manifest)
+            self.assertTrue(any("колонок" in p for p in problems), problems)
+
+
+class SchemaParseTest(unittest.TestCase):
+    """Ревью (2-й круг, п.4): узкие проверки schema.parse_column."""
+
+    def test_decimal_rejects_integer_overflow(self):
+        # Decimal(12, 2): максимум 10 знаков целой части
+        self.assertEqual(schema.parse_column("Decimal(12, 2)", "9999999999.99"),
+                         metrics.DEC("9999999999.99"))
+        with self.assertRaises(ValueError):
+            schema.parse_column("Decimal(12, 2)", "10000000000.00")
+
+    def test_datetime_requires_exact_format(self):
+        # strptime принимает однозначные месяц/день — контракт требует ровно
+        # «YYYY-MM-DD HH:MM:SS», остальные варианты отклоняются
+        schema.parse_column("DateTime", "2026-10-01 09:05:03")
+        for bad in ("2026-1-01 09:05:03", "2026-10-1 09:05:03", "2026-10-01T09:05:03",
+                    "26-10-01 09:05:03", "2026-10-01 9:05:03"):
+            with self.assertRaises(ValueError):
+                schema.parse_column("DateTime", bad)
 
 
 class MetricsTest(unittest.TestCase):
@@ -255,6 +312,7 @@ class LoaderTest(unittest.TestCase):
                 self.executed = []
                 self.tables = {}
                 self.fail_next = None
+                self.describe = {}  # «уже существующие» таблицы: имя → ответ DESCRIBE
 
             def execute(self, sql, params=None):
                 self.executed.append((sql, params))
@@ -263,7 +321,10 @@ class LoaderTest(unittest.TestCase):
                     if sql.startswith(cmd) and f"{t}" in sql:
                         self.fail_next = None
                         raise RuntimeError(f"fake: сбой на {sql}")
-                if sql.startswith("TRUNCATE TABLE "):
+                if sql.startswith("CREATE TABLE IF NOT EXISTS "):
+                    table = sql.split()[5]  # CREATE TABLE IF NOT EXISTS <имя> (...)
+                    self.tables.setdefault(table, [])
+                elif sql.startswith("TRUNCATE TABLE "):
                     self.tables[sql.split()[-1]] = []
                 elif sql.startswith("INSERT INTO "):
                     table = sql.split()[2]
@@ -271,6 +332,17 @@ class LoaderTest(unittest.TestCase):
                     self.tables[table].extend(params)
                 elif sql.startswith("SELECT count() FROM "):
                     return [[len(self.tables.get(sql.split()[-1], []))]]
+                elif sql.startswith("SHOW TABLES FROM "):
+                    like = sql.split("LIKE '")[1].rstrip("'")
+                    # в fake ключи tables — «db.table», SHOW возвращает имя без базы
+                    return [[t] for t in self.tables if t.split(".")[-1] == like]
+                elif sql.startswith("DESCRIBE TABLE "):
+                    table = sql.split()[2]
+                    preset = self.describe.get(table)
+                    if preset is not None:
+                        return preset
+                    cols = COLUMN_TYPES[table.split(".")[1]]
+                    return [[c, t] for c, t in cols]
 
             def count(self, table):
                 return len(self.tables.get(table, []))
@@ -381,6 +453,30 @@ class LoaderTest(unittest.TestCase):
             self.assertEqual(fake.count("retail.raw_payment"), 0)
             self.assertGreater(fake.count("retail.raw_customer"), 0)
             self.assertGreater(fake.count("retail.raw_product"), 0)
+
+    def test_schema_mismatch_aborts_before_truncate(self):
+        """Ревью (2-й круг, п.2): существующая таблица с другой схемой — отказ
+        до любого TRUNCATE, данные не обнуляются. Fake моделирует CREATE IF NOT
+        EXISTS как сохранение существующей схемы и DESCRIBE TABLE по ней."""
+        tables = generator.generate(11)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "seed_11"
+            generator.write_dataset(tables, out, 11)
+            fake = self._fake_client()
+            fake.describe = {
+                # в базе уже есть raw_payment другой структуры (старый контракт)
+                "retail.raw_payment": [["payment_id", "UInt32"], ["order_id", "UInt32"]],
+            }
+            fake.tables["retail.raw_payment"] = [["старые", "данные"]]
+            with self.assertRaises(RuntimeError):
+                loader.load_dataset(fake, out, "retail")
+            sqls = [s for s, _ in fake.executed]
+            self.assertNotIn("TRUNCATE TABLE retail.raw_payment", sqls)
+            self.assertEqual(
+                fake.count("retail.raw_payment"), 1,
+                "существующие данные не должны обнуляться",
+            )
+            self.assertFalse(any(s.startswith("INSERT") for s in sqls))
 
     def test_schema_complete(self):
         self.assertEqual(set(DDL), set(TABLES))

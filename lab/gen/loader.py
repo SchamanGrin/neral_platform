@@ -1,8 +1,9 @@
 """Загрузчик датасета retail_small в ClickHouse: полная идемпотентная замена raw.
 
 Порядок: manifest → sha256/строки CSV → открытые проверки → CREATE TABLE →
-TRUNCATE + проверка пустости → INSERT с типизацией по schema.parse_column →
-сверка фактических счётчиков ClickHouse после записи. TRUNCATE в ClickHouse
+сверка существующей схемы (DESCRIBE TABLE) → TRUNCATE + проверка пустости →
+INSERT с типизацией по schema.read_row → сверка фактических счётчиков
+ClickHouse после записи. TRUNCATE в ClickHouse
 синхронный, в отличие от асинхронной мутации ALTER … DELETE. Разрушение
 начинается только после того, как все проверки прошли; при отказе на любом
 шаге — явная ошибка. Живой ClickHouse не проверялся (блок B2); клиент —
@@ -16,7 +17,8 @@ import sys
 from pathlib import Path
 
 import verify
-from schema import COLUMN_TYPES, DDL, TABLES, csv_name, parse_column
+from schema import COLUMN_TYPES, DDL, TABLES, csv_name
+import schema
 
 
 def connect(dsn: str):
@@ -64,10 +66,19 @@ def load_dataset(client, dataset_dir: Path, db: str) -> dict:
 
 
 def _load_verified(client, db: str, dataset_dir: Path, manifest: dict) -> dict:
-    """CREATE + TRUNCATE + INSERT + сверка; вызывается после проверок датасета."""
+    """CREATE + сверка существующей схемы + TRUNCATE + INSERT + сверка;
+    вызывается после проверок датасета.
+
+    Существующая таблица с другой схемой (тот же сервис, другой контракт)
+    опаснее отсутствующей: CREATE IF NOT EXISTS её не трогает, а замена
+    после TRUNCATE упала бы на INSERT и оставила бы базу обнуленной.
+    Поэтому перед разрушением реальная схема сверяется с контрактом по
+    DESCRIBE TABLE; при несовпадении — отказ до любого TRUNCATE.
+    """
     client.execute(f"CREATE DATABASE IF NOT EXISTS {db}")
     for name in TABLES:  # порядок и состав — только из schema.TABLES
         client.execute(DDL[name].format(db=db, t=_quote_ident(name)))
+    _check_existing_schema(client, db)
 
     # Разрушающая замена: TRUNCATE в ClickHouse синхронный — после него таблица
     # гарантированно пуста, в отличие от асинхронной мутации ALTER DELETE.
@@ -101,18 +112,39 @@ def _load_verified(client, db: str, dataset_dir: Path, manifest: dict) -> dict:
     return {"manifest": manifest, "counts": counts}
 
 
+def _check_existing_schema(client, db: str) -> None:
+    """Сверка реально существующих таблиц с контрактом до любого TRUNCATE.
+
+    Для каждой таблицы: DESCRIBE TABLE (если таблица есть) должен дать ровно
+    колонки schema.COLUMN_TYPES по порядку. CREATE IF NOT EXISTS молча сохраняет
+    старую схему, поэтому существующая таблица с другим контрактом привела бы
+    к обнулению данных и падению на INSERT; здесь — отказ до разрушения.
+    """
+    for name in TABLES:
+        existing = client.execute(f"SHOW TABLES FROM {db} LIKE '{_quote_ident(name)}'")
+        if not existing:
+            continue  # таблицы нет — CREATE выше её создал по контракту
+        described = client.execute(f"DESCRIBE TABLE {db}.{_quote_ident(name)}")
+        actual = [(row[0], row[1]) for row in described]
+        expected = list(COLUMN_TYPES[name])
+        if actual != expected:
+            raise RuntimeError(
+                f"{name}: схема в базе не совпадает с контрактом case.md "
+                f"(ожидалось {expected}, в базе {actual}); "
+                "замена отменена до разрушения — согласуйте схему базы"
+            )
+
+
 def _insert_one(client, db: str, name: str, dataset_dir: Path) -> int:
-    """Загрузка одной таблицы: строки разбираются по типам schema.parse_column.
+    """Загрузка одной таблицы: строки разбираются schema.read_row — той же
+    функцией, что и в preflight-проверке verify (один разбор на preflight
+    и вставку; число колонок проверяется явно).
 
     Значения проходят проверку типов до INSERT (данные недоверенные): ошибка
     формата прерывает загрузку до отправки таблицы в БД.
     """
-    types = [t for _col, t in COLUMN_TYPES[name]]
     with open(dataset_dir / csv_name(name), newline="", encoding="utf-8") as f:
-        typed = [
-            [parse_column(t, v) for t, v in zip(types, row)]
-            for row in csv.reader(f)
-        ]
+        typed = [schema.read_row(name, row) for row in csv.reader(f)]
     if typed:
         client.execute(
             f"INSERT INTO {db}.{_quote_ident(name)} ({', '.join(TABLES[name])}) VALUES",
