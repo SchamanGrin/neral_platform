@@ -484,6 +484,14 @@ def ctl_ssh_from() -> str:
     return v
 
 
+def ctl_rule_is(r: dict, wanted_rule: tuple) -> bool:
+    """Фактическое правило — ровно нужное (протокол, remote, оба порта). Один предикат для «добавить» и «снять":
+    правило с тем же нижним портом, но более широким диапазоном нужным не считается и снимается."""
+    proto, pmin, pmax, remote = wanted_rule
+    return (r.get("protocol") == proto and r.get("remote_ip") == remote
+            and str(r.get("port_range_min")) == str(pmin) and str(r.get("port_range_max")) == str(pmax))
+
+
 def ctl_group(a: A2) -> dict:
     """Группа безопасности lab-ctl с нужными правилами; лишние входящие снимает (как cmd_infra у e2e-ssh)."""
     ssh_from = ctl_ssh_from()
@@ -498,18 +506,15 @@ def ctl_group(a: A2) -> dict:
     g = a.call("GET", f"/security-groups/{g['id']}")
     ingress = [r for r in g.get("rules", []) if r.get("direction") == "ingress"]
     wanted = [("tcp", 22, 22, ssh_from), ("tcp", CTL_PORTS[0], CTL_PORTS[1], "0.0.0.0/0")]
-    for proto, pmin, pmax, remote in wanted:
-        if any(r.get("protocol") == proto and r.get("remote_ip") == remote
-               and str(r.get("port_range_min")) == str(pmin) and str(r.get("port_range_max")) == str(pmax)
-               for r in ingress):
+    for w in wanted:
+        proto, pmin, pmax, remote = w
+        if any(ctl_rule_is(r, w) for r in ingress):
             continue
         a.call("POST", f"/security-groups/{g['id']}/rules", {"direction": "ingress", "protocol": proto,
                                                               "port_min": pmin, "port_max": pmax,
                                                               "remote_ip": remote, "ethertype": "IPv4"})
         print(f"группа {CTL_GROUP}: правило ingress {proto} {pmin}–{pmax} {'от владельца' if remote != '0.0.0.0/0' else 'от всех'}")
-    extra = [r for r in ingress
-             if not any(r.get("protocol") == p and r.get("remote_ip") == rm and str(r.get("port_range_min")) == str(lo)
-                       and str(r.get("port_range_max") == hi) for p, lo, hi, rm in wanted)]
+    extra = [r for r in ingress if not any(ctl_rule_is(r, w) for w in wanted)]
     for r in extra:
         a.call("DELETE", f"/security-groups/{g['id']}/rules/{r['id']}")
         print(f"группа {CTL_GROUP}: снято лишнее входящее правило")

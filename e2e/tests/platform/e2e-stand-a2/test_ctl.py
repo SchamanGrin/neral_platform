@@ -87,6 +87,18 @@ def test_ctl_group_idempotent_and_follows_owner_address(monkeypatch):
     assert sorted(ingress(cloud)) == [("tcp", "22", "22", "203.0.113.8"), ("tcp", "8443", "8452", "0.0.0.0/0")]
 
 
+def test_ctl_group_removes_rule_with_wider_port_range(monkeypatch):
+    mod, a, cloud = load_a2(monkeypatch)
+    monkeypatch.setenv("LAB_CTL_SSH_FROM", "203.0.113.7")
+    mod.cmd_ctl_infra(a)
+    # в группе лежит правило с тем же протоколом/remote/нижним портом, но верхний порт шире нужного (Б1)
+    cloud["groups"][1]["rules"].append({"id": 910, "direction": "ingress", "protocol": "tcp",
+                                        "port_range_min": "8443", "port_range_max": "9000", "remote_ip": "0.0.0.0/0"})
+    mod.cmd_ctl_infra(a)
+    assert sorted(ingress(cloud)) == [("tcp", "22", "22", "203.0.113.7"), ("tcp", "8443", "8452", "0.0.0.0/0")]
+    assert ("DELETE", "/security-groups/1/rules/910") in cloud["calls"], "широкое правило снимается"
+
+
 def test_ctl_group_never_touches_e2e_ssh(monkeypatch):
     mod, a, cloud = load_a2(monkeypatch)
     monkeypatch.setenv("LAB_CTL_SSH_FROM", "203.0.113.7")
