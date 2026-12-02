@@ -1,37 +1,41 @@
-"""Сетевой контур Sandbox в каталоге `neral-sanbox` Яндекс Облака: сеть `sandbox-net`, подсети, группа `task-vm`.
+"""Сетевой контур Sandbox в каталоге `neral-sanbox` Яндекс Облака: группа `task-vm` в сети каталога.
+
+Сеть и подсети не создаются и не выбираются по имени (ADR-038): используется единственная сеть каталога —
+авто-созданная `default` с её подсетями (`ru-central1-a`, `d`, `e`, `f`). Изоляцию даёт сама облачная сеть
+(маршрутов к другим сетям нет) и группа `task-vm` без правила Self, а не имя сети. Если сетей в каталоге не одна —
+остановка (код 2), не выбираем молча. `apply` создаёт только группу `task-vm` и её правила.
 
 Только stdlib. Клиент — `yc` CLI (`--format json`) с изолированным `HOME` во временном каталоге: `yc` 1.29.0 не знает
 ни `YC_CONFIG_PATH`, ни изолирующего `--profile` (оба пишут в конфиг активного профиля владельца), а с чужим `HOME`
 кладёт конфиг в `<HOME>/.config/yandex-cloud/`. Профиль создаётся из ключа SA (`yc config set service-account-key`);
-конфиг владельца `~/.config/yandex-cloud/config.yaml` не читается и не меняется. Весь CLI — через одну точку `run`.
-Данные окружения — `inventory.env` этого каталога (`NERAL_SANBOX_INVENTORY`, по умолчанию рядом со скриптом);
-ключ и ID облака в вывод не печатаются, в документах и отчётах — только имена.
+конфиг владельца `~/.config/yandex-cloud/config.yaml` не читается и не меняется, временный каталог удаляется по
+завершении команды. Весь CLI — через одну точку `run`. Данные окружения — `inventory.env` этого каталога
+(`NERAL_SANBOX_INVENTORY`, по умолчанию рядом со скриптом); ключ и ID облака в вывод не печатаются, в документах
+и отчётах — только имена.
 
 Правила `task-vm` (ADR-036, `lab/docs/sandbox.md`, «Сети»): ingress tcp 22 и tcp 443 только с адреса `lab-ctl`
 (`LAB_CTL_ADDR/32`), egress — любой на 0.0.0.0/0; без правила Self, без ссылок на группы, без ICMP.
 
 Команды (`python3 -I infra.py <команда>`):
-  apply      сеть, подсети и группа — найти или создать; правила `task-vm` сверить с ожидаемыми: недостающие
-             добавить, лишние снять (одно изменение — один вызов CLI). Ошибка CLI — ненулевой код, «тихого»
-             продолжения нет. Повтор на неизменённом облаке — только чтение.
+  apply      сеть каталога и её подсети — найти и показать (только чтение); группа `task-vm` — найти или создать;
+             правила сверить с ожидаемыми: недостающие добавить, лишние снять (одно изменение — один вызов CLI).
+             Ошибка CLI — ненулевой код, «тихого» продолжения нет. Повтор на неизменённом облаке — только чтение.
+             Сети или подсетей в каталоге нет — код 3, ничего не создаётся: сеть и подсети — владельцу.
   status     то же чтение и сверка, без изменений: 0 — полное совпадение, 3 — расхождение (что лишнее, чего не
-             хватает), 2 — ошибка данных окружения / CLI
+             хватает), 2 — ошибка данных окружения / CLI / в каталоге не одна сеть
 """
 
 import ipaddress
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
-NET = "sandbox-net"
 SG = "task-vm"
-ZONES = ("ru-central1-a", "ru-central1-b", "ru-central1-d")
-# /24, не пересекаются с подсетями default (10.128.0.0/16) и с сетью A2 e2e-net (10.77.0.0/24)
-SUBNET_CIDRS = {"ru-central1-a": "10.10.1.0/24", "ru-central1-b": "10.10.2.0/24", "ru-central1-d": "10.10.3.0/24"}
-SUBNETS = {zone: f"sandbox-{zone.split('-')[-1]}" for zone in ZONES}      # sandbox-a, sandbox-b, sandbox-d
 HERE = Path(__file__).resolve().parent
 
 
@@ -164,24 +168,39 @@ def yc_profile(runner, home: Path, cfg: dict) -> None:
     yc(runner, home, "config", "set", "cloud-id", cfg["cloud"])
 
 
+@contextmanager
+def yc_session(cfg: dict):
+    """Изолированный `HOME` с профилем SA на время команды. Удаляется в finally — профиль с путём к ключу SA
+    не остаётся в /tmp ни при нормальном завершении, ни по ошибке CLI."""
+    home = yc_home()
+    try:
+        yc_profile(run, home, cfg)
+        yield home
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
 # --- объекты каталога
 def find_network(runner, home: Path, folder: str) -> dict | None:
+    """Единственная сеть каталога — авто-созданная `default` (ADR-038). Не одна — остановка: не выбираем молча."""
     nets = yc(runner, home, "vpc", "network", "list", "--folder-id", folder) or []
-    found = [n for n in nets if n.get("name") == NET]
-    if len(found) > 1:
-        die(f"сетей с именем {NET} несколько ({len(found)}) — сверьтесь с владельцем, не выбираю")
-    return found[0] if found else None
+    if len(nets) > 1:
+        die(f"сетей в каталоге {len(nets)} ({', '.join(sorted(str(n.get('name')) for n in nets))}) — ожидалась одна, "
+            "сверьтесь с владельцем, не выбираю")
+    return nets[0] if nets else None
 
 
 def find_subnets(runner, home: Path, folder: str) -> list[dict]:
     return yc(runner, home, "vpc", "subnet", "list", "--folder-id", folder) or []
 
 
-def our_subnets(subs: list[dict]) -> dict:
-    ours = [s for s in subs if s.get("name") in SUBNETS.values()]
-    if len({s["name"] for s in ours}) != len(ours):
-        die("подсетей с нашими именами несколько — сверьтесь с владельцем, не выбираю")
-    return {s["name"]: s for s in ours}
+def net_subnets(subs: list[dict], net_id: str | None) -> list[dict]:
+    """Подсети сети каталога по зонам — только показываем: не создаём и не меняем."""
+    return sorted((s for s in subs if net_id and s.get("network_id") == net_id), key=lambda s: s.get("zone_id") or "")
+
+
+def subnet_line(s: dict) -> str:
+    return f"{s.get('zone_id')} {'/'.join(s.get('v4_cidr_blocks') or [])}"
 
 
 def find_group(runner, home: Path, folder: str) -> dict | None:
@@ -192,122 +211,93 @@ def find_group(runner, home: Path, folder: str) -> dict | None:
     return found[0] if found else None
 
 
-def subnet_mismatch(s: dict, zone: str, net_id: str | None) -> str | None:
-    """Имя наше, а содержимое чужое — не пересоздавать, а показать владельцу."""
-    bad = []
-    if s.get("network_id") != net_id:
-        bad.append(f"сеть {s.get('network_id')!r}, ожидалась {NET}" if net_id else f"лежит в другой сети, а {NET} ещё нет")
-    if s.get("zone_id") != zone:
-        bad.append(f"зона {s.get('zone_id')!r}, ожидалась {zone}")
-    if SUBNET_CIDRS[zone] not in (s.get("v4_cidr_blocks") or []):
-        bad.append(f"CIDR {s.get('v4_cidr_blocks')!r}, ожидался {SUBNET_CIDRS[zone]}")
-    return "; ".join(bad) or None
-
-
 def audit(runner, home: Path, folder: str, addr: str) -> dict:
     """Чтение каталога: что есть, чего не хватает, что лишнее — без изменений."""
     net = find_network(runner, home, folder)
     net_id = net["id"] if net else None
-    subs_all = find_subnets(runner, home, folder)
-    subs = our_subnets(subs_all)
+    subs = net_subnets(find_subnets(runner, home, folder), net_id)
     group = find_group(runner, home, folder)
     rules = []
     if group:
         g = yc(runner, home, "vpc", "security-group", "get", "--id", group["id"]) or {}
         rules = g.get("rules") or []
     problems: list[str] = []
-    fatal: list[str] = []                   # не чинится apply: чужое с нашими именами — только владельцу
     if not net:
-        problems.append(f"сети {NET} нет")
-    for zone in ZONES:
-        name = SUBNETS[zone]
-        s = subs.get(name)
-        if not s:
-            problems.append(f"подсети {name} нет ({zone}, {SUBNET_CIDRS[zone]})")
-        elif m := subnet_mismatch(s, zone, net_id):
-            fatal.append(f"подсеть {name}: {m}")
-    for s in subs_all:                       # чужие подсети в нашей сети — только показать, apply их не трогает
-        if s.get("network_id") == net_id and s.get("name") not in SUBNETS.values():
-            problems.append(f"лишняя подсеть {s.get('name')} в {NET} ({s.get('zone_id')}) — сверьтесь с владельцем")
+        problems.append("сети в каталоге нет — сверьтесь с владельцем: infra.py сеть не создаёт")
+    elif not subs:
+        problems.append(f"в сети {net['name']} нет подсетей — сверьтесь с владельцем: infra.py подсети не создаёт")
     if not group:
         problems.append(f"группы {SG} нет")
     elif group.get("network_id") != net_id:
-        problems.append(f"группа {SG} в другой сети (не {NET}) — сверьтесь с владельцем")
+        problems.append(f"группа {SG} в другой сети (не {net['name'] if net else 'сеть каталога'}) — сверьтесь с владельцем")
     else:
         to_delete, to_add = plan_rules(rules, wanted_rules(addr))
         problems += [f"правило лишнее: {rule_str(rule_key(r))}" for r in rules if r["id"] in to_delete]
         problems += [f"правила не хватает: {rule_str(w)}" for w in to_add]
-    return {"net": net, "subnets": subs, "group": group, "rules": rules, "problems": problems, "fatal": fatal}
+    return {"net": net, "subnets": subs, "group": group, "rules": rules, "problems": problems}
+
+
+def print_state(a: dict) -> None:
+    net = a["net"]
+    print(f"сеть каталога: {net['name'] if net else 'нет'}")
+    for s in a["subnets"]:
+        print(f"  подсеть {s.get('name')}: {subnet_line(s)}")
+    if net and not a["subnets"]:
+        print("  подсетей нет")
+    print(f"группа {SG}: {'есть' if a['group'] else 'нет'}")
+    for r in a["rules"]:
+        print(f"  правило: {rule_str(rule_key(r))}")
 
 
 def cmd_apply(inv: dict) -> int:
     cfg = check_inv(inv)
-    home = yc_home()
-    yc_profile(run, home, cfg)
-    a = audit(run, home, cfg["folder"], cfg["addr"])
-    if a["fatal"]:
-        die("; ".join(a["fatal"]) + " — не пересоздаю, сверьтесь с владельцем")
-    if not a["net"]:
-        yc(run, home, "vpc", "network", "create", NET, "--folder-id", cfg["folder"],
-               "--description", "Sandbox BI Lab: ВМ заданий кандидатов (neral-sanbox)")
-        print(f"сеть {NET}: создана")
-        a = audit(run, home, cfg["folder"], cfg["addr"])          # перечитать: подсети и группа зависят от сети
-    else:
-        print(f"сеть {NET}: есть")
-    net_id = a["net"]["id"]
-    for zone in ZONES:
-        name = SUBNETS[zone]
-        if name in a["subnets"]:                 # несовпадение уже отбито как fatal выше
-            print(f"подсеть {name}: есть")
-            continue
-        yc(run, home, "vpc", "subnet", "create", name, "--folder-id", cfg["folder"], "--network-id", net_id, "--zone", zone,
-           "--range", SUBNET_CIDRS[zone], "--description", f"Sandbox BI Lab: {zone}")
-        print(f"подсеть {name}: создана ({zone}, {SUBNET_CIDRS[zone]})")
-    if a["group"] and a["group"].get("network_id") == net_id:
-        gid = a["group"]["id"]
-        print(f"группа {SG}: есть")
-    else:
-        g = yc(run, home, "vpc", "security-group", "create", SG, "--folder-id", cfg["folder"], "--network-id", net_id,
-               "--description", "Sandbox BI Lab: ВМ заданий — 22/443 только с lab-ctl, egress в интернет")
-        gid = g["id"]
-        print(f"группа {SG}: создана")
-    rules = (yc(run, home, "vpc", "security-group", "get", "--id", gid) or {}).get("rules") or []
-    to_delete, to_add = plan_rules(rules, wanted_rules(cfg["addr"]))
-    for r in rules:
-        if r["id"] in to_delete:
-            yc(run, home, "vpc", "security-group", "update-rules", "--id", gid, "--delete-rule-id", r["id"])
-            print(f"группа {SG}: снято лишнее правило {rule_str(rule_key(r))}")
-    for w in to_add:
-        yc(run, home, "vpc", "security-group", "update-rules", "--id", gid, *add_rule_args(w))
-        print(f"группа {SG}: добавлено правило {rule_str(w)}")
-    left = audit(run, home, cfg["folder"], cfg["addr"])["problems"]
-    if left:
-        for p in left:
-            print(f"НЕ СОШЛОСЬ: {p}", file=sys.stderr)
-        return 3
-    print("apply: контур в нужном состоянии")
-    return 0
+    with yc_session(cfg) as home:
+        a = audit(run, home, cfg["folder"], cfg["addr"])
+        print_state(a)
+        if not a["net"] or not a["subnets"]:
+            for p in a["problems"]:
+                print(f"НЕ СОШЛОСЬ: {p}", file=sys.stderr)
+            return 3                                     # сеть и подсети — владельцу: apply создаёт только группу
+        if a["group"] and a["group"].get("network_id") != a["net"]["id"]:
+            die(f"группа {SG} в другой сети — вторую не создаю, сверьтесь с владельцем")
+        if a["group"]:
+            gid = a["group"]["id"]
+            print(f"группа {SG}: есть")
+        else:
+            g = yc(run, home, "vpc", "security-group", "create", SG, "--folder-id", cfg["folder"], "--network-id", a["net"]["id"],
+                   "--description", "Sandbox BI Lab: ВМ заданий — 22/443 только с lab-ctl, egress в интернет")
+            gid = g["id"]
+            print(f"группа {SG}: создана")
+        rules = (yc(run, home, "vpc", "security-group", "get", "--id", gid) or {}).get("rules") or []
+        to_delete, to_add = plan_rules(rules, wanted_rules(cfg["addr"]))
+        for r in rules:
+            if r["id"] in to_delete:
+                yc(run, home, "vpc", "security-group", "update-rules", "--id", gid, "--delete-rule-id", r["id"])
+                print(f"группа {SG}: снято лишнее правило {rule_str(rule_key(r))}")
+        for w in to_add:
+            yc(run, home, "vpc", "security-group", "update-rules", "--id", gid, *add_rule_args(w))
+            print(f"группа {SG}: добавлено правило {rule_str(w)}")
+        left = audit(run, home, cfg["folder"], cfg["addr"])["problems"]
+        if left:
+            for p in left:
+                print(f"НЕ СОШЛОСЬ: {p}", file=sys.stderr)
+            return 3
+        print("apply: контур в нужном состоянии")
+        return 0
 
 
 def cmd_status(inv: dict) -> int:
     cfg = check_inv(inv)
-    home = yc_home()
-    yc_profile(run, home, cfg)
-    a = audit(run, home, cfg["folder"], cfg["addr"])
-    print(f"сеть {NET}: {'есть' if a['net'] else 'нет'}")
-    for zone in ZONES:
-        s = a["subnets"].get(SUBNETS[zone])
-        print(f"подсеть {SUBNETS[zone]}: {'есть' if s else 'нет'} ({zone}, {SUBNET_CIDRS[zone]})")
-    print(f"группа {SG}: {'есть' if a['group'] else 'нет'}")
-    for r in a["rules"]:
-        print(f"  правило: {rule_str(rule_key(r))}")
-    if a["problems"] or a["fatal"]:
-        print("status: РАСХОЖДЕНИЕ")
-        for p in a["fatal"] + a["problems"]:
-            print(f"  - {p}")
-        return 3
-    print("status: совпадает")
-    return 0
+    with yc_session(cfg) as home:
+        a = audit(run, home, cfg["folder"], cfg["addr"])
+        print_state(a)
+        if a["problems"]:
+            print("status: РАСХОЖДЕНИЕ")
+            for p in a["problems"]:
+                print(f"  - {p}")
+            return 3
+        print("status: совпадает")
+        return 0
 
 
 def main(argv: list[str]) -> int:

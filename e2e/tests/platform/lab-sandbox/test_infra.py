@@ -1,16 +1,21 @@
 """Сетевой контур Sandbox (`devops/servers/neral-sanbox/infra.py apply|status`) — без облака.
 
 Фиктивный слой подменяет единственную точку запуска `yc` (`infra.run`): разбирает аргументы CLI и держит каталог
-в памяти; `cloud['calls']` — журнал (аргументы каждого запуска). Правила фиктивный слой отдаёт в фактической форме
-`yc --format json` (snake_case, `INGRESS`/`TCP` заглавными, `ports.from_port`/`to_port` строками,
-`cidr_blocks.v4_cidr_blocks`) — иначе тест подтверждает фикцию, а не сверку. Проверяется: создание с нуля;
-повторный `apply` без изменяющих вызовов; лишнее правило снимается, недостающее добавляется; `status` при
-расхождении — код 3; чужие объекты (`default`-сеть, её подсети, посторонняя группа) не изменяются; без адреса
-`lab-ctl` — отказ до первого обращения к API; ошибка CLI — ненулевой код, а не «тихий» успех.
+в памяти; `cloud['calls']` — журнал (аргументы каждого запуска). Фиктивный каталог повторяет реальный `neral-sanbox`
+(ADR-038): одна авто-созданная сеть `default` с четырьмя подсетями (`ru-central1-a`, `d`, `e`, `f`) и группой по
+умолчанию `default-sg`. Правила фиктивный слой отдаёт в фактической форме `yc --format json` (snake_case,
+`INGRESS`/`TCP` заглавными, `ports.from_port`/`to_port` строками, `cidr_blocks.v4_cidr_blocks`) — иначе тест
+подтверждает фикцию, а не сверку. Создание сети и подсетей фиктивным слоем не поддерживается вовсе — такой вызов
+падает как «неожиданный». Проверяется: `apply` создаёт только группу; повторный `apply` без изменяющих вызовов;
+лишнее правило снимается, недостающее добавляется; `status` при расхождении — код 3; сеть и подсети каталога,
+`default-sg` и посторонняя группа не изменяются и не удаляются; без сети/подсетей — расхождение, а не создание;
+две сети — ошибка, а не выбор; без адреса `lab-ctl` — отказ до первого обращения к API; ошибка CLI — ненулевой код,
+а не «тихий» успех; временный `HOME` удаляется и после успеха, и по ошибке.
 
 Изоляция профиля (`test_profile_is_isolated_from_owner_config`) проверяется настоящим `infra.run` с подставным
 `HOME` и реальным `yc` (если он есть в PATH — иначе пропуск): `yc config set` — локальная запись, облако не нужно;
-конфиг «владельца» в подставном `HOME` должен остаться нетронутым, а запись уйти во временный каталог.
+конфиг «владельца» в подставном `HOME` должен остаться нетронутым, запись уйти во временный каталог, а каталог —
+удалиться по выходе из `yc_session`.
 """
 
 import importlib.util
@@ -28,7 +33,28 @@ CTL = "203.0.113.7"                                     # документаци
 WANTED = [("ingress", "tcp", 22, 22, (f"{CTL}/32",), (), (), None),
           ("ingress", "tcp", 443, 443, (f"{CTL}/32",), (), (), None),
           ("egress", "any", None, None, ("0.0.0.0/0",), (), (), None)]
-STRANGERS = ("n-default", "s-default-a", "g-other", "r-other")
+STRANGERS = ("n-default", "s-default-a", "s-default-d", "s-default-e", "s-default-f", "g-default-sg", "g-other")
+ANY_RULE = {"protocol_name": "ANY", "protocol_number": "-1", "cidr_blocks": {"v4_cidr_blocks": ["0.0.0.0/0"], "v6_cidr_blocks": ["::/0"]}}
+
+
+def default_catalog():
+    """Авто-созданное содержимое каталога `neral-sanbox` — как его отдаёт `yc --format json` (ID фиктивные)."""
+    nets = {"n-default": {"id": "n-default", "name": "default", "description": "Auto-created network", "folder_id": "f1",
+                          "v4_cidr_blocks": None}}
+    subs = {}
+    for zone, cidr in (("a", "10.128.0.0/24"), ("d", "10.130.0.0/24"), ("e", "10.131.0.0/24"), ("f", "10.132.0.0/24")):
+        sid = f"s-default-{zone}"
+        subs[sid] = {"id": sid, "name": f"default-ru-central1-{zone}", "network_id": "n-default", "zone_id": f"ru-central1-{zone}",
+                     "v4_cidr_blocks": [cidr]}
+    sg_rules = [dict(ANY_RULE, id="r-sg-in", direction="INGRESS", security_group_id="g-default-sg", description="Allow all ingress"),
+                dict(ANY_RULE, id="r-sg-out", direction="EGRESS", security_group_id="g-default-sg", description="Allow all egress")]
+    groups = {"g-default-sg": {"id": "g-default-sg", "name": "default-sg-n-default", "network_id": "n-default",
+                               "default_for_network": True, "rules": sg_rules},
+              "g-other": {"id": "g-other", "name": "someone-else", "network_id": "n-default", "rules": [
+                  {"id": "r-other", "direction": "INGRESS", "protocol_name": "TCP", "protocol_number": "6",
+                   "ports": {"from_port": "22", "to_port": "22"}, "cidr_blocks": {"v4_cidr_blocks": ["0.0.0.0/0"], "v6_cidr_blocks": []},
+                   "security_group_id": "g-other", "description": "чужое"}]}}
+    return nets, subs, groups
 
 
 def load_infra(monkeypatch, tmp_path):
@@ -43,15 +69,8 @@ def load_infra(monkeypatch, tmp_path):
     key.chmod(0o600)
     inv = tmp_path / "inventory.env"
     inv.write_text(f"LAB_CTL_ADDR={CTL}\nYC_SA_KEY_FILE={key}\nYC_FOLDER_ID=f1\nYC_CLOUD_ID=c1\n")
-    cloud = {"seq": 100, "calls": [], "fail": None,
-             "networks": {"n-default": {"id": "n-default", "name": "default", "v4_cidr_blocks": ["10.128.0.0/16"]}},
-             "subnets": {"s-default-a": {"id": "s-default-a", "name": "default-a", "network_id": "n-default",
-                                         "zone_id": "ru-central1-a", "v4_cidr_blocks": ["10.128.0.0/24"]}},
-             "groups": {"g-other": {"id": "g-other", "name": "someone-else", "network_id": "n-default", "rules": [
-                 {"id": "r-other", "direction": "INGRESS", "protocol_name": "TCP", "protocol_number": "6",
-                  "ports": {"from_port": "22", "to_port": "22"}, "cidr_blocks": {"v4_cidr_blocks": ["0.0.0.0/0"], "v6_cidr_blocks": []},
-                  "security_group_id": "g-other", "description": "чужое"}]}},
-             "home": None}
+    nets, subs, groups = default_catalog()
+    cloud = {"seq": 100, "calls": [], "fail": None, "home": None, "networks": nets, "subnets": subs, "groups": groups}
 
     def opt(a, name):
         return a[a.index(name) + 1] if name in a else None
@@ -61,6 +80,7 @@ def load_infra(monkeypatch, tmp_path):
 
     def run(cmd, home):
         cloud["calls"].append(list(cmd))
+        cloud["home"] = home
         if cloud["fail"]:
             raise RuntimeError(cloud["fail"])
         assert cmd[0] == "yc" and cmd[-2:] == ["--format", "json"], cmd
@@ -69,19 +89,8 @@ def load_infra(monkeypatch, tmp_path):
             return ""
         if a[:3] == ["vpc", "network", "list"]:
             return json.dumps(list(cloud["networks"].values()))
-        if a[:3] == ["vpc", "network", "create"]:
-            cloud["seq"] += 1
-            n = {"id": f"n{cloud['seq']}", "name": a[3], "description": opt(a, "--description")}
-            cloud["networks"][n["id"]] = n
-            return json.dumps(n)
         if a[:3] == ["vpc", "subnet", "list"]:
             return json.dumps(list(cloud["subnets"].values()))
-        if a[:3] == ["vpc", "subnet", "create"]:
-            cloud["seq"] += 1
-            s = {"id": f"s{cloud['seq']}", "name": a[3], "network_id": opt(a, "--network-id"), "zone_id": opt(a, "--zone"),
-                 "v4_cidr_blocks": [opt(a, "--range")]}
-            cloud["subnets"][s["id"]] = s
-            return json.dumps(s)
         if a[:3] == ["vpc", "security-group", "list"]:
             return json.dumps(list(cloud["groups"].values()))
         if a[:3] == ["vpc", "security-group", "create"]:
@@ -106,7 +115,7 @@ def load_infra(monkeypatch, tmp_path):
                         r["ports"] = {"from_port": kv["from-port"], "to_port": kv["to-port"]}
                     g["rules"].append(r)
             return json.dumps(g)
-        raise AssertionError(f"неожиданный вызов yc: {a}")
+        raise AssertionError(f"неожиданный вызов yc: {a}")      # в том числе network/subnet create — их больше нет
 
     monkeypatch.setattr(mod, "run", run)
     monkeypatch.setenv("NERAL_SANBOX_INVENTORY", str(inv))
@@ -146,25 +155,31 @@ def snapshot(cloud):
     return json.dumps({k: cloud[k] for k in ("networks", "subnets", "groups")}, sort_keys=True)
 
 
-def test_apply_from_scratch_then_idempotent(monkeypatch, tmp_path):
+def strangers(cloud):
+    return {sid: json.dumps(cloud[store][sid], sort_keys=True) for store, sid in
+            (("networks", "n-default"), ("subnets", "s-default-a"), ("subnets", "s-default-d"),
+             ("subnets", "s-default-e"), ("subnets", "s-default-f"), ("groups", "g-default-sg"), ("groups", "g-other"))}
+
+
+def test_apply_creates_only_group_then_idempotent(monkeypatch, tmp_path):
     mod, cloud = load_infra(monkeypatch, tmp_path)
-    assert cli(mod, "status") == 3, "пустой каталог — расхождение"
+    strangers_before = strangers(cloud)
+    assert cli(mod, "status") == 3, "группы нет — расхождение"
     assert not changing(cloud), "status ничего не создаёт"
+    assert not cloud["home"].exists(), "временный HOME удалён после status"
     assert cli(mod, "apply") == 0
-    assert sorted(n["name"] for n in cloud["networks"].values()) == ["default", "sandbox-net"]
-    net = next(n["id"] for n in cloud["networks"].values() if n["name"] == "sandbox-net")
-    subs = sorted((s["name"], s["zone_id"], s["v4_cidr_blocks"][0], s["network_id"]) for s in cloud["subnets"].values())
-    assert subs == [("default-a", "ru-central1-a", "10.128.0.0/24", "n-default"),
-                    ("sandbox-a", "ru-central1-a", "10.10.1.0/24", net),
-                    ("sandbox-b", "ru-central1-b", "10.10.2.0/24", net),
-                    ("sandbox-d", "ru-central1-d", "10.10.3.0/24", net)]
+    assert not cloud["home"].exists(), "временный HOME удалён после apply"
     g = task_vm(cloud)
-    assert g["network_id"] == net and group_rules(cloud) == set(WANTED)
+    assert g["network_id"] == "n-default" and group_rules(cloud) == set(WANTED)
+    assert [c[3] for c in changing(cloud)] == ["create"] + ["update-rules"] * 3, \
+        "apply создал только группу и её 3 правила — ни сети, ни подсетей"
+    assert [n["name"] for n in cloud["networks"].values()] == ["default"], "своя сеть не создаётся"
     assert cli(mod, "status") == 0
     before, n = snapshot(cloud), len(cloud["calls"])
     assert cli(mod, "apply") == 0
     assert changing(cloud, n) == [], "повторный apply на неизменённом облаке — только чтение"
     assert snapshot(cloud) == before
+    assert strangers(cloud) == strangers_before
 
 
 def test_apply_fixes_rules_and_status_detects_drift(monkeypatch, tmp_path):
@@ -201,30 +216,60 @@ def test_apply_fixes_rules_and_status_detects_drift(monkeypatch, tmp_path):
 
 def test_strangers_untouched(monkeypatch, tmp_path):
     mod, cloud = load_infra(monkeypatch, tmp_path)
-    before = {k: json.dumps(cloud[s][k], sort_keys=True) for s, k in (("networks", "n-default"), ("subnets", "s-default-a"),
-                                                                     ("groups", "g-other"))}
+    before = strangers(cloud)
     cli(mod, "apply")
     g = task_vm(cloud)
     g["rules"].append({"id": "r-x", "direction": "INGRESS", "protocol_name": "TCP", "protocol_number": "6",
                        "ports": {"from_port": "80", "to_port": "80"}, "cidr_blocks": {"v4_cidr_blocks": ["0.0.0.0/0"], "v6_cidr_blocks": []}})
     cli(mod, "apply")
-    after = {k: json.dumps(cloud[s][k], sort_keys=True) for s, k in (("networks", "n-default"), ("subnets", "s-default-a"),
-                                                                    ("groups", "g-other"))}
-    assert before == after, "чужие сеть, подсеть и группа не изменены и не удалены"
-    touched = [c for c in cloud["calls"] if any(x in c for x in STRANGERS)]
+    assert strangers(cloud) == before, "сеть, её подсети, default-sg и чужая группа не изменены и не удалены"
+    # сеть каталога законно указывается при создании группы (--network-id); адресовать чужие объекты иначе нельзя
+    touched = [c for c in cloud["calls"] if any(x in c[4:] for x in STRANGERS if x != "n-default")
+               or ("n-default" in c and c[3] not in ("create",))]
     assert touched == [], "к чужим объектам — ни одного адресного вызова"
-    assert sorted(cloud["groups"]) == ["g-other", g["id"]]
+    assert sorted(cloud["groups"]) == ["g-default-sg", "g-other", g["id"]]
 
 
-def test_cli_error_is_not_swallowed(monkeypatch, tmp_path):
+def test_missing_network_or_subnets_is_drift_not_creation(monkeypatch, tmp_path):
+    for empty in ("networks", "subnets"):
+        mod, cloud = load_infra(monkeypatch, tmp_path)
+        cloud[empty].clear()
+        assert cli(mod, "status") == 3, f"без {empty} — расхождение"
+        assert cli(mod, "apply") == 3, f"без {empty} apply не создаёт"
+        assert not changing(cloud), "ни одного изменяющего вызова"
+        assert not cloud[empty] and not [g for g in cloud["groups"].values() if g["name"] == "task-vm"]
+
+
+def test_two_networks_is_error_not_choice(monkeypatch, tmp_path):
+    mod, cloud = load_infra(monkeypatch, tmp_path)
+    cloud["networks"]["n-x"] = {"id": "n-x", "name": "sandbox-net"}
+    for cmd in ("status", "apply"):
+        with pytest.raises(SystemExit) as e:
+            cli(mod, cmd)
+        assert e.value.code == 2
+    assert not changing(cloud) and not [g for g in cloud["groups"].values() if g["name"] == "task-vm"]
+
+
+def test_group_in_foreign_network_is_not_duplicated(monkeypatch, tmp_path):
+    mod, cloud = load_infra(monkeypatch, tmp_path)
+    cloud["groups"]["g-stale"] = {"id": "g-stale", "name": "task-vm", "network_id": "n-gone", "rules": []}
+    assert cli(mod, "status") == 3
+    with pytest.raises(SystemExit) as e:
+        cli(mod, "apply")
+    assert e.value.code == 2
+    assert not changing(cloud), "вторую task-vm не создаём, чужую не трогаем"
+    assert len([g for g in cloud["groups"].values() if g["name"] == "task-vm"]) == 1
+
+
+def test_cli_error_is_not_swallowed_and_home_removed(monkeypatch, tmp_path):
     mod, cloud = load_infra(monkeypatch, tmp_path)
     cloud["fail"] = "PERMISSION_DENIED"
     for cmd in ("apply", "status"):
         with pytest.raises(SystemExit) as e:
             cli(mod, cmd)
         assert e.value.code == 2
+        assert not cloud["home"].exists(), "временный HOME удалён и по ошибке CLI"
     assert cli(mod, "bogus") == 2
-
 
 def test_refuses_without_ctl_address_before_any_api_call(monkeypatch, tmp_path):
     mod, cloud = load_infra(monkeypatch, tmp_path)
@@ -246,8 +291,7 @@ def test_refuses_without_ctl_address_before_any_api_call(monkeypatch, tmp_path):
 def test_profile_is_isolated_from_owner_config(monkeypatch, tmp_path):
     """Настоящий `infra.run` (без подмены) + реальный `yc`: `config set` — локальная запись в <HOME>/.config/yandex-cloud/.
     Домашний каталог «владельца» — подставной (tmp_path), реальный ~ не трогается. Проверяем, что запись ушла во
-    временный HOME, а конфиг «владельца» не создан и не изменён — старая проверка (по YC_CONFIG_PATH и числу config set)
-    проходила и без изоляции."""
+    временный HOME, конфиг «владельца» не создан и не изменён, а временный HOME удалён по выходе из сессии."""
     yc = shutil.which("yc")
     if not yc:
         pytest.skip("yc CLI нет в PATH — изоляцию профиля проверить нечем")
@@ -266,28 +310,11 @@ def test_profile_is_isolated_from_owner_config(monkeypatch, tmp_path):
     real = importlib.util.spec_from_file_location("neral_sanbox_infra_real", INFRA_PY)
     real_mod = importlib.util.module_from_spec(real)
     real.loader.exec_module(real_mod)
-    home = real_mod.yc_home()
-    try:
-        real_mod.yc_profile(real_mod.run, home, real_mod.check_inv(real_mod.load_inventory(inv)))
+    with real_mod.yc_session(real_mod.check_inv(real_mod.load_inventory(inv))) as home:
         written = home / ".config" / "yandex-cloud" / "config.yaml"
         assert written.is_file(), "конфиг должен уйти во временный HOME"
         assert "owner-folder" not in written.read_text() and "folder-id: f1" in written.read_text(), "записан наш профиль, не владельца"
-    finally:
-        shutil.rmtree(home, ignore_errors=True)
+        assert home.name.startswith("yc-neral-sanbox-")
+    assert not home.exists(), "временный HOME удалён по выходе из yc_session"
     assert owner_cfg.read_bytes() == before, "конфиг «владельца» изменён — изоляции нет"
     assert not list((owner / ".config" / "yandex-cloud").glob("logs/*yc_config*")), "yc писал лог в HOME владельца"
-
-
-def test_foreign_subnet_with_our_name_is_not_recreated(monkeypatch, tmp_path):
-    mod, cloud = load_infra(monkeypatch, tmp_path)
-    cloud["subnets"]["s-foreign"] = {"id": "s-foreign", "name": "sandbox-a", "network_id": "n-default",
-                                     "zone_id": "ru-central1-a", "v4_cidr_blocks": ["10.99.0.0/24"]}
-    with pytest.raises(SystemExit) as e:
-        cli(mod, "apply")
-    assert e.value.code == 2
-    assert not [c for c in cloud["calls"] if len(c) > 3 and c[3] in ("create", "update-rules")], \
-        "чужую подсеть с нашим именем не пересоздаём и рядом ничего не строим"
-    assert cloud["subnets"]["s-foreign"]["v4_cidr_blocks"] == ["10.99.0.0/24"]
-    assert "sandbox-net" not in [n["name"] for n in cloud["networks"].values()]
-    n = len(cloud["calls"])
-    assert cli(mod, "status") == 3 and not changing(cloud, n), "только фатальная проблема — тоже расхождение"
