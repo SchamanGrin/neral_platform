@@ -35,7 +35,7 @@ flowchart TD
 
 Control plane (`lab-ctl`): CLI и state, опрос Gitea, деплой, генерация страницы задания, evaluator, reaper, архивы, приватные эталоны. Входящих портов, кроме ssh владельца и https реверс-прокси страниц заданий, нет; публичный адрес постоянный. Ключ SA Яндекс Облака (роли только на каталог `neral-sanbox`), admin-токен Gitea и ssh-ключ ВМ заданий — только здесь, вне git.
 
-Runtime: отдельная ВМ Intel Ice Lake 4 vCPU / 8 ГБ на задание в каталоге `neral-sanbox` Яндекс Облака, прерываемая, без сервисного аккаунта, с динамическим публичным IP, открытым только для `lab-ctl` (ssh и https). Платформенный Docker Compose с закреплёнными образами: ClickHouse, Airflow (LocalExecutor + PostgreSQL), dbt Core, BI, Caddy. Кандидат видит только сервисы через `lab-ctl`-прокси по паролю; ssh, Docker и compose ему недоступны. Сетевые правила — [sandbox.md](sandbox.md), «Сети: Яндекс Облако».
+Runtime: отдельная ВМ Intel Ice Lake 2 vCPU / 8 ГБ на задание (ADR-039; потолок 4/8) в каталоге `neral-sanbox` Яндекс Облака, прерываемая, без сервисного аккаунта, с динамическим публичным IP, открытым только для `lab-ctl` (ssh и https). Платформенный Docker Compose с закреплёнными образами: ClickHouse, Airflow (LocalExecutor + PostgreSQL), dbt Core, BI, Caddy. Кандидат видит только сервисы через `lab-ctl`-прокси по паролю; ssh, Docker и compose ему недоступны. Сетевые правила — [sandbox.md](sandbox.md), «Сети: Яндекс Облако».
 
 На этапе пилота `lab-ctl` и Gitea переносятся на ВМ в `Neral_analytics`; ВМ заданий остаются в каталоге `neral-sanbox`.
 
@@ -47,7 +47,7 @@ Runtime: отдельная ВМ Intel Ice Lake 4 vCPU / 8 ГБ на задан�
 | DWH | ClickHouse | принят |
 | Оркестрация | Apache Airflow, LocalExecutor, PostgreSQL метаданных | принят |
 | Трансформации | dbt Core + dbt-clickhouse | принят |
-| Runtime | Docker Compose платформы, ВМ на задание в Яндекс Облаке (каталог `neral-sanbox`), preemptible 4/8 | принят 2026-12-01; сеть — свойство провайдера + группа `task-vm` ([sandbox.md](sandbox.md)) |
+| Runtime | Docker Compose платформы, ВМ на задание в Яндекс Облаке (каталог `neral-sanbox`), preemptible 2/8 | принят 2026-12-01, размер уточнён 2026-12-02 (ADR-039); сеть — авто-`default` каталога + группа `task-vm` ([sandbox.md](sandbox.md)) |
 | Deploy | опрос Gitea раз в 30 с с `lab-ctl`, выгрузка каталогов решения по ssh | принят |
 | Вход кандидата | Caddy на ВМ задания, страница задания под паролем | принят; на тесте — самоподписанный сертификат |
 | CLI | Python, `lab` поверх `a2.py` и скриптов `lab/scripts` | предложение |
