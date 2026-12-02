@@ -485,10 +485,11 @@ def ctl_ssh_from() -> str:
 
 
 def ctl_rule_is(r: dict, wanted_rule: tuple) -> bool:
-    """Фактическое правило — ровно нужное (протокол, remote, оба порта). Один предикат для «добавить» и «снять":
-    правило с тем же нижним портом, но более широким диапазоном нужным не считается и снимается."""
+    """Фактическое правило — ровно нужное (протокол, remote, оба порта). Один предикат для «добавить» и «снять»:
+    правило с тем же нижним портом, но более широким диапазоном нужным не считается и снимается.
+    Адресная часть в ответе API — `remote_ip_prefix` (запрос принимает `remote_ip`)."""
     proto, pmin, pmax, remote = wanted_rule
-    return (r.get("protocol") == proto and r.get("remote_ip") == remote
+    return (r.get("protocol") == proto and r.get("remote_ip_prefix", r.get("remote_ip")) == remote
             and str(r.get("port_range_min")) == str(pmin) and str(r.get("port_range_max")) == str(pmax))
 
 

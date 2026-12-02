@@ -38,7 +38,7 @@ def load_a2(monkeypatch):
             cloud["seq"] += 1
             r = {"id": cloud["seq"], "direction": "ingress", "protocol": body["protocol"],
                  "port_range_min": str(body["port_min"]), "port_range_max": str(body["port_max"]),
-                 "remote_ip": body["remote_ip"]}
+                 "remote_ip_prefix": body["remote_ip"]}      # как в ответе API: remote_ip_prefix
             cloud["groups"][int(parts[1])]["rules"].append(r)
             return dict(r)
         if method == "DELETE" and len(parts) == 4 and parts[2] == "rules":
@@ -61,7 +61,7 @@ def load_a2(monkeypatch):
 
 
 def ingress(cloud, gid=1):
-    return [(r["protocol"], r["port_range_min"], r["port_range_max"], r["remote_ip"])
+    return [(r["protocol"], r["port_range_min"], r["port_range_max"], r.get("remote_ip_prefix", r.get("remote_ip")))
             for r in cloud["groups"][gid]["rules"] if r["direction"] == "ingress"]
 
 
@@ -97,6 +97,23 @@ def test_ctl_group_removes_rule_with_wider_port_range(monkeypatch):
     mod.cmd_ctl_infra(a)
     assert sorted(ingress(cloud)) == [("tcp", "22", "22", "203.0.113.7"), ("tcp", "8443", "8452", "0.0.0.0/0")]
     assert ("DELETE", "/security-groups/1/rules/910") in cloud["calls"], "широкое правило снимается"
+
+
+def test_ctl_group_reads_rules_as_returned_by_api(monkeypatch):
+    """Ответ API отдаёт адрес правила в `remote_ip_prefix` (проверено в блоке 2): повтор на таком правиле — только чтение."""
+    mod, a, cloud = load_a2(monkeypatch)
+    monkeypatch.setenv("LAB_CTL_SSH_FROM", "203.0.113.7")
+    mod.cmd_ctl_infra(a)
+    # ответ API в форме облака (фиктивный API уже отдаёт remote_ip_prefix) + egress «any» IPv4/IPv6
+    cloud["groups"][1]["rules"] += [
+        {"id": 920, "direction": "egress", "ethertype": "IPv4", "protocol": "any", "port_range_min": "0",
+         "port_range_max": "65535", "remote_ip_prefix": "0.0.0.0/0"},
+        {"id": 921, "direction": "egress", "ethertype": "IPv6", "protocol": "any", "port_range_min": "0",
+         "port_range_max": "65535", "remote_ip_prefix": "::/0"}]
+    n = len(cloud["calls"])
+    mod.cmd_ctl_infra(a)
+    assert [c for c in cloud["calls"][n:] if c[0] != "GET"] == [], "повтор — только чтение, правил не добавляет и не снимает"
+    assert sorted(ingress(cloud)) == [("tcp", "22", "22", "203.0.113.7"), ("tcp", "8443", "8452", "0.0.0.0/0")]
 
 
 def test_ctl_group_never_touches_e2e_ssh(monkeypatch):
