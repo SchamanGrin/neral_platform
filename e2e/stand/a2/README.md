@@ -133,8 +133,8 @@ start|end|skip [код]`, `reconnect <n>`); `task.log`/`task.xml`, `regression.l
   в контейнерах проекта); тестам — `GATEWAY_TAG`, путь `GATEWAY_REPO` задаёт стенд; регрессия — `tests/gateway`.
 - `probe` — пробный проект стенда (`PROBE_REPO`): `build` — `docker build` по `Dockerfile` корня; приёмка механизмов
   стенда идёт на нём.
-- `lab` — BI Lab (`lab/` монорепо): реализация не начата, функций `build`/`check` нет — `build skip`, `check skip`;
-  регрессия — `tests/lab` (пока нет в `main` — `regression skip`).
+- `lab` — BI Lab (`lab/` монорепо): платформенный runtime B2 (`lab/runtime`) — `build` собирает платформенные образы загрузчика raw и dbt на ВМ, `check` — unittest `lab/gen` (B1) и `lab/runtime` (B2) без Docker; тестам — `LAB_REPO`; регрессия — `tests/lab`.
+  Интеграционный сценарий runtime (`tests/lab/b2-runtime`, маркер `cloud`) сам поднимает и уничтожает стек.
 
 Сессия и данные: `reports` сохраняет `build/` (браузер); `demo` сохраняет `.env` и данные — **шага `reset` нет**,
 данные базы развёртывания демо круги сессии не откатывают.
