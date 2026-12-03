@@ -11,13 +11,20 @@ shutdown — C5.
 - метка `lab=assignment` + разборчивый `vm_deadline`: now >= deadline → destroy (даже STOPPED);
   STOPPED до срока → start через A3, адрес перечитывается в state A3.
 - start отклонён из-за ресурсов (ResourceExhausted/not enough resources — прерывание, повтор безопасен):
-  серия подряд неудачных циклов на ВМ; после MAX_STOPPED_STREAK подряд — `stopped_unavailable`
-  (start больше не предпринимается), ВМ доживает до deadline и удаляется. Успешный start или destroy
-  сбрасывает серию. Порог «остановки» — не доказательство прерывания провайдером.
+  серия подряд неудачных циклов на ВМ; после `YC_REAPER_MAX_STOPPED_STREAK` (по умолчанию 10) подряд —
+  диагностический статус `stopped_unavailable`, попытки start **продолжаются до deadline** (порог
+  «остановки» — не доказательство прерывания провайдером и не отказ от восстановления). Успешный start
+  или destroy сбрасывает серию.
+- наша ВМ обрабатывается под assignment-блокировкой A3 (flock): от свежей проверки владения и
+  актуального deadline до записи результата — конкурентные CLI-команды и reaper не теряют state.
 - после успешного start — необязательный хук обновления адреса: shell-команда из `YC_REAPER_IP_HOOK`,
-  адрес передаётся в env `NERAL_VM_PUBLIC_IP` (сейчас хук не задан); адрес в логи/вывод не попадает.
-- без метки `lab=assignment`: только **безымянные и без меток** (потерянный ответ Create, ADR-035)
-  старше AGE_ORPHAN_S → адресное удаление; с именем, но без нашей метки (Gitea и пр.) — не трогаются.
+  адрес и задание передаются в env `NERAL_VM_PUBLIC_IP`/`NERAL_ASSIGNMENT_ID` (сейчас хук не задан);
+  вызов повторяется в следующих циклах, пока успешная доставка не зафиксирована в state reaper
+  (`hook_ip`) — смена адреса вне reaper тоже доставляется; адрес в логи/вывод не попадает.
+- без метки `lab=assignment`: ВМ с именем `task-*` или безымянные старше AGE_ORPHAN_S → адресное
+  удаление остатка: свежий GET (каталог + заново правила/возраст), vm_id/operation_id — одним
+  сохранением в защищённый state до ожидания, после delete — подтверждение GET NOT_FOUND и снятие
+  записи; явные чужие lab-метки (lab ≠ assignment), иные имена (Gitea и пр.) и молодые ВМ — не трогаются.
 - наши метки, но неразборчивый `vm_deadline`/`created_at` — ошибка в `status`, безопасного удаления нет;
   чужие каталоги/метки не трогаются (перед изменением принадлежность перепроверяется, как в A3).
 
@@ -54,6 +61,8 @@ REAP_PERIOD_S = 60                             # период таймера sys
 STALE_AFTER_PERIODS = 3                        # нет успеха столько периодов → status код 1
 STATE_FILE = ".reaper.json"                    # state reaper в каталоге state A3 (600, вне git)
 LOG_FILE = "reaper.log"                        # журнал в том же каталоге (600)
+ORPHANS_KEY = "_orphans"                       # незакрытые удаления остатков: vm_id → {operation_id, ...}
+                                               # (ключ с «_» не может быть assignment_id — имена не пересекаются)
 
 
 class ReaperError(Exception):
@@ -186,16 +195,29 @@ def created_ts(vm: dict) -> int | None:
         return None
 
 
-# --- хук обновления адреса (после успешного start; сейчас хук не задан)
+def max_stopped_streak() -> int:
+    """Порог диагностического статуса stopped_unavailable: `YC_REAPER_MAX_STOPPED_STREAK`,
+    по умолчанию 10 (конфигурация без правки кода). Порог НЕ прекращает попытки start — они
+    продолжаются до deadline; статус лишь показывает устойчивый ресурсный отказ."""
+    raw = (os.environ.get("YC_REAPER_MAX_STOPPED_STREAK") or "").strip()
+    if not raw:
+        return 10
+    if not raw.isdigit() or int(raw) < 1:
+        die(f"YC_REAPER_MAX_STOPPED_STREAK: целое >= 1, получено {raw!r}", 2)
+    return int(raw)
+
+
+# --- хук обновления адреса (после успешного start и в обычных циклах; сейчас хук не задан)
 def run_ip_hook(ip: str, aid: str) -> str | None:
-    """`YC_REAPER_IP_HOOK` (shell-строка) с env `NERAL_VM_PUBLIC_IP=<ip>`. Возвращает категорию ошибки
-    или None. Таймаут/ненулевой код хука не отменяют успех start (адрес уже в state A3) — reaper
-    продолжает и повышает код прохода до 2. Адрес в stdout/stderr/журнал не попадает (stdin хука пуст,
-    аргументом не передаётся; вывод хука не печатается)."""
+    """`YC_REAPER_IP_HOOK` (shell-строка) с env `NERAL_VM_PUBLIC_IP=<ip>` и `NERAL_ASSIGNMENT_ID=<aid>`.
+    Возвращает категорию ошибки или None. Таймаут/ненулевой код хука не отменяют успех start (адрес
+    уже в state A3) — reaper повышает код прохода до 2, а вызов повторяется в следующих циклах
+    (см. `sync_ip_hook`). Адрес в stdout/stderr/журнал не попадает (stdin хука пуст, аргументом
+    не передаётся; вывод хука не печатается)."""
     cmd = (os.environ.get("YC_REAPER_IP_HOOK") or "").strip()
     if not cmd:
         return None
-    env = dict(os.environ, NERAL_VM_PUBLIC_IP=ip)
+    env = dict(os.environ, NERAL_VM_PUBLIC_IP=ip, NERAL_ASSIGNMENT_ID=aid)
     try:
         p = subprocess.run(cmd, shell=True, capture_output=True, text=True, env=env,
                            stdin=subprocess.DEVNULL, timeout=yc_vm.CLI_TIMEOUT)
@@ -211,7 +233,7 @@ class VmPlan:
     """Что делать с ВМ этого прохода (action: start/destroy/none/error) и что показывать в status."""
 
     __slots__ = ("action", "reason", "aid", "vm_id", "status", "deadline", "left_s",
-                 "stop_streak", "stopped_seen", "restarts")
+                 "stop_streak", "stopped_seen", "restarts", "hook_ip", "hook_err", "unavailable")
 
     def __init__(self, action: str, reason: str, aid: str | None = None, vm_id: str | None = None):
         self.action = action
@@ -224,12 +246,16 @@ class VmPlan:
         self.stop_streak = 0
         self.stopped_seen = 0
         self.restarts = 0
+        self.hook_ip = None           # адрес, требующий доставки хуком (из state reaper)
+        self.hook_err = None          # последняя ошибка хука в state reaper
+        self.unavailable = False      # серия неудачных start достигла порога (диагностика status)
 
 
 def plan_for(vm: dict, now: int, rs: dict) -> VmPlan:
-    """Правило: наша ВМ с разборчивым deadline — start/destroy; с именем без нашей метки — не трогаем;
-    безымянная без меток старше AGE_ORPHAN_S — остаток (удалить); неразборчивые — error (безопасного
-    удаления нет)."""
+    """Правило: наша ВМ с разборчивым deadline — start/destroy; наша ВМ с адресом, требующим доставки
+    хуком, — hook; ВМ без нашей lab-метки с именем `task-*` или безымянная старше AGE_ORPHAN_S —
+    остаток (удалить); неразборчивые — error (безопасного удаления нет); чужие lab-метки, иные имена
+    и молодые остатки — не трогаем."""
     labels = vm.get("labels") or {}
     name = vm.get("name") or ""
     aid = labels.get("assignment_id")
@@ -247,23 +273,24 @@ def plan_for(vm: dict, now: int, rs: dict) -> VmPlan:
         p.stop_streak = int(st.get("stop_streak") or 0)
         p.stopped_seen = int(st.get("stopped_seen") or 0)
         p.restarts = int(st.get("restarts") or 0)
+        p.hook_ip = st.get("hook_ip")
+        p.hook_err = st.get("ip_hook_error")
+        p.unavailable = p.stop_streak >= max_stopped_streak()
         if now >= dl:
             p.action, p.reason = "destroy", "deadline наступил"
-        elif vm.get("status") == "STOPPED":
-            if p.stop_streak >= yc_vm.MAX_STOPPED_STREAK:
-                p.action, p.reason = "none", f"stopped_unavailable (серия неудачных start: {p.stop_streak})"
-            else:
-                p.action, p.reason = "start", "STOPPED до срока"
+        elif vm.get("status") == "STOPPED" or p.hook_ip:
+            p.action, p.reason = "start", "STOPPED до срока" if vm.get("status") == "STOPPED" else "доставка адреса хуком"
         return p
-    if not name and not labels:
-        # безымянная и без меток: потерянный ответ Create (ADR-035) — остаток каталога, а не чужая ВМ
+    if (not name or name.startswith("task-")) and "lab" not in labels:
+        # ВМ без нашей lab-метки, но с нашим именем task-* или безымянная: остаток каталога (потерянный
+        # ответ Create, ADR-035) — удаляем по возрасту; чужие имена (Gitea и пр.) и чужие lab-метки — нет
         ts = created_ts(vm)
         if ts is None:
-            return VmPlan("error", "безымянная ВМ с неразборчивым created_at — возраст неизвестен")
+            return VmPlan("error", "остаток (task-*/безымянная) с неразборчивым created_at — возраст неизвестен", vm_id=vm.get("id"))
         if now - ts >= yc_vm.AGE_ORPHAN_S:
-            return VmPlan("destroy", f"безымянная ВМ без меток старше {yc_vm.AGE_ORPHAN_S} с", vm_id=vm.get("id"))
-        return VmPlan("none", f"безымянная ВМ без меток младше {yc_vm.AGE_ORPHAN_S} с", vm_id=vm.get("id"))
-    # именованная без нашей метки (Gitea и пр.) или чужая lab-метка — не задания reaper
+            return VmPlan("destroy", f"остаток без lab-метки (task-*/безымянная) старше {yc_vm.AGE_ORPHAN_S} с", vm_id=vm.get("id"))
+        return VmPlan("none", f"остаток без lab-метки (task-*/безымянная) младше {yc_vm.AGE_ORPHAN_S} с", vm_id=vm.get("id"))
+    # именованная не task-* без нашей метки (Gitea и пр.) или явная чужая lab-метка — не задания reaper
     return VmPlan("none", "не задания reaper (имя/чужие метки)", aid=aid or None, vm_id=vm.get("id"))
 
 
@@ -277,34 +304,82 @@ def a3_code(fn, *args) -> int:
         return int(e.code) if e.code is not None else 0
 
 
-def destroy_unnamed(runner, home, state_dir, vm_id: str) -> None:
-    """Адресное delete безымянного остатка по vm_id (меток нет — команды A3 для него нет).
-    Повтор безопасен (уже удалённой соответствуют NotFound-ошибки → ReaperError код 2 с категорией)."""
+def destroy_unnamed(runner, home, cfg, state_dir, vm_id: str, name: str) -> None:
+    """Адресное delete остатка (task-*/безымянного без lab) по vm_id. Перед delete — свежий GET:
+    ВМ должна существовать, быть в нашем каталоге и оставаться остатком (без lab, имя task-*/безымянная,
+    возраст достигнут) — иначе ничего не делаем. vm_id/operation_id — **одним** сохранением в
+    `rs[ORPHANS_KEY]` (600/700) до ожидания; после delete — подтверждение GET NOT_FOUND и снятие записи.
+    Неполные ответы и ошибки — не успех: запись остаётся, ID не теряются. Повтор безопасен."""
+    vm = yc_vm.vm_get(runner, home, vm_id)
+    if vm is None:
+        # ВМ уже нет: закрыть запись (в т.ч. оставшуюся от прошлого прохода) и снять из orphan-state
+        if load_reaper_state(state_dir).get(ORPHANS_KEY, {}).get(vm_id):
+            save_reaper_state(state_dir, **{ORPHANS_KEY: {k: v for k, v in
+                load_reaper_state(state_dir).get(ORPHANS_KEY, {}).items() if k != vm_id}})
+        return
+    if vm.get("folder_id") != cfg["folder"]:
+        raise ReaperError(f"остаток {name}: ВМ в другом каталоге — не трогаю", 1)
+    err = plan_for(vm, int(time.time()), load_reaper_state(state_dir))
+    if err.action != "destroy":
+        raise ReaperError(f"остаток {name}: при свежем GET правило изменилось ({err.reason}) — пропуск цикла", 1)
     try:
         op = yc_vm.yc(runner, home, "compute", "instance", "delete", "--id", vm_id, "--async")
     except yc_vm.YcVmError as e:
         record_reaper(state_dir, last_error=str(e))
-        raise ReaperError(f"безымянная ВМ: delete отклонён ({e})", 2)
+        raise ReaperError(f"остаток {name}: delete отклонён ({e})", 2)
     op = op if isinstance(op, dict) else {}
-    if not op.get("id"):
-        record_reaper(state_dir, last_error="delete: в ответе нет operation_id")
-        raise ReaperError("безымянная ВМ: delete без operation_id — повтор в следующем цикле", 2)
+    op_id = op.get("id")
+    # оба идентификатора — одним сохранением ДО ожидания: неполный ответ (только operation_id) не теряется
+    known = load_reaper_state(state_dir).get(ORPHANS_KEY, {})
+    entry = {k: v for k, v in (("operation_id", op_id), ("vm_name", name), ("started_at", int(time.time()))) if v}
+    known[vm_id] = entry
+    save_reaper_state(state_dir, **{ORPHANS_KEY: known})
+    if not op_id:
+        raise ReaperError(f"остаток {name}: delete без operation_id — ID сохранён, повтор в следующем цикле", 2)
     try:
-        op = yc_vm.op_wait(runner, home, op["id"])
+        op = yc_vm.op_wait(runner, home, op_id)
     except yc_vm.YcVmError as e:
         record_reaper(state_dir, last_error=str(e))
-        raise ReaperError(f"безымянная ВМ: ожидание delete не завершилось ({e})", 2)
-    err = yc_vm.op_error(op)
-    if err:
-        record_reaper(state_dir, last_error=err[0])
-        raise ReaperError(f"безымянная ВМ: delete завершился ошибкой ({err[0]})", 2)
+        raise ReaperError(f"остаток {name}: ожидание delete не завершилось ({e}) — ID сохранён", 2)
+    err2 = yc_vm.op_error(op)
+    if err2:
+        record_reaper(state_dir, last_error=err2[0])
+        raise ReaperError(f"остаток {name}: delete завершился ошибкой ({err2[0]}) — ID сохранён", 2)
+    if yc_vm.vm_get(runner, home, vm_id) is not None:
+        record_reaper(state_dir, last_error="ВМ не исчезла после delete")
+        raise ReaperError(f"остаток {name}: ВМ не исчезла после delete — ID сохранён", 2)
+    st = load_reaper_state(state_dir)
+    rest = {k: v for k, v in st.get(ORPHANS_KEY, {}).items() if k != vm_id}
+    if rest != st.get(ORPHANS_KEY):
+        save_reaper_state(state_dir, **{ORPHANS_KEY: rest})
+
+
+def deliver_hook(runner, home, cfg, state_dir, aid: str, p: VmPlan, ip: str) -> None:
+    """Доставка адреса хуком (после успешного start или повтором за ошибкой): успех фиксируется
+    в state reaper (`hook_ip` снят), ошибка — сохраняется и повторяется следующими циклами.
+    state A3 не изменяется (адрес уже там)."""
+    hook_err = run_ip_hook(ip, aid)
+    if hook_err:
+        aid_record(state_dir, aid, ip_hook_error=hook_err)
+        log_line(state_dir, f"{aid}: hook error ({hook_err})")
+        raise ReaperError(f"{aid}: {hook_err} (адрес в state сохранён, доставка повторится)", 2)
+    aid_update(state_dir, aid, hook_ip=None, ip_hook_error=None)
+    log_line(state_dir, f"{aid}: адрес доставлен хуком")
 
 
 def reap_vm(runner, home, cfg, state_dir, vm: dict, p: VmPlan) -> None:
-    """Выполнить план для одной ВМ: перепроверка принадлежности → действие A3 → state/журнал/хук.
-    Ошибки — ReaperError; известный vm_id и категория ошибки сохраняются до исключения."""
+    """Выполнить план для одной ВМ. Наша ВМ — под assignment-блокировкой A3 (flock): от свежей
+    проверки владения и актуального deadline до записи результата — конкурентные CLI-команды
+    не потеряют state. Остатки (без lab) — адресно под свежим GET. Ошибки — ReaperError; известные
+    ID сохраняются до исключения."""
     aid = p.aid
-    if aid:
+    if not aid:
+        destroy_unnamed(runner, home, cfg, state_dir, p.vm_id, vm.get("name") or "(безымянная)")
+        log_line(state_dir, f"остаток {vm.get('name') or '(безымянная)'}: destroyed ({p.reason})")
+        print(f"reaper: остаток {vm.get('name') or '(безымянная)'}: удалён ({p.reason})")
+        return
+    with yc_vm.locked(state_dir, aid):
+        # под блокировкой: перепроверить владение и актуальный deadline (конкурентный CLI мог всё изменить)
         st = yc_vm.load_state(state_dir, aid) or {}
         try:
             fresh = yc_vm.vm_of_aid(runner, home, cfg, st, aid, for_change=True)
@@ -313,52 +388,56 @@ def reap_vm(runner, home, cfg, state_dir, vm: dict, p: VmPlan) -> None:
         if fresh is None or fresh.get("id") != vm.get("id"):
             # ВМ исчезла/заменилась между list и действием — не угадываем, повтор в следующем цикле
             raise ReaperError(f"{aid}: ВМ изменилась между list и действием — пропуск цикла", 1)
-    if p.action == "start":
-        if vm.get("status") != "STOPPED":
-            raise ReaperError(f"{aid}: правило start, но статус {vm.get('status')} — пропуск цикла", 1)
-        code = a3_code(yc_vm.cmd_start, runner, home, cfg, state_dir, aid)
-        if code == 0:
-            nst = yc_vm.load_state(state_dir, aid) or {}
-            ip = nst.get("public_ip")
-            aid_update(state_dir, aid, stopped_seen=(p.stopped_seen or 0) + 1,
-                       restarts=(p.restarts or 0) + 1, stop_streak=0, last_error=None)
-            log_line(state_dir, f"{aid}: started ({p.reason})")
-            print(f"reaper: {aid}: запущена (до deadline {p.left_s} с)")
-            if ip:
-                hook_err = run_ip_hook(ip, aid)
-                if hook_err:
-                    aid_record(state_dir, aid, ip_hook_error=hook_err)
-                    log_line(state_dir, f"{aid}: hook error ({hook_err})")
-                    raise ReaperError(f"{aid}: {hook_err} (адрес в state сохранён)", 2)
-            return
-        nst = yc_vm.load_state(state_dir, aid) or {}
-        err = str(nst.get("last_error") or "")
-        if code == 1 and ("ResourceExhausted" in err or "not enough resources" in err):
-            streak = (p.stop_streak or 0) + 1
-            unavailable = streak >= yc_vm.MAX_STOPPED_STREAK
-            aid_record(state_dir, aid, stop_streak=streak, last_error=err)
-            log_line(state_dir, f"{aid}: start отклонён по ресурсам (серия {streak}"
-                                + (", stopped_unavailable" if unavailable else "") + ")")
-            raise ReaperError(f"{aid}: start отклонён по ресурсам (серия {streak} подряд)"
-                              + (" — stopped_unavailable" if unavailable else ""), 1)
-        raise ReaperError(f"{aid}: start не выполнен (код {A3_EXIT_LABEL.get(code, code)}: {err or 'без деталей'})",
-                          1 if code == 1 else 2)
-    if p.action == "destroy":
-        if aid:
+        fresh_dl = unix_of((fresh.get("labels") or {}).get("vm_deadline"))
+        if fresh_dl != p.deadline:
+            raise ReaperError(f"{aid}: vm_deadline изменился между list и действием ({p.deadline} → {fresh_dl}) — пропуск цикла", 1)
+        if p.action == "destroy":
+            # deadline из списка наступил; время движется только вперёд — под lock правило не меняется
+            # (свежесть метки vm_deadline уже проверена выше)
             code = a3_code(yc_vm.cmd_destroy, runner, home, cfg, state_dir, aid)
             if code != 0:
                 err = str((yc_vm.load_state(state_dir, aid) or {}).get("last_error") or "")
                 raise ReaperError(f"{aid}: destroy не выполнен (код {code}: {err or 'без деталей'})", 2)
-        else:
-            destroy_unnamed(runner, home, state_dir, p.vm_id)
-        if aid:
             aid_update(state_dir, aid, stop_streak=0, last_error=None)
-        log_line(state_dir, f"{aid or 'безымянная'}: destroyed ({p.reason})")
-        print(f"reaper: {aid or 'безымянная'}: удалена ({p.reason})")
-        return
-    if p.action == "error":
-        log_line(state_dir, f"{aid or vm.get('name') or 'ВМ'}: ERROR ({p.reason})")
-        raise ReaperError(f"{aid or vm.get('name') or 'ВМ'}: {p.reason}", 1)
+            log_line(state_dir, f"{aid}: destroyed ({p.reason})")
+            print(f"reaper: {aid}: удалена ({p.reason})")
+            return
+        if p.action == "start":
+            hook_only = (fresh.get("status") != "STOPPED")
+            if hook_only and not p.hook_ip:
+                raise ReaperError(f"{aid}: правило start, но статус {fresh.get('status')} — пропуск цикла", 1)
+            if not hook_only:
+                code = a3_code(yc_vm.cmd_start, runner, home, cfg, state_dir, aid)
+                if code == 0:
+                    nst = yc_vm.load_state(state_dir, aid) or {}
+                    ip = nst.get("public_ip")
+                    aid_update(state_dir, aid, stopped_seen=(p.stopped_seen or 0) + 1,
+                               restarts=(p.restarts or 0) + 1, stop_streak=0, last_error=None)
+                    log_line(state_dir, f"{aid}: started ({p.reason})")
+                    print(f"reaper: {aid}: запущена (до deadline {p.left_s} с)")
+                    if ip:
+                        deliver_hook(runner, home, cfg, state_dir, aid, p, ip)
+                    return
+                nst = yc_vm.load_state(state_dir, aid) or {}
+                err = str(nst.get("last_error") or "")
+                if code == 1 and ("ResourceExhausted" in err or "not enough resources" in err):
+                    streak = (p.stop_streak or 0) + 1
+                    unavailable = streak >= max_stopped_streak()
+                    aid_record(state_dir, aid, stop_streak=streak, last_error=err)
+                    log_line(state_dir, f"{aid}: start отклонён по ресурсам (серия {streak}"
+                                        + (", stopped_unavailable" if unavailable else "") + ")")
+                    raise ReaperError(f"{aid}: start отклонён по ресурсам (серия {streak} подряд)"
+                                      + (" — stopped_unavailable" if unavailable else ""), 1)
+                raise ReaperError(f"{aid}: start не выполнен (код {A3_EXIT_LABEL.get(code, code)}: {err or 'без деталей'})",
+                                  1 if code == 1 else 2)
+            # ВМ уже RUNNING, адрес требует доставки хуком (прошлый вызов не удался)
+            if p.hook_ip:
+                log_line(state_dir, f"{aid}: повтор доставки адреса ({p.hook_err or 'не доставлен'})")
+                deliver_hook(runner, home, cfg, state_dir, aid, p, p.hook_ip)
+            return
+        if p.action == "error":
+            log_line(state_dir, f"{aid or vm.get('name') or 'ВМ'}: ERROR ({p.reason})")
+            raise ReaperError(f"{aid or vm.get('name') or 'ВМ'}: {p.reason}", 1)
 
 
 A3_EXIT_LABEL = {1: "отказ без побочных эффектов", 2: "ошибка с остатками", 3: "unknown — ручная сверка"}
@@ -366,13 +445,14 @@ A3_EXIT_LABEL = {1: "отказ без побочных эффектов", 2: "�
 
 def reap(runner, home, cfg, state_dir) -> int:
     """Один проход по всем ВМ каталога. Код: 0 — чисто; 1 — ошибки правил; 2 — cleanup/state/hook.
-    `last_success` обновляется только при полном успехе — не маскирует ошибки."""
+    `last_success` обновляется только при полном успехе — не маскирует ошибки. План и исполнение
+    каждой ВМ — в своём try: ошибка одной (включая OSError/повреждённый state) не мешает остальным."""
     now = int(time.time())
     vms = yc_vm.vm_list(runner, home)
     codes = []
     for vm in vms:
-        p = plan_for(vm, now, load_reaper_state(state_dir))
         try:
+            p = plan_for(vm, now, load_reaper_state(state_dir))
             reap_vm(runner, home, cfg, state_dir, vm, p)
             codes.append(0)
         except yc_vm.YcVmError as e:
@@ -383,11 +463,17 @@ def reap(runner, home, cfg, state_dir) -> int:
             print(f"reaper: {p.aid or vm.get('name') or 'ВМ'}: {e}", file=sys.stderr, flush=True)
             codes.append(e.code if e.code in (1, 2) else 2)
         except ReaperError as e:
-            # сообщения ReaperError уже содержат идентификатор (aid/безымянная); серия ResourceExhausted
+            # сообщения ReaperError уже содержат идентификатор (aid/остаток); серия ResourceExhausted
             # наращивается в reap_vm (по state A3) — здесь только журнал/вывод/код
             log_line(state_dir, f"{p.aid or vm.get('name') or 'ВМ'}: ERROR ({e})")
             print(f"reaper: {e}", file=sys.stderr, flush=True)
             codes.append(e.code)
+        except (OSError, json.JSONDecodeError) as e:
+            # журнал/state недоступны для этой ВМ: остальные всё равно очищаются, код — 2
+            name = vm.get("name") or "ВМ"
+            print(f"reaper: {name}: ошибка окружения/state ({type(e).__name__}) — остальные обрабатываются",
+                  file=sys.stderr, flush=True)
+            codes.append(2)
     max_code = max(codes, default=0)
     if max_code == 0:
         save_reaper_state(state_dir, last_success=now, last_error=None)
@@ -408,7 +494,8 @@ def human_left(left_s: int | None) -> str:
 
 
 def status(runner, home, cfg, state_dir) -> int:
-    """Отчёт: ВМ, остатки, счётчики, ошибки, последний успешный reap. Stale/проблемы → код 1."""
+    """Отчёт: ВМ, остатки, счётчики, ошибки, последний успешный reap. Stale/текущие ошибки/остатки/
+    stopped_unavailable → код 1, даже если last_success свежий: последние ошибки не маскируются."""
     now = int(time.time())
     rs = load_reaper_state(state_dir)
     vms = yc_vm.vm_list(runner, home)
@@ -420,18 +507,29 @@ def status(runner, home, cfg, state_dir) -> int:
         if p.aid:
             parts.append(f"assignment_id={p.aid}")
             parts.append(human_left(p.left_s))
-            if p.stop_streak:
-                parts.append(f"серия неудачных start: {p.stop_streak}"
-                             + (" — stopped_unavailable" if p.stop_streak >= yc_vm.MAX_STOPPED_STREAK else ""))
+            if p.unavailable:
+                parts.append(f"stopped_unavailable (серия неудачных start: {p.stop_streak})")
+            elif p.stop_streak:
+                parts.append(f"серия неудачных start: {p.stop_streak}")
             parts.append(f"наблюдённых STOPPED: {p.stopped_seen}, рестартов reaper: {p.restarts}"
                          " (ручной stop не доказывает прерывание провайдером)")
+            if p.hook_ip:
+                parts.append(f"адрес не доставлен хуком ({p.hook_err or 'вызов ещё не удался'}) — доставка повторится")
         else:
             parts.append(p.reason)
         print("; ".join(parts))
         if p.action == "error":
             problems.append(f"{name}: {p.reason}")
+        if p.unavailable:
+            problems.append(f"{name}: stopped_unavailable (серия {p.stop_streak} неудачных start) — попытки продолжаются до deadline")
+        if p.hook_ip and p.hook_err:
+            problems.append(f"{name}: адрес не доставлен хуком ({p.hook_err})")
     if not vms:
         print("ВМ каталога: нет")
+    orphans = rs.get(ORPHANS_KEY) if isinstance(rs.get(ORPHANS_KEY), dict) else {}
+    if orphans:
+        print(f"незакрытые удаления остатков: {len(orphans)} — повтор в следующих циклах")
+        problems.append(f"незакрытые удаления остатков: {len(orphans)}")
     last_ok = rs.get("last_success")
     if last_ok is None:
         problems.append("успешных проходов reaper не было")
@@ -441,7 +539,8 @@ def status(runner, home, cfg, state_dir) -> int:
         print(f"последний успешный reap: {age} с назад" + (" — STALE" if stale else ""))
         if stale:
             problems.append(f"reaper не завершался успешно дольше {STALE_AFTER_PERIODS} периодов ({REAP_PERIOD_S} с)")
-    errs = {k: v.get("last_error") for k, v in rs.items() if isinstance(v, dict) and v.get("last_error")}
+    errs = {k: v.get("last_error") for k, v in rs.items()
+            if isinstance(v, dict) and k != ORPHANS_KEY and v.get("last_error")}
     if rs.get("last_error"):
         errs["reaper"] = str(rs["last_error"])
     for k, v in sorted(errs.items()):
