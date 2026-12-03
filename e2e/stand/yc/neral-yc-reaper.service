@@ -1,0 +1,16 @@
+[Unit]
+Description=Neral yc reaper: один проход reaper ВМ заданий Sandbox (каталог neral-sanbox)
+
+[Service]
+Type=oneshot
+# Реквизиты и пути — только через EnvironmentFile (вне git, 600). Хук адреса и лимит ВМ — по желанию:
+#Environment=YC_REAPER_IP_HOOK=
+#Environment=YC_VM_MAX_INSTANCES=3
+EnvironmentFile=/etc/neral-yc-reaper.env
+# Команды A3 и reaper знают, где лежат скрипты: рабочий каталог — e2e/stand/yc на lab-ctl.
+WorkingDirectory=/opt/neral/e2e/stand/yc
+ExecStart=/usr/bin/python3 -I reaper.py reap
+# Операции YC ограничены своими таймаутами (yc_vm: CLI/OP/READY 120/300/300 с) — таймаут юнита с запасом.
+TimeoutStartSec=600
+# Отказ прохода виден: journalctl -u neral-yc-reaper.service; next retry — следующим таймером.
+SyslogIdentifier=neral-yc-reaper

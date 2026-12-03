@@ -26,6 +26,11 @@ image-id=<id>` — state фиксирует именно тот образ, из
 не меняются), новый dedicated создаётся 700.
 Изменения (create/start/destroy) идут под flock на assignment — конкурентные запуски не теряют state.
 
+Лимит ВМ (A4, #6): свежий Create отвергается, когда **всех** ВМ каталога (любых имён и владельцев)
+достигнуто `YC_VM_MAX_INSTANCES` (по умолчанию 3). Проверка лимита и Create — под **общей** межпроцессной
+блокировкой create (flock `.create.lock` в каталоге state): конкурентные create разных assignment не
+обходят лимит. Усыновление уже существующей своей ВМ (ветка выше) и start/destroy лимит не проверяют.
+
 Команды (env: `NERAL_SANBOX_INVENTORY` → inventory.env с YC_SA_KEY_FILE/YC_FOLDER_ID/YC_CLOUD_ID,
 `YC_VM_STATE_DIR` — каталог state вне git):
 
@@ -72,6 +77,8 @@ MO_OPTS = {"gce-http-token": "disabled", "aws-v1-http-token": "disabled", "aws-v
            "gce-http-endpoint": "enabled"}   # *HttpToken=DISABLED: metadata не отдаёт токены SA (ADR-037)
 CLI_TIMEOUT = 120.0                     # один вызов yc: hung-процесс не подвешивает ожидание операции
 OP_TIMEOUT, READY_TIMEOUT = 300.0, 300.0   # операции YC и выход ВМ в RUNNING
+MAX_STOPPED_STREAK = 10                 # подряд неудачных запусков STOPPED (ResourceExhausted) → stopped_unavailable (A4)
+AGE_ORPHAN_S = 600                      # возраст безымянной ВМ без метки lab, после которого она — остаток (A4)
 
 GRPC_NUM = {1: "Cancelled", 2: "Unknown", 3: "InvalidArgument", 4: "DeadlineExceeded", 5: "NotFound",
             6: "AlreadyExists", 7: "PermissionDenied", 8: "ResourceExhausted", 9: "FailedPrecondition",
@@ -301,6 +308,32 @@ def record(state_dir: Path, aid: str, **kv) -> dict:
         return load_state(state_dir, aid) or {}
 
 
+# --- лимит всех ВМ каталога (A4, #6)
+def create_limit() -> int:
+    """Потолок числа **всех** ВМ каталога: `YC_VM_MAX_INSTANCES`, по умолчанию 3 (конфигурация без правки кода)."""
+    raw = (os.environ.get("YC_VM_MAX_INSTANCES") or "").strip()
+    if not raw:
+        return 3
+    if not raw.isdigit() or int(raw) < 1:
+        die(f"YC_VM_MAX_INSTANCES: целое >= 1, получено {raw!r}", 2)
+    return int(raw)
+
+
+@contextmanager
+def create_locked(state_dir: Path):
+    """Общая межпроцессная блокировка **всех** свежих create каталога: проверка лимита и отправка Create
+    атомарны относительно create другого assignment — параллельные запуски выстраиваются в очередь,
+    а не создают лишнюю ВМ поверх лимита. Отдельный lock-файл (не per-assignment), порядок всегда
+    create → assignment (`locked` уже взят) — взаимной блокировки нет."""
+    secure_state_dir(state_dir)
+    with open(state_dir / ".create.lock", "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
 # --- операции yc
 def vm_list(runner, home: Path) -> list[dict]:
     """Все ВМ каталога (профиль задаёт folder-id)."""
@@ -527,7 +560,20 @@ def cmd_create(runner, home: Path, cfg: dict, state_dir: Path, aid: str, deadlin
                last_error="Create уже отправлялся, ВМ по метке не найдена — ручная сверка (повторный Create запрещён)")
         die(f"{aid}: Create уже отправлялся, ВМ по метке не найдена — unknown, повторный Create запрещён", 3)
 
-    # свежий Create: основная зона, при not enough resources — одна попытка в запасной
+    # свежий Create — только под общей блокировкой create: проверка лимита и отправка атомарны (A4)
+    with create_locked(state_dir):
+        return create_fresh(runner, home, cfg, state_dir, aid, deadline, zone, name, pubkey)
+
+
+def create_fresh(runner, home: Path, cfg: dict, state_dir: Path, aid: str, deadline: int, zone: str,
+                 name: str, pubkey: str) -> int:
+    """Свежий Create; вызывается под `create_locked` — лимит всех ВМ каталога проверяется здесь.
+    Основная зона, при доказанном not enough resources — одна попытка в запасной."""
+    limit = create_limit()
+    n = len(vm_list(runner, home))          # считаются все ВМ каталога, не только задания (A4)
+    if n >= limit:
+        die(f"{aid}: ВМ в каталоге {n} при лимите {limit} — Create отклонён "
+            f"(усыновление существующей своей ВМ и destroy возможны)", 1)
     for z in ((zone, ZONE_SPARE) if zone != ZONE_SPARE else (zone,)):
         save_state(state_dir, aid, status="creating", vm_deadline=deadline, zone=z, name=name)
         try:

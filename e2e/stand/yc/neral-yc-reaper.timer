@@ -1,0 +1,12 @@
+[Unit]
+Description=Neral yc reaper: запуск раз в минуту (A4)
+
+[Timer]
+# Monotonic-таймер: раз в минуту после предыдущего запуска; выравнивание на минуту календаря не требуется.
+OnUnitActiveSec=60
+# Не терять первый запуск после простоя машины (пропущенный проход выполняется сразу при старте).
+Persistent=true
+Unit=neral-yc-reaper.service
+
+[Install]
+WantedBy=timers.target
