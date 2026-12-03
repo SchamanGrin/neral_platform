@@ -46,6 +46,7 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -1240,3 +1241,77 @@ def test_run_timeout_raises_not_hang(monkeypatch, tmp_path):
     except real_mod.YcVmError as e:
         raised = e.code == 3 and "yc не ответил" in str(e)
     assert raised
+
+
+# --- лимит всех ВМ каталога (A4, #6): свежий create под общей блокировкой create
+
+def test_limit_default_and_env_variable(monkeypatch, tmp_path, capsys):
+    """YC_VM_MAX_INSTANCES — конфигурация без правки кода: по умолчанию 3; мусор/ноль отклоняются до облака."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    assert mod.create_limit() == 3
+    monkeypatch.setenv("YC_VM_MAX_INSTANCES", "5")
+    assert mod.create_limit() == 5
+    monkeypatch.setenv("YC_VM_MAX_INSTANCES", " 4 ")
+    assert mod.create_limit() == 4
+    monkeypatch.setenv("YC_VM_MAX_INSTANCES", "")
+    assert mod.create_limit() == 3
+    for bad in ("abc", "0", "-1", "3.5"):
+        monkeypatch.setenv("YC_VM_MAX_INSTANCES", bad)
+        assert code_of(lambda: mod.create_limit()) == 2, bad
+    assert not cloud["calls"]
+
+
+def test_limit_rejects_fresh_create_allows_adopt_and_destroy(monkeypatch, tmp_path, capsys):
+    """Считаются ВСЕ ВМ каталога (чужие тоже): при лимите 3 и полной каталоге свежий create чужого
+    assignment — отказ код 1 без Create; ус-новление своей ВМ и destroy не проверяют лимит."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    cloud["vms"]["vm-g1"] = fakevm("vm-g1", "gitea-1", labels={"role": "gitea"})
+    cloud["vms"]["vm-g2"] = fakevm("vm-g2", "gitea-2", labels={"role": "gitea"})
+    cloud["vms"]["vm-our"] = fakevm("vm-our", f"task-{AID}", status="RUNNING", ip=PUB1,
+                                     labels={"lab": "assignment", "assignment_id": AID, "vm_deadline": str(DEADLINE)})
+    assert code_of(lambda: cli(mod, "create", AID, str(DEADLINE))) == 0        # ус-новление — без лимита
+    assert not any(c[1:4] == ["compute", "instance", "create"] for c in cloud["calls"])
+    # чужое задание при полной каталоге: отказ до Create (код 1, без побочных эффектов)
+    assert code_of(lambda: cli(mod, "create", "as02", str(DEADLINE))) == 1
+    assert not any(c[1:4] == ["compute", "instance", "create"] for c in cloud["calls"])
+    assert "лимите" in shown(capsys)
+    # после destroy одной ВМ create проходит
+    assert code_of(lambda: cli(mod, "destroy", "as02")) == 1   # своей ВМ нет — destroy без побочных эффектов
+    cloud["vms"].pop("vm-g2")
+    assert cli(mod, "create", "as02", str(DEADLINE)) == 0
+    assert len([c for c in cloud["calls"] if c[1:4] == ["compute", "instance", "create"]]) == 1
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_limit_concurrent_different_assignments_serialized(monkeypatch, tmp_path, capsys):
+    """Конкурентные create разных assignment (реальные потоки/блокировки): общая блокировка create —
+    проверка лимита и Create атомарны, успешных create не больше лимита (обход параллельностью невозможен)."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    monkeypatch.setenv("YC_VM_MAX_INSTANCES", "1")
+    results = {}
+
+    def worker(aid):
+        results[aid] = code_of(lambda: cli(mod, "create", aid, str(DEADLINE)))
+
+    ts = [threading.Thread(target=worker, args=(a,)) for a in ("aa1", "aa2")]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(60)
+    assert sorted(results.values()) == [0, 1]        # ровно один прошёл, второй — отказ по лимиту
+    creates = [c for c in cloud["calls"] if c[1:4] == ["compute", "instance", "create"]]
+    assert len(creates) == 1 and len(cloud["vms"]) == 1
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_limit_not_checked_on_start_and_status(monkeypatch, tmp_path, capsys):
+    """Лимит — только для свежего create: start/status/list работают при полной каталоге."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    monkeypatch.setenv("YC_VM_MAX_INSTANCES", "1")
+    assert cli(mod, "create", AID, str(DEADLINE)) == 0
+    v = next(iter(cloud["vms"].values()))
+    v["status"] = "STOPPED"
+    assert cli(mod, "start", AID) == 0               # start — не create: лимит не проверяется
+    assert cli(mod, "status", AID) == 0
+    assert cli(mod, "list") == 0
+    assert_safe(shown(capsys), tmp_path)
