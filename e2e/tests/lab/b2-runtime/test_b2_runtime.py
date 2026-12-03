@@ -59,8 +59,12 @@ class Runtime:
     def read_env(self):
         env = {}
         for name in ("base.env", "secret.env"):
-            env.update(dict(l.split("=", 1) for l in (self.state / name).read_text().splitlines()
-                            if l and not l.startswith("#") and "=" in l))
+            for l in (self.state / name).read_text().splitlines():
+                if not l or l.startswith("#") or "=" not in l:
+                    continue
+                k, v = l.split("=", 1)
+                # lab.sh init хранит секреты в single quotes (dotenv literal) — кавычки снимаем
+                env[k] = v[1:-1] if len(v) >= 2 and v[0] == v[-1] == "'" else v
         self.page_password = (self.state / "page-password").read_text().strip()
         # все значения секретов, включая bcrypt-хеш (с '$') — ни одно не должно появиться в выводе команд
         self.secrets = [v for k, v in env.items() if v and not k.endswith(("_IMAGE", "USERNAME", "AUTH_USER", "ROLE"))]

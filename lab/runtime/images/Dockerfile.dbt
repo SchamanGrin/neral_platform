@@ -13,4 +13,9 @@ RUN python -m pip install --no-cache-dir "dbt-clickhouse==1.8.4" \
 COPY --chown=dbt:dbt runtime/dbt/dbt_project.yml /platform/dbt_project.yml
 USER dbt
 ENV HOME=/home/dbt DBT_PROFILES_DIR=/platform
-WORKDIR /solution
+WORKDIR /platform
+# Однозначный entrypoint платформы: compose `command: [dbt, debug]` (lab.sh dbt -- debug) даёт ровно
+# `dbt debug` независимо от ENTRYPOINT/CMD базового образа (иначе могло получиться `dbt dbt debug`).
+# Опции контейнера (docker compose run --rm …) — перед командой, аргументы dbt — после `dbt`.
+ENTRYPOINT []
+CMD ["dbt", "--help"]

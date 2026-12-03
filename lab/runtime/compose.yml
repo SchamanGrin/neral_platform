@@ -19,6 +19,16 @@
 # Ограничение: Airflow — единый процесс с собственными DB credentials (Postgres), LocalExecutor исполняет
 # DAG-задачи как дочерние процессы контейнера scheduler — изоляция между Airflow и DAG внутри процесса
 # невозможна; граница изоляции — контейнер и учётные записи ClickHouse (DAG не получает lab_loader).
+#
+# Где секреты раскрываются (точные обещания): на хосте — только в --env-file (dotenv) и env контейнеров,
+# в argv процессов хоста их нет. Внутри контейнеров кода решения (scheduler/webserver/dbt), загрузчика и
+# примера sql пароли приходят из env и в argv не появляются. Исключения (локальные границы, не обещания
+# «нигде в argv»): (1) платформенный одноразовый airflow-init — `airflow users create -p` раскрывает
+# пароль ui-пользователя в argv этого контейнера (CLI Airflow не принимает пароль иначе; init не
+# исполняет кандидатский код); (2) внутри контейнера clickhouse пример sql передаёт wget конфигурацию
+# (в т.ч. header с паролем candidate) через stdin (`wget --config /dev/stdin`), а не аргументами —
+# но в Linux argv виден другим процессам того же контейнера, поэтому это граница контейнера, а не
+# «пароля нет ни в одном argv». На хосте паролей в argv нет — это проверяется тестами.
 
 name: neral-lab
 
@@ -123,11 +133,10 @@ services:
       airflow-init:
         condition: service_completed_successfully
     environment:
-      <<: *airflow-env
-      <<: *solution-env
+      <<: [*airflow-env, *solution-env]
     command: webserver
     volumes:
-      - solution-dags:/opt/airflow/dags:ro
+      - ${LAB_SOLUTION_DAGS:-solution-dags}:/opt/airflow/dags:ro
       - airflow-logs:/opt/airflow/logs
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health | grep -q healthy"]
@@ -145,14 +154,20 @@ services:
       airflow-init:
         condition: service_completed_successfully
     environment:
-      <<: *airflow-env
-      <<: *solution-env
+      <<: [*airflow-env, *solution-env]
     command: scheduler
     volumes:
-      - solution-dags:/opt/airflow/dags
+      - ${LAB_SOLUTION_DAGS:-solution-dags}:/opt/airflow/dags
       - airflow-logs:/opt/airflow/logs
+    # готовность scheduler — свежий heartbeat SchedulerJob (airflow jobs check; порог 30 с —
+    # scheduler_health_check_threshold), иначе `docker ps`/lab.sh health не отличат зависший scheduler
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+      start_period: 90s
     <<: *limits
-
 
   dbt:
     # инструмент-предложение: dbt Core + dbt-clickhouse. Запускается только `lab.sh dbt -- <args>`
@@ -166,7 +181,13 @@ services:
     environment:
       <<: *solution-env
       DBT_PROFILES_DIR: /platform
+      # target/ — в том решения (сохраняется), logs/ — в домашний каталог пользователя dbt образа (всегда
+      # writable); в dbt 1.8 пути target/log задаются env, а не dbt_project.yml
+      DBT_TARGET_PATH: /solution/target
+      DBT_LOG_PATH: /home/dbt/logs
     volumes:
+      # именованный том при первом монтировании наследует владельца каталога образа (dbt, uid 10001);
+      # bind-каталог ВМ (LAB_SOLUTION_DBT) должен принадлежать 10001:10001 — иначе dbt не запишет target/
       - ${LAB_SOLUTION_DBT:-solution-dbt}:/solution
       - ./dbt/profiles.yml:/platform/profiles.yml:ro
       - ./dbt/dbt_project.yml:/platform/dbt_project.yml:ro
@@ -184,13 +205,22 @@ services:
       - "127.0.0.1:8081:8081"
     volumes:
       - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+    # готовность Caddy — оба слушающих порта отвечают (не только процесс жив); 401 от basic-auth — норма.
+    # caddy:2.8 основан на alpine без curl — используется wget
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -S -O /dev/null http://127.0.0.1:8080/airflow/health 2>&1 | grep -qE ' +HTTP/[0-9.]+ +(200|401|302)'"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
     <<: *limits
 
 volumes:
   ch-data:
   pg-data:
-  # код решения: DAG и проект dbt — разные тома; через LAB_SOLUTION_DAGS / LAB_SOLUTION_DBT в secret.env
-  # (или base.env) можно подключить bind-каталоги ВМ вместо именованных томов
+  # код решения: DAG и проект dbt — разные тома; через LAB_SOLUTION_DAGS / LAB_SOLUTION_DBT в base.env
+  # можно подключить bind-каталоги ВМ вместо именованных томов (владелец: airflow uid 50000 для DAG,
+  # dbt uid 10001 для проекта dbt)
   solution-dags:
   solution-dbt:
   airflow-logs:
