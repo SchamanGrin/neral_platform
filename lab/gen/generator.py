@@ -54,6 +54,19 @@ UNLINKED_REFUND_SHARE = 0.25  # доля возвратов с разорван�
 REFUND_DELAY_DAYS = 5      # максимальная задержка возврата после оплаты
 PAYMENT_DELAY_MAX_S = 3600  # максимальная задержка оплаты после заказа
 
+# --- Намеренные проблемы качества данных кейса (открытый кейс ROMI, issue #8).
+# Это часть бизнес-кейса, а не порча набора: техническая целостность (ключи,
+# ссылочность обязательных связей, форматы значений) сохраняется — открытые
+# проверки verify.py эти поля намеренно не проверяют. Описание влияния и
+# допустимых стратегий — в приватной памятке интервьюера (вне репозитория;
+# в публичной документации — только факт её отдельной передачи интервьюеру).
+CHANNEL_NAMING_INCONSISTENCY = 0.10  # доля строк cshop вместо shop в названиях каналов
+AD_DUPLICATE_GRAIN_SHARE = 0.08      # доля строк рекламы, продублированных как отдельные строки
+UNKNOWN_CHANNEL_SHARE = 0.02         # доля заказов с каналом unknown (кампания известна)
+UNTRACKED_CAMPAIGN = "organic"       # «органика»: заказы без кампании, рекламы для неё нет
+UNTRACKED_ORDER_SHARE = 0.05         # доля заказов с пустой кампанией (органика)
+LATE_STATUS_ORDERS = 5               # заказы месяца со статусом, исправленным после конца периода
+
 
 def generate(seed: int) -> dict[str, list[list]]:
     """Возвращает словарь «имя таблицы → строки»; одинаковый seed — одинаковый результат."""
@@ -100,6 +113,10 @@ def generate(seed: int) -> dict[str, list[list]]:
     ad_spend = []
     refunds_by_order: dict[int, list[list]] = defaultdict(list)
 
+    # каналы с «опечаткой» cshop: фиксированное подмножество на seed — несогласованные
+    # названия каналов в заказах и рекламе (данные канала делятся между двумя именами)
+    typo_channels = set(rng.sample(CHANNELS, max(1, len(CHANNELS) // 3)))
+
     for order_id in range(1, ORDERS + 1):
         day_offset = rng.choices(
             range(HORIZON_DAYS),
@@ -116,7 +133,14 @@ def generate(seed: int) -> dict[str, list[list]]:
         ordered_ts = TS_MIN + day_offset * 86400 + hour * 3600 + rng.randint(0, 3599)
         customer_id = rng.randint(1, CUSTOMERS)
         channel = rng.choices(CHANNELS, weights=[0.55, 0.3, 0.15])[0]
-        campaign = rng.choice(campaigns)
+        if rng.random() < CHANNEL_NAMING_INCONSISTENCY:
+            channel = "c" + channel        # несогласованное имя канала
+        elif rng.random() < UNKNOWN_CHANNEL_SHARE:
+            channel = "unknown"            # канал неизвестен, кампания известна
+        if rng.random() < UNTRACKED_ORDER_SHARE:
+            campaign = UNTRACKED_CAMPAIGN  # органика: заказа реклама не касается
+        else:
+            campaign = rng.choice(campaigns)
         # отмены растут к концу месяца (вторая волна сюжета)
         status = "cancelled" if rng.random() < 0.02 + 0.08 * day_offset / HORIZON_DAYS else "completed"
         completed_ts = ordered_ts + rng.randint(0, 2) * 86400 if status == "completed" else None
@@ -139,11 +163,12 @@ def generate(seed: int) -> dict[str, list[list]]:
             )
             order_line_nets.append(line_net)
             items.append([order_id, line_no, product_id, qty, price_str, discount])
-            # возврат: только по оплаченным позициям, с задержкой после оплаты
+            # возврат: только по оплаченным позициям, с задержкой после оплаты;
+            # последние заказы дают поздние возвраты за концом периода
             if status == "completed" and rng.random() < RETURN_RATE:
                 pay_ts = completed_ts + rng.randint(0, PAYMENT_DELAY_MAX_S)
                 # возврат позже оплаты; последние заказы месяца дают возвраты
-                # в первых числах ноября — контрактный «horizon gap» (case.md)
+                # в первых числах ноября (case.md: поздние возвраты)
                 refund_ts = pay_ts + rng.randint(0, REFUND_DELAY_DAYS) * 86400
                 # доля возвратов с разорванной ссылкой (заглушка 0) — нарушение ссылочности
                 ref = order_id if rng.random() >= UNLINKED_REFUND_SHARE else None
@@ -164,16 +189,32 @@ def generate(seed: int) -> dict[str, list[list]]:
                              rng.choice(METHODS)])
 
     # Расходы на рекламу: дневные строки по (канал, кампания); масштаб подобран
-    # под правдоподобный ROAS порядка 3–5 при текущей марже
+    # под правдоподобный ROAS порядка 3–5 при текущей марже. Для каналов с
+    # «опечаткой» часть строк рекламы получает то же имя — атрибуция требует
+    # нормализации названий. Кампания органики рекламы не имеет.
     channel_weights = {"web": 3000, "mobile_app": 1800, "marketplace": 1400, "social": 1000}
     for day_offset in range(HORIZON_DAYS):
         day = FIRST_DAY + timedelta(days=day_offset)
         for channel in CHANNELS + ["social"]:
             for campaign in campaigns:
+                if campaign == UNTRACKED_CAMPAIGN:
+                    continue
                 if rng.random() < 0.6:
                     cost = _round2(channel_weights[channel]
                                    * DOW_FACTOR[day.weekday()] * (0.5 + rng.random()))
-                    ad_spend.append([day.isoformat(), channel, campaign, f"{cost:.2f}"])
+                    ad_channel = "c" + channel if channel in typo_channels else channel
+                    ad_spend.append([day.isoformat(), ad_channel, campaign, f"{cost:.2f}"])
+                    if rng.random() < AD_DUPLICATE_GRAIN_SHARE:
+                        # тот же грейн отдельной строкой: суммировать или дедуплицировать —
+                        # решение кандидата; сумма затрат канала без обработки завышена
+                        ad_spend.append([day.isoformat(), ad_channel, campaign, f"{cost:.2f}"])
+
+    # Поздние правки статусов: часть заказов месяца «доехала» до отмены после
+    # конца периода — fresh-выгрузка ещё считает их завершёнными (сдвиг метрик
+    # между выгрузками в разные дни; поздний возврат — существующий дефект)
+    completed_ids = [o[0] for o in orders if o[4] == "completed"]
+    for oid in rng.sample(completed_ids, LATE_STATUS_ORDERS):
+        orders[oid - 1][4] = "cancelled"
 
     return {
         "raw_customer": customers,
@@ -183,6 +224,34 @@ def generate(seed: int) -> dict[str, list[list]]:
         "raw_payment": payments,
         "raw_refund": refunds,
         "raw_ad_spend": ad_spend,
+    }
+
+
+def anomalies(tables: dict[str, list[list]]) -> dict[str, int]:
+    """Намеренные проблемы качества в наборе — для тестов и самопроверки.
+
+    Проверяется само наличие проблем в сгенерированных данных (они не должны
+    теряться при правках генератора), не их «правильность» по какой-то
+    методике. Описание влияния и допустимых стратегий — в приватной памятке
+    интервьюера (вне репозитория).
+    """
+    channels = [r[2] for r in tables["raw_order"]]
+    ad_grains: set[tuple] = set()
+    dup_ad = 0
+    for r in tables["raw_ad_spend"]:
+        g = (r[0], r[1], r[2])
+        if g in ad_grains:
+            dup_ad += 1
+        ad_grains.add(g)
+    ad_channels = {r[1] for r in tables["raw_ad_spend"]}
+    return {
+        "channel_naming_inconsistency": sum(1 for c in channels if c not in ("unknown",) and c.startswith("c")),
+        "unknown_channel_orders": sum(1 for c in channels if c == "unknown"),
+        "untracked_campaign_orders": sum(1 for r in tables["raw_order"] if r[3] == UNTRACKED_CAMPAIGN),
+        "ad_duplicate_grain_rows": dup_ad,
+        "typo_ad_channels": sum(1 for c in ad_channels if c.startswith("c")),
+        "unlinked_refunds": sum(1 for r in tables["raw_refund"] if r[1] == ""),
+        "cancelled_orders": sum(1 for r in tables["raw_order"] if r[4] == "cancelled"),
     }
 
 

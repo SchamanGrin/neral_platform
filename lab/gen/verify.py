@@ -48,15 +48,17 @@ def verify_files(dataset_dir: Path, manifest: dict) -> None:
 def preflight_checks(dataset_dir: Path, manifest: dict) -> list[str]:
     """Открытые базовые проверки содержимого CSV; возвращает список проблем.
 
-    Те же проверки кандидат может запустить по контракту case.md. Они не
-    дублируют встроенные ограничения генератора, а ловят повреждённый или
-    подменённый набор до разрушающей замены raw.
+    То же — открытая проверка кандидата по контракту case.md. Она не
+    дублирует встроенные ограничения генератора, а ловит повреждённый или
+    подменённый набор до разрушающей замены raw. Без ключа грейна рекламы:
+    задвоенная строка затрат — намеренная проблема кейса, не порча (см.
+    _check_keys).
     """
     rows = {name: _read_csv(dataset_dir / csv_name(name)) for name in TABLES}
     problems: list[str] = []
 
     problems += _check_counts(rows, manifest)
-    problems += _check_keys(rows)
+    problems += _check_keys(rows, strict_keys=False)
     problems += _check_value_formats(rows)
     problems += _check_order_refs(rows)
     problems += _check_period(rows, manifest)
@@ -73,14 +75,20 @@ def _check_counts(rows, manifest) -> list[str]:
     return problems
 
 
-def _check_keys(rows) -> list[str]:
-    """Уникальность обязательных ключей всех таблиц — из schema.GRAIN.
+def _check_keys(rows, strict_keys: bool = True) -> list[str]:
+    """Уникальность обязательных ключей таблиц — из schema.GRAIN.
 
-    Грейн рекламы — день × канал × кампания: без проверки дублей по нему
-    повторная строка рекламы исказила бы и расходы, и ROAS кампании.
+    Грейн рекламы — день × канал × кампания. strict_keys=True — технический
+    контракт замены raw (report_check): дубль грейна рекламы завышает затраты
+    канала и запрещён. strict_keys=False — открытая проверка кандидата:
+    задвоенная строка расхода того же дня/канала/кампании — намеренная
+    проблема качества данных кейса, не порча набора; загрузке не мешает,
+    обработать (суммировать или дедуплицировать) — работа кандидата.
     """
     problems = []
     for name, grain in GRAIN.items():
+        if name == "raw_ad_spend" and not strict_keys:
+            continue
         dup = report_check(name, grain, rows[name])
         if dup:
             problems.append(

@@ -1,5 +1,8 @@
-"""Unit-тесты генератора, manifest, проверок и метрик retail_small (без docker/БД).
+"""Тесты данных и загрузки retail_small (без docker/БД) — открытый кейс ROMI, issue #8.
 
+Проверяется техническая пригодность набора (структура, manifest, проверки,
+загрузчик) и наличие намеренных бизнес-проблем качества. Единственной
+методики и эталонных метрик нет: кандидат выбирает и обосновывает их сам.
 Запуск: cd lab/gen && python3 -m unittest -v test_retail_small
 """
 
@@ -10,7 +13,6 @@ from pathlib import Path
 
 import generator
 import loader
-import metrics
 import schema
 import verify
 from schema import COLUMN_TYPES, DDL, TABLES
@@ -32,18 +34,33 @@ class GeneratorTest(unittest.TestCase):
         self.assertNotEqual(a["raw_order"], b["raw_order"])
         self.assertNotEqual(a["raw_order_item"], b["raw_order_item"])
 
-    def test_anomalies_present(self):
-        tables = generator.generate(1)
-        statuses = {r[4] for r in tables["raw_order"]}
-        self.assertIn("cancelled", statuses)
-        refund_order_ids = {r[1] for r in tables["raw_refund"]}
-        self.assertTrue(
-            any(v in ("", None) for v in refund_order_ids),
-            "нет возвратов с разорванной ссылкой",
-        )
-        campaigns_orders = {r[3] for r in tables["raw_order"]}
-        campaigns_ads = {r[2] for r in tables["raw_ad_spend"]}
-        self.assertTrue(campaigns_orders <= campaigns_ads)
+    def test_technical_integrity_on_generated_dataset(self):
+        """Техническая целостность: сгенерированный набор проходит все открытые
+        проверки содержимого и сверку manifest — намеренные бизнес-проблемы не
+        являются порчей и не должны ловиться валидатором как случайная порча."""
+        tables = generator.generate(11)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "seed_11"
+            manifest = generator.write_dataset(tables, out, 11)
+            verify.load_manifest(out)
+            verify.verify_files(out, manifest)
+            self.assertEqual(verify.preflight_checks(out, manifest), [])
+
+    def test_intended_problems_present(self):
+        """Намеренные проблемы качества есть в любом seed; их состав —
+        данные кейса, не эталонные значения (в шаблон кандидата не выносить)."""
+        for seed in (1, 2, 42):
+            with self.subTest(seed=seed):
+                a = generator.anomalies(generator.generate(seed))
+                self.assertGreater(a["channel_naming_inconsistency"], 0, "нет несогласованных имён каналов")
+                self.assertGreater(a["unknown_channel_orders"], 0, "нет заказов с неизвестным каналом")
+                self.assertGreater(a["untracked_campaign_orders"], 0, "нет заказов без кампании")
+                self.assertGreater(a["ad_duplicate_grain_rows"], 0, "нет дублей грейна рекламы")
+                self.assertGreater(a["typo_ad_channels"], 0, "в рекламе нет «опечатанных» каналов")
+                self.assertGreater(a["cancelled_orders"], 0, "нет отменённых заказов")
+                # реклама покрывает не все кампании заказов (органика без рекламы)
+                ads = {r[2] for r in generator.generate(seed)["raw_ad_spend"]}
+                self.assertNotIn(generator.UNTRACKED_CAMPAIGN, ads)
 
 
 class ManifestTest(unittest.TestCase):
@@ -78,9 +95,10 @@ class ManifestTest(unittest.TestCase):
                 verify.verify_files(Path(tmp) / "s1", m2)
 
     def test_preflight_detects_bad_refund_link(self):
+        """Левый (непустой и не из заказов) order_id возврата — порча, не
+        контрактная проблема: открытая проверка ссылочности падает."""
         tables = generator.generate(11)
         tables["raw_refund"].append(["999001", "424242", "2026-10-15 00:00:00", "10.00", "defect"])
-        manifest_counts = len(tables["raw_refund"])
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "seed_11"
             manifest = generator.write_dataset(tables, out, 11)
@@ -88,7 +106,6 @@ class ManifestTest(unittest.TestCase):
             self.assertTrue(any("raw_refund" in p for p in problems), problems)
 
     def test_preflight_detects_duplicate_order_key(self):
-        """Ревью п.4: primary key raw_order не выпадал из проверки."""
         tables = generator.generate(11)
         tables["raw_order"].append(list(tables["raw_order"][0]))
         with tempfile.TemporaryDirectory() as tmp:
@@ -96,16 +113,6 @@ class ManifestTest(unittest.TestCase):
             manifest = generator.write_dataset(tables, out, 11)
             problems = verify.preflight_checks(out, manifest)
             self.assertTrue(any("raw_order: дубли ключа" in p for p in problems), problems)
-
-    def test_preflight_detects_duplicate_ad_grain(self):
-        """Ревью п.4: грейн рекламы день × канал × кампания проверяется на дубли."""
-        tables = generator.generate(11)
-        tables["raw_ad_spend"].append(list(tables["raw_ad_spend"][0]))
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "seed_11"
-            manifest = generator.write_dataset(tables, out, 11)
-            problems = verify.preflight_checks(out, manifest)
-            self.assertTrue(any("raw_ad_spend: дубли ключа" in p for p in problems), problems)
 
     def test_preflight_detects_bad_value_format(self):
         """CSV с подправленным manifest: битый формат ловится до разрушения."""
@@ -118,8 +125,8 @@ class ManifestTest(unittest.TestCase):
             self.assertTrue(any("не проходят разбор контракта" in p for p in problems), problems)
 
     def test_preflight_detects_uint_and_decimal_violations(self):
-        """Ревью (2-й круг, п.1): отрицательный/переполненный UInt, NaN и 3+ знака
-        Decimal ловятся preflight — до TRUNCATE, ноль команд в БД."""
+        """Отрицательный/переполненный UInt, NaN и 3+ знака Decimal ловятся
+        preflight — до TRUNCATE, ноль команд в БД."""
         cases = [
             ("raw_order_item", 3, "-5"),                       # отрицательный UInt16
             ("raw_order_item", 3, "99999"),                    # переполнение UInt16
@@ -155,12 +162,11 @@ class ManifestTest(unittest.TestCase):
 
 
 class SchemaParseTest(unittest.TestCase):
-    """Ревью (2-й круг, п.4): узкие проверки schema.parse_column."""
+    """Узкие проверки schema.parse_column."""
 
     def test_decimal_rejects_integer_overflow(self):
         # Decimal(12, 2): максимум 10 знаков целой части
-        self.assertEqual(schema.parse_column("Decimal(12, 2)", "9999999999.99"),
-                         metrics.DEC("9999999999.99"))
+        schema.parse_column("Decimal(12, 2)", "9999999999.99")
         with self.assertRaises(ValueError):
             schema.parse_column("Decimal(12, 2)", "10000000000.00")
 
@@ -172,133 +178,6 @@ class SchemaParseTest(unittest.TestCase):
                     "26-10-01 09:05:03", "2026-10-01 9:05:03"):
             with self.assertRaises(ValueError):
                 schema.parse_column("DateTime", bad)
-
-
-class MetricsTest(unittest.TestCase):
-    """Мини-набор с ручным расчётом ожидаемых значений."""
-
-    def _mini_tables(self):
-        first, mid, last = "2026-10-01", "2026-10-02", "2026-10-03"
-        return {
-            "raw_customer": [["1", "Москва", "retail", "2026-01-01"]],
-            "raw_product": [
-                ["1", "одежда", "Aurora", "4.00"],
-                ["2", "обувь", "Delta", "2.00"],
-                ["3", "аксессуары", "Erid", "50.00"],
-            ],
-            "raw_order": [
-                ["101", "1", "web", "brand_core", "completed", f"{first} 12:00:00", f"{first} 12:05:00"],
-                ["102", "1", "web", "brand_core", "cancelled", f"{mid} 12:00:00", ""],
-                ["103", "1", "web", "brand_core", "completed", f"{mid} 13:00:00", f"{mid} 13:05:00"],
-            ],
-            "raw_order_item": [
-                ["101", "1", "1", "2", "10.00", "20"],   # 16.00, cogs 8.00
-                ["101", "2", "2", "1", "5.55", "0"],     # 5.55, cogs 2.00
-                ["102", "1", "3", "1", "100.00", "0"],   # отменён — не в выручке
-                ["103", "1", "3", "3", "100.00", "0"],   # 300.00, cogs 150.00
-            ],
-            "raw_payment": [
-                ["101", "101", f"{first} 12:05:00", "21.55", "card"],
-                ["103", "103", f"{mid} 13:05:00", "300.00", "cash"],
-            ],
-            "raw_refund": [
-                ["90001", "101", f"{mid} 10:00:00", "5.55", "defect"],   # связанный
-                ["90002", "", f"{last} 10:00:00", "30.00", "changed_mind"],  # разорванный
-            ],
-            "raw_ad_spend": [
-                [first, "web", "brand_core", "100.00"],
-                [mid, "web", "brand_core", "50.00"],
-            ],
-        }
-
-    def test_metrics_on_mini_dataset(self):
-        t = self._mini_tables()
-        r = metrics.compute_metrics(t, "2026-10-01", "2026-10-31")
-        dec = metrics.DEC
-        self.assertEqual(r["gross_revenue"], dec("321.55"))   # 16.00 + 5.55 + 300.00; отменённый 100.00 — нет
-        self.assertEqual(r["refunds"], dec("35.55"))          # 5.55 связанный + 30.00 разорванный
-        self.assertEqual(r["net_revenue"], dec("286.00"))     # 321.55 − 35.55
-        self.assertEqual(r["completed_orders"], 2)
-        self.assertEqual(r["aov"], dec("143.00"))
-        self.assertEqual(r["cogs"], dec("160.00"))
-        self.assertEqual(r["gross_profit"], dec("126.00"))
-        self.assertEqual(round(float(r["gross_margin"]), 6), round(126.0 / 286.0, 6))
-        self.assertEqual(r["ad_spend"], dec("150.00"))
-        self.assertEqual(r["roas"], (dec("286.00") / dec("150.00")).quantize(metrics.DEC("0.0001")))
-        self.assertEqual(r["payments_sum_check"], dec("321.55"))
-
-    def test_zero_denominators(self):
-        t = self._mini_tables()
-        # нет рекламы в периоде: ad=0 → ROAS None
-        t2 = {**t, "raw_ad_spend": [["2026-10-05", "web", "brand_core", "10.00"]]}
-        r2 = metrics.compute_metrics(t2, "2026-10-01", "2026-10-03")
-        self.assertIsNone(r2["roas"])
-        # нет завершённых заказов → AOV None
-        t3 = {**t, "raw_order": [t["raw_order"][1]]}
-        r3 = metrics.compute_metrics(t3, "2026-10-01", "2026-10-31")
-        self.assertEqual(r3["completed_orders"], 0)
-        self.assertIsNone(r3["aov"])
-
-    def test_rounding_half_up(self):
-        """Точные половины: строка 0.005 → 0.01, ROAS 0.00125 → 0.0013.
-
-        quantize с HALF_EVEN дал бы 0.00 и 0.0012 — ревью п.5."""
-        t = self._mini_tables()
-        t["raw_order"] = [["104", "1", "web", "brand_core", "completed",
-                           "2026-10-01 12:00:00", "2026-10-01 12:05:00"]]
-        t["raw_order_item"] = [["104", "1", "1", "1", "0.01", "50"]]  # 0.01×1×50% = 0.005
-        t["raw_payment"] = [["104", "104", "2026-10-01 12:05:00", "0.01", "card"]]
-        t["raw_refund"] = []
-        r = metrics.compute_metrics(t, "2026-10-01", "2026-10-31")
-        self.assertEqual(r["gross_revenue"], metrics.DEC("0.01"))
-        self.assertEqual(r["aov"], metrics.DEC("0.01"))
-        t["raw_ad_spend"] = [["2026-10-01", "web", "brand_core", "8.00"]]
-        r2 = metrics.compute_metrics(t, "2026-10-01", "2026-10-31")
-        self.assertEqual(r2["roas"], metrics.DEC("0.0013"))  # 0.01/8 = 0.00125
-
-    def test_unlinked_refund_rule(self):
-        """Разорванный возврат — только в агрегате полного периода по дате
-        факта; в срезах по дню/кампании не атрибутируется (ревью п.3)."""
-        t = self._mini_tables()
-        full = metrics.compute_metrics(t, "2026-10-01", "2026-10-31")
-        self.assertEqual(full["refunds"], metrics.DEC("35.55"))  # 5.55 + 30.00
-        # подынтервал 2–3.10: связанный (владелец — заказ дня 1) вне периода,
-        # разорванный входит по дате факта 2026-10-03
-        sub = metrics.compute_metrics(t, "2026-10-02", "2026-10-03")
-        self.assertEqual(sub["refunds"], metrics.DEC("30.00"))
-        self.assertEqual(sub["net_revenue"], metrics.DEC("270.00"))
-        # срезы: связанный вычитается из кампании/дня владельца, разорванный — нет
-        rev_camp = metrics.revenue_by_campaign(t, "2026-10-01", "2026-10-31")
-        self.assertEqual(rev_camp, {"brand_core": metrics.DEC("316.00")})  # 321.55 − 5.55
-        rev_day = metrics.revenue_by_day(t, "2026-10-01", "2026-10-31")
-        self.assertEqual(rev_day, {
-            "2026-10-01": metrics.DEC("16.00"),   # 21.55 − 5.55 связанный
-            "2026-10-02": metrics.DEC("300.00"),  # разорванный 30.00 не входит
-        })
-        spend = metrics.ad_spend_by_campaign(t, "2026-10-01", "2026-10-31")
-        self.assertEqual(spend, {"brand_core": metrics.DEC("150.00")})
-
-    def test_generated_dataset_consistency(self):
-        """Контрольные суммы на сгенерированном наборе (семантика генератора)."""
-        tables = generator.generate(21)
-        period = (generator.FIRST_DAY.isoformat(), generator.LAST_DAY.isoformat())
-        r = metrics.compute_metrics(tables, *period)
-        self.assertEqual(r["payments_sum_check"], r["gross_revenue"])
-        self.assertGreater(r["net_revenue"], 0)
-        self.assertIsNotNone(r["roas"])
-
-    def test_period_filter(self):
-        t = self._mini_tables()
-        r = metrics.compute_metrics(t, "2026-10-02", "2026-10-03")
-        # заказ 101 (день 1) вне периода, заказ 103 (день 2) внутри;
-        # связанный возврат (5.55) — по владельцу и вне периода; разорванный
-        # (30.00) — по дате факта 2026-10-03 и потому внутри подынтервала
-        self.assertEqual(r["gross_revenue"], metrics.DEC("300.00"))
-        self.assertEqual(r["refunds"], metrics.DEC("30.00"))
-        self.assertEqual(r["net_revenue"], metrics.DEC("270.00"))
-        self.assertEqual(r["completed_orders"], 1)
-        self.assertEqual(r["aov"], metrics.DEC("270.00"))
-        self.assertEqual(r["ad_spend"], metrics.DEC("50.00"))
 
 
 class LoaderTest(unittest.TestCase):
@@ -455,9 +334,9 @@ class LoaderTest(unittest.TestCase):
             self.assertGreater(fake.count("retail.raw_product"), 0)
 
     def test_schema_mismatch_aborts_before_truncate(self):
-        """Ревью (2-й круг, п.2): существующая таблица с другой схемой — отказ
-        до любого TRUNCATE, данные не обнуляются. Fake моделирует CREATE IF NOT
-        EXISTS как сохранение существующей схемы и DESCRIBE TABLE по ней."""
+        """Существующая таблица с другой схемой — отказ до любого TRUNCATE,
+        данные не обнуляются. Fake моделирует CREATE IF NOT EXISTS как
+        сохранение существующей схемы и DESCRIBE TABLE по ней."""
         tables = generator.generate(11)
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "seed_11"
