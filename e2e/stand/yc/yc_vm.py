@@ -238,13 +238,15 @@ def state_lock(state_dir: Path, aid: str) -> Path:
 
 
 def secure_state_dir(state_dir: Path) -> None:
-    """State секретен (публичный адрес ВМ): новый dedicated каталог — 700 (chmod после mkdir:
-    umask мог бы открыть group/other); существующий — только с нашим владельцем и без доступа
-    group/other. Права существующего каталога (HOME и т.п.) **не меняются** — небезопасный отвергается."""
-    fresh = not state_dir.exists()
-    state_dir.mkdir(parents=True, exist_ok=True)
-    if fresh:
-        os.chmod(state_dir, 0o700)
+    """State секретен (публичный адрес ВМ): новый dedicated каталог — сразу 700 (mkdir под umask 0:
+    каталог ни на мгновение не открыт group/other, конкурент не видит промежуточный 755);
+    существующий — только с нашим владельцем и без доступа group/other. Права существующего
+    каталога (HOME и т.п.) **не меняются** — небезопасный отвергается."""
+    umask = os.umask(0)
+    try:
+        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    finally:
+        os.umask(umask)
     st = state_dir.stat()
     if not stat.S_ISDIR(st.st_mode):
         die("YC_VM_STATE_DIR: это не каталог", 2)
@@ -280,7 +282,7 @@ def save_state(state_dir: Path, aid: str, **kv) -> dict:
     p = state_path(state_dir, aid)
     st = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
     st.update(kv)
-    state_dir.mkdir(parents=True, exist_ok=True)
+    secure_state_dir(state_dir)
     fd, tmp = tempfile.mkstemp(dir=state_dir, prefix=f".{aid}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
