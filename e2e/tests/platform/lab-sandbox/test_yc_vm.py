@@ -1263,13 +1263,13 @@ def test_limit_default_and_env_variable(monkeypatch, tmp_path, capsys):
 
 def test_limit_rejects_fresh_create_allows_adopt_and_destroy(monkeypatch, tmp_path, capsys):
     """Считаются ВСЕ ВМ каталога (чужие тоже): при лимите 3 и полной каталоге свежий create чужого
-    assignment — отказ код 1 без Create; ус-новление своей ВМ и destroy не проверяют лимит."""
+    assignment — отказ код 1 без Create; усыновление своей ВМ и destroy не проверяют лимит."""
     mod, cloud = load_vm(monkeypatch, tmp_path)
     cloud["vms"]["vm-g1"] = fakevm("vm-g1", "gitea-1", labels={"role": "gitea"})
     cloud["vms"]["vm-g2"] = fakevm("vm-g2", "gitea-2", labels={"role": "gitea"})
     cloud["vms"]["vm-our"] = fakevm("vm-our", f"task-{AID}", status="RUNNING", ip=PUB1,
                                      labels={"lab": "assignment", "assignment_id": AID, "vm_deadline": str(DEADLINE)})
-    assert code_of(lambda: cli(mod, "create", AID, str(DEADLINE))) == 0        # ус-новление — без лимита
+    assert code_of(lambda: cli(mod, "create", AID, str(DEADLINE))) == 0        # усыновление — без лимита
     assert not any(c[1:4] == ["compute", "instance", "create"] for c in cloud["calls"])
     # чужое задание при полной каталоге: отказ до Create (код 1, без побочных эффектов)
     assert code_of(lambda: cli(mod, "create", "as02", str(DEADLINE))) == 1

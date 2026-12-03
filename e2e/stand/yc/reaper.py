@@ -129,6 +129,31 @@ def record_reaper(state_dir: Path, **kv) -> dict:
         return load_reaper_state(state_dir) or {}
 
 
+def aid_update(state_dir: Path, aid: str, **kv) -> None:
+    """Слияние счётчиков/ошибок ВМ во вложенный state `rs[aid]` — завершение шага. Ошибка записи
+    останавливает завершение шага: сообщение record-стиля видно в stderr, код прохода — 2
+    (state недостоверен, «успех» не выдаётся за записанный)."""
+    try:
+        st = load_reaper_state(state_dir)
+        cur = st.get(aid) if isinstance(st.get(aid), dict) else {}
+        cur.update(kv)
+        save_reaper_state(state_dir, **{aid: cur})
+    except OSError as e:
+        print(f"reaper: state не записан ({type(e).__name__}) — {STATE_FILE} может отставать", file=sys.stderr, flush=True)
+        raise ReaperError(f"{aid}: state reaper не записан — завершение шага остановлено", 2)
+
+
+def aid_record(state_dir: Path, aid: str, **kv) -> None:
+    """Та же запись перед отказом/порогом: ошибка не глотается (stderr), но исходный отказ не подменяется."""
+    try:
+        st = load_reaper_state(state_dir)
+        cur = st.get(aid) if isinstance(st.get(aid), dict) else {}
+        cur.update(kv)
+        save_reaper_state(state_dir, **{aid: cur})
+    except OSError as e:
+        print(f"reaper: state не записан ({type(e).__name__}) — {STATE_FILE} может отставать", file=sys.stderr, flush=True)
+
+
 @contextmanager
 def reaper_locked(state_dir: Path):
     """Единая блокировка reaper на весь проход: перекрывающиеся reap/status выстраиваются в очередь.
@@ -219,9 +244,9 @@ def plan_for(vm: dict, now: int, rs: dict) -> VmPlan:
         p.deadline = dl
         p.left_s = dl - now
         p.status = vm.get("status")
-        p.stop_streak = int(st.get("reaper_stop_streak") or 0)
-        p.stopped_seen = int(st.get("reaper_stopped_seen") or 0)
-        p.restarts = int(st.get("reaper_restarts") or 0)
+        p.stop_streak = int(st.get("stop_streak") or 0)
+        p.stopped_seen = int(st.get("stopped_seen") or 0)
+        p.restarts = int(st.get("restarts") or 0)
         if now >= dl:
             p.action, p.reason = "destroy", "deadline наступил"
         elif vm.get("status") == "STOPPED":
@@ -250,11 +275,6 @@ def a3_code(fn, *args) -> int:
         return fn(*args)
     except SystemExit as e:
         return int(e.code) if e.code is not None else 0
-
-
-def _aid_kv(aid: str, **kv) -> dict:
-    """Ключи reaper в state ВМ (префикс reaper_): поля A3 не трогаются, запись — одним сохранением."""
-    return {f"reaper_{k}": v for k, v in kv.items()}
 
 
 def destroy_unnamed(runner, home, state_dir, vm_id: str) -> None:
@@ -300,14 +320,14 @@ def reap_vm(runner, home, cfg, state_dir, vm: dict, p: VmPlan) -> None:
         if code == 0:
             nst = yc_vm.load_state(state_dir, aid) or {}
             ip = nst.get("public_ip")
-            save_reaper_state(state_dir, **_aid_kv(aid, stopped_seen=(p.stopped_seen or 0) + 1,
-                                                   restarts=(p.restarts or 0) + 1, stop_streak=0, last_error=None))
+            aid_update(state_dir, aid, stopped_seen=(p.stopped_seen or 0) + 1,
+                       restarts=(p.restarts or 0) + 1, stop_streak=0, last_error=None)
             log_line(state_dir, f"{aid}: started ({p.reason})")
             print(f"reaper: {aid}: запущена (до deadline {p.left_s} с)")
             if ip:
                 hook_err = run_ip_hook(ip, aid)
                 if hook_err:
-                    record_reaper(state_dir, **_aid_kv(aid, ip_hook_error=hook_err))
+                    aid_record(state_dir, aid, ip_hook_error=hook_err)
                     log_line(state_dir, f"{aid}: hook error ({hook_err})")
                     raise ReaperError(f"{aid}: {hook_err} (адрес в state сохранён)", 2)
             return
@@ -316,7 +336,7 @@ def reap_vm(runner, home, cfg, state_dir, vm: dict, p: VmPlan) -> None:
         if code == 1 and ("ResourceExhausted" in err or "not enough resources" in err):
             streak = (p.stop_streak or 0) + 1
             unavailable = streak >= yc_vm.MAX_STOPPED_STREAK
-            record_reaper(state_dir, **_aid_kv(aid, stop_streak=streak, last_error=err))
+            aid_record(state_dir, aid, stop_streak=streak, last_error=err)
             log_line(state_dir, f"{aid}: start отклонён по ресурсам (серия {streak}"
                                 + (", stopped_unavailable" if unavailable else "") + ")")
             raise ReaperError(f"{aid}: start отклонён по ресурсам (серия {streak} подряд)"
@@ -332,7 +352,7 @@ def reap_vm(runner, home, cfg, state_dir, vm: dict, p: VmPlan) -> None:
         else:
             destroy_unnamed(runner, home, state_dir, p.vm_id)
         if aid:
-            save_reaper_state(state_dir, **_aid_kv(aid, stop_streak=0, last_error=None))
+            aid_update(state_dir, aid, stop_streak=0, last_error=None)
         log_line(state_dir, f"{aid or 'безымянная'}: destroyed ({p.reason})")
         print(f"reaper: {aid or 'безымянная'}: удалена ({p.reason})")
         return
@@ -358,13 +378,19 @@ def reap(runner, home, cfg, state_dir) -> int:
         except yc_vm.YcVmError as e:
             # ошибка API A3: категория (без сырого stderr) — в state/журнал/вывод
             if p.aid:
-                record_reaper(state_dir, **_aid_kv(p.aid, last_error=str(e)))
+                aid_record(state_dir, p.aid, last_error=str(e))
             log_line(state_dir, f"{p.aid or vm.get('name') or 'ВМ'}: ERROR ({e})")
             print(f"reaper: {p.aid or vm.get('name') or 'ВМ'}: {e}", file=sys.stderr, flush=True)
             codes.append(e.code if e.code in (1, 2) else 2)
         except ReaperError as e:
+            # сообщения ReaperError уже содержат идентификатор (aid/безымянная) — без двойного префикса
+            if p.aid and p.action == "start" and "ResourceExhausted" in str(e):
+                cur = load_reaper_state(state_dir).get(p.aid)
+                cur = cur if isinstance(cur, dict) else {}
+                streak = int(cur.get("stop_streak") or 0) + 1
+                aid_record(state_dir, p.aid, stop_streak=streak, last_error=str(e))
             log_line(state_dir, f"{p.aid or vm.get('name') or 'ВМ'}: ERROR ({e})")
-            print(f"reaper: {p.aid or vm.get('name') or 'ВМ'}: {e}", file=sys.stderr, flush=True)
+            print(f"reaper: {e}", file=sys.stderr, flush=True)
             codes.append(e.code)
     max_code = max(codes, default=0)
     if max_code == 0:
