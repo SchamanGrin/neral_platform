@@ -30,8 +30,9 @@ GEN=$HERE/../gen
 # umask 077 — до создания любых файлов state (секреты, лог, выгрузки загрузчика)
 umask 077
 
-# образы платформы (теги локальные, собираются из images/ на стенде или при bootstrap)
-LOADER_IMAGE=${LOADER_IMAGE:-neral-lab/loader:1}
+# образ загрузчика — тот же тег, что в .env.example (оттуда его читает рецепт стенда на шаге build);
+# LAB_LOADER_IMAGE позволяет переопределить без правки файлов
+LOADER_IMAGE=${LAB_LOADER_IMAGE:-$(sed -n 's/^LOADER_IMAGE=//p' "$HERE/.env.example")}
 
 # 7 raw-таблиц контракта (единый источник — lab/gen/schema.py; здесь только для предупреждения)
 RAW_TABLES="raw_customer raw_product raw_order raw_order_item raw_payment raw_refund raw_ad_spend"

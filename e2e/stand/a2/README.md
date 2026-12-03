@@ -133,8 +133,8 @@ start|end|skip [код]`, `reconnect <n>`); `task.log`/`task.xml`, `regression.l
   в контейнерах проекта); тестам — `GATEWAY_TAG`, путь `GATEWAY_REPO` задаёт стенд; регрессия — `tests/gateway`.
 - `probe` — пробный проект стенда (`PROBE_REPO`): `build` — `docker build` по `Dockerfile` корня; приёмка механизмов
   стенда идёт на нём.
-- `lab` — BI Lab (`lab/` монорепо): платформенный runtime B2 (`lab/runtime`) — `build` собирает платформенные образы загрузчика raw и dbt на ВМ, `check` — unittest `lab/gen` (B1) и `lab/runtime` (B2) без Docker; тестам — `LAB_REPO`; регрессия — `tests/lab`.
-  Интеграционный сценарий runtime (`tests/lab/b2-runtime`, маркер `cloud`) сам поднимает и уничтожает стек.
+- `lab` — BI Lab (`lab/` монорепо): платформенный runtime B2 (`lab/runtime`) — `build` собирает на ВМ платформенные образы загрузчика raw и dbt (теги — в `runtime/.env.example`; `images.py` их пропускает, step `pull` не пытается тянуть локальные `neral-lab/*`), `check` — unittest `lab/gen` (B1) и `lab/runtime` (B2) без Docker; тестам — `LAB_REPO` (`test_env_vars`, экспортируется `remote.sh test_env` до наборов); регрессия — `tests/lab`.
+  Интеграционный сценарий runtime (`tests/lab/b2-runtime`, маркер `cloud`) сам поднимает и уничтожает стек; нет Docker — ошибка, не skip. Каталог тестов есть только в ветке neral-e2e, поэтому запуск регрессии требует `--tests <ветка>` и `--regression lab` (иначе набор пуст): `stand.sh run --task b2-runtime --repo lab=<ветка> --tests <ветка e2e> --regression lab`.
 
 Сессия и данные: `reports` сохраняет `build/` (браузер); `demo` сохраняет `.env` и данные — **шага `reset` нет**,
 данные базы развёртывания демо круги сессии не откатывают.

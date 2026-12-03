@@ -7,8 +7,11 @@
 basic-auth Caddy) доступны, секреты не попадают в вывод команд. Один последовательный сценарий
 (состояние — стек), поэтому один тест со шагами. Запуск — только на ВМ стенда через
 `stand.sh run/test --task b2-runtime --repo lab=<ветка>` (маркер cloud): локально Docker запрещён.
-Пути: `LAB_REPO` (стенд или окружение; по умолчанию `<e2e>/../lab`), состояние — во временном каталоге
-теста, после теста стек уничтожается (`destroy --yes`), отказ cleanup виден.
+Пути: `LAB_REPO` (рецепт `lab.sh` стенда, `test_env_vars`; по умолчанию `<e2e>/../lab`). Состояние — во
+временном каталоге теста; после теста стек уничтожается (`destroy --yes`). Отказ cleanup виден как
+отдельная ошибка и НЕ маскирует исходную ошибку теста; при любом исходе state и журнал сохраняются
+в `B2_KEEP_DIR` (по умолчанию `/tmp/b2-runtime-keep-<ts>`) для разбора — в журнале секретов нет.
+Нет Docker на машине — ошибка (не skip): проверка не считается пройденной.
 """
 
 import base64
@@ -18,6 +21,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -53,19 +57,29 @@ class Runtime:
         return p
 
     def read_env(self):
-        env = dict(l.split("=", 1) for l in (self.state / ".env").read_text().splitlines()
-                   if l and not l.startswith("#") and "=" in l)
+        env = {}
+        for name in ("base.env", "secret.env"):
+            env.update(dict(l.split("=", 1) for l in (self.state / name).read_text().splitlines()
+                            if l and not l.startswith("#") and "=" in l))
         self.page_password = (self.state / "page-password").read_text().strip()
-        self.secrets = [v for k, v in env.items() if v and not k.endswith(("_IMAGE", "USERNAME", "AUTH_USER", "AUTH_HASH"))]
+        # все значения секретов, включая bcrypt-хеш (с '$') — ни одно не должно появиться в выводе команд
+        self.secrets = [v for k, v in env.items() if v and not k.endswith(("_IMAGE", "USERNAME", "AUTH_USER", "ROLE"))]
         self.secrets.append(self.page_password)
         self.env = env
         return env
+
+    def table_exists(self, db: str, table: str) -> bool:
+        """Наличие таблицы через system.tables (не SELECT из несуществующей таблицы)."""
+        rc, body = self.ch_http(f"SELECT count() FROM system.tables WHERE database = '{db}' AND name = '{table}'")
+        assert rc == 200, f"system.tables: HTTP {rc}\n{body}"
+        return json.loads(body)["data"][0][0] == 1
 
     def _basic(self):
         return "Basic " + base64.b64encode(f"{self.env['LAB_BASIC_AUTH_USER']}:{self.page_password}".encode()).decode()
 
     def ch_http(self, sql: str, fmt: str = "JSONCompact"):
-        """ClickHouse HTTP так, как его видит кандидат: через Caddy (:8080) с basic-auth и реквизитами из .env."""
+        """ClickHouse HTTP так, как его видит кандидат: через Caddy (:8080) с basic-auth и реквизитами
+        из secret.env. Ошибка HTTP возвращается (код, тело), не бросается — тело нужно в(assert)."""
         req = urllib.request.Request(
             f"http://127.0.0.1:8080/clickhouse/?default_format={fmt}", data=sql.encode(), method="POST",
             headers={"Authorization": self._basic(), "X-ClickHouse-User": "candidate",
@@ -91,77 +105,96 @@ def _http(url: str, headers: dict | None = None):
 
 
 def test_runtime_scenario_on_vm():
-    if not shutil.which("docker"):
-        pytest.skip("нет docker — проверка только на ВМ стенда")
+    # нет Docker — ошибка, а не skip: пропуск нельзя принять за пройденную проверку
+    assert shutil.which("docker"), "нет docker: интеграционная проверка выполняется только на ВМ стенда (stand.sh)"
     assert (RUNTIME / "lab.sh").exists(), f"нет {RUNTIME / 'lab.sh'}: LAB_REPO={LAB}"
     tmp = Path(tempfile.mkdtemp(prefix="b2-runtime-"))
     rt = Runtime(tmp / "state", tmp / "lab.log")
     try:
-        # 1. init → start → health: state вне git (0600), датасет seed 42, сервисы работают
-        rt.run("init")
-        rt.read_env()
-        assert (rt.state / ".env").stat().st_mode & 0o777 == 0o600
-        assert (rt.state / "page-password").stat().st_mode & 0o777 == 0o600
-        manifest = json.loads((rt.state / "dataset" / "manifest.json").read_text())
-        assert manifest["seed"] == 42
-        rt.run("start")
-        rt.run("health")
-        status = rt.run("status").stdout
-        for svc in ("clickhouse", "postgres", "airflow-webserver", "airflow-scheduler", "caddy"):
-            assert re.search(rf"\b{svc}\b", status), f"{svc} нет в status:\n{status}"
-
-        # 2. фиксированный raw: до загрузки пуст, после reset-raw --yes — счётчики по manifest, читается кандидатом
-        assert rt.scalar("SELECT count() FROM retail.raw_order") == 0, "до загрузки raw не пуст"
-        rt.run("reset-raw", "--yes")
-        for t in RAW_TABLES:
-            assert rt.scalar(f"SELECT count() FROM retail.{t}") == manifest["tables"][t]["rows"], t
-
-        # 3. произвольный безопасный SQL и сохранение результата в рабочей таблице (отдельная база)
-        assert rt.scalar("SELECT 1 + 1") == 2
-        for stmt in (f"CREATE DATABASE IF NOT EXISTS {WORK_DB}",
-                     f"CREATE TABLE IF NOT EXISTS {WORK_DB}.{WORK_TABLE} (n UInt8) ENGINE = MergeTree ORDER BY n",
-                     f"INSERT INTO {WORK_DB}.{WORK_TABLE} SELECT number FROM numbers(5)"):
-            rc, body = rt.ch_http(stmt)
-            assert rc == 200, f"{stmt}: HTTP {rc}\n{body}"
-        assert rt.scalar(f"SELECT count() FROM {WORK_DB}.{WORK_TABLE}") == 5
-
-        # 4. restart и повторный up сохраняют данные
-        rt.run("restart")
-        rt.run("health")
-        rt.run("start")
-        assert rt.scalar(f"SELECT count() FROM {WORK_DB}.{WORK_TABLE}") == 5
-        assert rt.scalar("SELECT count() FROM retail.raw_order") == manifest["tables"]["raw_order"]["rows"]
-
-        # 5. порча raw кандидатом; reset-raw без --yes — только предупреждение, raw не тронут
-        rc, body = rt.ch_http("INSERT INTO retail.raw_order SELECT * FROM retail.raw_order LIMIT 1")
-        assert rc == 200, body
-        broken = rt.scalar("SELECT count() FROM retail.raw_order")
-        assert broken == manifest["tables"]["raw_order"]["rows"] + 1
-        p = rt.run("reset-raw", check=False)
-        assert p.returncode == 2 and "ВНИМАНИЕ" in p.stdout and "--yes" in p.stdout, p.stdout
-        assert rt.scalar("SELECT count() FROM retail.raw_order") == broken, "без --yes raw изменён"
-        # с --yes: raw восстановлен, рабочая таблица сохранена
-        rt.run("reset-raw", "--yes")
-        assert rt.scalar("SELECT count() FROM retail.raw_order") == manifest["tables"]["raw_order"]["rows"]
-        assert rt.scalar(f"SELECT count() FROM {WORK_DB}.{WORK_TABLE}") == 5, "рабочая таблица потеряна"
-
-        # 6. предлагаемые инструменты: dbt подключается по профилю платформы; Airflow за basic-auth
-        p = rt.run("dbt", "debug")
-        assert re.search(r"Connection test:\s*\[OK\]", p.stdout, re.I), p.stdout
-        code, _ = _http("http://127.0.0.1:8081/airflow/login")
-        assert code == 401, f"Airflow без basic-auth: HTTP {code}"
-        code, body = _http("http://127.0.0.1:8081/airflow/login", {"Authorization": rt._basic()})
-        assert code == 200 and b"Airflow" in body, f"Airflow с basic-auth: HTTP {code}"
-        code, _ = _http("http://127.0.0.1:8080/")
-        assert code == 401, f"корень Caddy без basic-auth: HTTP {code}"
-        code, _ = _http("http://127.0.0.1:8080/", {"Authorization": rt._basic()})
-        assert code == 404, f"страница задания (C1) ещё нет — ожидался 404, got {code}"
-
-        # 7. секреты не попадают в вывод команд
-        text = rt.log.read_text(encoding="utf-8")
-        leaked = [i for i, s in enumerate(rt.secrets) if s in text]
-        assert not leaked, f"в выводе команд {len(leaked)} секрет(ов) (индексы {leaked}; значения не печатаются)"
+        _scenario(rt)
     finally:
+        # cleanup НЕ маскирует исходную ошибку: отказ destroy добавляется отдельной ошибкой (pytest
+        # покажет обе), state и журнал сохраняются для разбора — в журнале секретов нет
+        keep = Path(os.environ.get("B2_KEEP_DIR", f"/tmp/b2-runtime-keep-{int(time.time())}"))
+        shutil.move(str(tmp), str(keep))
+        print(f"\n[b2-runtime] state и журнал сохранены: {keep}")
         p = rt.run("destroy", "--yes", check=False)
-        shutil.rmtree(tmp, ignore_errors=True)
-        assert p.returncode == 0, f"cleanup: destroy вернул {p.returncode}\n{p.stdout}\n{p.stderr}"
+        if p.returncode != 0:
+            raise AssertionError(f"cleanup: destroy вернул {p.returncode}\n{p.stdout}\n{p.stderr}")
+
+
+def _scenario(rt: "Runtime"):
+    # 1. init → start → health: state вне git (0600), датасет seed 42, сервисы работают
+    rt.run("init")
+    rt.read_env()
+    for f in ("base.env", "secret.env", "page-password", "lab.log"):
+        assert (rt.state / f).stat().st_mode & 0o777 == 0o600, f"{f}: права {(rt.state / f).stat().st_mode & 0o777:o}"
+    assert (rt.state.stat().st_mode & 0o777) == 0o700
+    manifest = json.loads((rt.state / "dataset" / "manifest.json").read_text())
+    assert manifest["seed"] == 42
+    rt.run("start")
+    rt.run("health")
+    status = rt.run("status").stdout
+    for svc in ("clickhouse", "postgres", "airflow-webserver", "airflow-scheduler", "caddy"):
+        assert re.search(rf"\b{svc}\b", status), f"{svc} нет в status:\n{status}"
+    # 2. фиксированный raw: до загрузки raw-таблиц нет (system.tables, не SELECT из несуществующей
+    #    таблицы), после reset-raw --yes — счётчики по manifest, читается кандидатом
+    for t in RAW_TABLES:
+        assert not rt.table_exists("retail", t), f"до загрузки {t} уже существует"
+    rt.run("reset-raw", "--yes")
+    for t in RAW_TABLES:
+        assert rt.scalar(f"SELECT count() FROM retail.{t}") == manifest["tables"][t]["rows"], t
+    # 3. произвольный безопасный SQL и сохранение результата в рабочей таблице (отдельная база)
+    assert rt.scalar("SELECT 1 + 1") == 2
+    for stmt in (f"CREATE DATABASE IF NOT EXISTS {WORK_DB}",
+                 f"CREATE TABLE IF NOT EXISTS {WORK_DB}.{WORK_TABLE} (n UInt8) ENGINE = MergeTree ORDER BY n",
+                 f"INSERT INTO {WORK_DB}.{WORK_TABLE} SELECT number FROM numbers(5)"):
+        rc, body = rt.ch_http(stmt)
+        assert rc == 200, f"{stmt}: HTTP {rc}\n{body}"
+    assert rt.scalar(f"SELECT count() FROM {WORK_DB}.{WORK_TABLE}") == 5
+    # 4. restart и повторный up сохраняют данные
+    rt.run("restart")
+    rt.run("health")
+    rt.run("start")
+    assert rt.scalar(f"SELECT count() FROM {WORK_DB}.{WORK_TABLE}") == 5
+    assert rt.scalar("SELECT count() FROM retail.raw_order") == manifest["tables"]["raw_order"]["rows"]
+    # 5. порча raw кандидатом; reset-raw без --yes — только предупреждение, raw не тронут
+    rc, body = rt.ch_http("INSERT INTO retail.raw_order SELECT * FROM retail.raw_order LIMIT 1")
+    assert rc == 200, body
+    broken = rt.scalar("SELECT count() FROM retail.raw_order")
+    assert broken == manifest["tables"]["raw_order"]["rows"] + 1
+    p = rt.run("reset-raw", check=False)
+    assert p.returncode == 2 and "ВНИМАНИЕ" in p.stdout and "--yes" in p.stdout, p.stdout
+    assert rt.scalar("SELECT count() FROM retail.raw_order") == broken, "без --yes raw изменён"
+    # с --yes: raw восстановлен, рабочая таблица сохранена
+    rt.run("reset-raw", "--yes")
+    assert rt.scalar("SELECT count() FROM retail.raw_order") == manifest["tables"]["raw_order"]["rows"]
+    assert rt.scalar(f"SELECT count() FROM {WORK_DB}.{WORK_TABLE}") == 5, "рабочая таблица потеряна"
+    # 6. предлагаемые инструменты: dbt подключается по профилю платформы; Airflow за basic-auth
+    p = rt.run("dbt", "debug")
+    assert re.search(r"Connection test:\s*\[OK\]", p.stdout, re.I), p.stdout
+    for base in ("http://127.0.0.1:8080", "http://127.0.0.1:8081"):
+        code, _ = _http(f"{base}/airflow/login")
+        assert code == 401, f"{base}: Airflow без basic-auth: HTTP {code}"
+        code, body = _http(f"{base}/airflow/login", {"Authorization": rt._basic()})
+        assert code == 200 and b"Airflow" in body, f"{base}: Airflow с basic-auth: HTTP {code}"
+    code, _ = _http("http://127.0.0.1:8080/")
+    assert code == 401, f"корень Caddy без basic-auth: HTTP {code}"
+    code, _ = _http("http://127.0.0.1:8080/", {"Authorization": rt._basic()})
+    assert code == 404, f"страница задания (C1) ещё нет — ожидался 404, got {code}"
+    # 7. разделение секретов: контейнер, исполняющий код решения (scheduler), не видит платформенных
+    #    реквизитов — только пароль candidate; Airflow — свои DB credentials (named limitation)
+    inspect = subprocess.run(["docker", "compose", "--project-directory", str(RUNTIME), "--env-file", str(rt.state / "base.env"),
+                              "--env-file", str(rt.state / "secret.env"), "-f", str(RUNTIME / "compose.yml"),
+                              "exec", "-T", "airflow-scheduler", "env"], capture_output=True, text=True, timeout=60)
+    assert inspect.returncode == 0, inspect.stderr
+    for key in ("CLICKHOUSE_LOADER_PASSWORD", "LAB_BASIC_AUTH_HASH", "AIRFLOW_PASSWORD"):
+        assert f"{key}=" not in inspect.stdout, f"scheduler env содержит {key}"
+    assert "CLICKHOUSE_CANDIDATE_PASSWORD=" in inspect.stdout, "scheduler env без пароля candidate"
+    for key in ("POSTGRES_PASSWORD", "LAB_BASIC_AUTH_HASH", "CLICKHOUSE_LOADER_PASSWORD"):
+        assert rt.env[key] not in inspect.stdout, f"scheduler env содержит значение {key}"
+
+    # 8. секреты не попадают в вывод команд
+    text = rt.log.read_text(encoding="utf-8")
+    leaked = [i for i, s in enumerate(rt.secrets) if s in text]
+    assert not leaked, f"в выводе команд {len(leaked)} секрет(ов) (индексы {leaked}; значения не печатаются)"
