@@ -2,7 +2,7 @@
 
 Code-first, AI-native BI playground for skills assessment, training and experimentation.
 
-Статус: MVP v0.3 (2026-12-01), план работ — эпик [neral_platform#1](https://github.com/SchamanGrin/neral_platform/issues/1) и его issues. BI Lab — функциональный модуль Neral Platform. Реализация не начата; существующие наработки платформы подлежат адаптации.
+Статус: MVP v0.3 (2026-12-01), план работ — эпик [neral_platform#1](https://github.com/SchamanGrin/neral_platform/issues/1) и его issues. BI Lab — функциональный модуль Neral Platform. Реализованы стенд и `lab-ctl` (трек A, A0–A2) и кейс данных B1; платформенный runtime и шаблон кандидата — задачи B2/B3.
 
 ## Назначение
 
@@ -31,9 +31,17 @@ Sandbox (Untrusted Runtime) — профиль общего инфраструк
 
 GitHub — хостинг исходного кода самой платформы; Gitea — сервис для репозиториев кандидатов.
 
+Проверки `lab/gen/`: локальный unit-check — `cd lab/gen && python3 -m unittest test_retail_small`
+(без docker и сети). Живой ClickHouse проверялся ранее отдельным прогоном на временной ВМ стенда
+(загрузчик, замена seed1→seed2 без остатков, типизация native-INSERT); новой облачной приёмки у
+задачи нет, при необходимости живая проверка — отдельным согласованным запуском на стенде
+`e2e/stand/a2` (общий рецепт lab — лёгкий unit-check).
+
 ## Документация
 
 - [Требования](docs/requirements.md)
+- [Кейс B1: открытый кейс ROMI — бизнес-запрос, данные, заменяемый raw](docs/case.md)
+- [Набор данных retail_small: платформенная инструкция](docs/dataset.md)
 - [Sandbox: границы доверия и контракт](docs/sandbox.md)
 - [Архитектура и стек](docs/architecture.md)
 - [Реестр решений](docs/decisions.md)

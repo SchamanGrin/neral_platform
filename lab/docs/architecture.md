@@ -4,7 +4,7 @@
 
 ## Место в Neral Platform
 
-BI Lab отвечает за предметный жизненный цикл задания, а не за универсальное управление инфраструктурой. `devops/` — облако, сети, паспорта машин; `e2e/` — стенд `e2e/stand/a2` и проверки; `demo/` — сценарии и генераторы; `lab/` — Gitea, шаблоны, платформенный runtime задания, эталоны, методика и результаты. Контракт границы: [Sandbox](sandbox.md).
+BI Lab отвечает за предметный жизненный цикл задания, а не за универсальное управление инфраструктурой. `devops/` — облако, сети, паспорта машин; `e2e/` — стенд `e2e/stand/a2` и проверки; `demo/` — сценарии и генераторы; `lab/` — задания, шаблоны, платформенный runtime задания, методика и результаты. Контракт границы: [Sandbox](sandbox.md).
 
 Lifecycle ВМ — клиент поверх API Яндекс Облака с командами `a2.py` (для Trusted-стенда A2 `a2.py` сохраняется); provisioning не копируется в `lab/`, стенд целиком не переписывается.
 
@@ -13,8 +13,8 @@ Lifecycle ВМ — клиент поверх API Яндекс Облака с к
 ~~~mermaid
 flowchart TD
   subgraph Test["Neral_test (Trusted, тестовый этап)"]
-    C["lab-ctl: CLI lab, state, опрос Gitea, deploy, evaluator, reaper, архив"]
-    T["Шаблоны, эталон, скрытые наборы, ожидаемые значения"]
+    C["lab-ctl: CLI lab, state, опрос Gitea, deploy, проверки, reaper, архив"]
+    T["Шаблоны, приватные памятки интервьюера"]
     G["Gitea (отдельная ВМ)"]
     T --> C
   end
@@ -33,7 +33,7 @@ flowchart TD
   C -->|https 443: прокси страницы задания, проверки извне| P
 ~~~
 
-Control plane (`lab-ctl`): CLI и state, опрос Gitea, деплой, генерация страницы задания, evaluator, reaper, архивы, приватные эталоны. Входящих портов, кроме ssh владельца и https реверс-прокси страниц заданий, нет; публичный адрес постоянный. Ключ SA Яндекс Облака (роли только на каталог `neral-sanbox`), admin-токен Gitea и ssh-ключ ВМ заданий — только здесь, вне git.
+Control plane (`lab-ctl`): CLI и state, опрос Gitea, деплой, генерация страницы задания, проверки, reaper, архивы, приватные памятки интервьюера. Входящих портов, кроме ssh владельца и https реверс-прокси страниц заданий, нет; публичный адрес постоянный. Ключ SA Яндекс Облака (роли только на каталог `neral-sanbox`), admin-токен Gitea и ssh-ключ ВМ заданий — только здесь, вне git.
 
 Runtime: отдельная ВМ Intel Ice Lake 2 vCPU / 8 ГБ на задание (ADR-039; потолок 4/8) в каталоге `neral-sanbox` Яндекс Облака, прерываемая, без сервисного аккаунта, с динамическим публичным IP, открытым только для `lab-ctl` (ssh и https). Платформенный Docker Compose с закреплёнными образами: ClickHouse, Airflow (LocalExecutor + PostgreSQL), dbt Core, BI, Caddy. Кандидат видит только сервисы через `lab-ctl`-прокси по паролю; ssh, Docker и compose ему недоступны. Сетевые правила — [sandbox.md](sandbox.md), «Сети: Яндекс Облако».
 
@@ -53,7 +53,7 @@ Runtime: отдельная ВМ Intel Ice Lake 2 vCPU / 8 ГБ на задан�
 | CLI | Python, `lab` поверх `a2.py` и скриптов `lab/scripts` | предложение |
 | State | SQLite на `lab-ctl` | предложение |
 | BI | существующий FastAPI/React из `demo/web` или Evidence | гипотеза, выбор в B2 |
-| Данные | генератор → CSV/Parquet + `manifest.json` → ClickHouse raw | предложение, выбор кейса в B1 |
+| Данные | генератор `lab/gen` → CSV + `manifest.json` → ClickHouse raw (детерминированный seed, полная замена загрузчиком) | принято в B1 (retail_small, ADR-040) |
 | Источники | FastAPI (после raw-пилота) | позже |
 | Проверка | pytest/SQL на `lab-ctl`, dbt tests, Playwright в одноразовом контейнере | предложение |
 | Архив | каталог на `lab-ctl` + резервная копия; S3 позже | предложение |
@@ -68,7 +68,7 @@ Gitea: org assignments, локальные аккаунты кандидатов
 
 Состояния: provisioning → ready → deploying → ready/deploy_failed → finishing → archived → destroyed; provision_failed и cleanup_failed сохраняют идентификаторы ресурсов. Идентификатор задания связывает кандидата (псевдоним), репозиторий, ВМ, сроки, версию шаблона, seed, deployed SHA и отчёты.
 
-CLI: `lab create --candidate ID --template retail --role fullstack --level middle --duration 72h`; `lab list/status/deploy/evaluate/report/finish/destroy`. `finish`: блок деплоя → отзыв записи → финальная оценка → архив → удаление ВМ. Пароль страницы задания записывается в файл 600 на `lab-ctl`, владелец передаёт его кандидату сам.
+CLI: `lab create --candidate ID --template retail --role fullstack --level middle --duration 72h`; `lab list/status/deploy/report/finish/destroy`. `finish`: блок деплоя → отзыв записи → фиксация сдачи (сданный SHA и отдельно deployed SHA) → архив вне ВМ → удаление ВМ; повтор безопасен. Ручной разбор и защита у интервьюера — вне lifecycle: отсутствие интервьюера не задерживает удаление ВМ и архивирование (C4, [neral_platform#14](https://github.com/SchamanGrin/neral_platform/issues/14)). Предметного evaluator и автоматических предметных баллов нет (ADR-040). Пароль страницы задания записывается в файл 600 на `lab-ctl`, владелец передаёт его кандидату сам.
 
 ## Деплой
 
@@ -76,18 +76,17 @@ CLI: `lab create --candidate ID --template retail --role fullstack --level middl
 2. `lab-ctl` выгружает каталоги решения (`airflow/dags/`, `dbt/`, `bi/`) на точном SHA по allowlist и передаёт по ssh. Остальные файлы репозитория (в т. ч. свой compose/Dockerfile) на ВМ не попадают.
 3. На ВМ каталоги заменяются в смонтированных томах, перезапускаются затронутые сервисы, запускается DAG (load raw → `dbt build` → обновление BI). Код решения не собирается в образы; пакеты — только из образов платформы.
 4. Статус `ready`/`deploy_failed` с хвостом лога: в state, статус коммита в Gitea, страница задания.
-5. Evaluator проверяет развёрнутую версию извне; финальная оценка загружает скрытые наборы, перестраивает данные развёрнутым DAG и сравнивает с эталоном, рассчитанным в Trusted.
+5. Оценка — ручное ревью и обсуждение развёрнутого результата (открытая методология, ADR-040): эталона, скрытых наборов и автоматических предметных баллов нет; проверяется работоспособность деплоя и открытые технические проверки, выводы и аргументация оценивает интервьюер с приватной памяткой.
 
 ## Структура (план)
 
-- `lab/runtime/` — платформа ВМ задания: compose, Dockerfile'ы, конфиги ClickHouse/Airflow/Caddy, загрузка и пересчёт.
-- `lab/reference/` — эталонное решение (`airflow/dags/`, `dbt/`, `bi/`).
+- `lab/runtime/` — платформа ВМ задания: compose, Dockerfile'ы, конфиги ClickHouse/Airflow/Caddy, загрузка данных и пересчёт.
 - `lab/template/` — шаблон кандидата; `lab/private/` — закрытые проверки (структура).
 - `lab/scripts/` — provision, deploy, gitea_api, build_template; `lab/gitea/` — compose и README Gitea.
 - `lab/docs/experiments/` — отчёты опытов.
 - Lifecycle и reaper — клиент Яндекс Облака рядом с `e2e/stand/a2/` (точное место — задача A3); паспорта машин и каталога — `devops/servers/{lab-ctl,neral-sanbox}/`.
 
-Шаблон кандидата: `README.md`, `AGENTS.md`, `assignment.yaml`, `airflow/dags/`, `dbt/models/{staging,core,marts}/`, `dbt/tests/`, `bi/`, открытые проверки `tests/`. Без `docker-compose.yml`: кандидат работает со своей ВМ через страницу задания, локальный стек не нужен. Конфигурация платформы и секреты в шаблон не попадают.
+Шаблон кандидата: `README.md`, `AGENTS.md`, `assignment.yaml`, `airflow/dags/`, `dbt/models/{staging,core,marts}/`, `dbt/tests/`, `bi/`, открытые проверки `tests/`. Без `docker-compose.yml`: кандидат работает со своей ВМ через страницу задания, локальный стек не нужен. Конфигурация платформы, секреты и приватные памятки интервьюера в шаблон не попадают; готовых витрин, формул ROMI, DAG и дашборда решения в среде нет (B2, [neral_platform#9](https://github.com/SchamanGrin/neral_platform/issues/9)).
 
 ## Открытые вопросы
 
