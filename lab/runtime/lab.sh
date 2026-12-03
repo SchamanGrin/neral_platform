@@ -21,10 +21,14 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 STATE=${LAB_STATE:-"$HERE/state"}
-ENV_FILE=$STATE/.env
+BASE_ENV=$STATE/base.env
+SECRET_ENV=$STATE/secret.env
 DATASET_DIR=$STATE/dataset
 LOG=$STATE/lab.log
 GEN=$HERE/../gen
+
+# umask 077 — до создания любых файлов state (секреты, лог, выгрузки загрузчика)
+umask 077
 
 # образы платформы (теги локальные, собираются из images/ на стенде или при bootstrap)
 LOADER_IMAGE=${LOADER_IMAGE:-neral-lab/loader:1}
@@ -36,49 +40,76 @@ say() { printf '%s\n' "$*"; }
 log() { [[ -d $STATE ]] && printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$LOG"; }
 die() { printf 'ОШИБКА: %s\n' "$*" >&2; log "error: $*"; exit 1; }
 
-compose() { docker compose --project-directory "$HERE" --env-file "$ENV_FILE" -f "$HERE/compose.yml" "$@"; }
-need_state() {
-  [[ -f $ENV_FILE ]] || die "нет state ($ENV_FILE): выполните 'lab.sh init' — секреты генерируются в state вне git"
+compose() {
+  docker compose --project-directory "$HERE" --env-file "$BASE_ENV" --env-file "$SECRET_ENV" -f "$HERE/compose.yml" "$@"
 }
-# вывод docker без возможных секретов: строки с password/secret/key маскируем
-mask() { sed -E 's/((password|secret|key|PASSWORD|SECRET|KEY)[A-Za-z_]*[=:] *)[^ ]+/\1***/g'; }
+need_state() {
+  [[ -f $BASE_ENV && -f $SECRET_ENV ]] \
+    || die "нет state ($STATE: нужны base.env и secret.env): выполните 'lab.sh init' — секреты генерируются в state вне git"
+}
+# вывод docker/загрузчика без секретов: каждое ЗНАЧЕНИЕ секретной переменной из secret.env заменяется
+# на *** (по фактическому значению, не по имени). Не секреты (имена пользователей, роль) пропускаются —
+# иначе маскировались бы обычные слова. Значения экранируются посимвольно и уходят sed'у скриптом через
+# process substitution — в argv процессов хоста значений нет.
+mask() {
+  if [[ ! -f $SECRET_ENV ]]; then cat; return; fi
+  sed -E -f <(awk '
+    /^[A-Z_]+=.+$/ {
+      k = substr($0, 1, index($0, "=") - 1)
+      if (k ~ /(_USERNAME|_USER|_ROLE)$/ || k ~ /_IMAGE$/) next
+      v = substr($0, index($0, "=") + 1); esc = ""
+      for (i = 1; i <= length(v); i++) { c = substr(v, i, 1)
+        if (c ~ /[][(){}.^$*+?|\\\/&]/) esc = esc "\\"
+        esc = esc c }
+      printf "%ss|%s|***|%s", (seen++ ? ";" : ""), esc, ""
+    } END { print "" }' "$SECRET_ENV")
+}
 
 # --- init ---
+# атомарная запись: временный файл в том же каталоге (0600 по umask), затем rename
+write_atomic() { local f=$1; cat >"$f.tmp" && mv -f "$f.tmp" "$f"; }
+
 cmd_init() {
   [[ -d $GEN ]] || die "нет lab/gen рядом с runtime ($GEN)"
   local caddy_image
   caddy_image=$(sed -n 's/^CADDY_IMAGE=//p' "$HERE/.env.example")
-  if [[ -f $ENV_FILE ]]; then
-    say "state уже есть: $ENV_FILE — секреты не перегенерируются (иначе сервисы потеряют данные в томах)"
+  if [[ -f $BASE_ENV && -f $SECRET_ENV ]]; then
+    say "state уже есть: $STATE — секреты не перегенерируются (иначе сервисы потеряют данные в томах)"
   else
+    # частичный сбой прошлого init (остался один файл/каталог) — не рабочее состояние: пересоздаём оба файла
     mkdir -p "$STATE" && chmod 700 "$STATE"
     say "генерация секретов и bcrypt-хеша (одноразовый контейнер Caddy, без сети)…"
     local basic_hash
     # пароль страницы задания — файл 0600; caddy hash-password без --plaintext читает его из stdin
     # (пароля нет в argv). stdin — из файла, не из конвейера: caddy читает одну строку и закрывает stdin,
     # писатель конвейера получил бы SIGPIPE, и pipefail уронил бы init при полученном хеше.
-    python3 -c 'import secrets;print(secrets.token_urlsafe(18))' >"$STATE/page-password"
+    python3 -c 'import secrets;print(secrets.token_urlsafe(18))' >"$STATE/page-password.tmp" \
+      && mv -f "$STATE/page-password.tmp" "$STATE/page-password"
     chmod 600 "$STATE/page-password"
     basic_hash=$(docker run --rm -i --network none --entrypoint caddy "$caddy_image" hash-password \
       <"$STATE/page-password" 2>/dev/null) \
       || die "не удалось получить bcrypt-хеш через docker run caddy (нужен Docker и образ $caddy_image)"
     [[ -n $basic_hash ]] || die "caddy hash-password вернул пустой хеш"
     {
-      printf '# Секреты и версии образов. Сгенерировано lab.sh init; вне git; не печатать.\n'
-      sed -n '/^# --- образы/,/^CADDY_IMAGE=/p' "$HERE/.env.example"
-      printf '\n# --- секреты ---\n'
+      printf '# Образы платформенного runtime. Сгенерировано lab.sh init; вне git.\n'
+      sed -n '/^# --- образы/,/^CADDY_IMAGE=/p' "$HERE/.env.example" | sed '/^#/d'
+    } | write_atomic "$BASE_ENV"
+    {
+      printf '# Секреты платформенного runtime. Сгенерировано lab.sh init; вне git; не печатать.\n'
+      printf '# Значения literal: compose --env-file не интерполирует $ в bcrypt-хеше.\n'
       printf 'POSTGRES_PASSWORD=%s\n' "$(python3 -c 'import secrets;print(secrets.token_urlsafe(24))')"
       printf 'AIRFLOW_FERNET_KEY=%s\n' "$(python3 -c 'import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
       printf 'AIRFLOW_WEBSERVER_SECRET_KEY=%s\n' "$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))')"
       printf 'AIRFLOW_USERNAME=candidate\n'
       printf 'AIRFLOW_PASSWORD=%s\n' "$(python3 -c 'import secrets;print(secrets.token_urlsafe(24))')"
+      printf 'AIRFLOW_ROLE=%s\n' "${AIRFLOW_ROLE:-User}"
       printf 'CLICKHOUSE_CANDIDATE_PASSWORD=%s\n' "$(python3 -c 'import secrets;print(secrets.token_urlsafe(24))')"
       printf 'CLICKHOUSE_LOADER_PASSWORD=%s\n' "$(python3 -c 'import secrets;print(secrets.token_urlsafe(24))')"
       printf 'LAB_BASIC_AUTH_USER=candidate\n'
+      # bcrypt-хеш содержит '$' — compose не интерполирует значения из --env-file, хеш хранится literal
       printf 'LAB_BASIC_AUTH_HASH=%s\n' "$basic_hash"
-    } >"$ENV_FILE"
-    chmod 600 "$ENV_FILE"
-    say "state создан: $ENV_FILE; пароль страницы задания — $STATE/page-password (передаёт кандидату владелец, ADR-029)"
+    } | write_atomic "$SECRET_ENV"
+    say "state создан: $STATE; пароль страницы задания — $STATE/page-password (передаёт кандидату владелец, ADR-029)"
   fi
   # фиксированный исходный набор (seed 42) — детерминированно, в state, вне git
   if [[ ! -f $DATASET_DIR/manifest.json ]]; then
@@ -133,29 +164,34 @@ cmd_reset_raw() {
   fi
   [[ -f $DATASET_DIR/manifest.json ]] || die "нет датасета в $DATASET_DIR — выполните lab.sh init"
   [[ $(health_of clickhouse) == healthy ]] || die "ClickHouse не healthy — выполните lab.sh start && lab.sh health"
-  # DSN с паролем собирается ВНУТРИ контейнера из env; в argv хоста — только имена переменных
+  # Контейнеру загрузчика — ТОЛЬКО пароль lab_loader (однострочный файл на лету из secret.env; в argv
+  # хоста его нет). DSN загрузчик собирает сам внутри контейнера из env; при отказе traceback не
+  # печатается (в нём может быть DSN) — только последние строки вывода через mask.
   local rc=0
-  docker run --rm --network "neral-lab_default" --env-file "$ENV_FILE" \
-    -e "DSN=clickhouse://lab_loader:\${CLICKHOUSE_LOADER_PASSWORD}@clickhouse:9000/retail" \
+  docker run --rm -i --network "neral-lab_default" \
+    --env-file <(grep '^CLICKHOUSE_LOADER_PASSWORD=' "$SECRET_ENV") \
+    -e CLICKHOUSE_HOST=clickhouse -e CLICKHOUSE_DB=retail -e CLICKHOUSE_USER=lab_loader \
     -v "$DATASET_DIR:/dataset:ro" "$LOADER_IMAGE" \
-    bash -c 'exec python3 /app/gen/loader.py --dsn "$DSN" --dataset /dataset --db retail' \
     >"$STATE/reset-raw.out" 2>&1 || rc=$?
-  mask <"$STATE/reset-raw.out" | tee -a "$LOG"
+  mask <"$STATE/reset-raw.out" | tail -n 40 | tee -a "$LOG"
   ((rc == 0)) && log "reset-raw: ok" || { log "reset-raw: failed rc=$rc"; die "загрузка raw не удалась (код $rc), вывод выше"; }
 }
 
 # --- dbt / sql: технические примеры, не решение кейса ---
 cmd_dbt() {
   need_state
+  [[ $# -gt 0 ]] || die "укажите аргументы dbt, например: lab.sh dbt -- debug"
+  [[ $1 == -- ]] && shift
   compose run --rm dbt dbt "$@" 2>&1 | mask | tee -a "$LOG"
 }
 cmd_sql() {
   need_state
   [[ $# -gt 0 ]] || die "укажите SQL аргументом, например: lab.sh sql 'SELECT 1'"
-  # пароль — из env внутри контейнера ClickHouse (заголовок X-ClickHouse-*), в argv хоста только имя переменной
-  compose exec -T clickhouse sh -c \
-    'exec wget -qO- --header "X-ClickHouse-User: candidate" --header "X-ClickHouse-Key: $CLICKHOUSE_CANDIDATE_PASSWORD" --post-data "$1" http://127.0.0.1:8123/' \
-    sh "$*" | tee -a "$LOG"
+  # SQL — по pipe (stdin) внутрь контейнера ClickHouse, wget --post-file /dev/stdin; пароль — из env
+  # контейнера (header). В argv хоста и контейнера нет ни пароля, ни SQL (SQL может содержать literal)
+  printf '%s' "$1" | compose exec -T clickhouse sh -c \
+    'exec wget -qO- --header "X-ClickHouse-User: candidate" --header "X-ClickHouse-Key: $CLICKHOUSE_CANDIDATE_PASSWORD" --post-file /dev/stdin http://127.0.0.1:8123/' \
+    | mask | tee -a "$LOG"
 }
 
 # --- destroy ---

@@ -1,0 +1,9 @@
+# Минимальный технический проект dbt платформы (B2): только чтобы `dbt debug` и `dbt run` имели
+# корень проекта. Моделей нет — решение кейса здесь не содержится. Профиль — /platform/profiles.yml.
+name: lab_platform
+version: "1.8.4"
+config-version: 2
+profile: lab
+model-paths: [models]
+target-path: target
+clean-targets: [target]

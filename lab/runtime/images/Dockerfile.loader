@@ -1,4 +1,5 @@
-# Платформенный образ загрузчика raw (B2): python + clickhouse-driver закреплённой версии и код B1.
+# Платформенный образ загрузчика raw (B2): python + clickhouse-driver закреплённой версии, код B1
+# и entrypoint, собирающий DSN из env (пароль не передаётся в argv).
 # Сборка — только на стенде (рецепт e2e/stand/a2/recipes/lab.sh, шаг build) или при bootstrap ВМ (C1);
 # при деплое и в рантайме никаких установок пакетов нет (ADR-026). Контейнер запускается non-root.
 FROM python:3.12-slim
@@ -6,6 +7,7 @@ FROM python:3.12-slim
 RUN python -m pip install --no-cache-dir "clickhouse-driver==0.2.9" \
     && groupadd --system loader && useradd --system --gid loader --home-dir /app loader
 COPY --chown=loader:loader gen/ /app/gen/
+COPY --chown=loader:loader runtime/images/loader_entry.py /app/loader_entry.py
 WORKDIR /app/gen
 USER loader
-ENTRYPOINT ["python3", "/app/gen/loader.py"]
+ENTRYPOINT ["python3", "/app/loader_entry.py"]

@@ -10,8 +10,15 @@
 # томах, поэтому повторный `up` и рестарт ВМ данные сохраняют. Код решения (DAG, dbt) исполняется
 # от пользователя платформенных образов (non-root), в контейнерах без доступа к хосту.
 #
-# Секреты (пароли ClickHouse, Postgres, Airflow, basic-auth Caddy, Fernet-ключ) генерирует
-# `lab.sh init` в state вне git (0600) и передаёт через общий env_file — не через argv и не в логи.
+# СЕКРЕТЫ разделены по ролям. `lab.sh` передаёт compose два --env-file (интерполяция): base — образы,
+# secret — реквизиты; compose раскладывает их по сервисам через `environment: VAR: ${VAR}` — общего
+# env_file у сервисов нет. Значений секретов в файле нет.
+#   платформа (clickhouse, postgres, airflow-init): пароли lab_loader/candidate, Postgres, ключи Airflow
+#   код решения (airflow-scheduler, airflow-webserver, dbt): ТОЛЬКО пароль ClickHouse candidate
+#   caddy: только basic-auth (пользователь и bcrypt-хеш)
+# Ограничение: Airflow — единый процесс с собственными DB credentials (Postgres), LocalExecutor исполняет
+# DAG-задачи как дочерние процессы контейнера scheduler — изоляция между Airflow и DAG внутри процесса
+# невозможна; граница изоляции — контейнер и учётные записи ClickHouse (DAG не получает lab_loader).
 
 name: neral-lab
 
@@ -25,6 +32,9 @@ x-limits: &limits
     driver: json-file
     options: { max-size: "10m", max-file: "3" }
 
+# Общее для всех контейнеров Airflow: собственные DB credentials Airflow (Postgres) и ключи шифрования.
+# X-AIRFLOW-CANDIDATE — переменные, которые дополнительно получает контейнер, исполняющий код решения
+# (scheduler: LocalExecutor запускает задачи DAG в своём контейнере): только пароль ClickHouse candidate.
 x-airflow-env: &airflow-env
   AIRFLOW__CORE__EXECUTOR: LocalExecutor
   AIRFLOW__CORE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${POSTGRES_PASSWORD}@postgres/airflow
@@ -34,12 +44,21 @@ x-airflow-env: &airflow-env
   AIRFLOW__CORE__PARALLELISM: "4"
   AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "2"
   AIRFLOW__WEBSERVER__WORKERS: "2"
+  AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+  AIRFLOW__CORE__BASE_URL: http://127.0.0.1:8080
+  AIRFLOW__WEBSERVER__WEB_SERVER_PORT: "8080"
+  AIRFLOW__WEBSERVER__BASE_URL: ${AIRFLOW_BASE_URL:-http://127.0.0.1:8080}
+
+x-solution-env: &solution-env
+  CLICKHOUSE_CANDIDATE_PASSWORD: ${CLICKHOUSE_CANDIDATE_PASSWORD}
 
 services:
   clickhouse:
     image: ${CLICKHOUSE_IMAGE:-clickhouse/clickhouse-server:24.8}
     restart: unless-stopped
-    env_file: .env
+    environment:
+      CLICKHOUSE_CANDIDATE_PASSWORD: ${CLICKHOUSE_CANDIDATE_PASSWORD}
+      CLICKHOUSE_LOADER_PASSWORD: ${CLICKHOUSE_LOADER_PASSWORD}
     volumes:
       - ch-data:/var/lib/clickhouse
       - ./clickhouse/config.xml:/etc/clickhouse-server/config.d/lab.xml:ro
@@ -56,7 +75,6 @@ services:
   postgres:
     image: ${POSTGRES_IMAGE:-postgres:16}
     restart: unless-stopped
-    env_file: .env
     environment:
       POSTGRES_DB: airflow
       POSTGRES_USER: airflow
@@ -71,29 +89,46 @@ services:
     <<: *limits
 
   airflow-init:
-    # разовая миграция БД и создание пользователя Airflow; повторный up безвреден
+    # разовая миграция БД и создание пользователя Airflow. Идемпотентно: если пользователь уже есть,
+    # `users create` не вызывается; прочие ошибки миграции/создания НЕ подавляются (контейнер падает).
+    # Этот контейнер — платформенный: единственный, кто видит пароль ui-пользователя Airflow и лоадера.
     image: ${AIRFLOW_IMAGE:-apache/airflow:2.9.3-python3.11}
     restart: "no"
-    env_file: .env
     depends_on:
       postgres:
         condition: service_healthy
-    environment: *airflow-env
+    environment:
+      <<: *airflow-env
+      AIRFLOW_USERNAME: ${AIRFLOW_USERNAME}
+      AIRFLOW_PASSWORD: ${AIRFLOW_PASSWORD}
+      AIRFLOW_ROLE: ${AIRFLOW_ROLE:-User}
     command:
       - bash
       - -c
-      - airflow db migrate && airflow users create -u "$$AIRFLOW_USERNAME" -p "$$AIRFLOW_PASSWORD" -r Admin -f Lab -l Candidate -e lab@example.invalid
+      - |
+        set -euo pipefail
+        airflow db migrate
+        if airflow users list -o plain 2>/dev/null | grep -qw "$$AIRFLOW_USERNAME"; then
+          echo "airflow user '$$AIRFLOW_USERNAME' already exists"
+        else
+          airflow users create -u "$$AIRFLOW_USERNAME" -p "$$AIRFLOW_PASSWORD" -r "$$AIRFLOW_ROLE" \
+            -f Lab -l Candidate -e lab@example.invalid
+        fi
     <<: *limits
 
   airflow-webserver:
     image: ${AIRFLOW_IMAGE:-apache/airflow:2.9.3-python3.11}
     restart: unless-stopped
-    env_file: .env
     depends_on:
       airflow-init:
         condition: service_completed_successfully
-    environment: *airflow-env
+    environment:
+      <<: *airflow-env
+      <<: *solution-env
     command: webserver
+    volumes:
+      - solution-dags:/opt/airflow/dags:ro
+      - airflow-logs:/opt/airflow/logs
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health | grep -q healthy"]
       interval: 15s
@@ -103,39 +138,50 @@ services:
     <<: *limits
 
   airflow-scheduler:
+    # исполняет DAG решения (LocalExecutor) — получает только окружение solution-env
     image: ${AIRFLOW_IMAGE:-apache/airflow:2.9.3-python3.11}
     restart: unless-stopped
-    env_file: .env
     depends_on:
       airflow-init:
         condition: service_completed_successfully
-    environment: *airflow-env
+    environment:
+      <<: *airflow-env
+      <<: *solution-env
     command: scheduler
     volumes:
-      - solution:/opt/airflow/dags
+      - solution-dags:/opt/airflow/dags
+      - airflow-logs:/opt/airflow/logs
     <<: *limits
 
+
   dbt:
-    # инструмент-предложение: dbt Core + dbt-clickhouse; не работает постоянно — его запускает
-    # DAG кандидата (BashOperator) или `lab.sh dbt -- <args>`; проект кандидата — том solution
+    # инструмент-предложение: dbt Core + dbt-clickhouse. Запускается только `lab.sh dbt -- <args>`
+    # (или `docker compose run dbt …`); DAG кандидата НЕ может его запустить: контейнеры DAG не имеют
+    # Docker socket, а dbt живёт в отдельном контейнере. Рабочий каталог — /platform (технический
+    # проект без моделей, чтобы `dbt debug` работал); проект кандидата — опциональный bind
+    # LAB_SOLUTION_DBT (по умолчанию именованный том solution-dbt) в /solution.
     image: ${DBT_IMAGE:-neral-lab/dbt:1.8.4}
     restart: "no"
     profiles: [tools]
-    env_file: .env
     environment:
+      <<: *solution-env
       DBT_PROFILES_DIR: /platform
     volumes:
-      - solution:/solution
+      - ${LAB_SOLUTION_DBT:-solution-dbt}:/solution
       - ./dbt/profiles.yml:/platform/profiles.yml:ro
-    working_dir: /solution
+      - ./dbt/dbt_project.yml:/platform/dbt_project.yml:ro
+    working_dir: /platform
     <<: *limits
 
   caddy:
     image: ${CADDY_IMAGE:-caddy:2.8}
     restart: unless-stopped
-    env_file: .env
+    environment:
+      LAB_BASIC_AUTH_USER: ${LAB_BASIC_AUTH_USER}
+      LAB_BASIC_AUTH_HASH: ${LAB_BASIC_AUTH_HASH}
     ports:
       - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
     volumes:
       - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
     <<: *limits
@@ -143,4 +189,8 @@ services:
 volumes:
   ch-data:
   pg-data:
-  solution:
+  # код решения: DAG и проект dbt — разные тома; через LAB_SOLUTION_DAGS / LAB_SOLUTION_DBT в secret.env
+  # (или base.env) можно подключить bind-каталоги ВМ вместо именованных томов
+  solution-dags:
+  solution-dbt:
+  airflow-logs:

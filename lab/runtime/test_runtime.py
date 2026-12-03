@@ -2,9 +2,11 @@
 
 Проверяется конфигурация и поведение lab.sh, которые можно проверить без Docker:
 изоляция контейнеров (нет privileged / docker socket / host network), закреплённые образы,
-пароли только из env, отказ без state, предупреждение перед разрушением raw, отсутствие
-секретов в argv процессов хоста. Docker подменяется fake-скриптом в PATH, который пишет
-свои аргументы в журнал. Запуск: cd lab/runtime && python3 -m unittest -v test_runtime
+РАЗДЕЛЕНИЕ секретов по сервисам (код решения не получает платформенных реквизитов), пароли
+только из env, отказ без state, предупреждение перед разрушением raw, отсутствие секретов
+в argv процессов хоста, реальное маскирование значений в выводе (отрицательные проверки на
+выводе/ошибках, а не по именам переменных). Docker подменяется fake-скриптом в PATH, который
+пишет свои аргументы в журнал. Запуск: cd lab/runtime && python3 -m unittest -v test_runtime
 """
 
 import os
@@ -83,22 +85,91 @@ class ComposeTest(unittest.TestCase):
             external = {env[v] for v in env if v.endswith("_IMAGE") and not env[v].startswith("neral-lab/")}
             self.assertTrue(external <= set(scanned), f"стенд не найдёт образы: {external - set(scanned)}")
 
-    def test_secrets_only_via_env_file_never_in_compose(self):
+    PLATFORM_SECRETS = {"CLICKHOUSE_LOADER_PASSWORD", "POSTGRES_PASSWORD", "AIRFLOW_FERNET_KEY",
+                       "AIRFLOW_WEBSERVER_SECRET_KEY", "AIRFLOW_PASSWORD", "LAB_BASIC_AUTH_HASH"}
+    # Airflow — единый процесс со своими DB credentials (Postgres) и ключами шифрования: это его
+    # собственные реквизиты, а не платформенные; код решения (DAG в scheduler) их видит — названное
+    # ограничение. Но Airflow НЕ должен видеть пароль загрузчика, basic-auth Caddy и пароль ui-пользователя.
+    AIRFLOW_OWN = {"POSTGRES_PASSWORD", "AIRFLOW_FERNET_KEY", "AIRFLOW_WEBSERVER_SECRET_KEY"}
+    SOLUTION_SERVICES = {"airflow-scheduler", "airflow-webserver", "dbt"}
+
+    def _env_vars(self, svc):
+        """Имена переменных окружения, которые сервис получает подстановкой ${VAR}."""
+        out = set()
+        for v in (svc.get("environment") or {}).values():
+            out |= set(re.findall(r"\$\{([A-Z_]+)", str(v)))
+        return out
+
+    def test_no_service_env_file_and_no_secret_literal_in_compose(self):
         text = (HERE / "compose.yml").read_text(encoding="utf-8")
         self.assertNotRegex(text, r"(?i)password\s*[:=]\s*['\"]?[A-Za-z0-9]{8,}")
-        for svc in COMPOSE["services"].values():
-            self.assertIn("env_file", svc, f"{svc.get('image')}: без env_file — секреты пойдут argv")
-        # пароли в environment только подстановкой ${VAR} из .env
-        for svc in COMPOSE["services"].values():
-            for k, v in (svc.get("environment") or {}).items():
-                if isinstance(v, str) and "PASSWORD" in k.upper():
-                    self.assertTrue(v.startswith("${") and v.endswith("}"), f"{k}: значение не подстановка")
+        for name, svc in COMPOSE["services"].items():
+            # общий env_file отдаёт ВСЕ секреты всем контейнерам — запрещено; только environment с ${VAR}
+            self.assertNotIn("env_file", svc, f"{name}: env_file отдаёт все секреты контейнеру")
+
+    def test_solution_code_gets_no_platform_credentials(self):
+        for name in self.SOLUTION_SERVICES:
+            vars_ = self._env_vars(COMPOSE["services"][name])
+            leaked = vars_ & (self.PLATFORM_SECRETS - self.AIRFLOW_OWN)
+            self.assertEqual(leaked, set(), f"{name}: код решения получает платформенные секреты {leaked}")
+            self.assertIn("CLICKHOUSE_CANDIDATE_PASSWORD", vars_, f"{name}: нет пароля candidate")
+        # dbt — не Airflow: никаких реквизитов Airflow
+        self.assertEqual(self._env_vars(COMPOSE["services"]["dbt"]), {"CLICKHOUSE_CANDIDATE_PASSWORD"})
+        # ClickHouse нуждается в обоих паролях (users.xml from_env) — это сервер, не код решения
+        self.assertEqual(self._env_vars(COMPOSE["services"]["clickhouse"]),
+                         {"CLICKHOUSE_CANDIDATE_PASSWORD", "CLICKHOUSE_LOADER_PASSWORD"})
+        self.assertEqual(self._env_vars(COMPOSE["services"]["caddy"]), {"LAB_BASIC_AUTH_USER", "LAB_BASIC_AUTH_HASH"})
+        self.assertEqual(self._env_vars(COMPOSE["services"]["postgres"]), {"POSTGRES_PASSWORD"})
+        # airflow-init — единственный, кто видит пароль ui-пользователя Airflow и роль
+        for name in ("airflow-webserver", "airflow-scheduler"):
+            self.assertNotIn("AIRFLOW_PASSWORD", self._env_vars(COMPOSE["services"][name]), name)
+        self.assertIn("AIRFLOW_PASSWORD", self._env_vars(COMPOSE["services"]["airflow-init"]))
+
+    def test_airflow_init_idempotent_and_no_role_admin(self):
+        cmd = " ".join(COMPOSE["services"]["airflow-init"]["command"])
+        self.assertIn("airflow db migrate", cmd)
+        self.assertIn("users list", cmd, "init не проверяет существование пользователя — повторный up падает")
+        self.assertNotRegex(cmd, r"-r Admin\b", "ui-пользователь Airflow не должен быть Admin")
+        self.assertIn("$AIRFLOW_ROLE", cmd.replace("$$AIRFLOW_ROLE", "$AIRFLOW_ROLE"))
+        self.assertEqual(COMPOSE["services"]["airflow-init"]["restart"], "no")
+
+    def test_airflow_shares_dags_and_logs_volumes(self):
+        ws, sch = COMPOSE["services"]["airflow-webserver"], COMPOSE["services"]["airflow-scheduler"]
+        for svc in (ws, sch):
+            vols = svc["volumes"]
+            self.assertTrue(any(v.endswith(":/opt/airflow/dags") or v.endswith(":/opt/airflow/dags:ro") for v in vols), vols)
+            self.assertIn("airflow-logs:/opt/airflow/logs", vols, "общие logs scheduler/webserver отсутствуют")
+        self.assertIn("airflow-logs", COMPOSE["volumes"])
+
+    def test_solution_paths_dag_and_dbt_are_separate_volumes(self):
+        vols = COMPOSE["volumes"]
+        self.assertIn("solution-dags", vols)
+        self.assertIn("solution-dbt", vols)
+        dbt_v = [v for v in COMPOSE["services"]["dbt"]["volumes"] if v.endswith(":/solution")][0]
+        self.assertTrue(dbt_v.startswith("${LAB_SOLUTION_DBT:-solution-dbt}"), dbt_v)
+
+    def test_dbt_has_minimal_project_and_platform_user(self):
+        """dbt debug без dbt_project.yml падает: технический проект (без моделей) должен быть."""
+        proj = yaml.safe_load((HERE / "dbt" / "dbt_project.yml").read_text(encoding="utf-8"))
+        self.assertEqual(proj["profile"], "lab")
+        self.assertFalse((HERE / "dbt" / "models").exists(), "модели решения в платформе быть не должно")
+        df = (HERE / "images" / "Dockerfile.dbt").read_text(encoding="utf-8")
+        self.assertIn("USER dbt", df, "образ dbt не переключается на непривилегированного пользователя")
+        self.assertIn("useradd", df, "пользователь dbt не создаётся в образе")
+        self.assertNotIn("dbt deps", df, "dbt deps в рантайме запрещён")
+
+    def test_caddy_publishes_8080_and_8081_on_loopback_only(self):
+        ports = COMPOSE["services"]["caddy"]["ports"]
+        self.assertEqual(sorted(ports), ["127.0.0.1:8080:8080", "127.0.0.1:8081:8081"])
+        caddyfile = (HERE / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+        self.assertIn(":8081", caddyfile)
+        self.assertIn("/airflow/*", caddyfile, "Airflow UI должен быть доступен по префиксу /airflow")
 
     def test_env_example_has_no_secret_values(self):
         for line in (HERE / ".env.example").read_text(encoding="utf-8").splitlines():
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
-                if k.endswith("_IMAGE"):
+                if k.endswith("_IMAGE") or k == "AIRFLOW_ROLE":  # роль по умолчанию — не секрет
                     continue
                 self.assertEqual(v, "", f".env.example: у {k} есть значение")
 
@@ -204,79 +275,185 @@ class LabShTest(unittest.TestCase):
         self.assertEqual(self.argv_calls(), [])
         self.assertTrue(self.state.exists())
 
-    def test_sql_keeps_password_out_of_host_argv(self):
-        self._make_state()
-        r = self.run_lab("sql", "SELECT 1")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        calls = self.argv_calls()
-        flat = "\0".join(a for c in calls for a in c)
-        self.assertNotIn("s3cret-candidate", flat)
-        self.assertIn("X-ClickHouse-Key: $CLICKHOUSE_CANDIDATE_PASSWORD", flat)
-        self.assertIn("SELECT 1", flat)
-
-    def test_reset_raw_passes_dsn_via_container_env_not_host_argv(self):
-        self._make_state()
-        with open(self.state / "lab.log", "a"):
-            pass
-        # health_of(clickhouse) читает `compose ps` — fake docker печатает 'healthy' для ps
+    def _fake_ps_healthy(self):
         fake = self.bindir / "docker"
         fake.write_text(FAKE_DOCKER.replace("exit 0", '[[ "$1" == compose && " ${*} " == *" ps "* ]] && printf healthy; exit 0'))
+
+    def test_sql_passes_query_via_stdin_not_argv(self):
+        """Ревью п.3: compose sql передавал секрет wget аргументом. Теперь SQL идёт stdin внутрь контейнера,
+        пароль — из env контейнера; в argv хоста нет ни SQL (может содержать literal), ни пароля."""
+        self._make_state()
+        r = self.run_lab("sql", "SELECT 'literal-secret' FROM t")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.argv_calls()
+        exec_ = [c for c in calls if c and c[0] == "compose" and "exec" in c]
+        self.assertTrue(exec_, calls)
+        flat = "\0".join(exec_[0])
+        self.assertNotIn("s3cret-candidate", flat)
+        self.assertNotIn("literal-secret", flat, "SQL не должен идти аргументом")
+        self.assertNotIn("--post-data", flat, "--post-data берёт данные из argv; нужен --post-file /dev/stdin")
+        self.assertIn("--post-file /dev/stdin", flat)
+        self.assertIn("X-ClickHouse-Key: $CLICKHOUSE_CANDIDATE_PASSWORD", flat)
+
+    def test_reset_raw_passes_loader_password_via_env_file_only_not_host_argv(self):
+        """Ревью п.3: раньше в argv уходил DSN с literal ${CLICKHOUSE_LOADER_PASSWORD} (shell не раскрывает
+        рекурсивно), а пароль попадал в argv python внутри контейнера. Теперь: контейнеру — только пароль
+        lab_loader через --env-file с одной строкой, DSN собирает entrypoint образа внутри; в argv нет
+        ни DSN, ни пароля, ни bash -c с переменными."""
+        self._make_state()
+        self._fake_ps_healthy()
         r = self.run_lab("reset-raw", "--yes")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         calls = self.argv_calls()
         run = [c for c in calls if c and c[0] == "run"]
-        self.assertTrue(run, "загрузчик не запускается через docker run")
-        flat = "\0".join(a for c in run for a in c)
-        self.assertNotIn("s3cret-loader", flat, "пароль загрузчика в argv хоста")
-        # в argv хоста — имя переменной для раскрытия ВНУТРИ контейнера, не значение
-        self.assertIn("DSN=clickhouse://lab_loader:${CLICKHOUSE_LOADER_PASSWORD}@clickhouse:9000/retail", flat)
+        self.assertEqual(len(run), 1, calls)
+        self.assertEqual(run[0][-1], "neral-lab/loader:1", "после образа не должно быть аргументов/bash -c")
+        flat = "\0".join(run[0])
+        for secret in ("s3cret-loader", "s3cret-candidate", "pw-postgres-s3cret", "ap-s3cret", "JDJh"):
+            self.assertNotIn(secret, flat, "секрет в argv хоста")
+        self.assertNotIn("${CLICKHOUSE_LOADER_PASSWORD}", flat, "нераскрывшийся DSN в argv")
+        self.assertNotIn("DSN=", flat, "DSN в argv контейнера")
+        # --env-file указывает на /dev/fd (process substitution) — файл с одной строкой, только пароль загрузчика
+        self.assertTrue(any(a.startswith("/dev/fd/") for a in run[0][run[0].index("--env-file") + 1:run[0].index("--env-file") + 2]), run[0])
+        self.assertIn("CLICKHOUSE_USER=lab_loader", run[0])
+        self.assertIn("CLICKHOUSE_HOST=clickhouse", run[0])
         self.assertNotIn("pip install", flat, "установка пакетов в рантайме запрещена")
         self.assertIn("/dataset:ro", flat)
 
+    def test_reset_raw_failure_prints_no_traceback_and_masks_password(self):
+        """Отказ загрузчика: вывод без traceback (в нём может быть DSN), пароль замаскирован, код 1."""
+        self._make_state()
+        fake = self.bindir / "docker"
+        traceback = ("Traceback (most recent call last):\n  File \"/app/loader_entry.py\", line 30, in <module>\n"
+                     "clickhouse_driver.errors.NetworkError: Code: 81.\nHost: clickhouse:9000\n"
+                     "DSN: clickhouse://lab_loader:s3cret-loader@clickhouse:9000/retail\n")
+        fake.write_text(FAKE_DOCKER.replace("exit 0", '[[ "$1" == run ]] && { printf %s "$FAKE_OUT"; exit 1; }; '
+                                             '[[ "$1" == compose && " ${*} " == *" ps "* ]] && printf healthy; exit 0'))
+        self.env["FAKE_OUT"] = traceback
+        r = self.run_lab("reset-raw", "--yes")
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("s3cret-loader", r.stdout + r.stderr, "пароль в выводе при отказе")
+        self.assertNotIn("s3cret-loader", (self.state / "lab.log").read_text(), "пароль в журнале")
+        self.assertIn("DSN: clickhouse://lab_loader:***@clickhouse", r.stdout)
+        self.assertIn("не удалась", r.stderr)
+        out = self.state / "reset-raw.out"  # сырой вывод — 0600 по umask, вне git
+        self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
+
     def test_dbt_runs_under_compose_run(self):
         self._make_state()
-        r = self.run_lab("dbt", "debug")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        calls = self.argv_calls()
-        self.assertTrue(any(c[0] == "compose" and "run" in c and c[-3:] == ["dbt", "dbt", "debug"] for c in calls), calls)
+        for argv, expect in ((["dbt", "--", "debug"], ["dbt", "debug"]), (["dbt", "debug"], ["dbt", "debug"])):
+            with self.subTest(argv=argv):
+                self.log.unlink(missing_ok=True)
+                r = self.run_lab(*argv)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                calls = self.argv_calls()
+                self.assertTrue(any(c[0] == "compose" and "run" in c and c[-2:] == expect for c in calls), calls)
+        r = self.run_lab("dbt")
+        self.assertEqual(r.returncode, 1, "dbt без аргументов должен отказать, а не запускать dbt без команды")
+
+    def test_compose_gets_both_env_files_as_interpolation(self):
+        """Ревью п.2: --env-file задаёт интерполяцию, а не путь service env_file; lab.sh передаёт оба файла
+        из LAB_STATE (compose их не найдёт сам — они вне project directory)."""
+        self._make_state()
+        self.run_lab("dbt", "debug")
+        c = [c for c in self.argv_calls() if c and c[0] == "compose"][0]
+        env_files = [c[i + 1] for i, a in enumerate(c) if a == "--env-file"]
+        self.assertEqual(env_files, [str(self.state / "base.env"), str(self.state / "secret.env")])
+        self.assertIn("--project-directory", c)
+        self.assertNotIn("env_file", " ".join(c))
 
     def test_init_state_files_and_secrets_not_printed(self):
-        # fake docker отвечает на hash-password хешем; для этого нужен stdin → читаем и печатаем фиктивный хеш
+        # fake docker отвечает на hash-password bcrypt-хешем с '$' (реальный формат caddy); читает stdin
         fake = self.bindir / "docker"
-        fake.write_text(FAKE_DOCKER.replace("exit 0", '[[ " ${*} " == *" hash-password "* ]] && cat >/dev/null && printf JDJh-fake; exit 0'))
+        bcrypt = "$2y$05$aBcDeFgHiJkLmNoPqRsTuKeXvWz1Yz2X3Y4Z5W6a7b8c9d0e1f"
+        fake.write_text(FAKE_DOCKER.replace("exit 0", '[[ " ${*} " == *" hash-password "* ]] && cat >/dev/null && printf %s "$FAKE_BCRYPT"; exit 0'))
+        self.env["FAKE_BCRYPT"] = bcrypt
         r = self.run_lab("init")
         self.assertEqual(r.returncode, 0, r.stderr)
-        env = (self.state / ".env").read_text()
-        self.assertEqual(stat.S_IMODE((self.state / ".env").stat().st_mode), 0o600)
+        secret = (self.state / "secret.env").read_text()
+        base = (self.state / "base.env").read_text()
+        # umask 077 до создания любых файлов state
+        for f in ("base.env", "secret.env", "page-password", "lab.log"):
+            self.assertEqual(stat.S_IMODE((self.state / f).stat().st_mode), 0o600, f)
         self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE((self.state / "page-password").stat().st_mode), 0o600)
-        secrets = [l.split("=", 1)[1] for l in env.splitlines()
-                   if l and not l.startswith("#") and "=" in l and not l.split("=")[0].endswith(("_IMAGE", "USERNAME", "AUTH_USER"))]
-        # значение secrets в сообщение не попадает — только имена переменных
-        short = [l.split("=", 1)[0] for l in env.splitlines()
-                 if l and not l.startswith("#") and "=" in l and not l.split("=")[0].endswith(("_IMAGE", "USERNAME", "AUTH_USER"))
-                 and l.split("=", 1)[0] != "LAB_BASIC_AUTH_HASH"  # bcrypt-хеш от fake docker в тесте
-                 and len(l.split("=", 1)[1]) < 16]
-        self.assertEqual(short, [], "короткие секреты")
+        self.assertEqual([p.name for p in self.state.iterdir() if p.name.endswith(".tmp")], [], "временные файлы не переименованы")
+        # base.env — только образы; секретов в нём нет
+        self.assertNotIn("PASSWORD", base)
+        self.assertIn("CLICKHOUSE_IMAGE=", base)
+        # bcrypt-хеш хранится literal, с '$' — интерполяция dotenv его бы исказила
+        self.assertIn(f"LAB_BASIC_AUTH_HASH={bcrypt}\n", secret)
+        for l in secret.splitlines():
+            if l and not l.startswith("#"):
+                k, v = l.split("=", 1)
+                self.assertRegex(k, r"^[A-Z_]+$", l)
+                self.assertNotIn("${", v, f"{k}: значение похоже на подстановку")
+        self.assertIn("AIRFLOW_ROLE=User", secret)
+        secrets = [l.split("=", 1)[1] for l in secret.splitlines()
+                   if l and not l.startswith("#") and "=" in l
+                   and l.split("=")[0] not in ("AIRFLOW_USERNAME", "LAB_BASIC_AUTH_USER", "AIRFLOW_ROLE", "LAB_BASIC_AUTH_HASH")]
+        self.assertTrue(all(len(x) >= 16 for x in secrets), "короткие секреты")
         for s in secrets:
             self.assertNotIn(s, r.stdout + r.stderr, "секрет напечатан")
             self.assertNotIn(s, self.log.read_text(), "секрет в argv docker")
+        self.assertNotIn(bcrypt, r.stdout + r.stderr, "bcrypt-хеш напечатан")
+        self.assertNotIn(bcrypt, self.log.read_text(), "bcrypt-хеш в argv docker")
         self.assertTrue((self.state / "dataset" / "manifest.json").exists())
         import json
         self.assertEqual(json.loads((self.state / "dataset" / "manifest.json").read_text())["seed"], 42)
         # повторный init не перегенерирует секреты
-        before = env
         r2 = self.run_lab("init")
         self.assertEqual(r2.returncode, 0)
-        self.assertEqual((self.state / ".env").read_text(), before)
+        self.assertEqual((self.state / "secret.env").read_text(), secret)
+
+    def test_init_recovers_from_partial_state(self):
+        """Частичный сбой прошлого init (остался только base.env или только secret.env): повторный init
+        пересоздаёт оба файла, а не считает state готовым с одним файлом."""
+        for leftover in ("base.env", "secret.env"):
+            with self.subTest(leftover=leftover):
+                shutil.rmtree(self.state, ignore_errors=True)
+                self.state.mkdir()
+                (self.state / leftover).write_text("STALE=1\n")
+                fake = self.bindir / "docker"
+                fake.write_text(FAKE_DOCKER.replace("exit 0", '[[ " ${*} " == *" hash-password "* ]] && cat >/dev/null && printf %s "$FAKE_BCRYPT"; exit 0'))
+                self.env["FAKE_BCRYPT"] = "$2y$05$abcdefghijklmnopqrstuv"
+                r = self.run_lab("init")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertNotIn("STALE", (self.state / leftover).read_text(), "старый файл не пересоздан")
+
+    def test_refuses_when_state_partial(self):
+        self.state.mkdir()
+        (self.state / "base.env").write_text("CLICKHOUSE_IMAGE=x:1\n")
+        r = self.run_lab("start")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("lab.sh init", r.stderr)
+        self.assertEqual(self.argv_calls(), [])
+
+    def test_mask_replaces_real_secret_values_in_output(self):
+        """Отрицательная проверка на фактическом выводе: mask() подставляет реальные значения из secret.env
+        (включая '$' в bcrypt и спецсимволы), а не ищет строки по именам переменных."""
+        self._make_state()
+        fake = self.bindir / "docker"
+        line = ("Container neral-lab-x-1 started: dsn=clickhouse://lab_loader:s3cret-loader@clickhouse "
+                "hash=JDJh$12$h8xYz pg=pw-postgres-s3cret\n")
+        fake.write_text(FAKE_DOCKER.replace("exit 0", '[[ " ${*} " == *" up "* ]] && printf %s "$FAKE_OUT"; exit 0'))
+        self.env["FAKE_OUT"] = line
+        r = self.run_lab("start")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for secret in ("s3cret-loader", "JDJh$12$h8xYz", "pw-postgres-s3cret"):
+            self.assertNotIn(secret, r.stdout, "секрет в stdout")
+            self.assertNotIn(secret, (self.state / "lab.log").read_text(), "секрет в журнале")
+        self.assertIn("dsn=clickhouse://lab_loader:***@clickhouse hash=*** pg=***", r.stdout)
+        self.assertEqual(stat.S_IMODE((self.state / "lab.log").stat().st_mode), 0o600)
 
     def _make_state(self):
         self.state.mkdir()
-        (self.state / ".env").write_text(
-            "CLICKHOUSE_IMAGE=x:1\nPOSTGRES_PASSWORD=p\nAIRFLOW_FERNET_KEY=f\nAIRFLOW_WEBSERVER_SECRET_KEY=s\n"
-            "AIRFLOW_USERNAME=u\nAIRFLOW_PASSWORD=a\nCLICKHOUSE_CANDIDATE_PASSWORD=s3cret-candidate\n"
-            "CLICKHOUSE_LOADER_PASSWORD=s3cret-loader\nLAB_BASIC_AUTH_USER=candidate\nLAB_BASIC_AUTH_HASH=JDJh\n")
-        (self.state / ".env").chmod(0o600)
+        (self.state / "base.env").write_text("CLICKHOUSE_IMAGE=x:1\n")
+        (self.state / "secret.env").write_text(
+            "POSTGRES_PASSWORD=pw-postgres-s3cret\nAIRFLOW_FERNET_KEY=fk-s3cret\nAIRFLOW_WEBSERVER_SECRET_KEY=sk-s3cret\n"
+            "AIRFLOW_USERNAME=u\nAIRFLOW_PASSWORD=ap-s3cret\nAIRFLOW_ROLE=User\n"
+            "CLICKHOUSE_CANDIDATE_PASSWORD=s3cret-candidate\nCLICKHOUSE_LOADER_PASSWORD=s3cret-loader\n"
+            "LAB_BASIC_AUTH_USER=candidate\nLAB_BASIC_AUTH_HASH=JDJh$12$h8xYz\n")
+        (self.state / "secret.env").chmod(0o600)
         (self.state / "dataset").mkdir()
         (self.state / "dataset" / "manifest.json").write_text("{}")
 

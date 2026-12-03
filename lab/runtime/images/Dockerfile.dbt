@@ -1,12 +1,16 @@
 # Платформенный образ dbt (B2): dbt Core закреплённой версии + dbt-clickhouse.
 # Сборка — только на стенде (рецепт e2e/stand/a2/recipes/lab.sh, шаг build) или на ВМ задания
 # при bootstrap (C1), НЕ при деплое решения: зависимостей при деплое нет (ADR-026).
-# Контейнер запускается non-root (в compose user не задан — образ dbt-core работает от airflow/
-# root; здесь явно переключаем на непривилегированного пользователя).
 FROM ghcr.io/dbt-labs/dbt-core:1.8.4
 
-# dbt-clickhouse той же минорной ветки, закреплён; ставится при сборке образа, не в рантайме
+# dbt-clickhouse закреплён; ставится при сборке образа, не в рантайме
 USER root
-RUN python -m pip install --no-cache-dir "dbt-clickhouse==1.8.4"
+RUN python -m pip install --no-cache-dir "dbt-clickhouse==1.8.4" \
+    # непривилегированный пользователь образа (в базовом образе его может не быть) и домашний каталог
+    && (getent passwd dbt || groupadd --system dbt && useradd --system --gid dbt --home-dir /home/dbt --shell /bin/bash dbt) \
+    && mkdir -p /home/dbt /platform /solution && chown -R dbt:dbt /home/dbt /solution
+# минимальный технический проект (без моделей): dbt debug без dbt_project.yml падает
+COPY --chown=dbt:dbt runtime/dbt/dbt_project.yml /platform/dbt_project.yml
 USER dbt
+ENV HOME=/home/dbt DBT_PROFILES_DIR=/platform
 WORKDIR /solution
