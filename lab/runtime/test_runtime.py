@@ -10,6 +10,7 @@
 """
 
 import os
+import json
 import re
 import shutil
 import stat
@@ -317,27 +318,126 @@ class LabShTest(unittest.TestCase):
         fake = self.bindir / "docker"
         fake.write_text(FAKE_DOCKER.replace("exit 0", '[[ "$1" == compose && " ${*} " == *" ps "* ]] && printf healthy; exit 0'))
 
-    def test_sql_passes_query_via_stdin_not_argv(self):
-        """Ревью п.3 (круг 1 и 2): compose sql передавал секрет wget аргументом ВНУТРИ контейнера. Теперь
-        SQL идёт stdin внутрь контейнера; там sh пишет конфиг wget (пароль candidate из env) и тело в
-        файлы /tmp и вызывает wget --config/--post-file: в argv хоста нет ни SQL, ни пароля; в argv sh
-        внутри контейнера нет ни раскрытого пароля, ни SQL, ни `--header ...Key` с подстановкой."""
+    def test_sql_runs_loader_image_sql_mode_via_stdin_not_argv(self):
+        """Ревью круга 3, п.1: sql писал фиксированные /tmp/lab-sql.{conf,body} внутри контейнера ClickHouse
+        (wget их не удалял, параллельные вызовы смешивались; BusyBox wget может не знать --config).
+        Теперь: одноразовый контейнер образа загрузчика, режим `sql`, SQL — по stdin; в argv хоста нет ни
+        SQL, ни пароля; контейнеру — ТОЛЬКО пароль candidate (не lab_loader, не admin)."""
         self._make_state()
         r = self.run_lab("sql", "SELECT 'literal-secret' FROM t")
         self.assertEqual(r.returncode, 0, r.stderr)
         calls = self.argv_calls()
-        exec_ = [c for c in calls if c and c[0] == "compose" and "exec" in c]
-        self.assertTrue(exec_, calls)
-        flat = "\0".join(exec_[0])
-        self.assertNotIn("s3cret-candidate", flat)
+        self.assertFalse([c for c in calls if "exec" in c], calls)
+        run = [c for c in calls if c and c[0] == "run"]
+        self.assertEqual(len(run), 1, calls)
+        run = run[0]
+        self.assertEqual(run[-2:], ["neral-lab/loader:1", "sql"], "после образа — только режим sql")
+        flat = "\0".join(run)
+        for secret in ("s3cret-candidate", "s3cret-loader", "pw-postgres-s3cret", "ap-s3cret", "JDJh"):
+            self.assertNotIn(secret, flat, "секрет в argv хоста")
         self.assertNotIn("literal-secret", flat, "SQL не должен идти аргументом")
-        self.assertNotIn("--post-data", flat, "--post-data берёт данные из argv; нужен --post-file")
-        self.assertNotIn("--header", flat, "header с паролем (пусть и $VAR) — аргумент wget внутри контейнера")
-        inner = exec_[0][-1]  # скрипт sh -c внутри контейнера
-        self.assertIn("--config /tmp/lab-sql.conf", inner)
-        self.assertIn("--post-file /tmp/lab-sql.body", inner)
-        self.assertIn('"$CLICKHOUSE_CANDIDATE_PASSWORD"', inner, "пароль подставляет sh из env в файл, не argv")
-        self.assertIn("umask 077", inner, "файлы с паролем/SQL в /tmp контейнера — 0600")
+        self.assertNotIn("bash -c", flat, "скрипт с подстановкой пароля в argv")
+        self.assertNotIn("sh", run, "sh -c внутри контейнера ClickHouse больше не используется")
+        self.assertIn("-i", run, "stdin контейнеру")
+        self.assertIn("--rm", run, "одноразовый контейнер удаляется")
+        # --env-file → /dev/fd (process substitution): только одна строка CLICKHOUSE_CANDIDATE_PASSWORD
+        i = run.index("--env-file") + 1
+        self.assertTrue(run[i].startswith("/dev/fd/"), run[i])
+        self.assertNotIn("CLICKHOUSE_LOADER_PASSWORD", flat, "sql не должен получать пароль загрузчика")
+        self.assertIn("CLICKHOUSE_HOST=clickhouse", run)
+
+    def test_sql_client_executes_with_fake_http_no_leftover_secret_not_in_argv(self):
+        """Ревью круга 3, п.1: сам клиент (images/loader_entry.py, режим sql) исполняется с fake HTTP:
+        SQL доходит до сервера телом POST от candidate, пароль — только в header (не в URL), argv
+        процесса не содержит ни SQL, ни пароля; на диск клиент ничего не пишет (файлы в cwd/temp нет).
+        Отказ HTTP — код 1 и тело ошибки, без traceback."""
+        entry = HERE / "images" / "loader_entry.py"
+        fake_srv = self.tmp / "fake_urlopen.py"
+        # fake urlopen: запрос (URL, метод, заголовки, тело) пишет в JSON-файл (FAKE_CAPTURE), отвечает кодом FAKE_STATUS.
+        # Request.headers хранит имена capitalized (X-ClickHouse-Key → X-clickhouse-key) — ищем без учёта регистра.
+        fake_srv.write_text(
+            "import io, json, os, pathlib, urllib.error\n"
+            "def urlopen(req, timeout=None):\n"
+            "    h = {k.lower(): v for k, v in req.headers.items()}\n"
+            "    pathlib.Path(os.environ['FAKE_CAPTURE']).write_text(json.dumps({'url': req.full_url, 'method': req.method,\n"
+            "        'user': h.get('x-clickhouse-user'), 'key': h.get('x-clickhouse-key'),\n"
+            "        'body': req.data.decode()}))\n"
+            "    status = int(os.environ['FAKE_STATUS'])\n"
+            "    if status != 200:\n"
+            "        raise urllib.error.HTTPError(req.full_url, status, 'err', {}, io.BytesIO(b'DB::Exception: table t missing'))\n"
+            "    class R:\n"
+            "        def __init__(s): s.status = 200\n"
+            "        def read(s): return b'1\\n'\n"
+            "        def __enter__(s): return s\n"
+            "        def __exit__(s, *a): return False\n"
+            "    return R()\n")
+        for status, rc in ((200, 0), (404, 1)):
+            with self.subTest(status=status):
+                captured = self.tmp / f"req-{status}.json"
+                workdir = self.tmp / f"work-{status}"
+                workdir.mkdir()
+                argv_file = self.tmp / f"argv-{status}.txt"
+                runner = self.tmp / f"run-{status}.py"
+                # запускчик: подменяет urllib.request.urlopen fake-модулем, сохраняет argv ПРОЦЕССА (клиент видит
+                # [loader_entry.py, 'sql']), запускает loader_entry.py как __main__ с stdin теста
+                runner.write_text(
+                    "import pathlib, runpy, sys\n"
+                    "pathlib.Path(" + repr(str(argv_file)) + ").write_bytes(b'\\0'.join(a.encode() for a in sys.argv[1:]))\n"
+                    # в образе lab/gen лежит в /app/gen (его туда кладёт Dockerfile.loader); в тесте — реальный каталог
+                    "sys.path.append(" + repr(str(HERE.parent / 'gen')) + ")\n"
+                    "sys.path.insert(0, " + repr(str(fake_srv.parent)) + ")\n"
+                    "import fake_urlopen\n"
+                    "import urllib.request\n"
+                    "urllib.request.urlopen = fake_urlopen.urlopen\n"
+                    "sys.argv = [" + repr(str(entry)) + ", 'sql']\n"
+                    "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+                sql = "SELECT 'literal-secret' FROM t"
+                env = {"CLICKHOUSE_CANDIDATE_PASSWORD": "s3cret-candidate", "CLICKHOUSE_HOST": "clickhouse",
+                       "HOME": str(workdir), "TMPDIR": str(workdir), "FAKE_CAPTURE": str(captured), "FAKE_STATUS": str(status)}
+                r = subprocess.run([sys.executable, "-I", str(runner), str(entry), "sql"], input=sql.encode(),
+                                   capture_output=True, env=env, cwd=workdir, timeout=60)
+                self.assertEqual(r.returncode, rc, r.stderr)
+                captured_req = json.loads(captured.read_text())
+                self.assertEqual(captured_req["body"], sql, "SQL не дошёл до сервера телом запроса")
+                self.assertEqual(captured_req["method"], "POST")
+                self.assertEqual(captured_req["user"], "candidate")
+                self.assertEqual(captured_req["key"], "s3cret-candidate", "пароль не в header — клиент не работает")
+                self.assertNotIn("s3cret-candidate", captured_req["url"], "пароль в URL")
+                self.assertIn(":8123/", captured_req["url"])
+                # argv клиента — только путь и режим; stdout/stderr и диск — без пароля
+                self.assertEqual(argv_file.read_bytes().split(b"\0"), [str(entry).encode(), b"sql"])
+                # вывод процесса — bytes (capture_output без text=True): декодируем один раз, проверки те же
+                out, err = r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+                self.assertNotIn("s3cret-candidate", out + err)
+                self.assertNotIn("s3cret-candidate", "".join(p.read_text(errors='replace') for p in workdir.iterdir() if p.is_file()))
+                self.assertEqual([p.name for p in workdir.iterdir()], [], "клиент оставил файлы (leftover)")
+                if rc == 0:
+                    self.assertEqual(out, "1\n")
+                else:
+                    self.assertIn("DB::Exception", out, "тело ошибки ClickHouse — в вывод")
+                    self.assertIn("sql: HTTP 404", err)
+                    self.assertNotIn("Traceback", err, "traceback при отказе HTTP")
+
+    def test_dotenv_q_refuses_apostrophe_without_random_substitution(self):
+        """Ревью круга 3, п.3: dotenv_q при апострофе в значении подставляла случайную замену (для bcrypt —
+        неверный хеш). Теперь — явный отказ кодом 1 без печати значения."""
+        fake = self.bindir / "docker"
+        fake.write_text(FAKE_DOCKER.replace("exit 0", '[[ " ${*} " == *" hash-password "* ]] && cat >/dev/null && printf %s "$FAKE_BCRYPT"; exit 0'))
+        self.env["FAKE_BCRYPT"] = "$2y$05$abc'defghijklmnopqrstuv"
+        r = self.run_lab("init")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("апостроф", r.stderr)
+        self.assertNotIn("abc'defghij", r.stdout + r.stderr, "значение с апострофом напечатано")
+        self.assertFalse((self.state / "secret.env").exists(), "отказ должен быть до записи secret.env (атомарность)")
+
+    def test_caddy_healthcheck_probes_both_published_ports(self):
+        """Ревью круга 3, п.2: комментарий обещал готовность двух портов, проверялся один."""
+        test = COMPOSE["services"]["caddy"]["healthcheck"]["test"]
+        self.assertEqual(test[0], "CMD-SHELL")
+        cmd = test[1]
+        for port, path in (("8080", "/airflow/health"), ("8081", "/health")):
+            self.assertIn(f"http://127.0.0.1:{port}{path}", cmd, f"порт {port} не проверяется")
+        self.assertIn("&&", cmd, "оба порта обязаны пройти (И), иначе частично сломанный прокси — healthy")
 
     def test_reset_raw_passes_loader_password_via_env_file_only_not_host_argv(self):
         """Ревью п.3: раньше в argv уходил DSN с literal ${CLICKHOUSE_LOADER_PASSWORD} (shell не раскрывает

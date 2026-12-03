@@ -21,14 +21,13 @@
 # невозможна; граница изоляции — контейнер и учётные записи ClickHouse (DAG не получает lab_loader).
 #
 # Где секреты раскрываются (точные обещания): на хосте — только в --env-file (dotenv) и env контейнеров,
-# в argv процессов хоста их нет. Внутри контейнеров кода решения (scheduler/webserver/dbt), загрузчика и
-# примера sql пароли приходят из env и в argv не появляются. Исключения (локальные границы, не обещания
-# «нигде в argv»): (1) платформенный одноразовый airflow-init — `airflow users create -p` раскрывает
-# пароль ui-пользователя в argv этого контейнера (CLI Airflow не принимает пароль иначе; init не
-# исполняет кандидатский код); (2) внутри контейнера clickhouse пример sql передаёт wget конфигурацию
-# (в т.ч. header с паролем candidate) через stdin (`wget --config /dev/stdin`), а не аргументами —
-# но в Linux argv виден другим процессам того же контейнера, поэтому это граница контейнера, а не
-# «пароля нет ни в одном argv». На хосте паролей в argv нет — это проверяется тестами.
+# в argv процессов хоста их нет. Внутри контейнеров кода решения (scheduler/webserver/dbt) и загрузчика
+# пароли приходят из env и в argv не появляются. Пример `lab.sh sql` — отдельный одноразовый контейнер
+# образа загрузчика (stdlib urllib): SQL по stdin, пароль candidate только из env, ничего не пишет на диск.
+# Исключение (локальная граница, не обещание «нигде в argv»): платформенный одноразовый airflow-init —
+# `airflow users create -p` раскрывает пароль ui-пользователя в argv этого контейнера (CLI Airflow не
+# принимает пароль иначе; init не исполняет кандидатский код). На хосте паролей в argv нет — это
+# проверяется тестами.
 
 name: neral-lab
 
@@ -43,8 +42,10 @@ x-limits: &limits
     options: { max-size: "10m", max-file: "3" }
 
 # Общее для всех контейнеров Airflow: собственные DB credentials Airflow (Postgres) и ключи шифрования.
-# X-AIRFLOW-CANDIDATE — переменные, которые дополнительно получает контейнер, исполняющий код решения
-# (scheduler: LocalExecutor запускает задачи DAG в своём контейнере): только пароль ClickHouse candidate.
+# X-SOLUTION-ENV — что дополнительно получает контейнер, исполняющий код решения (scheduler:
+# LocalExecutor запускает задачи DAG в своём контейнере; webserver показывает DAG): только пароль
+# ClickHouse candidate. Таким образом DAG видит и собственные реквизиты Airflow (Postgres, Fernet) —
+# это именованное ограничение выше, не только пароль candidate.
 x-airflow-env: &airflow-env
   AIRFLOW__CORE__EXECUTOR: LocalExecutor
   AIRFLOW__CORE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${POSTGRES_PASSWORD}@postgres/airflow
@@ -147,7 +148,7 @@ services:
     <<: *limits
 
   airflow-scheduler:
-    # исполняет DAG решения (LocalExecutor) — получает только окружение solution-env
+    # исполняет DAG решения (LocalExecutor) — окружение airflow-env (свои реквизиты Airflow) + solution-env
     image: ${AIRFLOW_IMAGE:-apache/airflow:2.9.3-python3.11}
     restart: unless-stopped
     depends_on:
@@ -205,10 +206,15 @@ services:
       - "127.0.0.1:8081:8081"
     volumes:
       - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
-    # готовность Caddy — оба слушающих порта отвечают (не только процесс жив); 401 от basic-auth — норма.
-    # caddy:2.8 основан на alpine без curl — используется wget
+    # готовность Caddy — ОБА слушающих порта проксируют Airflow (/airflow/health на 8080 за префиксом,
+    # /health на 8081 без префикса): техническая готовность Airflow-прокси, 401 от basic-auth — норма.
+    # caddy:2.8 основан на alpine без curl — busybox wget (один вызов на порт: `-S` пишется в stderr)
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -S -O /dev/null http://127.0.0.1:8080/airflow/health 2>&1 | grep -qE ' +HTTP/[0-9.]+ +(200|401|302)'"]
+      test:
+        - CMD-SHELL
+        - >-
+          wget -q -S -O /dev/null http://127.0.0.1:8080/airflow/health 2>&1 | grep -qE ' +HTTP/[0-9.]+ +(200|401|302)'
+          && wget -q -S -O /dev/null http://127.0.0.1:8081/health 2>&1 | grep -qE ' +HTTP/[0-9.]+ +(200|401|302)'
       interval: 15s
       timeout: 5s
       retries: 10

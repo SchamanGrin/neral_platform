@@ -7,17 +7,18 @@
 #   lab.sh reset-raw --yes      ЯВНО восстановить исходный raw: уничтожаются только 7 raw-таблиц базы retail,
 #                               рабочие таблицы/базы кандидата сохраняются; без --yes — только предупреждение (код 2)
 #   lab.sh dbt -- <args>        запустить dbt в контейнере платформы (профиль /platform)
-#   lab.sh sql "<SQL>"          выполнить SQL через HTTP ClickHouse от пользователя candidate (технический пример)
+#   lab.sh sql "<SQL>"          выполнить SQL через HTTP ClickHouse от пользователя candidate (технический пример;
+#                               одноразовый контейнер образа загрузчика, SQL по stdin, пароль только из env)
 #   lab.sh status               состояние сервисов без секретов
 #   lab.sh stop | restart       остановить / перезапустить стек (данные в томах сохраняются)
 #   lab.sh destroy --yes        удалить контейнеры, тома и state — необратимо, только с --yes
 #
 # Правила: секреты не печатаются и не попадают в argv процессов ХОСТА (только --env-file и env
 # контейнеров; внутри контейнеров пароли раскрываются из env, а не передаются аргументами).
-# Точные границы внутри контейнеров: (1) одноразовый платформенный airflow-init — `airflow users create -p`
+# Точная граница внутри контейнеров: одноразовый платформенный airflow-init — `airflow users create -p`
 # раскрывает пароль ui-пользователя в argv этого контейнера (CLI Airflow не принимает пароль иначе; init не
-# исполняет кандидатский код); (2) пример sql передаёт wget конфигурацию с header'ом через stdin
-# (`--config /dev/stdin`), но внутри контейнера argv виден его же процессам — это граница контейнера.
+# исполняет кандидатский код). Пример sql исполняется в отдельном контейнере образа загрузчика (stdlib
+# urllib): SQL — по stdin, пароль candidate — только из env, файлов в контейнерах не остаётся.
 # При отсутствии state (init не выполнен) — отказ с инструкцией; ошибка загрузки — явный ненулевой код.
 # Скрипт работает от непривилегированного пользователя в группе docker; sudo не требуется.
 # LAB_STATE (по умолчанию <runtime>/state) — каталог вне git; добавлен в .gitignore.
@@ -77,15 +78,22 @@ mask() {
 #   - `docker run --env-file` (НЕ compose) не понимает кавычек — ему пароль передаётся из dotenv_value,
 #     без кавычек, через process substitution (значения в argv хоста нет);
 #   - mask() берёт значение внутри кавычек.
-# Апостроф в single-quoted значении dotenv не экранируется — значение с ним пересоздаётся (вероятность ничтожна).
 gen_secret() { python3 -c 'import secrets;print(secrets.token_urlsafe(24))'; }
-dotenv_q() {
-  local v=$1
-  while [[ $v == *"'"* ]]; do v=$(gen_secret); done
-  printf "'%s'" "$v"
+# emit KEY <значение> — добавляет в $secrets строку `KEY='<значение>'` (printf -v без $(): переносы сохраняются).
+# Апостроф в single-quoted значении dotenv не экранируется — отказ init (код 1), не случайная замена:
+# значение bcrypt вернуло caddy, заменить его — неверный хеш. Генерируемые token_urlsafe и bcrypt-хеш
+# апострофа не содержат. Отказ — ДО записи secret.env (строки собираются в переменную).
+emit() {
+  [[ $2 != *"'"* ]] || { printf 'ОШИБКА: значение содержит апостроф — не записывается в secret.env (ключ значения не печатается)\n' >&2; exit 1; }
+  local v
+  printf -v v "'%s'" "$2"
+  secrets+="$1=$v"$'\n'
 }
 # значение dotenv-строки KEY='v' без кавычек (для читателей, которым нужен raw)
 dotenv_value() { local l=$1; l=${l#*=}; l=${l#\'}; printf '%s' "${l%\'}"; }
+# строка `KEY=<значение без кавычек>` для `docker run --env-file` (он кавычек не понимает); вызывается
+# внутри process substitution — значение в argv процессов хоста не попадает
+loader_env_value() { grep "^$1=" "$SECRET_ENV" | while IFS= read -r l; do printf '%s=%s\n' "$1" "$(dotenv_value "$l")"; done; }
 write_atomic() { local f=$1; cat >"$f.tmp" && mv -f "$f.tmp" "$f"; }
 
 # --- init ---
@@ -114,20 +122,22 @@ cmd_init() {
       printf '# Образы платформенного runtime. Сгенерировано lab.sh init; вне git.\n'
       sed -n '/^# --- образы/,/^CADDY_IMAGE=/p' "$HERE/.env.example" | sed '/^#/d'
     } | write_atomic "$BASE_ENV"
+    local secrets=''
+    emit POSTGRES_PASSWORD "$(gen_secret)"
+    emit AIRFLOW_FERNET_KEY "$(python3 -c 'import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
+    emit AIRFLOW_WEBSERVER_SECRET_KEY "$(gen_secret)"
+    secrets+="AIRFLOW_USERNAME=candidate"$'\n'
+    emit AIRFLOW_PASSWORD "$(gen_secret)"
+    secrets+="AIRFLOW_ROLE=${AIRFLOW_ROLE:-User}"$'\n'
+    emit CLICKHOUSE_CANDIDATE_PASSWORD "$(gen_secret)"
+    emit CLICKHOUSE_LOADER_PASSWORD "$(gen_secret)"
+    secrets+="LAB_BASIC_AUTH_USER=candidate"$'\n'
+    # bcrypt-хеш содержит '$' — в single quotes compose хранит его literal
+    emit LAB_BASIC_AUTH_HASH "$basic_hash"
     {
       printf '# Секреты платформенного runtime. Сгенерировано lab.sh init; вне git; не печатать.\n'
       printf '# Значения в single quotes — literal: compose --env-file интерполирует $VAR только в unquoted/double-quoted.\n'
-      printf 'POSTGRES_PASSWORD=%s\n' "$(dotenv_q "$(gen_secret)")"
-      printf 'AIRFLOW_FERNET_KEY=%s\n' "$(dotenv_q "$(python3 -c 'import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())')")"
-      printf 'AIRFLOW_WEBSERVER_SECRET_KEY=%s\n' "$(dotenv_q "$(gen_secret)")"
-      printf 'AIRFLOW_USERNAME=candidate\n'
-      printf 'AIRFLOW_PASSWORD=%s\n' "$(dotenv_q "$(gen_secret)")"
-      printf 'AIRFLOW_ROLE=%s\n' "${AIRFLOW_ROLE:-User}"
-      printf 'CLICKHOUSE_CANDIDATE_PASSWORD=%s\n' "$(dotenv_q "$(gen_secret)")"
-      printf 'CLICKHOUSE_LOADER_PASSWORD=%s\n' "$(dotenv_q "$(gen_secret)")"
-      printf 'LAB_BASIC_AUTH_USER=candidate\n'
-      # bcrypt-хеш содержит '$' — в single quotes compose хранит его literal
-      printf 'LAB_BASIC_AUTH_HASH=%s\n' "$(dotenv_q "$basic_hash")"
+      printf '%s' "$secrets"
     } | write_atomic "$SECRET_ENV"
     say "state создан: $STATE; пароль страницы задания — $STATE/page-password (передаёт кандидату владелец, ADR-029)"
   fi
@@ -192,7 +202,7 @@ cmd_reset_raw() {
   # быть DSN) — только последние строки вывода через mask.
   local rc=0
   docker run --rm -i --network "neral-lab_default" \
-    --env-file <(grep '^CLICKHOUSE_LOADER_PASSWORD=' "$SECRET_ENV" | while IFS= read -r l; do printf 'CLICKHOUSE_LOADER_PASSWORD=%s\n' "$(dotenv_value "$l")"; done) \
+    --env-file <(loader_env_value CLICKHOUSE_LOADER_PASSWORD) \
     -e CLICKHOUSE_HOST=clickhouse -e CLICKHOUSE_DB=retail -e CLICKHOUSE_USER=lab_loader \
     -v "$DATASET_DIR:/dataset:ro" "$LOADER_IMAGE" \
     >"$STATE/reset-raw.out" 2>&1 || rc=$?
@@ -210,17 +220,15 @@ cmd_dbt() {
 cmd_sql() {
   need_state
   [[ $# -gt 0 ]] || die "укажите SQL аргументом, например: lab.sh sql 'SELECT 1'"
-  # SQL — по pipe (stdin) внутрь контейнера ClickHouse. Там sh (из env контейнера) пишет конфигурацию
-  # wget с header'ом пароля candidate и тело запроса в файлы /tmp (tmpfs контейнера, 0600, удаляются при
-  # выходе) и вызывает wget с `--config`/`--post-file`: в argv sh/wget внутри контейнера нет ни пароля,
-  # ни SQL; на хосте — тем более (проверяется тестом). Пароль виден только env и /tmp платформенного
-  # контейнера ClickHouse — код решения в нём не исполняется.
-  printf '%s' "$1" | compose exec -T clickhouse sh -c '
-    umask 077
-    printf "header = X-ClickHouse-User: candidate\nheader = X-ClickHouse-Key: %s\n" "$CLICKHOUSE_CANDIDATE_PASSWORD" >/tmp/lab-sql.conf
-    cat >/tmp/lab-sql.body
-    exec wget -qO- --config /tmp/lab-sql.conf --post-file /tmp/lab-sql.body http://127.0.0.1:8123/' \
-    | mask | tee -a "$LOG"
+  # SQL — по stdin в одноразовый контейнер образа загрузчика; там images/loader_entry.py (режим sql, stdlib
+  # urllib) шлёт один POST к HTTP-интерфейсу ClickHouse от candidate: пароль — только из env контейнера,
+  # в header'ах запроса, не в URL и не в argv. Контейнер ничего не пишет на диск и удаляется (--rm),
+  # в контейнере ClickHouse файлов не остаётся; параллельные вызовы не смешиваются (у каждого свой stdin).
+  # Контейнеру — только пароль candidate, не lab_loader; на хосте ни SQL, ни пароля в argv нет.
+  printf '%s' "$1" | docker run --rm -i --network "neral-lab_default" \
+    --env-file <(loader_env_value CLICKHOUSE_CANDIDATE_PASSWORD) \
+    -e CLICKHOUSE_HOST=clickhouse "$LOADER_IMAGE" sql \
+    2>&1 | mask | tee -a "$LOG"
 }
 
 # --- destroy ---

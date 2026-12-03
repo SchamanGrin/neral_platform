@@ -16,7 +16,7 @@ Caddy по реквизитам со страницы задания. Слова
 | airflow-webserver, airflow-scheduler, airflow-init | `apache/airflow:2.9.3-python3.11` | LocalExecutor; предлагается, обязательного DAG нет |
 | dbt (`--profile tools`) | `neral-lab/dbt:1.8.4` (собирается из `images/Dockerfile.dbt`: dbt-core 1.8.4 + dbt-clickhouse 1.8.4, пользователь `dbt`) | технический пример подключения `dbt/profiles.yml`; минимальный проект без моделей `dbt/dbt_project.yml` |
 | caddy | `caddy:2.8` | basic-auth: `:8080` — ClickHouse HTTP (`/clickhouse/`), Airflow UI (`/airflow/`), страница задания; `:8081` — тот же Airflow UI |
-| загрузчик raw | `neral-lab/loader:1` (`images/Dockerfile.loader`: python 3.12 + clickhouse-driver 0.2.9 + `lab/gen` + `images/loader_entry.py`) | `lab.sh reset-raw` |
+| загрузчик raw / sql-клиент | `neral-lab/loader:1` (`images/Dockerfile.loader`: python 3.12 + clickhouse-driver 0.2.9 + `lab/gen` + `images/loader_entry.py`) | `lab.sh reset-raw` (режим загрузки); `lab.sh sql` (режим `sql`, stdlib) |
 
 Версии сведены в `.env.example` и в defaults `compose.yml` (тест следит за совпадением); digest можно
 закрепить в `.env` (state). `clickhouse 24.8` — LTS, на нём загрузчик B1 проверен живьём; остальные
@@ -31,7 +31,7 @@ cd lab/runtime
 ./lab.sh health          # ждать ClickHouse/Postgres/Airflow webserver+scheduler/Caddy (до 5 мин), состояние без секретов
 ./lab.sh reset-raw       # только предупреждение (код 2); reset-raw --yes — восстановить исходный raw
 ./lab.sh dbt -- debug    # dbt -- debug в контейнере платформы (профиль /platform) — технический пример; `--` снимается
-./lab.sh sql 'SELECT 1'  # SQL через HTTP от пользователя candidate — технический пример
+./lab.sh sql 'SELECT 1'  # SQL через HTTP от пользователя candidate — технический пример (одноразовый контейнер, SQL по stdin)
 ./lab.sh status | stop | restart
 ./lab.sh destroy --yes   # контейнеры, тома и state — необратимо
 ~~~
@@ -48,25 +48,28 @@ cd lab/runtime
   (пароли ClickHouse candidate/lab_loader, Postgres, Airflow, Fernet-ключ, bcrypt-хеш basic-auth Caddy).
   Оба файла передаются compose только как `--env-file` для интерполяции `${…}`; у сервисов **нет**
   `env_file`, каждый получает через `environment` только свои переменные (проверяет тест):
-  - код решения (`airflow-scheduler` с LocalExecutor, `airflow-webserver`, `dbt`) — только пароль
-    ClickHouse `candidate` (+ собственные DB credentials/ключи Airflow, без которых Airflow не работает:
-    это Named limitation — изоляция между процессом Airflow и его DAG невозможна, граница — контейнер
-    и учётки ClickHouse; пароль `lab_loader`, basic-auth Caddy и пароль ui-пользователя Airflow код
-    решения не видит);
+  - код решения (`airflow-scheduler` с LocalExecutor, `airflow-webserver`, `dbt`) — пароль ClickHouse
+    `candidate`; контейнеры Airflow — плюс их **собственные** реквизиты Airflow (пароль Postgres, Fernet-ключ,
+    secret key webserver), без которых Airflow не работает: это Named limitation — DAG исполняется внутри
+    процесса scheduler и видит их; граница — контейнер и учётки ClickHouse (пароль `lab_loader`, basic-auth
+    Caddy и пароль ui-пользователя Airflow код решения не видит); `dbt` — только пароль `candidate`;
   - `clickhouse` — оба пароля ClickHouse (`users.xml`, `from_env`); `postgres` — свой пароль;
     `caddy` — только basic-auth; `airflow-init` — единственный, кто видит пароль ui-пользователя Airflow.
   `init` пишет файлы атомарно (tmp → rename) с `umask 077` до создания любых файлов state. Значения
   `secret.env` хранятся в **single quotes** — dotenv Compose интерполирует `$VAR` в unquoted и
   double-quoted значениях, single-quoted хранит literal (поэтому bcrypt-хеш с `$` не искажается).
   В argv процессов хоста нет значений секретов (проверяется тестами): DSN загрузчика собирает
-  `images/loader_entry.py` внутри контейнера, SQL уходит в контейнер по stdin. Границы **внутри
-  контейнеров** (не обещания «нигде в argv»): `airflow-init` передаёт пароль ui-пользователя Airflow
-  аргументом `airflow users create -p` (CLI Airflow не принимает иначе; одноразовый платформенный
-  контейнер без кода решения); пример `lab.sh sql` пишет конфиг wget с парольным header и тело SQL в
-  файлы `/tmp` (0600) платформенного контейнера ClickHouse и вызывает `wget --config/--post-file` —
-  в argv `wget` внутри контейнера пароля нет, но env/`/tmp` этого контейнера — его граница.
+  `images/loader_entry.py` внутри контейнера; `lab.sh sql` — отдельный одноразовый контейнер того же
+  образа загрузчика (режим `sql`, stdlib `urllib`): SQL уходит по stdin, пароль `candidate` — только из env
+  контейнера, запрос — POST к HTTP-интерфейсу ClickHouse, ничего не пишется на диск (в контейнере
+  ClickHouse файлов не остаётся, параллельные вызовы не смешиваются). Граница **внутри контейнеров**
+  (не обещание «нигде в argv»): `airflow-init` передаёт пароль ui-пользователя Airflow аргументом
+  `airflow users create -p` (CLI Airflow не принимает иначе; одноразовый платформенный контейнер без кода
+  решения).
   Вывод команд и журнала маскируется по **фактическим значениям** из `secret.env`.
-  Повторный `init` секреты не меняет; после частичного сбоя — пересоздаёт оба файла.
+  Повторный `init` секреты не меняет; после частичного сбоя — пересоздаёт оба файлов. Значение с
+  апострофом (single-quoted dotenv его не экранирует) — `init` отказывает кодом 1, не подставляя
+  случайную замену: bcrypt вернуло caddy, подмена дала бы неверный хеш.
   Пароль страницы задания — `state/page-password`, передаёт кандидату владелец (ADR-029).
 - **Код решения.** DAG — том `solution-dags` (`/opt/airflow/dags`, `airflow-scheduler` rw, webserver ro),
   проект dbt — отдельный том `solution-dbt` (`/solution` в контейнере dbt), логи Airflow — общий том
@@ -96,22 +99,22 @@ cd lab/runtime
 - Размер ВМ — 2 vCPU / 8 ГБ (ADR-039): сумма `mem_limit` ≈ 7 ГБ при 7 сервисах, потолок — по замерам
   интеграционного прогона (шаг `vm` стенда пишет пик памяти в итоги).
 
-## BI — неразрешённый блокер (решение владельца)
+## BI — открытый блокер (B2 не готова)
 
-BI как отдельный сервис в B2 **не реализован**. Исполнитель не уполномочен отменять критерий «BI
-доступен» — это открытый блокер, без него B2 не готова. Состояние вариантов (без скачиваний):
+BI как отдельный сервис в B2 **не реализован**; критерий «BI доступен» не отменён и не может быть
+отменён исполнителем. Что зафиксировано по состоянию на круг 3 (без скачиваний):
 
 - `demo/web` (FastAPI/React) — сильно связан со сценариями демо и копирует его ответы; непригоден как есть.
-- Evidence — требует npm-сборки дашборда; при деплое решения загрузки запрещены (ADR-026). Возможный
-  путь: платформенный образ Evidence с **предустановленными** зависимостями, дашборд решения собирается
-  из template'ов внутри образа без сети — требует точного анализа (что именно Evidence тянет при build
-  дашборда) до решения; в кругах 1–2 не исследовался (запрещены скачивания). В круге 2 не реализован.
+- Evidence — требует npm-сборки дашборда; при деплое решения загрузки запрещены (ADR-026). Единственный
+  рассматриваемый путь — платформенный образ Evidence с **предустановленными** зависимостями, дашборд
+  решения собирается из template'ов внутри образа без сети. Что именно Evidence тянет при build дашборда,
+  локально не исследовалось (запрещены скачивания) — это неизвестность, а не доказанная невозможность.
 - Третий BI не создаётся. Эталонных дашбордов с ответами в среде быть не должно.
 
-Что доступно сейчас технически: ClickHouse HTTP (`/clickhouse/play`) и SQL-выгрузка — это не BI.
-Проблема не переносится в B3: без BI среда неполна, вопрос — владельцу после анализа Evidence.
-ClickHouse/Airflow/dbt-часть можно проверять промежуточной интеграцией на A2, но B2 не закрывается
-без BI или явного решения владельца.
+Следующий шаг — отдельный блок ведущего на временной A2: проверка пригодности Evidence с
+предустановленными зависимостями платформенного образа (технический обратимый выбор, без смены стека
+на третий BI). До этого B2 не готова. Проблема не переносится в B3: без BI среда неполна.
+ClickHouse/Airflow/dbt-часть готова к промежуточной интеграции на A2.
 
 ## Проверки
 
@@ -130,8 +133,9 @@ ClickHouse/Airflow/dbt-часть можно проверять промежут
 
 ## Статус проверок (честно)
 
-- Проверено локально: 19 тестов `test_runtime` (конфиги, команды, секреты), `lab/gen` — 23 теста без
-  регрессии; `images.py` стенда находит все сторонние образы.
+- Проверено локально: 35+ тестов `test_runtime` (конфиги, команды, секреты, sql-клиент с fake HTTP),
+  `lab/gen` — 23 теста без регрессии; `images.py` стенда находит все сторонние образы.
 - **Не проверено**: живой запуск compose на ВМ (версии Airflow/dbt/Caddy, `users.xml` ClickHouse с
-  `from_env`, Caddyfile, healthcheck Airflow), интеграционный сценарий целиком, замеры ресурсов.
+  `from_env`, Caddyfile, healthcheck Airflow и Caddy на оба порта, `loader_entry.py sql` против
+  реального HTTP ClickHouse), интеграционный сценарий целиком, замеры ресурсов.
   Всё это — отдельный запуск ведущего на временной A2 после ревью (блок 2).
