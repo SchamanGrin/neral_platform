@@ -27,6 +27,8 @@
 - state: 600 с первого файла (включая временный), атомарность, fsync; каталог 700; каталог внутри рабочей
   копии git отклоняется до API; запись под flock — конкурентный процесс ждёт, а не теряет state;
   ошибка записи state не глотается; вывод не содержит адресов, ID, путей и сырого stderr;
+- регрессия PR #25 (облачный блок): `yc operation get <OPERATION-ID>` — позиционный аргумент yc 1.29.0,
+  fake-CLI отвергает флаг `--id`, как реальный yc (в отличие от `compute instance get --id`);
 - `--help` и разбор аргументов — до inventory/облака (завершается 0 без ключей); assignment_id —
   ограничения имени ВМ YC (lowercase [a-z0-9-], длина с префиксом task- до 63).
 """
@@ -196,7 +198,11 @@ def load_vm(monkeypatch, tmp_path, keymod="a3_yc_vm"):
             cloud["ops"][op["id"]] = op
             return json.dumps(op)
         if a[:2] == ["operation", "get"]:
-            op = cloud["ops"].get(opt(a, "--id"))
+            # yc 1.29.0: операция — позиционный аргумент (в отличие от instance get --id);
+            # реальный yc флаг --id здесь отвергает — fake делает то же: регрессия к флагу падает тестом
+            if "--id" in a[2:]:
+                raise mod.YcVmError(mod.cli_error(cmd, 1, "unknown flag: --id", ""))
+            op = cloud["ops"].get(a[2])
             if op is None:
                 raise mod.YcVmError(mod.cli_error(cmd, 1, "code = NotFound", ""))
             op = dict(op)
@@ -300,6 +306,24 @@ def test_create_success_and_idempotent(monkeypatch, tmp_path, capsys):
     assert cli(mod, "create", AID, str(DEADLINE)) == 0
     assert not changing(cloud, n)
     assert shown(capsys).splitlines()[-1] == f"{AID}: уже ready — без действий"
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_operation_get_argv_is_positional_id(monkeypatch, tmp_path, capsys):
+    """Регрессия yc_vm.py op_wait (PR #25, облачный блок): yc 1.29.0 получает операцию позиционным
+    OPERATION-ID (`yc operation get <id>`); флаг --id реальный yc отвергает — в отличие от
+    `compute instance get --id`. Fake-CLI повторяет этот отказ — возврат к --id падает здесь
+    и во всех тестах ожидания операций."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    assert cli(mod, "create", AID, str(DEADLINE)) == 0
+    assert cli(mod, "destroy", AID) == 0
+    opgets = [c for c in cloud["calls"] if c[1:3] == ["operation", "get"]]
+    assert opgets                                  # ожидание операций реально вызывалось (create и delete)
+    for c in opgets:
+        assert len(c) == 6, c                      # yc operation get <OPERATION-ID> --format json — без флагов
+        assert c[3] in cloud["ops"], c             # позиционный аргумент — известный id операции
+    assert not any("--id" in c for c in opgets)
+    assert state(tmp_path)["status"] == "destroyed"
     assert_safe(shown(capsys), tmp_path)
 
 

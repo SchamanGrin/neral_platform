@@ -327,7 +327,7 @@ def op_wait(runner, home: Path, op_id: str, timeout: float = OP_TIMEOUT) -> dict
     (см. cmd_create), запасная зона по нему не выбирается."""
     deadline = time.monotonic() + timeout
     while True:
-        op = yc(runner, home, "operation", "get", "--id", op_id)
+        op = yc(runner, home, "operation", "get", op_id)
         if op and op.get("done"):
             return op
         if time.monotonic() >= deadline:
