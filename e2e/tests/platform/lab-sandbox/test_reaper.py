@@ -295,12 +295,13 @@ def test_stopped_before_deadline_started_ip_reread(monkeypatch, tmp_path, capsys
 
 
 def test_start_resource_exhausted_streak_threshold(monkeypatch, tmp_path, capsys):
-    """ResourceExhausted при start: серия подряд; после MAX_STOPPED_STREAK — stopped_unavailable
-    (больше start не предпринимается, ВМ доживёт до deadline); код прохода 1, last_success не пишется."""
+    """ResourceExhausted при start: серия подряд; после YC_REAPER_MAX_STOPPED_STREAK — диагностический
+    stopped_unavailable в status, но попытки start ПРОДОЛЖАЮТСЯ до deadline (ревью 1: порог — диагноз,
+    не отказ от восстановления); код цикла 1, last_success не пишется; успех сбрасывает серию."""
     mod, cloud = load_rp(monkeypatch, tmp_path)
     put(mod, cloud, task_vm(status="STOPPED"))
     set_vm_state(tmp_path, {"status": "stopped", "vm_id": "vm1", "vm_deadline": DEADLINE})
-    for i in range(1, mod.yc_vm.MAX_STOPPED_STREAK + 1):
+    for i in range(1, mod.max_stopped_streak() + 1):
         cloud["op_fail"] = "start"
         assert cli(mod, "reap") == 1, i
         rs = rp_state(tmp_path)["as01"]
@@ -308,13 +309,18 @@ def test_start_resource_exhausted_streak_threshold(monkeypatch, tmp_path, capsys
         assert rp_state(tmp_path).get("last_success") is None
         cloud["calls"].clear()
     shown(capsys)                          # накопленный вывод предыдущих циклов — не мешает проверкам ниже
-    # порог достигнут: start больше не предпринимается; это известное устойчивое состояние —
-    # код прохода 0 (не новая ошибка каждого цикла), состояние видно в status и журнале
+    # порог достигнут: stopped_unavailable — диагноз, попытки start продолжаются (ревью: до deadline)
+    cloud["op_fail"] = "start"
+    assert cli(mod, "reap") == 1
+    assert len(del_calls(cloud, "start")) == 1
+    assert rp_state(tmp_path)["as01"]["stop_streak"] == mod.max_stopped_streak() + 1
+    shown(capsys)
+    # статус показывает stopped_unavailable и ненулевой код
+    assert cli(mod, "status") == 1
+    assert "stopped_unavailable" in shown(capsys)
+    # ресурсы появились — start удаётся, серия сброшена, код 0
     assert cli(mod, "reap") == 0
-    assert not del_calls(cloud, "start")
-    assert "stopped_unavailable" not in shown(capsys)      # в этом цикле не печатается — без ошибок
-    assert cli(mod, "status") == 0
-    assert "stopped_unavailable" in shown(capsys)          # но виден в status (серия, счётчики)
+    assert rp_state(tmp_path)["as01"]["stop_streak"] == 0
     assert_safe(shown(capsys), tmp_path)
 
 

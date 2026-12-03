@@ -373,7 +373,17 @@ def reap_vm(runner, home, cfg, state_dir, vm: dict, p: VmPlan) -> None:
     не потеряют state. Остатки (без lab) — адресно под свежим GET. Ошибки — ReaperError; известные
     ID сохраняются до исключения."""
     aid = p.aid
+    if p.action == "error":
+        # неразборчивые метки/возраст: безопасного действия нет — это ошибка правил, не остаток
+        log_line(state_dir, f"{aid or vm.get('name') or 'ВМ'}: ERROR ({p.reason})")
+        raise ReaperError(f"{aid or vm.get('name') or 'ВМ'}: {p.reason}", 1)
+    if p.action == "none":
+        # чужие/молодые остатки/иные имена — ничего не делать
+        return
     if not aid:
+        # остаток без lab (vm_id без assignment_id): только адресное удаление
+        if p.action != "destroy":
+            raise ReaperError(f"остаток {vm.get('name') or '(безымянная)'}: непредвиденное действие {p.action}", 2)
         destroy_unnamed(runner, home, cfg, state_dir, p.vm_id, vm.get("name") or "(безымянная)")
         log_line(state_dir, f"остаток {vm.get('name') or '(безымянная)'}: destroyed ({p.reason})")
         print(f"reaper: остаток {vm.get('name') or '(безымянная)'}: удалён ({p.reason})")
@@ -435,9 +445,7 @@ def reap_vm(runner, home, cfg, state_dir, vm: dict, p: VmPlan) -> None:
                 log_line(state_dir, f"{aid}: повтор доставки адреса ({p.hook_err or 'не доставлен'})")
                 deliver_hook(runner, home, cfg, state_dir, aid, p, p.hook_ip)
             return
-        if p.action == "error":
-            log_line(state_dir, f"{aid or vm.get('name') or 'ВМ'}: ERROR ({p.reason})")
-            raise ReaperError(f"{aid or vm.get('name') or 'ВМ'}: {p.reason}", 1)
+        # p.action == "none": до deadline, ничего не делать (внутри lock — только подтверждающие проверки)
 
 
 A3_EXIT_LABEL = {1: "отказ без побочных эффектов", 2: "ошибка с остатками", 3: "unknown — ручная сверка"}
