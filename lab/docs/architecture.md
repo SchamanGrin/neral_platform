@@ -86,7 +86,7 @@ CLI: `lab create --candidate ID --template retail --role fullstack --level middl
 - `lab/docs/experiments/` — отчёты опытов.
 - Lifecycle и reaper — клиент Яндекс Облака рядом с `e2e/stand/a2/` (точное место — задача A3); паспорта машин и каталога — `devops/servers/{lab-ctl,neral-sanbox}/`.
 
-Шаблон кандидата: `README.md`, `AGENTS.md`, `assignment.yaml`, `airflow/dags/`, `dbt/models/{staging,core,marts}/`, `dbt/tests/`, `bi/`, открытые проверки `tests/`. Без `docker-compose.yml`: кандидат работает со своей ВМ через страницу задания, локальный стек не нужен. Конфигурация платформы, секреты и приватные памятки интервьюера в шаблон не попадают; готовых витрин, формул ROMI, DAG и дашборда решения в среде нет (B2, [neral_platform#9](https://github.com/SchamanGrin/neral_platform/issues/9)).
+Шаблон кандидата (минимальный комплект B3, [neral_platform#10](https://github.com/SchamanGrin/neral_platform/issues/10); runtime-пути и предлагаемые слои — опциональны): `README.md` и `AGENTS.md` (контекст, инструкции, правила зависимостей), текст и словарь кейса ([case.md](case.md)), инструкция каталога данных; сами файлы набора выдаёт оператор при выдаче (handout-b3) — в git шаблона они не коммитятся. Инструменты и структура решения не предписаны: Airflow/dbt/BI не обязательны, готовых витрин, формул ROMI, DAG и дашборда решения в среде нет (B2, [neral_platform#9](https://github.com/SchamanGrin/neral_platform/issues/9)). Предметных автоматических проверок в шаблоне нет: эталона и генератора шаблона нет (ADR-040); конфигурация платформы, секреты и приватные памятки интервьюера в шаблон не попадают.
 
 ## Открытые вопросы
 
