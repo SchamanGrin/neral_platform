@@ -1,0 +1,3 @@
+# state платформенного runtime (секреты, датасет, лог) — вне git
+state/
+.reset-raw.out

@@ -1,0 +1,17 @@
+# Профиль dbt-clickhouse платформы (B2): технический пример подключения, не решение кейса.
+# Пароль — из env (генерирует lab.sh init в .env вне git); в git и argv его нет.
+# Использование (из контейнера dbt, см. lab/runtime/README.md):
+#   dbt --profiles-dir /platform debug
+# Кандидатский проект (том solution) подключается к той же базе raw — raw он читает,
+# свои модели пишет в свои базы/схемы (например, analytics) — это его выбор.
+lab:
+  target: candidate
+  outputs:
+    candidate:
+      type: clickhouse
+      schema: analytics
+      host: clickhouse
+      port: 8123
+      user: candidate
+      password: "{{ env_var('CLICKHOUSE_CANDIDATE_PASSWORD') }}"
+      secure: false

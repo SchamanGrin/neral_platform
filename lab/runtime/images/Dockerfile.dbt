@@ -1,0 +1,12 @@
+# Платформенный образ dbt (B2): dbt Core закреплённой версии + dbt-clickhouse.
+# Сборка — только на стенде (рецепт e2e/stand/a2/recipes/lab.sh, шаг build) или на ВМ задания
+# при bootstrap (C1), НЕ при деплое решения: зависимостей при деплое нет (ADR-026).
+# Контейнер запускается non-root (в compose user не задан — образ dbt-core работает от airflow/
+# root; здесь явно переключаем на непривилегированного пользователя).
+FROM ghcr.io/dbt-labs/dbt-core:1.8.4
+
+# dbt-clickhouse той же минорной ветки, закреплён; ставится при сборке образа, не в рантайме
+USER root
+RUN python -m pip install --no-cache-dir "dbt-clickhouse==1.8.4"
+USER dbt
+WORKDIR /solution

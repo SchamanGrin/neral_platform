@@ -1,0 +1,34 @@
+# Caddy ВМ задания (B2): единая точка входа — basic-auth, дальше reverse_proxy на сервисы.
+# TLS терминирует lab-ctl (самоподписанный на тестовом этапе, ADR-032); здесь — только HTTP на
+# 127.0.0.1 (публикуется compose), без path-prefix у Airflow (его UI за /airflow требует
+# дополнительной настройки base_url). Пароль basic-auth — bcrypt-хеш из env (генерирует lab.sh init);
+# имя пользователя — тоже env. Страницу задания (статический файл, C1) отдаёт корень 8080.
+
+{
+	admin off
+	auto_https off
+}
+
+# пользователь/хеш basic-auth — из env
+(lab_auth) {
+	basic_auth {
+		{$LAB_BASIC_AUTH_USER} {$LAB_BASIC_AUTH_HASH}
+	}
+}
+
+:8080 {
+	import lab_auth
+	# страница задания — статический файл (генерирует lab-ctl, C1); пока его нет — 404
+	handle {
+		respond 404
+	}
+	# ClickHouse HTTP (в т. ч. /play — встроенный интерфейс запросов: технический пример без решения)
+	handle_path /clickhouse/* {
+		reverse_proxy clickhouse:8123
+	}
+}
+
+:8081 {
+	import lab_auth
+	reverse_proxy airflow-webserver:8080
+}
