@@ -249,6 +249,9 @@ cd <корень>/e2e && /home/grin/project/Neral/neral_analitics/.venv/bin/pyth
   tests/platform/lab-sandbox -q -p no:cacheprovider
 ```
 
+Приёмка изоляции E03 (A5, #7) — `tests/platform/e03-isolation/` (`README.md` там: cloud-тесты только на lab-ctl
+при `E03_ALLOW_CLOUD=1`, безопасные `test_safe.py`/`test_iso01_logic.py` — где угодно).
+
 Фиктивный слой подменяет единственную точку запуска `yc` (`yc_vm.run`) и держит каталог в памяти
 (сеть default, подсети зон, группа `task-vm` — как ADR-038): успешный create и повтор, усыновление
 по метке (с сохранением существующего deadline), чужая ВМ (lab=foreign, другой каталог, ВМ из state
