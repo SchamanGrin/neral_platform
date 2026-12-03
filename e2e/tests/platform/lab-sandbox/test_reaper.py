@@ -18,6 +18,7 @@
 """
 
 import importlib.util
+import fcntl
 import json
 import os
 import stat
@@ -122,6 +123,8 @@ def load_rp(monkeypatch, tmp_path, keymod="a4_reaper"):
         if a[:3] == ["compute", "image", "get-latest-from-family"]:
             return json.dumps({"id": "img-ubuntu-2404", "family": a[3]})
         if a[:3] == ["compute", "instance", "start"]:
+            for hook in cloud.get("hooks") or []:
+                hook(mod.yc_vm.run, "fake-home", {"folder": FOLDER}, tmp_path, "as01")
             v = cloud["vms"][opt("--id")]
             if cloud["start_plain_fail"]:
                 # обычная (не ресурсная) ошибка CLI start — A3 уходит в unknown (SystemExit 3)
@@ -228,6 +231,22 @@ def set_vm_state(tmp_path, st, aid="as01"):
     sd.mkdir(exist_ok=True)
     sd.chmod(0o700)
     (sd / f"{aid}.json").write_text(json.dumps(st))
+
+
+def save_rs(mod, tmp_path, **kv):
+    """Прямая запись state reaper (вложенные ключи сливаются, как save_reaper_state)."""
+    sd = tmp_path / "state"
+    sd.mkdir(exist_ok=True)
+    sd.chmod(0o700)
+    p = sd / ".reaper.json"
+    st = json.loads(p.read_text()) if p.is_file() else {}
+    for k, v in kv.items():
+        if isinstance(v, dict) and isinstance(st.get(k), dict):
+            st[k] = {**st[k], **v}
+        else:
+            st[k] = v
+    p.write_text(json.dumps(st))
+    return st
 
 
 def our_labels(aid="as01", dl=DEADLINE):
@@ -607,23 +626,295 @@ def test_concurrent_reap_real_threads(monkeypatch, tmp_path, capsys):
     assert_safe(shown(capsys), tmp_path)
 
 
-def test_vm_changed_between_list_and_action_skipped(monkeypatch, tmp_path, capsys):
-    """ВМ исчезла/заменилась между list и действием: пропуск без удаления вслепую; vm_of_aid не нашёл —
-    ошибка прохода, но каталог не тронут (следующий цикл разберётся)."""
+def test_task_named_without_lab_deleted_after_age(monkeypatch, tmp_path, capsys):
+    """task-* без метки lab — остаток каталога (ревью 1): старше AGE_ORPHAN_S → адресное delete;
+    молодая — не трогается; task-* с ЧУЖОЙ lab-меткой (lab=foreign) — НЕ остаток, не трогается;
+    именованная не task-* без lab (Gitea) — не остаток."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    old = NOW - mod.yc_vm.AGE_ORPHAN_S - 5
+    put(mod, cloud, task_vm(id="vmt1", aid="asx1", dl=None, name="task-asx1", created=old))
+    cloud["vms"]["vmt1"]["labels"] = {}                     # task-* без меток, старая
+    put(mod, cloud, task_vm(id="vmt2", aid="asx2", dl=None, name="task-asx2", created=NOW - 30))
+    cloud["vms"]["vmt2"]["labels"] = {}                     # молодая — не трогается
+    put(mod, cloud, task_vm(id="vmt3", aid="asx3", dl=None, name="task-asx3", created=old))
+    cloud["vms"]["vmt3"]["labels"] = {"lab": "foreign"}      # чужая lab-метка — не трогается
+    put(mod, cloud, other_vm("vmg", "gitea"))               # не task-* — не трогается
+    assert cli(mod, "reap") == 0
+    deleted = [c for c in del_calls(cloud, "delete") if "--id" in c]
+    assert len(deleted) == 1 and deleted[0][deleted[0].index("--id") + 1] == "vmt1"
+    for vid in ("vmt2", "vmt3", "vmg"):
+        assert vid in cloud["vms"]
+    # orphan-запись закрыта после успешного delete (GET NOT_FOUND подтверждён)
+    assert rp_state(tmp_path).get(ORPHANS_KEY_REF(mod), {}) == {}
+    assert_safe(shown(capsys), tmp_path)
+
+
+def ORPHANS_KEY_REF(mod):
+    return mod.ORPHANS_KEY
+
+
+def test_orphan_delete_failure_keeps_ids_and_no_success(monkeypatch, tmp_path, capsys):
+    """Ошибка delete остатка: vm_id/operation_id сохранены одним сохранением в rs[ORPHANS_KEY]
+    (600), last_success НЕ обновляется (неполные ответы/ошибки — не успех), ID не теряются;
+    следующий цикл повторяет удаление и закрывает запись."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    put(mod, cloud, unlabeled_vm("vmu1", created=NOW - mod.yc_vm.AGE_ORPHAN_S - 5))
+    cloud["op_fail"] = "delete"                              # операция delete завершится отказом
+    assert cli(mod, "reap") == 2
+    rs = rp_state(tmp_path)
+    orph = rs[mod.ORPHANS_KEY]["vmu1"]
+    assert orph["operation_id"].startswith("op") and orph["vm_name"]
+    assert stat.S_IMODE((tmp_path / "state" / ".reaper.json").stat().st_mode) == 0o600
+    assert rs.get("last_success") is None
+    assert_safe(shown(capsys), tmp_path)
+    # следующий цикл: delete повторяется (повтор безопасен), запись закрывается
+    cloud["calls"].clear()
+    assert cli(mod, "reap") == 0
+    assert "vmu1" not in cloud["vms"]
+    assert rp_state(tmp_path)[mod.ORPHANS_KEY] == {}
+    assert rp_state(tmp_path).get("last_success") == NOW
+
+
+def test_orphan_disappeared_closes_entry(monkeypatch, tmp_path, capsys):
+    """ВМ остатка уже нет (GET NOT_FOUND): закрыть оставшуюся orphan-запись и не считать ошибкой."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    save_rs(mod, tmp_path, **{mod.ORPHANS_KEY: {"vmGONE": {"operation_id": "opX", "vm_name": "task-gone"}}})
+    assert cli(mod, "reap") == 0
+    assert rp_state(tmp_path)[mod.ORPHANS_KEY] == {}
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_task_named_fresh_get_rule_changed_not_deleted(monkeypatch, tmp_path, capsys):
+    """Перед delete остатка — свежий GET: если ВМ между list и delete получила нашу lab-метку
+    (усыновление CLI) — правило изменилось, удаление НЕ выполняется."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    vm = put(mod, cloud, unlabeled_vm("vmu9", created=NOW - mod.yc_vm.AGE_ORPHAN_S - 5))
+    real_run = mod.yc_vm.run
+
+    def run_adopt_before_get(cmd, home, timeout=None):
+        if cmd[1:4] == ["compute", "instance", "get"]:
+            # усыновление между list и GET остатка: появились наша lab-метка и vm_deadline в будущем
+            vm["labels"] = our_labels(aid="as09", dl=DEADLINE)
+        return real_run(cmd, home)
+
+    monkeypatch.setattr(mod.yc_vm, "run", run_adopt_before_get)
+    assert cli(mod, "reap") == 1
+    assert "vmu9" in cloud["vms"]
+    assert not [c for c in del_calls(cloud, "delete")]
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_stopped_unavailable_diag_keeps_restarts(monkeypatch, tmp_path, capsys):
+    """stopped_unavailable — диагностический статус: попытки start продолжаются; счётчики наблюдённых
+    STOPPED/рестартов сохраняются; status показывает stopped_unavailable с ненулевым кодом."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    put(mod, cloud, task_vm(status="STOPPED"))
+    set_vm_state(tmp_path, {"status": "stopped", "vm_id": "vm1", "vm_deadline": DEADLINE})
+    for _ in range(mod.max_stopped_streak()):                # порог пройден — start всё равно предпринимается
+        cloud["op_fail"] = "start"
+        assert cli(mod, "reap") == 1
+        cloud["calls"].clear()
+    cloud["op_fail"] = "start"
+    assert cli(mod, "reap") == 1
+    cloud["calls"].clear()
+    rs = rp_state(tmp_path)["as01"]
+    assert rs["stop_streak"] == mod.max_stopped_streak() + 1
+    assert rs.get("stopped_seen", 0) == 0 and rs.get("restarts", 0) == 0
+    assert cli(mod, "status") == 1
+    out = shown(capsys)
+    assert "stopped_unavailable" in out
+    assert_safe(out, tmp_path)
+
+
+def reap_vm_lock_marker():
+    """Фабрика маркера блокировки: конкурент стартует внутри cmd_start (reaper уже держит lock),
+    пробует flock на тот же lock-файл и блокируется. Если бы reaper не держал блокировку —
+    flock взялся бы мгновенно (acquired_during = True). Освобождение — после завершения прохода."""
+    class _Marker:
+        def __init__(self, state_dir, aid):
+            self.lock_path = Path(state_dir) / f".{aid}.lock"
+            self.attempted = threading.Event()
+            self.acquired_at = None
+            self.acquired_during = None     # flock взят, пока cmd_start ещё выполнялся
+            self.released = threading.Event()
+            self.thread = None
+
+        def _hold(self):
+            with open(self.lock_path, "a+") as f:
+                self.attempted.set()
+                fcntl.flock(f, fcntl.LOCK_EX)
+                self.acquired_at = time.monotonic()
+                try:
+                    self.released.wait(10)
+                finally:
+                    fcntl.flock(f, fcntl.LOCK_UN)
+
+        def cmd_start_hook(self, runner, home, cfg, state_dir, aid):
+            self.thread = threading.Thread(target=self._hold)
+            self.thread.start()
+            assert self.attempted.wait(5), "конкурент не дошёл до flock"
+            time.sleep(0.3)               # если lock свободен — flock взялся бы за это время
+            self.acquired_during = self.acquired_at is not None
+
+        def assert_locked(self):
+            assert self.acquired_during is False, "конкурент взял flock во время cmd_start — reaper не держит блокировку"
+            deadline = time.monotonic() + 5
+            while self.acquired_at is None and time.monotonic() < deadline:
+                time.sleep(0.02)          # после отпускания lock конкурент должен взять его
+            assert self.acquired_at is not None, "конкурент так и не взял flock после прохода"
+            self.released.set()
+            self.thread.join(10)
+    return _Marker
+
+
+def test_reaper_lock_held_from_recheck_to_result(monkeypatch, tmp_path, capsys):
+    """reaper держит assignment-блокировку (flock) от свежей проверки владения до записи результата:
+    конкурент, стартовавший во время cmd_start, ждёт flock (не выполняется параллельно)."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    put(mod, cloud, task_vm(status="STOPPED"))
+    set_vm_state(tmp_path, {"status": "stopped", "vm_id": "vm1", "vm_deadline": DEADLINE})
+    marker_cls = reap_vm_lock_marker()
+    marker = marker_cls(tmp_path, "as01")
+    cloud["hooks"] = [marker.cmd_start_hook]              # вызывается внутри cmd_start (под lock)
+    assert cli(mod, "reap") == 0
+    marker.assert_locked()
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_status_nonzero_on_current_errors_even_with_fresh_success(monkeypatch, tmp_path, capsys):
+    """status: свежий last_success НЕ маскирует текущие ошибки (per-assignment last_error, reaper
+    last_error, stopped_unavailable, незакрытые orphan-удаления) — код 1."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    put(mod, cloud, task_vm(status="STOPPED"))
+    set_vm_state(tmp_path, {"status": "stopped", "vm_id": "vm1", "vm_deadline": DEADLINE})
+    assert cli(mod, "reap") == 0                             # fresh last_success
+    # текущая per-assignment ошибка в state reaper (не снята успехом)
+    save_rs(mod, tmp_path, **{"as01": {"last_error": "yc compute instance start: код 1"}})
+    cloud["calls"].clear()
+    assert cli(mod, "status") == 1
+    assert "ошибка [as01]" in shown(capsys)
+    # stopped_unavailable тоже даёт код 1 при свежем успехе
+    cloud["calls"].clear()
+    save_rs(mod, tmp_path, **{"as01": {"stop_streak": mod.max_stopped_streak(), "stopped_seen": 3, "restarts": 1}})
+    assert cli(mod, "status") == 1
+    assert "stopped_unavailable" in shown(capsys)
+    # незакрытое orphan-удаление тоже даёт код 1 при свежем успехе
+    cloud["calls"].clear()
+    save_rs(mod, tmp_path, **{mod.ORPHANS_KEY: {"vmZZ": {"operation_id": "opY", "vm_name": "task-zz"}}})
+    assert cli(mod, "status") == 1
+    assert "незакрытые удаления" in shown(capsys)
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_status_reports_undelivered_hook_ip(monkeypatch, tmp_path, capsys):
+    """status показывает адрес, требующий доставки хуком (прошлый вызов не удался)."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    put(mod, cloud, task_vm(status="RUNNING"))
+    set_vm_state(tmp_path, {"status": "ready", "vm_id": "vm1", "public_ip": PUB1, "vm_deadline": DEADLINE})
+    save_rs(mod, tmp_path, **{"as01": {"hook_ip": "hidden-ip", "ip_hook_error": "хук адреса завершился с кодом 3"}})
+    assert cli(mod, "status") == 1
+    out = shown(capsys)
+    assert "адрес не доставлен хуком" in out
+    assert_safe(out, tmp_path)                               # hidden-ip не входит в assert_safe — адреса скрыты
+    assert "hidden-ip" not in out
+
+
+def test_foreign_aid_without_lab_not_reaped_via_a3(monkeypatch, tmp_path, capsys):
+    """ВМ с assignment_id в метках, но БЕЗ нашей lab-метки и с именем не task-* — не наше задание:
+    A3-команды для неё не вызываются, fresh GET/vm_of_aid не выполняется."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    put(mod, cloud, other_vm("vmf9", "ci-runner", labels={"assignment_id": "as77"}))
+    set_vm_state(tmp_path, {"status": "ready", "vm_id": "vmf9"}, aid="as77")
+    assert cli(mod, "reap") == 0
+    assert not inst_cmds(cloud)
+    assert "vmf9" in cloud["vms"]
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_hook_error_repeats_next_cycles_until_delivered(monkeypatch, tmp_path, capsys):
+    """Ошибка хука повторяется на следующих циклах, иначе после успешного старта прокси останется
+    со старым адресом навсегда (ревью 1). Успешная доставка снимает hook_ip/ip_hook_error и не
+    вызывает хук заново в обычных циклах (адрес в state reaper не расходится с state A3)."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    put(mod, cloud, task_vm(status="STOPPED"))
+    set_vm_state(tmp_path, {"status": "stopped", "vm_id": "vm1", "vm_deadline": DEADLINE})
+    calls = []
+
+    def fake_run(cmd, cwd=None, env=None, stdin=None, capture_output=False, text=False, timeout=None, shell=False):
+        calls.append(dict(env or {}))
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(cmd, 3, "", "suppressed")   # первая доставка — ошибка
+        return subprocess.CompletedProcess(cmd, 0, "", "")                    # вторая — успех
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setenv("YC_REAPER_IP_HOOK", "internal-update-dns")
+    assert cli(mod, "reap") == 2                             # start ok, хук — ошибка (код 2)
+    st = vm_state(tmp_path)
+    assert st["status"] == "ready" and st["public_ip"] == PUB2
+    rs = rp_state(tmp_path)["as01"]
+    assert rs["hook_ip"] == PUB2 and rs["ip_hook_error"]
+    assert len(calls) == 1 and calls[0]["NERAL_ASSIGNMENT_ID"] == "as01" and calls[0]["NERAL_VM_PUBLIC_IP"] == PUB2
+    cloud["calls"].clear()
+    shown(capsys)
+    # следующий цикл: ВМ уже RUNNING, но доставка ПОВТОРЯЕТСЯ — и теперь успешна
+    assert cli(mod, "reap") == 0
+    assert len(calls) == 2 and calls[1]["NERAL_ASSIGNMENT_ID"] == "as01"
+    rs = rp_state(tmp_path)["as01"]
+    assert "hook_ip" not in rs or rs["hook_ip"] is None
+    assert rs.get("ip_hook_error") is None
+    # ещё цикл: доставки больше нет (нет hook_ip), start/адрес не трогаются
+    cloud["calls"].clear()
+    assert cli(mod, "reap") == 0
+    assert len(calls) == 2
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_assignment_deadline_recheck_after_lock_skip(monkeypatch, tmp_path, capsys):
+    """Под lock deadline перепроверяется по свежим меткам: изменение между list и lock — пропуск без
+    действий (не продлевать/не стирать чужое)."""
     mod, cloud = load_rp(monkeypatch, tmp_path)
     put(mod, cloud, task_vm(dl=PAST_DL, status="RUNNING"))
     set_vm_state(tmp_path, {"status": "ready", "vm_id": "vm1", "vm_deadline": PAST_DL})
-
     real_run = mod.yc_vm.run
-    def run_with_vanish(cmd, home, timeout=None):
-        # между list и delete ВМ исчезла из каталога
+
+    def run_mutate(cmd, home, timeout=None):
         if cmd[1:4] == ["compute", "instance", "list"]:
             out = real_run(cmd, home)
-            cloud["vms"].pop("vm1", None)
+            cloud["vms"]["vm1"]["labels"]["vm_deadline"] = str(DEADLINE)   # конкурентная правка deadline
             return out
         return real_run(cmd, home)
 
-    monkeypatch.setattr(mod.yc_vm, "run", run_with_vanish)
-    assert code_of(lambda: cli(mod, "reap")) == 1 or True   # исход зависит от ветки (пропуск или «уже нет»)
-    assert not del_calls(cloud, "delete") or True
+    monkeypatch.setattr(mod.yc_vm, "run", run_mutate)
+    assert cli(mod, "reap") == 1
+    assert "vm1" in cloud["vms"]                              # не удалена
+    assert not inst_cmds(cloud)
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_error_of_one_vm_others_still_reaped(monkeypatch, tmp_path, capsys):
+    """Ошибка одной ВМ (нечитаемый план/окружение) не мешает очистке остальных: первая ВМ ломается
+    через plan_for, вторая (task-*) удаляется, код прохода 1."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    bad = put(mod, cloud, unlabeled_vm("vmbad", created=None))
+    bad["created_at"] = "не-дата"                            # план этой ВМ — error
+    put(mod, cloud, unlabeled_vm("vmok", name="task-orphan", created=NOW - mod.yc_vm.AGE_ORPHAN_S - 5))
+    put(mod, cloud, unlabeled_vm("vmok2", name="", created=NOW - mod.yc_vm.AGE_ORPHAN_S - 5))
+    assert cli(mod, "reap") == 1
+    assert "vmbad" in cloud["vms"]                           # сломанная — нет (безопасного действия нет)
+    deleted = [c for c in del_calls(cloud, "delete") if "--id" in c]
+    assert {c[c.index("--id") + 1] for c in deleted} == {"vmok", "vmok2"}
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_corrupted_assignment_state_exit_2_and_last_success_not_written(monkeypatch, tmp_path, capsys):
+    """Повреждённый state assignment (не-JSON) — код 2, НЕ пустой/успех: last_success не пишется,
+    путь отдельных ВМ — без маскировки ошибок последних проходов."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    put(mod, cloud, task_vm(status="STOPPED"))
+    sd = tmp_path / "state"
+    sd.mkdir(exist_ok=True)
+    sd.chmod(0o700)
+    (sd / "as01.json").write_text("{broken")
+    assert cli(mod, "reap") == 2                             # JSONDecodeError на пути ВМ — код 2 без маскировки
+    assert rp_state(tmp_path).get("last_success") is None
     assert_safe(shown(capsys), tmp_path)

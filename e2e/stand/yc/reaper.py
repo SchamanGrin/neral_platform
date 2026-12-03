@@ -139,27 +139,29 @@ def record_reaper(state_dir: Path, **kv) -> dict:
 
 
 def aid_update(state_dir: Path, aid: str, **kv) -> None:
-    """Слияние счётчиков/ошибок ВМ во вложенный state `rs[aid]` — завершение шага. Ошибка записи
-    останавливает завершение шага: сообщение record-стиля видно в stderr, код прохода — 2
-    (state недостоверен, «успех» не выдаётся за записанный)."""
+    """Слияние счётчиков/ошибок ВМ во вложенный state `rs[aid]` — завершение шага. Существующие ключи
+    (hook_ip, счётчики) СОХРАНЯЮТCЯ — обновляется только переданное. Ошибка записи останавливает
+    завершение шага: сообщение record-стиля видно в stderr, код прохода — 2 (state недостоверен,
+    «успех» не выдаётся за записанный)."""
     try:
         st = load_reaper_state(state_dir)
-        cur = st.get(aid) if isinstance(st.get(aid), dict) else {}
+        cur = dict(st.get(aid)) if isinstance(st.get(aid), dict) else {}
         cur.update(kv)
         save_reaper_state(state_dir, **{aid: cur})
-    except OSError as e:
+    except (OSError, json.JSONDecodeError) as e:
         print(f"reaper: state не записан ({type(e).__name__}) — {STATE_FILE} может отставать", file=sys.stderr, flush=True)
         raise ReaperError(f"{aid}: state reaper не записан — завершение шага остановлено", 2)
 
 
 def aid_record(state_dir: Path, aid: str, **kv) -> None:
-    """Та же запись перед отказом/порогом: ошибка не глотается (stderr), но исходный отказ не подменяется."""
+    """Та же запись слиянием перед отказом/порогом: ошибка не глотается (stderr), но исходный отказ
+    не подменяется."""
     try:
         st = load_reaper_state(state_dir)
-        cur = st.get(aid) if isinstance(st.get(aid), dict) else {}
+        cur = dict(st.get(aid)) if isinstance(st.get(aid), dict) else {}
         cur.update(kv)
         save_reaper_state(state_dir, **{aid: cur})
-    except OSError as e:
+    except (OSError, json.JSONDecodeError) as e:
         print(f"reaper: state не записан ({type(e).__name__}) — {STATE_FILE} может отставать", file=sys.stderr, flush=True)
 
 
@@ -360,7 +362,9 @@ def deliver_hook(runner, home, cfg, state_dir, aid: str, p: VmPlan, ip: str) -> 
     state A3 не изменяется (адрес уже там)."""
     hook_err = run_ip_hook(ip, aid)
     if hook_err:
-        aid_record(state_dir, aid, ip_hook_error=hook_err)
+        # адрес и ошибка — в state reaper: вызов повторится следующими циклами (смена адреса вне
+        # reaper тоже доставляется); без этого после успешного старта прокси остался бы со старым адресом
+        aid_record(state_dir, aid, hook_ip=ip, ip_hook_error=hook_err)
         log_line(state_dir, f"{aid}: hook error ({hook_err})")
         raise ReaperError(f"{aid}: {hook_err} (адрес в state сохранён, доставка повторится)", 2)
     aid_update(state_dir, aid, hook_ip=None, ip_hook_error=None)
@@ -458,6 +462,20 @@ def reap(runner, home, cfg, state_dir) -> int:
     now = int(time.time())
     vms = yc_vm.vm_list(runner, home)
     codes = []
+    # незакрытые удаления остатков (rs[ORPHANS_KEY]): ВМ уже нет в каталоге → GET-подтверждение и снятие;
+    # живые остатки закрываются в destroy_unnamed по плану
+    rs_now = load_reaper_state(state_dir)
+    orphans = rs_now.get(ORPHANS_KEY) if isinstance(rs_now.get(ORPHANS_KEY), dict) else {}
+    listed_ids = {v.get("id") for v in vms}
+    for vm_id, oentry in orphans.items():
+        if vm_id not in listed_ids:
+            oname = str((oentry or {}).get("vm_name") or "(безымянная)")
+            try:
+                destroy_unnamed(runner, home, cfg, state_dir, vm_id, oname)
+                codes.append(0)
+            except ReaperError as e:
+                print(f"reaper: остаток {oname}: {e}", file=sys.stderr, flush=True)
+                codes.append(e.code)
     for vm in vms:
         try:
             p = plan_for(vm, now, load_reaper_state(state_dir))
@@ -553,6 +571,8 @@ def status(runner, home, cfg, state_dir) -> int:
         errs["reaper"] = str(rs["last_error"])
     for k, v in sorted(errs.items()):
         print(f"ошибка [{k}]: {v}")
+        # текущая (не снятая успехом) ошибка — ненулевой статус, даже если last_success свежий
+        problems.append(f"ошибка [{k}]: {v}")
     if problems:
         for s in problems:
             print(f"внимание: {s}")
