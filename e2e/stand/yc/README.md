@@ -186,15 +186,45 @@ ResourceExhausted, неразборчивые метки); 2 — cleanup/state/h
 #    NERAL_SANBOX_INVENTORY=/devops/.../inventory.env  (или значения YC_* напрямую)
 #    YC_VM_STATE_DIR=/var/lib/neral-yc-vm               # вне git; создастся 700 автоматически
 #    при необходимости: YC_REAPER_IP_HOOK, YC_VM_MAX_INSTANCES
-# 3. Юниты:
+# 3. Пользователь без sudo — тот же `lab`, что и для ssh-ключа заданий (devops/servers/lab-ctl/setup.sh):
+#    скрипты /opt/neral/e2e/stand/yc — root:root 644/755, state принадлежит lab.
+id lab                                   # отсутствует → сначала setup.sh lab-ctl
+# 4. Юниты + drop-in User=lab (юнит в репозитории без User= — работает от root; drop-in обязателен):
 sudo cp neral-yc-reaper.service neral-yc-reaper.timer /etc/systemd/system/
+sudo install -d -m 0755 /etc/systemd/system/neral-yc-reaper.service.d
+printf '[Service]\nUser=lab\nGroup=lab\n' | sudo tee /etc/systemd/system/neral-yc-reaper.service.d/10-user.conf >/dev/null
 sudo systemctl daemon-reload
 sudo systemctl enable --now neral-yc-reaper.timer
-# 4. Проверка:
+systemctl show neral-yc-reaper.service -p User -p Group     # ожидается User=lab Group=lab
+# 5. Проверка:
 sudo systemctl start neral-yc-reaper.service && journalctl -u neral-yc-reaper.service -n 20
-python3 -I reaper.py status   # код 0 — свежий успешный reap есть
-# Снятие: sudo systemctl disable --now neral-yc-reaper.timer && sudo rm /etc/systemd/system/neral-yc-reaper.{service,timer}
+sudo -n -u lab env HOME=/home/lab python3 -I /opt/neral/e2e/stand/yc/reaper.py status   # код 0 — свежий успешный reap есть
+# Снятие: sudo systemctl disable --now neral-yc-reaper.timer && sudo rm -r /etc/systemd/system/neral-yc-reaper.{service,timer} /etc/systemd/system/neral-yc-reaper.service.d
 ```
+
+`reaper.py` без `EnvironmentFile` (запуск вручную не от systemd, без `NERAL_SANBOX_INVENTORY`) завершается
+с кодом 2 до обращения к облаку — для ручного запуска подхватите env: `set -a; . /etc/neral-yc-reaper.env; set +a`
+от root, затем `sudo -n -u lab ...` с передачей `NERAL_SANBOX_INVENTORY`/`YC_VM_STATE_DIR`/`TASK_VM_SSH_PUBKEY`.
+
+### Восстановление после потери lab-ctl
+
+State reaper живёт только на ВМ (`/var/lib/neral-yc-vm`, 600/700), резервной копии вне её нет. После
+утраты/пересоздания lab-ctl: (1) `ctl-create`/`ctl-wait` + `setup.sh` (devops/servers/lab-ctl/README.md);
+(2) сгенерировать на новой ВМ новую пару ключа заданий (`ssh-keygen` от `lab`, закрытая часть не покидает
+ВМ) и положить её публичную часть в `task_vm_id_ed25519.pub` рядом со скриптами — прежняя пара утрачивается
+вместе с ВМ; (3) перенести штатным защищённым каналом существующий ключ SA `lab-ctl` и реквизиты
+(раздел «Подготовка ssh», `inventory.env`); (4) шаги 1–5 выше. Известные ID ВМ прошлой установки теряются:
+до первого `reap` сверьте каталог `yc compute instance list` — ВМ с метками `lab=assignment` старше
+`vm_deadline` будут удалены по меткам, `task-*`/безымянные без меток — по возрасту (600 с), остальные не
+трогаются. Проверить после восстановления: `systemctl show -p User`, `list`, `status` (код 0), остатки 0/0/0.
+
+### SSH lab-ctl с любого адреса — только тестовое исключение
+
+Штатно ingress tcp 22 группы `lab-ctl` — один `/32` владельца (`LAB_CTL_SSH_FROM`). На время облачной
+приёмки A2–A4 владелец разрешил для **тестовой** lab-ctl в Neral_test правило `LAB_CTL_SSH_FROM=0.0.0.0/0`
+(вход только по ключу; password и root login запрещены setup.sh). Это исключение не распространяется на
+группу `task-vm` (22/443 только с lab-ctl) и на любые production-машины; production-пилот не запускать,
+пока правило не возвращено к `/32` (повторный `ctl-infra` приведёт группу к значению из inventory).
 
 Права: минимальные — ключ SA `lab-ctl` с ролями на `neral-sanbox` (как у A3), env-файл 600, state
 700/600, никаких новых сетевых правил (правила `task-vm` не меняются и ctl-infra/infra.py apply
