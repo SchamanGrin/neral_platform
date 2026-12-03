@@ -727,54 +727,71 @@ def test_stopped_unavailable_diag_keeps_restarts(monkeypatch, tmp_path, capsys):
 
 
 def reap_vm_lock_marker():
-    """Фабрика маркера блокировки: конкурент стартует внутри cmd_start (reaper уже держит lock),
-    пробует flock на тот же lock-файл и блокируется. Если бы reaper не держал блокировку —
-    flock взялся бы мгновенно (acquired_during = True). Освобождение — после завершения прохода."""
+    """Фабрика маркера блокировки: конкурент — отдельный процесс, который в cmd_start (reaper уже
+    держит lock) пробует flock на lock-файл **фактического** state_dir (`YC_VM_STATE_DIR` из load_rp;
+    state_dir в аргументах хука — tmp_path от fake, не тот каталог) и блокируется. Если бы reaper не
+    держал блокировку — flock взялся бы мгновенно (acquired_during = True). Синхронизация — файлы-сигналы
+    в state_dir (без адресов/ID), освобождение — после завершения прохода."""
     class _Marker:
         def __init__(self, state_dir, aid):
-            self.lock_path = Path(state_dir) / f".{aid}.lock"
-            self.attempted = threading.Event()
-            self.acquired_at = None
+            self.state_dir = Path(state_dir)
+            self.ready = self.state_dir / ".marker.ready"        # конкурент дошёл до flock
+            self.acquired = self.state_dir / ".marker.acquired"  # конкурент ВЗЯЛ flock
+            self.release = self.state_dir / ".marker.release"    # можно отпускать
             self.acquired_during = None     # flock взят, пока cmd_start ещё выполнялся
-            self.released = threading.Event()
-            self.thread = None
+            self.procs = []
 
-        def _hold(self):
-            with open(self.lock_path, "a+") as f:
-                self.attempted.set()
-                fcntl.flock(f, fcntl.LOCK_EX)
-                self.acquired_at = time.monotonic()
-                try:
-                    self.released.wait(10)
-                finally:
-                    fcntl.flock(f, fcntl.LOCK_UN)
+        def cmd_start_hook(self, runner, home, cfg, hook_state_dir, aid):
+            for p in (self.ready, self.acquired, self.release):
+                p.unlink(missing_ok=True)
+            script = (
+                "import fcntl, os, time\n"
+                f"lock = {json.dumps(str(self.state_dir / f'.{aid}.lock'))}\n"
+                f"ready, acq, rel = {json.dumps(str(self.ready))}, {json.dumps(str(self.acquired))}, {json.dumps(str(self.release))}\n"
+                "f = open(lock, 'a+')\n"
+                "open(ready, 'w').close()\n"
+                "fcntl.flock(f, fcntl.LOCK_EX)\n"
+                "open(acq, 'w').close()\n"
+                "for _ in range(500):\n"
+                "    if os.path.exists(rel):\n"
+                "        break\n"
+                "    time.sleep(0.02)\n"
+                "fcntl.flock(f, fcntl.LOCK_UN)\n"
+            )
+            self.procs.append(subprocess.Popen([sys.executable, "-c", script]))
+            assert self._wait_real(self.ready, 5), "конкурент не дошёл до flock"
+            # если lock свободен — конкурент взял бы его за это окно. time.sleep в тестовом процессе
+            # подменён load_rp на no-op — ждём реальное время по monotonic (он не подменяется).
+            self.acquired_during = self._wait_real(self.acquired, 1)
 
-        def cmd_start_hook(self, runner, home, cfg, state_dir, aid):
-            self.thread = threading.Thread(target=self._hold)
-            self.thread.start()
-            assert self.attempted.wait(5), "конкурент не дошёл до flock"
-            time.sleep(0.3)               # если lock свободен — flock взялся бы за это время
-            self.acquired_during = self.acquired_at is not None
+        @staticmethod
+        def _wait_real(path, seconds):
+            deadline = time.monotonic() + seconds
+            while not path.exists():
+                if time.monotonic() >= deadline:
+                    return False
+            return True
 
         def assert_locked(self):
             assert self.acquired_during is False, "конкурент взял flock во время cmd_start — reaper не держит блокировку"
-            deadline = time.monotonic() + 5
-            while self.acquired_at is None and time.monotonic() < deadline:
-                time.sleep(0.02)          # после отпускания lock конкурент должен взять его
-            assert self.acquired_at is not None, "конкурент так и не взял flock после прохода"
-            self.released.set()
-            self.thread.join(10)
+            assert self._wait_real(self.acquired, 5), "конкурент так и не взял flock после прохода"
+            self.release.touch()
+            for p in self.procs:
+                p.wait(10)
+                assert p.returncode == 0, "конкурент завершился с ошибкой"
     return _Marker
 
 
 def test_reaper_lock_held_from_recheck_to_result(monkeypatch, tmp_path, capsys):
     """reaper держит assignment-блокировку (flock) от свежей проверки владения до записи результата:
-    конкурент, стартовавший во время cmd_start, ждёт flock (не выполняется параллельно)."""
+    конкурент (отдельный процесс за тот же lock-файл, что reaper/CLI), стартовавший во время cmd_start,
+    ждёт flock (не выполняется параллельно)."""
     mod, cloud = load_rp(monkeypatch, tmp_path)
     put(mod, cloud, task_vm(status="STOPPED"))
     set_vm_state(tmp_path, {"status": "stopped", "vm_id": "vm1", "vm_deadline": DEADLINE})
     marker_cls = reap_vm_lock_marker()
-    marker = marker_cls(tmp_path, "as01")
+    state_dir = Path(os.environ["YC_VM_STATE_DIR"])      # фактический state_dir reaper/CLI
+    marker = marker_cls(state_dir, "as01")
     cloud["hooks"] = [marker.cmd_start_hook]              # вызывается внутри cmd_start (под lock)
     assert cli(mod, "reap") == 0
     marker.assert_locked()
