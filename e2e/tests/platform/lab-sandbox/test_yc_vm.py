@@ -31,6 +31,10 @@
   fake-CLI отвергает флаг `--id`, как реальный yc (в отличие от `compute instance get --id`);
 - регрессия PR #25 (облако): публичный адрес читается из `primary_v4_address.one_to_one_nat` — форма
   реального API YC (не `primary_address`); без NAT — None; интерфейс без NAT в fake повторяет её же структуру;
+- регрессия PR #25 (облако): многострочный `user-data` передаётся только `--metadata-from-file` из
+  tempfile 600 (yc-парсер обрезает `--metadata` по newline) — fake читает файл во время вызова,
+  отвергает флаг `--metadata`, тесты проверяют содержимое cloud-config/ключа и удаление файла
+  после успешного и неудачного Create;
 - `--help` и разбор аргументов — до inventory/облака (завершается 0 без ключей); assignment_id —
   ограничения имени ВМ YC (lowercase [a-z0-9-], длина с префиксом task- до 63).
 """
@@ -141,6 +145,17 @@ def load_vm(monkeypatch, tmp_path, keymod="a3_yc_vm"):
         if a[:3] == ["compute", "image", "get-latest-from-family"]:
             return json.dumps({"id": "img-ubuntu-2404", "family": a[3]})
         if a[:3] == ["compute", "instance", "create"]:
+            # регрессия PR #25: yc-парсер обрезал --metadata user-data=<многострочный текст> по newline —
+            # user-data передаётся только --metadata-from-file; флаг --metadata fake отвергает, как дефект
+            if "--metadata" in a:
+                raise mod.YcVmError(mod.cli_error(cmd, 1, "unknown flag: --metadata (user-data — только из файла)", ""))
+            ud_arg = opt(a, "--metadata-from-file")
+            assert ud_arg and "=" in ud_arg, cmd
+            ud_key, ud_path = ud_arg.split("=", 1)
+            assert ud_key == "user-data", cmd
+            # содержимое читается с диска во время вызова (после записи, до удаления) — не из argv
+            cloud["user_data"] = Path(ud_path).read_text(encoding="utf-8")
+            cloud["user_data_mode"] = stat.S_IMODE(os.stat(ud_path).st_mode)
             zone = opt(a, "--zone")
             if zone in cloud["zones_fail"]:
                 raise mod.YcVmError(mod.cli_error(cmd, 1, "code = 8\n…not enough resources", ""))
@@ -298,6 +313,17 @@ def test_create_success_and_idempotent(monkeypatch, tmp_path, capsys):
     mo = dict(kv.split("=", 1) for kv in create_call[create_call.index("--metadata-options") + 1].split(","))
     assert mo == {"gce-http-token": "disabled", "aws-v1-http-token": "disabled",
                   "aws-v2-http-token": "disabled", "gce-http-endpoint": "enabled"}
+    assert "--metadata" not in create_call                      # точный токен: не --metadata-options/-from-file
+    mfi = create_call[create_call.index("--metadata-from-file") + 1]
+    key, ud_path = mfi.split("=", 1)
+    assert key == "user-data"                       # многострочный cloud-init — только из файла (PR #25)
+    assert not Path(ud_path).exists()               # временный файл удалён после успешного create
+    ud = cloud["user_data"]
+    key = (tmp_path / "task_vm.pub").read_text().strip()
+    assert ud == mod.user_data(key)                   # cloud-config без секретов, публичный ключ целиком
+    assert "#cloud-config" in ud and "ssh_authorized_keys" in ud and key in ud
+    assert "\n" in ud                                # многострочность сохранилась (обрезания по newline нет)
+    assert cloud["user_data_mode"] == 0o600         # права tempfile 600 на момент вызова yc
     lab = dict(kv.split("=", 1) for kv in create_call[create_call.index("--labels") + 1].split(","))
     assert lab == {"lab": "assignment", "assignment_id": AID, "vm_deadline": str(DEADLINE)}
     assert "service-account-id" not in s and "service-account-name" not in s
@@ -308,6 +334,26 @@ def test_create_success_and_idempotent(monkeypatch, tmp_path, capsys):
     assert cli(mod, "create", AID, str(DEADLINE)) == 0
     assert not changing(cloud, n)
     assert shown(capsys).splitlines()[-1] == f"{AID}: уже ready — без действий"
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_metadata_from_file_removed_after_failed_create(monkeypatch, tmp_path, capsys):
+    """Регрессия PR #25 (облачный блок): многострочный user-data передаётся только --metadata-from-file
+    из tempfile 600; файл удаляется в finally и при отказе Create (квота/ResourceExhausted → failed).
+    Fake читает содержимое с диска во время вызова — возврат --metadata роняет fake и все create-тесты."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    cloud["zones_fail"] = {"ru-central1-a", "ru-central1-d"}   # обе зоны: Create падает сразу
+    assert code_of(lambda: cli(mod, "create", AID, str(DEADLINE))) == 1
+    create_calls = [c for c in cloud["calls"] if c[1:4] == ["compute", "instance", "create"]]
+    assert len(create_calls) == 2                       # основная и запасная зона, обе — с файлом
+    for c in create_calls:
+        mfi = c[c.index("--metadata-from-file") + 1]
+        ud_path = mfi.split("=", 1)[1]
+        assert mfi.split("=", 1)[0] == "user-data" and "\n" not in mfi
+        assert not Path(ud_path).exists()               # tempfile удалён и после ошибки (finally)
+    assert cloud["user_data"].startswith("#cloud-config\n")
+    assert cloud["user_data_mode"] == 0o600
+    assert state(tmp_path)["status"] == "failed"
     assert_safe(shown(capsys), tmp_path)
 
 

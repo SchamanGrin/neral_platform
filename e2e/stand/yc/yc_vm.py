@@ -405,18 +405,34 @@ def create_request(runner, home: Path, cfg: dict, aid: str, deadline: int, zone:
     или пустой/не-объект ответ → unknown, повторного Create нет."""
     img = image_id(runner, home)
     ids = net_ids(runner, home, cfg, zone)
-    op = yc(runner, home, "compute", "instance", "create", name,
-            "--folder-id", cfg["folder"],
-            "--zone", zone,
-            "--platform", PLATFORM,
-            "--cores", str(CORES), "--core-fraction", str(CORE_FRACTION), "--memory", str(MEMORY),
-            "--preemptible",
-            "--create-boot-disk", f"type=network-ssd,size={DISK_GB},image-id={img},auto-delete=true",
-            "--network-interface", f"subnet-id={ids['subnet']},security-group-ids={ids['sg']},nat-ip-version=ipv4",
-            "--metadata", f"user-data={user_data(pubkey)}",
-            "--metadata-options", ",".join(f"{k}={v}" for k, v in MO_OPTS.items()),
-            "--labels", f"lab={LABEL_LAB},assignment_id={aid},vm_deadline={deadline}",
-            "--async")
+    # многострочный cloud-init передаётся файлом (mode 600, tempfile.MKSTemp): `--metadata user-data=<text>`
+    # обрезается yc-парсером по первой newline (PR #25) — гость получал empty cloud config без ssh-ключей
+    fd, ud_path = tempfile.mkstemp(prefix="a3-user-data-", suffix=".yml")
+    ud_file = None
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as ud_file:
+            ud_file.write(user_data(pubkey))
+        os.chmod(ud_path, 0o600)   # до запуска подпроцесса: ключ ВМ заданий из файла рядом со скриптом
+        op = yc(runner, home, "compute", "instance", "create", name,
+                "--folder-id", cfg["folder"],
+                "--zone", zone,
+                "--platform", PLATFORM,
+                "--cores", str(CORES), "--core-fraction", str(CORE_FRACTION), "--memory", str(MEMORY),
+                "--preemptible",
+                "--create-boot-disk", f"type=network-ssd,size={DISK_GB},image-id={img},auto-delete=true",
+                "--network-interface", f"subnet-id={ids['subnet']},security-group-ids={ids['sg']},nat-ip-version=ipv4",
+                "--metadata-from-file", f"user-data={ud_path}",
+                "--metadata-options", ",".join(f"{k}={v}" for k, v in MO_OPTS.items()),
+                "--labels", f"lab={LABEL_LAB},assignment_id={aid},vm_deadline={deadline}",
+                "--async")
+    finally:
+        # файл ключей удалён сразу после вызова yc (успех/ошибка/таймаут): путь существует в /tmp только во время create
+        if ud_file is not None and not ud_file.closed:
+            ud_file.close()
+        try:
+            os.unlink(ud_path)
+        except FileNotFoundError:
+            pass
     # пустой/повреждённый/не-объект ответ — идентификаторов нет: сохраняется известное, исход unknown
     resp = op if isinstance(op, dict) else {}
     md = resp.get("metadata")
