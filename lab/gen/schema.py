@@ -3,8 +3,8 @@
 Единый источник истины для генератора, manifest, проверок и загрузчика: здесь
 заданы порядок и типы колонок (они же — порядок CSV-колонок), собранный из них
 DDL и разбор значений CSV в типы Python для clickhouse-driver. Имена и схемы
-фиксированы для всех seed (открытых и скрытых); менять их можно только вместе
-с lab/docs/case.md и версией генератора.
+фиксированы для всех seed (скрытых seed в кейсе нет, ADR-040); менять их можно только вместе
+с lab/docs/case.md, lab/docs/dataset.md и версией генератора.
 """
 
 from datetime import date, datetime
@@ -102,7 +102,7 @@ GRAIN = {
 
 
 def report_check(name: str, cols: list[str], rows: list[list[str]]) -> list[list[str]]:
-    """Строки CSV с дубликатами ключа (cols) для открытой проверки verify."""
+    """Строки CSV с дубликатами ключа (cols) для проверок verify."""
     idx = [TABLES[name].index(c) for c in cols]
     seen = set()
     dup = []

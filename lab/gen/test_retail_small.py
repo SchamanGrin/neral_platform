@@ -57,10 +57,37 @@ class GeneratorTest(unittest.TestCase):
                 self.assertGreater(a["untracked_campaign_orders"], 0, "нет заказов без кампании")
                 self.assertGreater(a["ad_duplicate_grain_rows"], 0, "нет дублей грейна рекламы")
                 self.assertGreater(a["typo_ad_channels"], 0, "в рекламе нет «опечатанных» каналов")
+                self.assertGreater(a["unlinked_refunds"], 0, "нет возвратов с разорванной ссылкой")
                 self.assertGreater(a["cancelled_orders"], 0, "нет отменённых заказов")
                 # реклама покрывает не все кампании заказов (органика без рекламы)
                 ads = {r[2] for r in generator.generate(seed)["raw_ad_spend"]}
                 self.assertNotIn(generator.UNTRACKED_CAMPAIGN, ads)
+
+    def test_unlinked_refunds_counted_in_both_representations(self):
+        """Разорванная ссылка возврата в памяти generate — None, в CSV — пустая
+        строка (NULL); счётчик anomalies должен находить оба представления,
+        а не только одно из них."""
+        for seed in (1, 42):
+            with self.subTest(seed=seed):
+                tables = generator.generate(seed)
+                refunds = tables["raw_refund"]
+                none_n = sum(1 for r in refunds if r[1] is None)
+                self.assertGreater(none_n, 0, "generate не дал разорванных ссылок (None)")
+                a = generator.anomalies(tables)
+                self.assertEqual(a["unlinked_refunds"], none_n)
+                # CSV-представление того же набора: пустая строка вместо NULL,
+                # без литерала «None»; счётчик по строкам CSV совпадает
+                with tempfile.TemporaryDirectory() as tmp:
+                    out = Path(tmp) / "ds"
+                    generator.write_dataset(tables, out, seed)
+                    csv_rows = read_tables(out)["raw_refund"]
+                    self.assertTrue(all(r[1] != "None" for r in csv_rows))
+                    self.assertEqual(sum(1 for r in csv_rows if r[1] == ""), none_n)
+                    csv_tables = dict(tables)
+                    csv_tables["raw_refund"] = csv_rows
+                    self.assertEqual(
+                        generator.anomalies(csv_tables)["unlinked_refunds"], none_n,
+                    )
 
 
 class ManifestTest(unittest.TestCase):

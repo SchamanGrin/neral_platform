@@ -11,7 +11,6 @@ import csv
 import hashlib
 import json
 import random
-from collections import defaultdict
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
@@ -111,7 +110,6 @@ def generate(seed: int) -> dict[str, list[list]]:
     payments = []
     refunds = []
     ad_spend = []
-    refunds_by_order: dict[int, list[list]] = defaultdict(list)
 
     # каналы с «опечаткой» cshop: фиксированное подмножество на seed — несогласованные
     # названия каналов в заказах и рекламе (данные канала делятся между двумя именами)
@@ -180,7 +178,6 @@ def generate(seed: int) -> dict[str, list[list]]:
                     rng.choice(REFUND_REASONS),
                 ]
                 refunds.append(refund)
-                refunds_by_order[order_id].append(refund)
 
         if status == "completed":
             paid_ts = completed_ts + rng.randint(0, PAYMENT_DELAY_MAX_S)
@@ -250,7 +247,7 @@ def anomalies(tables: dict[str, list[list]]) -> dict[str, int]:
         "untracked_campaign_orders": sum(1 for r in tables["raw_order"] if r[3] == UNTRACKED_CAMPAIGN),
         "ad_duplicate_grain_rows": dup_ad,
         "typo_ad_channels": sum(1 for c in ad_channels if c.startswith("c")),
-        "unlinked_refunds": sum(1 for r in tables["raw_refund"] if r[1] == ""),
+        "unlinked_refunds": sum(1 for r in tables["raw_refund"] if r[1] in ("", None)),
         "cancelled_orders": sum(1 for r in tables["raw_order"] if r[4] == "cancelled"),
     }
 
