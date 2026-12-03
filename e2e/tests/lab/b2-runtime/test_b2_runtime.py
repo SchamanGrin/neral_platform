@@ -1,0 +1,167 @@
+"""Интеграционная проверка платформенного runtime BI Lab на временной ВМ стенда A2 (B2, neral_platform#9).
+
+Проверяется техническая работоспособность среды — без эталона и предметных чисел: фиксированный raw
+читается, произвольный безопасный SQL выполняется, результат работы сохраняется в рабочей таблице,
+перезапуск и повторный `up` его сохраняют, явный `reset-raw --yes` восстанавливает raw и не трогает
+рабочую таблицу, без `--yes` — только предупреждение, предлагаемые инструменты (dbt, Airflow за
+basic-auth Caddy) доступны, секреты не попадают в вывод команд. Один последовательный сценарий
+(состояние — стек), поэтому один тест со шагами. Запуск — только на ВМ стенда через
+`stand.sh run/test --task b2-runtime --repo lab=<ветка>` (маркер cloud): локально Docker запрещён.
+Пути: `LAB_REPO` (стенд или окружение; по умолчанию `<e2e>/../lab`), состояние — во временном каталоге
+теста, после теста стек уничтожается (`destroy --yes`), отказ cleanup виден.
+"""
+
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.cloud
+
+E2E = Path(os.environ.get("E2E_REPO", Path(__file__).resolve().parents[3]))
+LAB = Path(os.environ.get("LAB_REPO", E2E.parent / "lab"))
+RUNTIME = LAB / "runtime"
+RAW_TABLES = ("raw_customer", "raw_product", "raw_order", "raw_order_item", "raw_payment", "raw_refund", "raw_ad_spend")
+# технический пример: рабочая таблица — в отдельной базе, без бизнес-расчёта
+WORK_DB, WORK_TABLE = "work", "tech_check"
+
+
+class Runtime:
+    """Обёртка lab.sh: команды с временным state; вывод команд пишется в журнал (без секретов)."""
+
+    def __init__(self, state: Path, log: Path):
+        self.state, self.log = state, log
+        self.env: dict = {}
+        self.page_password = ""
+        self.secrets: list[str] = []
+
+    def run(self, *args, check=True, timeout=900):
+        p = subprocess.run(["bash", str(RUNTIME / "lab.sh"), *args], env={**os.environ, "LAB_STATE": str(self.state)},
+                           capture_output=True, text=True, timeout=timeout)
+        with self.log.open("a", encoding="utf-8") as f:
+            f.write(f"$ lab.sh {' '.join(args)}\n{p.stdout}{p.stderr}\n")
+        if check:
+            assert p.returncode == 0, f"lab.sh {args}: код {p.returncode}\n{p.stdout}\n{p.stderr}"
+        return p
+
+    def read_env(self):
+        env = dict(l.split("=", 1) for l in (self.state / ".env").read_text().splitlines()
+                   if l and not l.startswith("#") and "=" in l)
+        self.page_password = (self.state / "page-password").read_text().strip()
+        self.secrets = [v for k, v in env.items() if v and not k.endswith(("_IMAGE", "USERNAME", "AUTH_USER", "AUTH_HASH"))]
+        self.secrets.append(self.page_password)
+        self.env = env
+        return env
+
+    def _basic(self):
+        return "Basic " + base64.b64encode(f"{self.env['LAB_BASIC_AUTH_USER']}:{self.page_password}".encode()).decode()
+
+    def ch_http(self, sql: str, fmt: str = "JSONCompact"):
+        """ClickHouse HTTP так, как его видит кандидат: через Caddy (:8080) с basic-auth и реквизитами из .env."""
+        req = urllib.request.Request(
+            f"http://127.0.0.1:8080/clickhouse/?default_format={fmt}", data=sql.encode(), method="POST",
+            headers={"Authorization": self._basic(), "X-ClickHouse-User": "candidate",
+                     "X-ClickHouse-Key": self.env["CLICKHOUSE_CANDIDATE_PASSWORD"], "X-ClickHouse-Database": "retail"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return r.status, r.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    def scalar(self, sql: str):
+        rc, body = self.ch_http(sql)
+        assert rc == 200, f"{sql}: HTTP {rc}\n{body}"
+        return json.loads(body)["data"][0][0]
+
+
+def _http(url: str, headers: dict | None = None):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers or {}), timeout=60) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def test_runtime_scenario_on_vm():
+    if not shutil.which("docker"):
+        pytest.skip("нет docker — проверка только на ВМ стенда")
+    assert (RUNTIME / "lab.sh").exists(), f"нет {RUNTIME / 'lab.sh'}: LAB_REPO={LAB}"
+    tmp = Path(tempfile.mkdtemp(prefix="b2-runtime-"))
+    rt = Runtime(tmp / "state", tmp / "lab.log")
+    try:
+        # 1. init → start → health: state вне git (0600), датасет seed 42, сервисы работают
+        rt.run("init")
+        rt.read_env()
+        assert (rt.state / ".env").stat().st_mode & 0o777 == 0o600
+        assert (rt.state / "page-password").stat().st_mode & 0o777 == 0o600
+        manifest = json.loads((rt.state / "dataset" / "manifest.json").read_text())
+        assert manifest["seed"] == 42
+        rt.run("start")
+        rt.run("health")
+        status = rt.run("status").stdout
+        for svc in ("clickhouse", "postgres", "airflow-webserver", "airflow-scheduler", "caddy"):
+            assert re.search(rf"\b{svc}\b", status), f"{svc} нет в status:\n{status}"
+
+        # 2. фиксированный raw: до загрузки пуст, после reset-raw --yes — счётчики по manifest, читается кандидатом
+        assert rt.scalar("SELECT count() FROM retail.raw_order") == 0, "до загрузки raw не пуст"
+        rt.run("reset-raw", "--yes")
+        for t in RAW_TABLES:
+            assert rt.scalar(f"SELECT count() FROM retail.{t}") == manifest["tables"][t]["rows"], t
+
+        # 3. произвольный безопасный SQL и сохранение результата в рабочей таблице (отдельная база)
+        assert rt.scalar("SELECT 1 + 1") == 2
+        for stmt in (f"CREATE DATABASE IF NOT EXISTS {WORK_DB}",
+                     f"CREATE TABLE IF NOT EXISTS {WORK_DB}.{WORK_TABLE} (n UInt8) ENGINE = MergeTree ORDER BY n",
+                     f"INSERT INTO {WORK_DB}.{WORK_TABLE} SELECT number FROM numbers(5)"):
+            rc, body = rt.ch_http(stmt)
+            assert rc == 200, f"{stmt}: HTTP {rc}\n{body}"
+        assert rt.scalar(f"SELECT count() FROM {WORK_DB}.{WORK_TABLE}") == 5
+
+        # 4. restart и повторный up сохраняют данные
+        rt.run("restart")
+        rt.run("health")
+        rt.run("start")
+        assert rt.scalar(f"SELECT count() FROM {WORK_DB}.{WORK_TABLE}") == 5
+        assert rt.scalar("SELECT count() FROM retail.raw_order") == manifest["tables"]["raw_order"]["rows"]
+
+        # 5. порча raw кандидатом; reset-raw без --yes — только предупреждение, raw не тронут
+        rc, body = rt.ch_http("INSERT INTO retail.raw_order SELECT * FROM retail.raw_order LIMIT 1")
+        assert rc == 200, body
+        broken = rt.scalar("SELECT count() FROM retail.raw_order")
+        assert broken == manifest["tables"]["raw_order"]["rows"] + 1
+        p = rt.run("reset-raw", check=False)
+        assert p.returncode == 2 and "ВНИМАНИЕ" in p.stdout and "--yes" in p.stdout, p.stdout
+        assert rt.scalar("SELECT count() FROM retail.raw_order") == broken, "без --yes raw изменён"
+        # с --yes: raw восстановлен, рабочая таблица сохранена
+        rt.run("reset-raw", "--yes")
+        assert rt.scalar("SELECT count() FROM retail.raw_order") == manifest["tables"]["raw_order"]["rows"]
+        assert rt.scalar(f"SELECT count() FROM {WORK_DB}.{WORK_TABLE}") == 5, "рабочая таблица потеряна"
+
+        # 6. предлагаемые инструменты: dbt подключается по профилю платформы; Airflow за basic-auth
+        p = rt.run("dbt", "debug")
+        assert re.search(r"Connection test:\s*\[OK\]", p.stdout, re.I), p.stdout
+        code, _ = _http("http://127.0.0.1:8081/airflow/login")
+        assert code == 401, f"Airflow без basic-auth: HTTP {code}"
+        code, body = _http("http://127.0.0.1:8081/airflow/login", {"Authorization": rt._basic()})
+        assert code == 200 and b"Airflow" in body, f"Airflow с basic-auth: HTTP {code}"
+        code, _ = _http("http://127.0.0.1:8080/")
+        assert code == 401, f"корень Caddy без basic-auth: HTTP {code}"
+        code, _ = _http("http://127.0.0.1:8080/", {"Authorization": rt._basic()})
+        assert code == 404, f"страница задания (C1) ещё нет — ожидался 404, got {code}"
+
+        # 7. секреты не попадают в вывод команд
+        text = rt.log.read_text(encoding="utf-8")
+        leaked = [i for i, s in enumerate(rt.secrets) if s in text]
+        assert not leaked, f"в выводе команд {len(leaked)} секрет(ов) (индексы {leaked}; значения не печатаются)"
+    finally:
+        p = rt.run("destroy", "--yes", check=False)
+        shutil.rmtree(tmp, ignore_errors=True)
+        assert p.returncode == 0, f"cleanup: destroy вернул {p.returncode}\n{p.stdout}\n{p.stderr}"

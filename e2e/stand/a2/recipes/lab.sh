@@ -1,8 +1,25 @@
 # shellcheck shell=bash
-# Рецепт стенда для BI Lab (`lab/` монорепо): реализация не начата (только документы) — своего Makefile, Dockerfile
-# и проверок нет. Функций build и check нет: шаг build пропускается (`build skip`), проверки — `check skip`.
-# Когда у проекта появятся сборка и проверки — добавить их здесь, как в reports/gw/demo.
-# Тестам задачи (tests/lab/<задача>) достаточно путей проектов, которые задаёт стенд (test_env в remote.sh).
+# Рецепт стенда для BI Lab (`lab/` монорепо). Функции вызываются в рабочем дереве проекта на ВМ (lab/).
+# Платформенный runtime (B2): образы собираются на ВМ стенда, не на машине разработчика; проверки —
+# только stdlib (unittest), без Docker и сети. Паролей и state здесь нет — тесты создают их во временном
+# каталоге и удаляют (lab.sh destroy --yes); отказ cleanup виден в результате теста.
 
-# каталог регрессии lab в e2e (R17); пока тестов нет — run без --regression пропустит его со строкой skip
+# каталог регрессии lab в e2e (тесты B2 — tests/lab/b2-runtime)
 REG_DIR=tests/lab
+
+build() {
+  # платформенные образы ВМ задания: загрузчик raw (B1 + clickhouse-driver) и dbt (dbt-core + dbt-clickhouse).
+  # Сторонние образы compose (clickhouse, postgres, airflow, caddy) тянет шаг `pull` стенда по images.py.
+  docker build -q -t "$(sed -n 's/^DBT_IMAGE=//p' runtime/.env.example)" -f runtime/images/Dockerfile.dbt .
+  docker build -q -t neral-lab/loader:1 -f runtime/images/Dockerfile.loader .
+}
+
+check() {
+  # тесты внутренней логики рядом с кодом: данные/загрузчик B1 и команды/конфиги runtime B2
+  (cd gen && python3 -m unittest test_retail_small) && (cd runtime && python3 -m unittest test_runtime)
+}
+
+# переменные окружения тестов: путь проекта (в монорепо тесты идут из e2e ветки, lab — соседний каталог)
+test_env_vars() {
+  echo "LAB_REPO=$PWD"
+}

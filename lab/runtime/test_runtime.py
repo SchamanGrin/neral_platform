@@ -8,9 +8,11 @@
 """
 
 import os
+import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -59,18 +61,27 @@ class ComposeTest(unittest.TestCase):
             self.assertEqual(COMPOSE["services"][name]["restart"], "unless-stopped", name)
 
     def test_images_pinned_by_tag_without_latest(self):
+        """`image: ${VAR:-имя:тег}`: default в compose совпадает с .env.example — версия закреплена в одном
+        значении, а default нужен стенду (images.py тянет образы только с разрешённой подстановкой)."""
         env = dict(
             line.split("=", 1)
             for line in (HERE / ".env.example").read_text(encoding="utf-8").splitlines()
             if line and not line.startswith("#") and "=" in line
         )
         for name, svc in COMPOSE["services"].items():
-            ref = svc["image"]
-            self.assertTrue(ref.startswith("${"), f"{name}: образ не через переменную: {ref}")
-            var = ref[2:-1]
-            self.assertIn(var, env, f"{name}: {var} нет в .env.example")
-            tag = env[var].rsplit(":", 1)[-1]
-            self.assertNotIn(tag, ("latest", ""), f"{name}: тег не закреплён ({env[var]})")
+            m = re.fullmatch(r"\$\{([A-Z_]+):-([^}]+)\}", svc["image"])
+            self.assertTrue(m, f"{name}: образ не вида ${{VAR:-имя:тег}}: {svc['image']}")
+            var, default = m.groups()
+            self.assertEqual(env.get(var), default, f"{name}: default compose и .env.example расходятся")
+            tag = default.rsplit(":", 1)[-1]
+            self.assertNotIn(tag, ("latest", ""), f"{name}: тег не закреплён ({default})")
+        # сторонние образы находит images.py стенда (шаг pull) — иначе их скачал бы compose при старте
+        images_py = HERE.parents[1] / "e2e" / "stand" / "a2" / "remote" / "images.py"
+        if images_py.exists():
+            scanned = subprocess.run([sys.executable, "-I", str(images_py), str(HERE)],
+                                     capture_output=True, text=True, check=True).stdout.split()
+            external = {env[v] for v in env if v.endswith("_IMAGE") and not env[v].startswith("neral-lab/")}
+            self.assertTrue(external <= set(scanned), f"стенд не найдёт образы: {external - set(scanned)}")
 
     def test_secrets_only_via_env_file_never_in_compose(self):
         text = (HERE / "compose.yml").read_text(encoding="utf-8")

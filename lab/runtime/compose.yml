@@ -4,8 +4,8 @@
 # Кандидат не видит этот файл, Docker и compose; сервисы доступны ему только через Caddy
 # (/airflow и ClickHouse HTTP) по реквизитам со страницы задания.
 #
-# Правила: образы закреплены по тегу через переменные (значения — в .env, который создаёт
-# `lab.sh init` в state вне git; digest можно закрепить там же); ни у одного контейнера нет
+# Правила: образы закреплены по тегу — defaults в `image:` совпадают с .env.example (проверяет тест),
+# digest можно закрепить в .env, который создаёт `lab.sh init` в state вне git; ни у одного контейнера нет
 # privileged, docker socket, host network и повышенных capabilities; всё состояние — в именованных
 # томах, поэтому повторный `up` и рестарт ВМ данные сохраняют. Код решения (DAG, dbt) исполняется
 # от пользователя платформенных образов (non-root), в контейнерах без доступа к хосту.
@@ -37,7 +37,7 @@ x-airflow-env: &airflow-env
 
 services:
   clickhouse:
-    image: ${CLICKHOUSE_IMAGE}
+    image: ${CLICKHOUSE_IMAGE:-clickhouse/clickhouse-server:24.8}
     restart: unless-stopped
     env_file: .env
     volumes:
@@ -54,7 +54,7 @@ services:
     <<: *limits
 
   postgres:
-    image: ${POSTGRES_IMAGE}
+    image: ${POSTGRES_IMAGE:-postgres:16}
     restart: unless-stopped
     env_file: .env
     environment:
@@ -72,7 +72,7 @@ services:
 
   airflow-init:
     # разовая миграция БД и создание пользователя Airflow; повторный up безвреден
-    image: ${AIRFLOW_IMAGE}
+    image: ${AIRFLOW_IMAGE:-apache/airflow:2.9.3-python3.11}
     restart: "no"
     env_file: .env
     depends_on:
@@ -86,7 +86,7 @@ services:
     <<: *limits
 
   airflow-webserver:
-    image: ${AIRFLOW_IMAGE}
+    image: ${AIRFLOW_IMAGE:-apache/airflow:2.9.3-python3.11}
     restart: unless-stopped
     env_file: .env
     depends_on:
@@ -94,10 +94,16 @@ services:
         condition: service_completed_successfully
     environment: *airflow-env
     command: webserver
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health | grep -q healthy"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
     <<: *limits
 
   airflow-scheduler:
-    image: ${AIRFLOW_IMAGE}
+    image: ${AIRFLOW_IMAGE:-apache/airflow:2.9.3-python3.11}
     restart: unless-stopped
     env_file: .env
     depends_on:
@@ -112,7 +118,7 @@ services:
   dbt:
     # инструмент-предложение: dbt Core + dbt-clickhouse; не работает постоянно — его запускает
     # DAG кандидата (BashOperator) или `lab.sh dbt -- <args>`; проект кандидата — том solution
-    image: ${DBT_IMAGE}
+    image: ${DBT_IMAGE:-neral-lab/dbt:1.8.4}
     restart: "no"
     profiles: [tools]
     env_file: .env
@@ -125,7 +131,7 @@ services:
     <<: *limits
 
   caddy:
-    image: ${CADDY_IMAGE}
+    image: ${CADDY_IMAGE:-caddy:2.8}
     restart: unless-stopped
     env_file: .env
     ports:
