@@ -3,9 +3,10 @@ Description=Neral yc reaper: один проход reaper ВМ заданий Sa
 
 [Service]
 Type=oneshot
-# Реквизиты и пути — только через EnvironmentFile (вне git, 600). Хук адреса и лимит ВМ — по желанию:
+# Реквизиты и пути — только через EnvironmentFile (вне git, 600). Хук адреса, лимит ВМ и порог серии — по желанию:
 #Environment=YC_REAPER_IP_HOOK=
 #Environment=YC_VM_MAX_INSTANCES=3
+#Environment=YC_REAPER_MAX_STOPPED_STREAK=10
 EnvironmentFile=/etc/neral-yc-reaper.env
 # Команды A3 и reaper знают, где лежат скрипты: рабочий каталог — e2e/stand/yc на lab-ctl.
 WorkingDirectory=/opt/neral/e2e/stand/yc
