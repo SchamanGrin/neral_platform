@@ -350,7 +350,7 @@ def op_error(op: dict) -> tuple[str, bool] | None:
 def public_ip(vm: dict) -> str | None:
     """Динамический one_to_one_nat IPv4 из первого интерфейса; в вывод не печатается — только в state."""
     for iface in vm.get("network_interfaces") or []:
-        nat = iface.get("primary_address", {}).get("one_to_one_nat") or {}
+        nat = iface.get("primary_v4_address", {}).get("one_to_one_nat") or {}
         addr = nat.get("address")
         if addr:
             return addr

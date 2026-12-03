@@ -29,6 +29,8 @@
   ошибка записи state не глотается; вывод не содержит адресов, ID, путей и сырого stderr;
 - регрессия PR #25 (облачный блок): `yc operation get <OPERATION-ID>` — позиционный аргумент yc 1.29.0,
   fake-CLI отвергает флаг `--id`, как реальный yc (в отличие от `compute instance get --id`);
+- регрессия PR #25 (облако): публичный адрес читается из `primary_v4_address.one_to_one_nat` — форма
+  реального API YC (не `primary_address`); без NAT — None; интерфейс без NAT в fake повторяет её же структуру;
 - `--help` и разбор аргументов — до inventory/облака (завершается 0 без ключей); assignment_id —
   ограничения имени ВМ YC (lowercase [a-z0-9-], длина с префиксом task- до 63).
 """
@@ -92,7 +94,7 @@ def load_vm(monkeypatch, tmp_path, keymod="a3_yc_vm"):
 
     def new_vm(a, name, zone, img):
         cloud["seq"] += 1
-        iface = {"index": "0", "subnet_id": subnets[zone], "primary_address": {"one_to_one_nat": {"address": PUB1}}}
+        iface = {"index": "0", "subnet_id": subnets[zone], "primary_v4_address": {"address": "10.128.0.10", "one_to_one_nat": {"address": PUB1, "ip_version": "IPV4"}}}
         return {"id": f"vm{cloud['seq']}", "name": name, "folder_id": FOLDER, "zone_id": zone,
                 "status": "RUNNING", "created_at": "2026-12-02T12:00:00Z", "labels": labels(a),
                 "boot_disk": {"auto_delete": True, "disk_id": f"d{cloud['seq']}"},
@@ -171,7 +173,7 @@ def load_vm(monkeypatch, tmp_path, keymod="a3_yc_vm"):
             if cloud["break_after"] == "start":
                 return "GARBAGE-NOT-JSON"
             v["status"] = "RUNNING"
-            v["network_interfaces"][0]["primary_address"]["one_to_one_nat"]["address"] = PUB2
+            v["network_interfaces"][0]["primary_v4_address"]["one_to_one_nat"]["address"] = PUB2
             op = {"id": f"op{cloud['seq'] + 1000}", "done": True}
             if cloud["op_err"] == "start":
                 # операция start завершилась ошибкой (числовой код 8): ВМ осталась STOPPED
@@ -220,7 +222,7 @@ def cli(mod, *argv):
 
 def fakevm(id, name, zone="ru-central1-a", status="RUNNING", labels=None, ip=None, folder=FOLDER):
     """ВМ для ручной раскладки каталога (усыновление/чужие ВМ): folder_id — как настоящий GET."""
-    ni = [{"primary_address": {"one_to_one_nat": {"address": ip}}} if ip else {}]
+    ni = [{"primary_v4_address": {"address": "10.128.0.10", "one_to_one_nat": {"address": ip, "ip_version": "IPV4"}}} if ip else {}]
     return {"id": id, "name": name, "folder_id": folder, "zone_id": zone, "status": status,
             "created_at": "2026-12-02T12:00:00Z", "labels": labels or {}, "network_interfaces": ni}
 
@@ -701,7 +703,7 @@ def test_start_rereads_address(monkeypatch, tmp_path, capsys):
     assert cli(mod, "create", AID, str(DEADLINE)) == 0
     v = next(iter(cloud["vms"].values()))
     v["status"] = "STOPPED"                                  # прерывание прерываемой ВМ
-    v["network_interfaces"][0]["primary_address"]["one_to_one_nat"] = {}
+    v["network_interfaces"][0]["primary_v4_address"]["one_to_one_nat"] = {}
     assert cli(mod, "start", AID) == 0
     st = state(tmp_path)
     assert st["status"] == "ready" and st["public_ip"] == PUB2       # новый адрес — в state, не в вывод
@@ -910,6 +912,29 @@ def test_destroy_async_error_category_reported(monkeypatch, tmp_path, capsys):
     cloud["op_err"] = None
     assert cli(mod, "destroy", AID) == 0
     assert state(tmp_path)["status"] == "destroyed" and not cloud["vms"]
+
+
+# --- public_ip: разбор реального ответа API (регрессия PR #25: primary_v4_address, не primary_address)
+def test_public_ip_reads_nat_from_primary_v4_address(monkeypatch, tmp_path):
+    mod, _ = load_vm(monkeypatch, tmp_path)
+    # реалистичный ответ API YC: приватальный address + one_to_one_nat с публичным адресом;
+    # оба адреса синтетические (10/8 RFC 1918 — приватный, 192.0.2/24 RFC 5737 — документация), не реальные
+    vm = {"network_interfaces": [{"index": "0", "subnet_id": "sn-a",
+                                  "primary_v4_address": {"address": "10.128.0.10",
+                                                         "one_to_one_nat": {"address": "192.0.2.30",
+                                                                            "ip_version": "IPV4"}}}]}
+    assert mod.public_ip(vm) == "192.0.2.30"          # именно NAT-адрес, не приватальный 10.x
+
+
+def test_public_ip_without_nat_is_none(monkeypatch, tmp_path):
+    mod, _ = load_vm(monkeypatch, tmp_path)
+    iface = {"index": "0", "subnet_id": "sn-a",
+             "primary_v4_address": {"address": "10.128.0.10", "one_to_one_nat": {}}}
+    assert mod.public_ip({"network_interfaces": [iface]}) is None   # NAT пустой — только приватальный адрес
+    del iface["primary_v4_address"]["one_to_one_nat"]
+    assert mod.public_ip({"network_interfaces": [iface]}) is None   # NAT отсутствует
+    assert mod.public_ip({"network_interfaces": []}) is None
+    assert mod.public_ip({}) is None
 
 
 # --- status / list
