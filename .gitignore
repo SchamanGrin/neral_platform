@@ -1,5 +1,7 @@
 .env
 *.log
+__pycache__/
+*.pyc
 review.md
 prompt.md
 
