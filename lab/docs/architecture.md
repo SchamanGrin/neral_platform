@@ -4,7 +4,7 @@
 
 ## Место в Neral Platform
 
-BI Lab отвечает за предметный жизненный цикл задания, а не за универсальное управление инфраструктурой. `devops/` — облако, сети, паспорта машин; `e2e/` — стенд `e2e/stand/a2` и проверки; `demo/` — сценарии и генераторы; `lab/` — Gitea, шаблоны, платформенный runtime задания, эталоны, методика и результаты. Контракт границы: [Sandbox](sandbox.md).
+BI Lab отвечает за предметный жизненный цикл задания, а не за универсальное управление инфраструктурой. `devops/` — облако, сети, паспорта машин; `e2e/` — стенд `e2e/stand/a2` и проверки; `demo/` — сценарии и генераторы; `lab/` — задания, шаблоны, платформенный runtime задания, методика и результаты. Контракт границы: [Sandbox](sandbox.md).
 
 Lifecycle ВМ — клиент поверх API Яндекс Облака с командами `a2.py` (для Trusted-стенда A2 `a2.py` сохраняется); provisioning не копируется в `lab/`, стенд целиком не переписывается.
 
@@ -68,7 +68,7 @@ Gitea: org assignments, локальные аккаунты кандидатов
 
 Состояния: provisioning → ready → deploying → ready/deploy_failed → finishing → archived → destroyed; provision_failed и cleanup_failed сохраняют идентификаторы ресурсов. Идентификатор задания связывает кандидата (псевдоним), репозиторий, ВМ, сроки, версию шаблона, seed, deployed SHA и отчёты.
 
-CLI: `lab create --candidate ID --template retail --role fullstack --level middle --duration 72h`; `lab list/status/deploy/evaluate/report/finish/destroy`. `finish`: блок деплоя → отзыв записи → финальная оценка → архив → удаление ВМ. Пароль страницы задания записывается в файл 600 на `lab-ctl`, владелец передаёт его кандидату сам.
+CLI: `lab create --candidate ID --template retail --role fullstack --level middle --duration 72h`; `lab list/status/deploy/report/finish/destroy`. `finish`: блок деплоя → отзыв записи → фиксация сдачи (сданный SHA и отдельно deployed SHA) → архив вне ВМ → удаление ВМ; повтор безопасен. Ручной разбор и защита у интервьюера — вне lifecycle: отсутствие интервьюера не задерживает удаление ВМ и архивирование (C4, [neral_platform#14](https://github.com/SchamanGrin/neral_platform/issues/14)). Предметного evaluator и автоматических предметных баллов нет (ADR-040). Пароль страницы задания записывается в файл 600 на `lab-ctl`, владелец передаёт его кандидату сам.
 
 ## Деплой
 
@@ -80,14 +80,13 @@ CLI: `lab create --candidate ID --template retail --role fullstack --level middl
 
 ## Структура (план)
 
-- `lab/runtime/` — платформа ВМ задания: compose, Dockerfile'ы, конфиги ClickHouse/Airflow/Caddy, загрузка и пересчёт.
-- `lab/reference/` — примеры-образцы слоёв (не эталон с «правильными числами»; предметных эталонов нет, ADR-040).
+- `lab/runtime/` — платформа ВМ задания: compose, Dockerfile'ы, конфиги ClickHouse/Airflow/Caddy, загрузка данных и пересчёт.
 - `lab/template/` — шаблон кандидата; `lab/private/` — закрытые проверки (структура).
 - `lab/scripts/` — provision, deploy, gitea_api, build_template; `lab/gitea/` — compose и README Gitea.
 - `lab/docs/experiments/` — отчёты опытов.
 - Lifecycle и reaper — клиент Яндекс Облака рядом с `e2e/stand/a2/` (точное место — задача A3); паспорта машин и каталога — `devops/servers/{lab-ctl,neral-sanbox}/`.
 
-Шаблон кандидата: `README.md`, `AGENTS.md`, `assignment.yaml`, `airflow/dags/`, `dbt/models/{staging,core,marts}/`, `dbt/tests/`, `bi/`, открытые проверки `tests/`. Без `docker-compose.yml`: кандидат работает со своей ВМ через страницу задания, локальный стек не нужен. Конфигурация платформы и секреты в шаблон не попадают.
+Шаблон кандидата: `README.md`, `AGENTS.md`, `assignment.yaml`, `airflow/dags/`, `dbt/models/{staging,core,marts}/`, `dbt/tests/`, `bi/`, открытые проверки `tests/`. Без `docker-compose.yml`: кандидат работает со своей ВМ через страницу задания, локальный стек не нужен. Конфигурация платформы, секреты и приватные памятки интервьюера в шаблон не попадают; готовых витрин, формул ROMI, DAG и дашборда решения в среде нет (B2, [neral_platform#9](https://github.com/SchamanGrin/neral_platform/issues/9)).
 
 ## Открытые вопросы
 
