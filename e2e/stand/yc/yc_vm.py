@@ -425,8 +425,21 @@ def image_id(runner, home: Path) -> str:
 
 
 def user_data(pubkey: str) -> str:
-    """cloud-init без секретов: только публичный ssh-ключ ВМ заданий (закрытая часть — на lab-ctl)."""
-    return f"#cloud-config\nusers:\n  - name: {VM_USER}\n    ssh_authorized_keys:\n      - {pubkey}\n"
+    """cloud-init без секретов: публичный ssh-ключ ВМ заданий (закрытая часть — на lab-ctl) и
+    административные права платформенного пользователя. Явная запись `users:` без `default` не наследует
+    sudo образа — без `sudo`/`groups` гость не может выполнить `shutdown` (блок 4 PR #27).
+    `lock_passwd` — вход только по ключу; пароль пользователя заблокирован.
+    Это административный вход lab-ctl по task key: ключ кандидата и SA в госте по-прежнему нет."""
+    return (
+        "#cloud-config\n"
+        "users:\n"
+        f"  - name: {VM_USER}\n"
+        "    sudo: ALL=(ALL) NOPASSWD:ALL\n"
+        "    groups: [sudo]\n"
+        "    lock_passwd: true\n"
+        "    ssh_authorized_keys:\n"
+        f"      - {pubkey}\n"
+    )
 
 
 # --- create

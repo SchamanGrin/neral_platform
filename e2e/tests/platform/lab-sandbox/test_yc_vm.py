@@ -35,6 +35,9 @@
   tempfile 600 (yc-парсер обрезает `--metadata` по newline) — fake читает файл во время вызова,
   отвергает флаг `--metadata`, тесты проверяют содержимое cloud-config/ключа и удаление файла
   после успешного и неудачного Create;
+- регрессия PR #27 (блок 4, облако): явная запись `users:` без `default` не наследует sudo образа —
+  гость не мог выполнить `shutdown -c`; `user_data` содержит `sudo: ALL=(ALL) NOPASSWD:ALL`,
+  `groups: [sudo]`, `lock_passwd: true` для платформенного `ubuntu`, публичный ключ передаётся целиком;
 - `--help` и разбор аргументов — до inventory/облака (завершается 0 без ключей); assignment_id —
   ограничения имени ВМ YC (lowercase [a-z0-9-], длина с префиксом task- до 63).
 """
@@ -335,6 +338,63 @@ def test_create_success_and_idempotent(monkeypatch, tmp_path, capsys):
     assert cli(mod, "create", AID, str(DEADLINE)) == 0
     assert not changing(cloud, n)
     assert shown(capsys).splitlines()[-1] == f"{AID}: уже ready — без действий"
+    assert_safe(shown(capsys), tmp_path)
+
+
+# --- user_data: административный вход платформенного пользователя (PR #27, блок 4 — гость без sudo)
+def cloud_config_user(ud: str) -> dict:
+    """Разбирает единственную запись `users:` cloud-config по строкам (без PyYAML в зависимостях):
+    `{поле: значение}` для скалярных полей, `ssh_authorized_keys` — список элементов."""
+    assert ud.startswith("#cloud-config\n")
+    lines = ud.splitlines()[1:]
+    assert lines[0] == "users:" and lines[1].startswith("  - name: ")
+    user = {"name": lines[1].split(": ", 1)[1]}
+    keys = []
+    for ln in lines[2:]:
+        assert ln.startswith("      - ") or (ln.startswith("    ") and not ln.startswith("     ")), ln
+        if ln.startswith("      - "):
+            keys.append(ln[8:])                     # элемент списка под ssh_authorized_keys
+            continue
+        k, _, v = ln.strip().partition(":")
+        if k == "ssh_authorized_keys":            # заголовок списка, значение — элементы ниже
+            assert v == ""
+            continue
+        assert v.startswith(" "), f"поле {k} без значения"
+        user[k] = v[1:]
+    user["ssh_authorized_keys"] = keys
+    return user
+
+
+def test_user_data_platform_user_has_sudo_groups_lock_passwd(monkeypatch, tmp_path):
+    """Регрессия блока 4 (PR #27): явная запись users: без `default` не наследует sudo образа — гость не мог
+    выполнить `shutdown -c`. Платформенный ubuntu получает sudo NOPASSWD, группу sudo, заблокированный
+    пароль; других пользователей, runcmd, ключа кандидата и секретов в cloud-config нет."""
+    mod, _ = load_vm(monkeypatch, tmp_path)
+    ud = mod.user_data("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPUBSTUB task-vm")
+    user = cloud_config_user(ud)
+    assert user["name"] == mod.VM_USER == "ubuntu"
+    assert user["sudo"] == "ALL=(ALL) NOPASSWD:ALL"
+    assert user["groups"] == "[sudo]"
+    assert user["lock_passwd"] == "true"
+    assert set(user) == {"name", "sudo", "groups", "lock_passwd", "ssh_authorized_keys"}
+    assert user["ssh_authorized_keys"] == ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPUBSTUB task-vm"]
+    for forbidden in ("runcmd", "default", "password", "chpasswd", "service_account", "PRIVATE", "\n\n"):
+        assert forbidden not in ud
+
+
+def test_create_user_data_keeps_full_pubkey_with_admin_fields(monkeypatch, tmp_path, capsys):
+    """Файл user-data в реальном Create содержит те же административные поля, а публичный ключ передан
+    целиком (тип, тело, комментарий) одной строкой — обрезания/переноса ключа нет."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    assert cli(mod, "create", AID, str(DEADLINE)) == 0
+    pub = (tmp_path / "task_vm.pub").read_text().strip()
+    ud = cloud["user_data"]
+    user = cloud_config_user(ud)
+    assert user["ssh_authorized_keys"] == [pub]                     # полный ключ, ровно один
+    assert pub.split() == ["ssh-ed25519", "AAAAC3NzaC1lZDI1NTE5AAAAIPUBSTUB", "task-vm"]
+    assert user["sudo"] == "ALL=(ALL) NOPASSWD:ALL" and user["groups"] == "[sudo]"
+    assert user["lock_passwd"] == "true" and user["name"] == "ubuntu"
+    assert ud == mod.user_data(pub)
     assert_safe(shown(capsys), tmp_path)
 
 
