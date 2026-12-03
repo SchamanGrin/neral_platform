@@ -40,7 +40,7 @@ unit-check (unittest, без docker и сети); живой прогон заг
 ## Документация
 
 - [Требования](docs/requirements.md)
-- [Кейс B1: контракт данных, метрик и заменяемого raw](docs/case.md)
+- [Кейс B1: открытый кейс ROMI — бизнес-запрос, данные, заменяемый raw](docs/case.md)
 - [Sandbox: границы доверия и контракт](docs/sandbox.md)
 - [Архитектура и стек](docs/architecture.md)
 - [Реестр решений](docs/decisions.md)

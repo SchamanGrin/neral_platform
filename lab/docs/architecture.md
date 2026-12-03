@@ -13,8 +13,8 @@ Lifecycle ВМ — клиент поверх API Яндекс Облака с к
 ~~~mermaid
 flowchart TD
   subgraph Test["Neral_test (Trusted, тестовый этап)"]
-    C["lab-ctl: CLI lab, state, опрос Gitea, deploy, evaluator, reaper, архив"]
-    T["Шаблоны, эталон, скрытые наборы, ожидаемые значения"]
+    C["lab-ctl: CLI lab, state, опрос Gitea, deploy, проверки, reaper, архив"]
+    T["Шаблоны, приватные памятки интервьюера"]
     G["Gitea (отдельная ВМ)"]
     T --> C
   end
@@ -33,7 +33,7 @@ flowchart TD
   C -->|https 443: прокси страницы задания, проверки извне| P
 ~~~
 
-Control plane (`lab-ctl`): CLI и state, опрос Gitea, деплой, генерация страницы задания, evaluator, reaper, архивы, приватные эталоны. Входящих портов, кроме ssh владельца и https реверс-прокси страниц заданий, нет; публичный адрес постоянный. Ключ SA Яндекс Облака (роли только на каталог `neral-sanbox`), admin-токен Gitea и ssh-ключ ВМ заданий — только здесь, вне git.
+Control plane (`lab-ctl`): CLI и state, опрос Gitea, деплой, генерация страницы задания, проверки, reaper, архивы, приватные памятки интервьюера. Входящих портов, кроме ssh владельца и https реверс-прокси страниц заданий, нет; публичный адрес постоянный. Ключ SA Яндекс Облака (роли только на каталог `neral-sanbox`), admin-токен Gitea и ssh-ключ ВМ заданий — только здесь, вне git.
 
 Runtime: отдельная ВМ Intel Ice Lake 2 vCPU / 8 ГБ на задание (ADR-039; потолок 4/8) в каталоге `neral-sanbox` Яндекс Облака, прерываемая, без сервисного аккаунта, с динамическим публичным IP, открытым только для `lab-ctl` (ssh и https). Платформенный Docker Compose с закреплёнными образами: ClickHouse, Airflow (LocalExecutor + PostgreSQL), dbt Core, BI, Caddy. Кандидат видит только сервисы через `lab-ctl`-прокси по паролю; ssh, Docker и compose ему недоступны. Сетевые правила — [sandbox.md](sandbox.md), «Сети: Яндекс Облако».
 
@@ -53,7 +53,7 @@ Runtime: отдельная ВМ Intel Ice Lake 2 vCPU / 8 ГБ на задан�
 | CLI | Python, `lab` поверх `a2.py` и скриптов `lab/scripts` | предложение |
 | State | SQLite на `lab-ctl` | предложение |
 | BI | существующий FastAPI/React из `demo/web` или Evidence | гипотеза, выбор в B2 |
-| Данные | генератор → CSV/Parquet + `manifest.json` → ClickHouse raw | предложение, выбор кейса в B1 |
+| Данные | генератор `lab/gen` → CSV + `manifest.json` → ClickHouse raw (детерминированный seed, полная замена загрузчиком) | принято в B1 (retail_small, ADR-040) |
 | Источники | FastAPI (после raw-пилота) | позже |
 | Проверка | pytest/SQL на `lab-ctl`, dbt tests, Playwright в одноразовом контейнере | предложение |
 | Архив | каталог на `lab-ctl` + резервная копия; S3 позже | предложение |
@@ -76,12 +76,12 @@ CLI: `lab create --candidate ID --template retail --role fullstack --level middl
 2. `lab-ctl` выгружает каталоги решения (`airflow/dags/`, `dbt/`, `bi/`) на точном SHA по allowlist и передаёт по ssh. Остальные файлы репозитория (в т. ч. свой compose/Dockerfile) на ВМ не попадают.
 3. На ВМ каталоги заменяются в смонтированных томах, перезапускаются затронутые сервисы, запускается DAG (load raw → `dbt build` → обновление BI). Код решения не собирается в образы; пакеты — только из образов платформы.
 4. Статус `ready`/`deploy_failed` с хвостом лога: в state, статус коммита в Gitea, страница задания.
-5. Evaluator проверяет развёрнутую версию извне; финальная оценка загружает скрытые наборы, перестраивает данные развёрнутым DAG и сравнивает с эталоном, рассчитанным в Trusted.
+5. Оценка — ручное ревью и обсуждение развёрнутого результата (открытая методология, ADR-040): эталона, скрытых наборов и автоматических предметных баллов нет; проверяется работоспособность деплоя и открытые технические проверки, выводы и аргументация оценивает интервьюер с приватной памяткой.
 
 ## Структура (план)
 
 - `lab/runtime/` — платформа ВМ задания: compose, Dockerfile'ы, конфиги ClickHouse/Airflow/Caddy, загрузка и пересчёт.
-- `lab/reference/` — эталонное решение (`airflow/dags/`, `dbt/`, `bi/`).
+- `lab/reference/` — примеры-образцы слоёв (не эталон с «правильными числами»; предметных эталонов нет, ADR-040).
 - `lab/template/` — шаблон кандидата; `lab/private/` — закрытые проверки (структура).
 - `lab/scripts/` — provision, deploy, gitea_api, build_template; `lab/gitea/` — compose и README Gitea.
 - `lab/docs/experiments/` — отчёты опытов.
