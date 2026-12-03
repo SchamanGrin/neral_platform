@@ -147,6 +147,44 @@ class ComposeTest(unittest.TestCase):
         self.assertIn("solution-dbt", vols)
         dbt_v = [v for v in COMPOSE["services"]["dbt"]["volumes"] if v.endswith(":/solution")][0]
         self.assertTrue(dbt_v.startswith("${LAB_SOLUTION_DBT:-solution-dbt}"), dbt_v)
+        # ревью круга 2, п.3: LAB_SOLUTION_DAGS обещан в README — compose должен его использовать у обоих
+        # сервисов Airflow, а не только именованный том
+        for name in ("airflow-webserver", "airflow-scheduler"):
+            dag_v = [v for v in COMPOSE["services"][name]["volumes"] if ":/opt/airflow/dags" in v][0]
+            self.assertTrue(dag_v.startswith("${LAB_SOLUTION_DAGS:-solution-dags}:/opt/airflow/dags"), (name, dag_v))
+
+    def test_yaml_merge_keys_single_per_mapping(self):
+        """Ревью круга 2, п.1: в environment webserver/scheduler было два одинаковых ключа `<<`.
+        PyYAML (YAML 1.1) при safe_load оставляет последний и МОЛЧА теряет первый — реальным парсером
+        проверяем, что окружение scheduler/webserver содержит и переменные Airflow, и пароль candidate."""
+        raw = (HERE / "compose.yml").read_text(encoding="utf-8")
+        self.assertNotRegex(raw, r"<<: \*airflow-env\n\s+<<: \*solution-env", "два ключа << в одном mapping")
+        for name in ("airflow-webserver", "airflow-scheduler"):
+            env = COMPOSE["services"][name]["environment"]
+            self.assertIn("CLICKHOUSE_CANDIDATE_PASSWORD", env, f"{name}: потерян solution-env")
+            self.assertIn("AIRFLOW__CORE__SQL_ALCHEMY_CONN", env, f"{name}: потерян airflow-env")
+            self.assertEqual(env["CLICKHOUSE_CANDIDATE_PASSWORD"], "${CLICKHOUSE_CANDIDATE_PASSWORD}")
+
+    def test_healthchecks_for_every_long_running_service(self):
+        """Ревью круга 2, п.4: health не проверял scheduler и caddy — частично сломанный runtime выдавался
+        за готовый. У каждого долгоживущего сервиса — healthcheck; lab.sh health ждёт их все."""
+        for name in ("clickhouse", "postgres", "airflow-webserver", "airflow-scheduler", "caddy"):
+            self.assertIn("healthcheck", COMPOSE["services"][name], f"{name}: нет healthcheck")
+        sched = COMPOSE["services"]["airflow-scheduler"]["healthcheck"]["test"]
+        self.assertIn("SchedulerJob", " ".join(sched), "scheduler: healthcheck не по heartbeat SchedulerJob")
+        lab_sh = LAB_SH.read_text(encoding="utf-8")
+        m = re.search(r"^HEALTH_SERVICES=\(([^)]*)\)", lab_sh, re.M)
+        self.assertTrue(m, "lab.sh: нет списка HEALTH_SERVICES")
+        self.assertEqual(sorted(m.group(1).split()),
+                         ["airflow-scheduler", "airflow-webserver", "caddy", "clickhouse", "postgres"])
+
+    def test_dbt_image_has_explicit_entrypoint(self):
+        """Ревью круга 2, п.3: если базовый образ имеет ENTRYPOINT dbt, `compose run dbt dbt debug` даст
+        `dbt dbt debug`. Платформа задаёт однозначный entrypoint (пустой) и CMD по умолчанию."""
+        df = (HERE / "images" / "Dockerfile.dbt").read_text(encoding="utf-8")
+        self.assertRegex(df, r"(?m)^ENTRYPOINT \[\]$", msg="Dockerfile.dbt: ENTRYPOINT должен быть пустым (однозначно)")
+        self.assertRegex(df, r"(?m)^CMD \[\"dbt\", \"--help\"\]$", msg="Dockerfile.dbt: CMD по умолчанию")
+        self.assertIn("WORKDIR /platform", df, "dbt ищет dbt_project.yml в рабочем каталоге — это /platform")
 
     def test_dbt_has_minimal_project_and_platform_user(self):
         """dbt debug без dbt_project.yml падает: технический проект (без моделей) должен быть."""
@@ -280,8 +318,10 @@ class LabShTest(unittest.TestCase):
         fake.write_text(FAKE_DOCKER.replace("exit 0", '[[ "$1" == compose && " ${*} " == *" ps "* ]] && printf healthy; exit 0'))
 
     def test_sql_passes_query_via_stdin_not_argv(self):
-        """Ревью п.3: compose sql передавал секрет wget аргументом. Теперь SQL идёт stdin внутрь контейнера,
-        пароль — из env контейнера; в argv хоста нет ни SQL (может содержать literal), ни пароля."""
+        """Ревью п.3 (круг 1 и 2): compose sql передавал секрет wget аргументом ВНУТРИ контейнера. Теперь
+        SQL идёт stdin внутрь контейнера; там sh пишет конфиг wget (пароль candidate из env) и тело в
+        файлы /tmp и вызывает wget --config/--post-file: в argv хоста нет ни SQL, ни пароля; в argv sh
+        внутри контейнера нет ни раскрытого пароля, ни SQL, ни `--header ...Key` с подстановкой."""
         self._make_state()
         r = self.run_lab("sql", "SELECT 'literal-secret' FROM t")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -291,9 +331,13 @@ class LabShTest(unittest.TestCase):
         flat = "\0".join(exec_[0])
         self.assertNotIn("s3cret-candidate", flat)
         self.assertNotIn("literal-secret", flat, "SQL не должен идти аргументом")
-        self.assertNotIn("--post-data", flat, "--post-data берёт данные из argv; нужен --post-file /dev/stdin")
-        self.assertIn("--post-file /dev/stdin", flat)
-        self.assertIn("X-ClickHouse-Key: $CLICKHOUSE_CANDIDATE_PASSWORD", flat)
+        self.assertNotIn("--post-data", flat, "--post-data берёт данные из argv; нужен --post-file")
+        self.assertNotIn("--header", flat, "header с паролем (пусть и $VAR) — аргумент wget внутри контейнера")
+        inner = exec_[0][-1]  # скрипт sh -c внутри контейнера
+        self.assertIn("--config /tmp/lab-sql.conf", inner)
+        self.assertIn("--post-file /tmp/lab-sql.body", inner)
+        self.assertIn('"$CLICKHOUSE_CANDIDATE_PASSWORD"', inner, "пароль подставляет sh из env в файл, не argv")
+        self.assertIn("umask 077", inner, "файлы с паролем/SQL в /tmp контейнера — 0600")
 
     def test_reset_raw_passes_loader_password_via_env_file_only_not_host_argv(self):
         """Ревью п.3: раньше в argv уходил DSN с literal ${CLICKHOUSE_LOADER_PASSWORD} (shell не раскрывает
@@ -380,15 +424,20 @@ class LabShTest(unittest.TestCase):
         # base.env — только образы; секретов в нём нет
         self.assertNotIn("PASSWORD", base)
         self.assertIn("CLICKHOUSE_IMAGE=", base)
-        # bcrypt-хеш хранится literal, с '$' — интерполяция dotenv его бы исказила
-        self.assertIn(f"LAB_BASIC_AUTH_HASH={bcrypt}\n", secret)
+        # bcrypt-хеш хранится в single quotes, literal: compose --env-file интерполирует '$' только в
+        # unquoted/double-quoted значениях (ревью круга 2, п.2)
+        self.assertIn(f"LAB_BASIC_AUTH_HASH='{bcrypt}'\n", secret)
         for l in secret.splitlines():
             if l and not l.startswith("#"):
                 k, v = l.split("=", 1)
                 self.assertRegex(k, r"^[A-Z_]+$", l)
-                self.assertNotIn("${", v, f"{k}: значение похоже на подстановку")
+                if k in ("AIRFLOW_USERNAME", "LAB_BASIC_AUTH_USER", "AIRFLOW_ROLE"):
+                    self.assertNotIn("'", v, f"{k}: не секрет, без кавычек")
+                    continue
+                self.assertRegex(v, r"^'[^']*'$", f"{k}: значение не в single quotes")
+                self.assertNotIn("${", v[1:-1], f"{k}: значение похоже на подстановку")
         self.assertIn("AIRFLOW_ROLE=User", secret)
-        secrets = [l.split("=", 1)[1] for l in secret.splitlines()
+        secrets = [l.split("=", 1)[1][1:-1] for l in secret.splitlines()
                    if l and not l.startswith("#") and "=" in l
                    and l.split("=")[0] not in ("AIRFLOW_USERNAME", "LAB_BASIC_AUTH_USER", "AIRFLOW_ROLE", "LAB_BASIC_AUTH_HASH")]
         self.assertTrue(all(len(x) >= 16 for x in secrets), "короткие секреты")
@@ -445,14 +494,80 @@ class LabShTest(unittest.TestCase):
         self.assertIn("dsn=clickhouse://lab_loader:***@clickhouse hash=*** pg=***", r.stdout)
         self.assertEqual(stat.S_IMODE((self.state / "lab.log").stat().st_mode), 0o600)
 
+    def test_dotenv_single_quotes_keep_bcrypt_dollar_name_literal(self):
+        """Ревью круга 2, п.2: dotenv Compose интерполирует $VAR в unquoted/double-quoted значениях — bcrypt
+        с '$2a$12$POSTGRES_PASSWORD...' был бы искажён. secret.env парсим по правилам dotenv (unquoted и
+        double-quoted раскрывают $имя/${имя}, single-quoted — literal) и сверяем с исходным хешем; хеш
+        содержит имя реальной переменной того же файла — самый опасный случай. Значение секрета в выводе
+        теста не печатается (сравнение через assertEqual без подстановки в сообщение)."""
+        bcrypt = "$2a$12$POSTGRES_PASSWORD$abcdefghijklmnopqrstuv"
+        fake = self.bindir / "docker"
+        fake.write_text(FAKE_DOCKER.replace("exit 0", '[[ " ${*} " == *" hash-password "* ]] && cat >/dev/null && printf %s "$FAKE_BCRYPT"; exit 0'))
+        self.env["FAKE_BCRYPT"] = bcrypt
+        r = self.run_lab("init")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = (self.state / "secret.env").read_text()
+        self.assertIn(f"LAB_BASIC_AUTH_HASH='{bcrypt}'\n", text)
+        values = {}
+        for l in text.splitlines():
+            if not l or l.startswith("#") or "=" not in l:
+                continue
+            k, v = l.split("=", 1)
+            if len(v) >= 2 and v[0] == v[-1] == "'":
+                values[k] = v[1:-1]  # literal
+            else:
+                values[k] = re.sub(r"\$\{?([A-Z_]+)\}?", lambda m: values.get(m.group(1), ""), v.strip('"'))
+        self.assertTrue(values["LAB_BASIC_AUTH_HASH"] == bcrypt, "dotenv исказил bcrypt с $именем")
+        self.assertNotIn(bcrypt, r.stdout + r.stderr)
+        # reset-raw: `docker run --env-file` (не compose) не понимает кавычек — в его env-файл должно
+        # уйти значение без кавычек; argv хоста — без пароля
+        self._fake_ps_healthy()
+        self.log.unlink(missing_ok=True)
+        r = self.run_lab("reset-raw", "--yes")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        run = [c for c in self.argv_calls() if c and c[0] == "run"][0]
+        self.assertTrue(run[run.index("--env-file") + 1].startswith("/dev/fd/"))
+        flat = "\0".join(run)
+        self.assertNotIn(values["CLICKHOUSE_LOADER_PASSWORD"], flat)
+
+    def test_health_waits_for_scheduler_and_caddy(self):
+        """Ревью круга 2, п.4: health должен ждать scheduler и caddy, а не объявлять готовность при
+        сломанном scheduler. Пауза между проверками подменяется через PATH, чтобы не ждать 5 минут."""
+        self._make_state()
+        sleepdir = self.tmp / "sleepbin"
+        sleepdir.mkdir()
+        (sleepdir / "sleep").write_text("#!/usr/bin/env bash\nexit 0\n")
+        (sleepdir / "sleep").chmod(0o755)
+        self.env["PATH"] = f"{sleepdir}:{self.env['PATH']}"
+        fake = self.bindir / "docker"
+        # healthy всё, кроме scheduler — health обязан выйти с кодом 1 и назвать сервисы
+        fake.write_text(FAKE_DOCKER.replace(
+            "exit 0", '[[ "$1" == compose && " ${*} " == *" ps "* ]] && { case " ${*} " in *airflow-scheduler*) printf starting;; *) printf healthy;; esac; }; exit 0'))
+        r = self.run_lab("health")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("не готово", r.stdout)
+        self.assertNotIn("healthy: ", r.stdout)
+        # теперь все healthy
+        fake.write_text(FAKE_DOCKER.replace(
+            "exit 0", '[[ "$1" == compose && " ${*} " == *" ps "* ]] && printf healthy; exit 0'))
+        r = self.run_lab("health")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        for s in ("airflow-scheduler", "caddy"):
+            self.assertIn(s, r.stdout)
+
     def _make_state(self):
         self.state.mkdir()
         (self.state / "base.env").write_text("CLICKHOUSE_IMAGE=x:1\n")
+
+        def q(v):  # значения secret.env — в single quotes (dotenv literal), как пишет lab.sh init
+            return f"'{v}'"
+
         (self.state / "secret.env").write_text(
-            "POSTGRES_PASSWORD=pw-postgres-s3cret\nAIRFLOW_FERNET_KEY=fk-s3cret\nAIRFLOW_WEBSERVER_SECRET_KEY=sk-s3cret\n"
-            "AIRFLOW_USERNAME=u\nAIRFLOW_PASSWORD=ap-s3cret\nAIRFLOW_ROLE=User\n"
-            "CLICKHOUSE_CANDIDATE_PASSWORD=s3cret-candidate\nCLICKHOUSE_LOADER_PASSWORD=s3cret-loader\n"
-            "LAB_BASIC_AUTH_USER=candidate\nLAB_BASIC_AUTH_HASH=JDJh$12$h8xYz\n")
+            f"POSTGRES_PASSWORD={q('pw-postgres-s3cret')}\nAIRFLOW_FERNET_KEY={q('fk-s3cret')}\n"
+            f"AIRFLOW_WEBSERVER_SECRET_KEY={q('sk-s3cret')}\nAIRFLOW_USERNAME=u\nAIRFLOW_PASSWORD={q('ap-s3cret')}\n"
+            f"AIRFLOW_ROLE=User\nCLICKHOUSE_CANDIDATE_PASSWORD={q('s3cret-candidate')}\n"
+            f"CLICKHOUSE_LOADER_PASSWORD={q('s3cret-loader')}\nLAB_BASIC_AUTH_USER=candidate\n"
+            f"LAB_BASIC_AUTH_HASH={q('JDJh$12$h8xYz')}\n")
         (self.state / "secret.env").chmod(0o600)
         (self.state / "dataset").mkdir()
         (self.state / "dataset" / "manifest.json").write_text("{}")
