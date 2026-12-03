@@ -1281,6 +1281,24 @@ def test_state_dir_existing_unsafe_rejected_no_chmod(monkeypatch, tmp_path, caps
     assert code_of(lambda: cli(mod, "status", AID)) == 1
 
 
+def test_state_dir_created_700_without_touching_umask(monkeypatch, tmp_path):
+    """Ревью efec160: umask процесса не меняется (он глобален для потоков); новый каталог и его
+    недостающие родители всё равно 700 (не открыты group/other ни при каком umask)."""
+    mod, _ = load_vm(monkeypatch, tmp_path)
+    old = os.umask(0)
+    try:
+        for mask in (0o022, 0o077, 0o000):
+            os.umask(mask)
+            sd = tmp_path / f"sd{mask:o}" / "deep" / "state"
+            mod.secure_state_dir(sd)
+            assert os.umask(0) == mask                       # umask не изменён вызовом
+            assert stat.S_IMODE(sd.stat().st_mode) == 0o700
+            for p in (sd.parent, sd.parent.parent):
+                assert stat.S_IMODE(p.stat().st_mode) & 0o077 == 0  # родители не открыты group/other
+    finally:
+        os.umask(old)
+
+
 def test_run_timeout_raises_not_hang(monkeypatch, tmp_path):
     """subprocess-таймаут run: исключение, а не зависание; сообщение без деталей."""
     mod, _ = load_vm(monkeypatch, tmp_path, keymod="a3_yc_vm_run_timeout")

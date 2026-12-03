@@ -238,15 +238,16 @@ def state_lock(state_dir: Path, aid: str) -> Path:
 
 
 def secure_state_dir(state_dir: Path) -> None:
-    """State секретен (публичный адрес ВМ): новый dedicated каталог — сразу 700 (mkdir под umask 0:
+    """State секретен (публичный адрес ВМ): новый dedicated каталог — сразу 700 (mkdir с mode=0o700
+    под текущим umask процесса: umask не меняется — он процесс-глобален и поток общего пользования;
     каталог ни на мгновение не открыт group/other, конкурент не видит промежуточный 755);
-    существующий — только с нашим владельцем и без доступа group/other. Права существующего
-    каталога (HOME и т.п.) **не меняются** — небезопасный отвергается."""
-    umask = os.umask(0)
-    try:
-        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    finally:
-        os.umask(umask)
+    недостающие родители создаются отдельно так же 700 под текущим umask, права существующих
+    не трогаются. Существующий каталог — только с нашим владельцем и без доступа group/other.
+    Права существующего каталога (HOME и т.п.) **не меняются** — небезопасный отвергается."""
+    for p in reversed((state_dir / "_").parents[:-1]):   # от существующего предка вниз, каждый 700
+        if not p.is_dir():
+            p.mkdir(mode=0o700)
+    state_dir.mkdir(mode=0o700, exist_ok=True)
     st = state_dir.stat()
     if not stat.S_ISDIR(st.st_mode):
         die("YC_VM_STATE_DIR: это не каталог", 2)
