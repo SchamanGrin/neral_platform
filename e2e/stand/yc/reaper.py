@@ -383,12 +383,8 @@ def reap(runner, home, cfg, state_dir) -> int:
             print(f"reaper: {p.aid or vm.get('name') or 'ВМ'}: {e}", file=sys.stderr, flush=True)
             codes.append(e.code if e.code in (1, 2) else 2)
         except ReaperError as e:
-            # сообщения ReaperError уже содержат идентификатор (aid/безымянная) — без двойного префикса
-            if p.aid and p.action == "start" and "ResourceExhausted" in str(e):
-                cur = load_reaper_state(state_dir).get(p.aid)
-                cur = cur if isinstance(cur, dict) else {}
-                streak = int(cur.get("stop_streak") or 0) + 1
-                aid_record(state_dir, p.aid, stop_streak=streak, last_error=str(e))
+            # сообщения ReaperError уже содержат идентификатор (aid/безымянная); серия ResourceExhausted
+            # наращивается в reap_vm (по state A3) — здесь только журнал/вывод/код
             log_line(state_dir, f"{p.aid or vm.get('name') or 'ВМ'}: ERROR ({e})")
             print(f"reaper: {e}", file=sys.stderr, flush=True)
             codes.append(e.code)
