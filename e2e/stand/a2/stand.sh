@@ -534,8 +534,8 @@ write_env() {
     declare -p BRANCH
     local -a ALL=("${REPOS[@]}" e2e)
     printf 'REPOS=(%s)\n' "${ALL[*]}"
-    printf 'PROJECT=%q\nTESTS_BRANCH=%q\nTASK_TREE=%q\nTASK_TESTS=%q\nFLAVOR=%q\nWORKERS=%q\nDEADLINE=%q\nMONO_REPO=%q\nE2E_SUBTREE=%q\n' \
-      "$PROJECT" "$TESTS" "$task_tree" "$TASK_TESTS" "$FLAVOR" "$WORKERS" "$DEADLINE" "${MONO_REPO:+$MONO_REPO}" "$E2E_SUBTREE"
+    printf 'PROJECT=%q\nTESTS_BRANCH=%q\nTASK_TREE=%q\nTASK_TESTS=%q\nTASK=%q\nFLAVOR=%q\nWORKERS=%q\nDEADLINE=%q\nMONO_REPO=%q\nE2E_SUBTREE=%q\n' \
+      "$PROJECT" "$TESTS" "$task_tree" "$TASK_TESTS" "$TASK" "$FLAVOR" "$WORKERS" "$DEADLINE" "${MONO_REPO:+$MONO_REPO}" "$E2E_SUBTREE"
     declare -p REG_DIRS CHECK_PROJECTS PYTEST_ARGS | sed 's/^declare -a/declare -ga/'
   } | vm 'cat > run/env'
 }

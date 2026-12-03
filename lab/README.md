@@ -31,9 +31,11 @@ Sandbox (Untrusted Runtime) — профиль общего инфраструк
 
 GitHub — хостинг исходного кода самой платформы; Gitea — сервис для репозиториев кандидатов.
 
-Живой прогон генерации и загрузки retail_small на ClickHouse (`lab/gen/`) — на временной ВМ стенда
-`e2e/stand/a2`: рецепт `lab` ставит venv с clickhouse-driver, `stand.sh run` выполняет его как проверку
-проекта; приёмка — `e2e/tests/lab/b1_case/`.
+Проверки `lab/gen/` на стенде `e2e/stand/a2`: на любой задаче lab рецепт выполняет лёгкий локальный
+unit-check (unittest, без docker и сети); живой прогон загрузки retail_small на ClickHouse —
+только для явно выбранной задачи `b1-live`: рецепт ставит venv с clickhouse-driver и запускает
+`lab/gen/b1_live.py` (контейнер clickhouse-server на ВМ). Приёмка — `e2e/tests/lab/b1_case/`
+(облачная, маркер `cloud`; локальные тесты задачи — `-m "not cloud"`).
 
 ## Документация
 

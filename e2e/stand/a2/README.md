@@ -133,10 +133,13 @@ start|end|skip [код]`, `reconnect <n>`); `task.log`/`task.xml`, `regression.l
   в контейнерах проекта); тестам — `GATEWAY_TAG`, путь `GATEWAY_REPO` задаёт стенд; регрессия — `tests/gateway`.
 - `probe` — пробный проект стенда (`PROBE_REPO`): `build` — `docker build` по `Dockerfile` корня; приёмка механизмов
   стенда идёт на нём.
-- `lab` — BI Lab (`lab/` монорепо): `prepare` — venv с `clickhouse-driver`; `check` — живой прогон
-  загрузчика retail_small на ClickHouse (`lab/gen/b1_live.py`: контейнер clickhouse-server, генерация seed 1 и 2,
-  замены seed1→seed2→seed2→seed1 одной базой, отпечатки содержимого, метрики SQL против `metrics.py`);
-  `build` нет — `build skip`; регрессия — `tests/lab` (приёмка блока 2 B1 — `tests/lab/b1_case`).
+- `lab` — BI Lab (`lab/` монорепо): `check` — лёгкий локальный unit-check (unittest генератора, manifest
+  и метрик, без docker и сети); живой прогон загрузчика retail_small на ClickHouse (`lab/gen/b1_live.py`:
+  контейнер clickhouse-server, генерация seed 1 и 2, замены seed1→seed2→seed2→seed1 одной базой, отпечатки
+  содержимого, метрики SQL против `metrics.py`) — только когда задача названа явно (`STAND_TASK=b1-live`,
+  задаёт stand.sh), для неё же `prepare` — venv с `clickhouse-driver`; `build` нет — `build skip`;
+  регрессия — `tests/lab` (приёмка B1 — `tests/lab/b1_case`, облачная: маркер `cloud`, локальный набор —
+  `-m "not cloud"`).
 
 Сессия и данные: `reports` сохраняет `build/` (браузер); `demo` сохраняет `.env` и данные — **шага `reset` нет**,
 данные базы развёртывания демо круги сессии не откатывают.
