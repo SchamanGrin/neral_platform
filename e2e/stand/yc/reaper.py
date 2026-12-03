@@ -8,8 +8,9 @@ shutdown — C5.
 
 Правила (по каждой ВМ каталога; ошибка одной не мешает остальным, общий код прохода ненулевой):
 
-- метка `lab=assignment` + разборчивый `vm_deadline`: now >= deadline → destroy (даже STOPPED);
-  STOPPED до срока → start через A3, адрес перечитывается в state A3.
+  `lab=assignment` + разборчивый `vm_deadline`: now >= deadline → destroy (даже STOPPED);
+  STOPPED до срока → start через A3, адрес перечитывается в state A3. `assignment_id` из меток —
+  недоверенный ввод: валидируется по правилу имени ВМ YC до формирования путей state/lock.
 - start отклонён из-за ресурсов (ResourceExhausted/not enough resources — прерывание, повтор безопасен):
   серия подряд неудачных циклов на ВМ; после `YC_REAPER_MAX_STOPPED_STREAK` (по умолчанию 10) подряд —
   диагностический статус `stopped_unavailable`, попытки start **продолжаются до deadline** (порог
@@ -21,10 +22,12 @@ shutdown — C5.
   адрес и задание передаются в env `NERAL_VM_PUBLIC_IP`/`NERAL_ASSIGNMENT_ID` (сейчас хук не задан);
   вызов повторяется в следующих циклах, пока успешная доставка не зафиксирована в state reaper
   (`hook_ip`) — смена адреса вне reaper тоже доставляется; адрес в логи/вывод не попадает.
-- без метки `lab=assignment`: ВМ с именем `task-*` или безымянные старше AGE_ORPHAN_S → адресное
-  удаление остатка: свежий GET (каталог + заново правила/возраст), vm_id/operation_id — одним
-  сохранением в защищённый state до ожидания, после delete — подтверждение GET NOT_FOUND и снятие
-  записи; явные чужие lab-метки (lab ≠ assignment), иные имена (Gitea и пр.) и молодые ВМ — не трогаются.
+- без метки `lab`: ВМ с именем `task-*` или безымянные старше AGE_ORPHAN_S → адресное удаление
+  остатка: свежий GET с **явной** перепроверкой критерия остатка (`is_orphan`: нет метки lab, имя task-*
+  или безымянная, возраст, наш каталог) — lab=assignment и lab=foreign этим путём не удаляются (наша —
+  только через A3 под assignment-блокировкой); vm_id — в защищённый state ДО запроса delete, operation_id —
+  той же записью и не затирается пустым ответом на повторе; после delete — подтверждение GET NOT_FOUND и
+  снятие записи; иные имена (Gitea и пр.) и молодые ВМ — не трогаются.
 - наши метки, но неразборчивый `vm_deadline`/`created_at` — ошибка в `status`, безопасного удаления нет;
   чужие каталоги/метки не трогаются (перед изменением принадлежность перепроверяется, как в A3).
 
@@ -263,11 +266,12 @@ def plan_for(vm: dict, now: int, rs: dict) -> VmPlan:
     остаток (удалить); неразборчивые — error (безопасного удаления нет); чужие lab-метки, иные имена
     и молодые остатки — не трогаем."""
     labels = vm.get("labels") or {}
-    name = vm.get("name") or ""
     aid = labels.get("assignment_id")
     if labels.get("lab") == yc_vm.LABEL_LAB:
         if not aid:
             return VmPlan("error", "метка lab=assignment без assignment_id")
+        if not valid_aid(aid):
+            return VmPlan("error", "assignment_id в метках недопустим (ограничения имени ВМ YC) — пути state/lock не формируются", vm_id=vm.get("id"))
         dl = unix_of(labels.get("vm_deadline"))
         if dl is None:
             return VmPlan("error", "vm_deadline неразборчив (не число) — безопасного удаления нет")
@@ -287,9 +291,9 @@ def plan_for(vm: dict, now: int, rs: dict) -> VmPlan:
         elif vm.get("status") == "STOPPED" or p.hook_ip:
             p.action, p.reason = "start", "STOPPED до срока" if vm.get("status") == "STOPPED" else "доставка адреса хуком"
         return p
-    if (not name or name.startswith("task-")) and "lab" not in labels:
-        # ВМ без нашей lab-метки, но с нашим именем task-* или безымянная: остаток каталога (потерянный
-        # ответ Create, ADR-035) — удаляем по возрасту; чужие имена (Gitea и пр.) и чужие lab-метки — нет
+    if is_orphan_name(vm) and "lab" not in labels:
+        # ВМ без метки lab, но task-* или безымянная: остаток каталога (потерянный ответ Create, ADR-035)
+        # — удаляем по возрасту; чужие имена (Gitea и пр.) и любые lab-метки — нет
         ts = created_ts(vm)
         if ts is None:
             return VmPlan("error", "остаток (task-*/безымянная) с неразборчивым created_at — возраст неизвестен", vm_id=vm.get("id"))
@@ -297,7 +301,50 @@ def plan_for(vm: dict, now: int, rs: dict) -> VmPlan:
             return VmPlan("destroy", f"остаток без lab-метки (task-*/безымянная) старше {yc_vm.AGE_ORPHAN_S} с", vm_id=vm.get("id"))
         return VmPlan("none", f"остаток без lab-метки (task-*/безымянная) младше {yc_vm.AGE_ORPHAN_S} с", vm_id=vm.get("id"))
     # именованная не task-* без нашей метки (Gitea и пр.) или явная чужая lab-метка — не задания reaper
-    return VmPlan("none", "не задания reaper (имя/чужие метки)", aid=aid or None, vm_id=vm.get("id"))
+    return VmPlan("none", "не задания reaper (имя/чужие метки)", aid=aid if valid_aid(aid) else None, vm_id=vm.get("id"))
+
+
+def is_orphan_name(vm: dict) -> bool:
+    """Имя остатка: `task-*` или безымянная ВМ (критерий п.3 тела #6)."""
+    name = vm.get("name") or ""
+    return not name or name.startswith("task-")
+
+
+def valid_aid(aid) -> bool:
+    """`assignment_id` из меток облака — недоверенный ввод: допустим только по правилу имени ВМ YC
+    (`yc_vm.AID_RE`, то же правило, что `yc_vm.check_aid`, но без die); иначе пути state/lock
+    по нему не формируются."""
+    return bool(aid) and yc_vm.AID_RE.fullmatch(aid) is not None
+
+
+def is_orphan(vm: dict, now: int) -> bool:
+    """Явный критерий остатка (не «план = destroy»): нет метки lab, имя task-*/безымянная, возраст
+    достиг AGE_ORPHAN_S. ВМ с lab=assignment и истёкшим deadline тоже даёт destroy, но удаляется только
+    через A3 под assignment-блокировкой, поэтому совпадения действия здесь недостаточно."""
+    labels = vm.get("labels") or {}
+    if "lab" in labels:
+        return False
+    if not is_orphan_name(vm):
+        return False
+    ts = created_ts(vm)
+    return ts is not None and now - ts >= yc_vm.AGE_ORPHAN_S
+
+
+def remember_orphan(state_dir: Path, vm_id: str, **kv) -> None:
+    """Сохранить известные ID незакрытого удаления остатка в `rs[ORPHANS_KEY]` (600/700): слияние с
+    имеющейся записью — пустой/неполный ответ на повторе не затирает ранее сохранённый operation_id."""
+    known = load_reaper_state(state_dir).get(ORPHANS_KEY)
+    known = dict(known) if isinstance(known, dict) else {}
+    entry = dict(known.get(vm_id)) if isinstance(known.get(vm_id), dict) else {}
+    entry.update({k: v for k, v in kv.items() if v})
+    known[vm_id] = entry
+    save_reaper_state(state_dir, **{ORPHANS_KEY: known})
+
+
+def known_orphan_op(state_dir: Path, vm_id: str) -> str | None:
+    entry = load_reaper_state(state_dir).get(ORPHANS_KEY)
+    entry = entry.get(vm_id) if isinstance(entry, dict) else None
+    return str(entry.get("operation_id")) if isinstance(entry, dict) and entry.get("operation_id") else None
 
 
 # --- выполнение правила
@@ -311,10 +358,13 @@ def a3_code(fn, *args) -> int:
 
 
 def destroy_unnamed(runner, home, cfg, state_dir, vm_id: str, name: str) -> None:
-    """Адресное delete остатка (task-*/безымянного без lab) по vm_id. Перед delete — свежий GET:
-    ВМ должна существовать, быть в нашем каталоге и оставаться остатком (без lab, имя task-*/безымянная,
-    возраст достигнут) — иначе ничего не делаем. vm_id/operation_id — **одним** сохранением в
-    `rs[ORPHANS_KEY]` (600/700) до ожидания; после delete — подтверждение GET NOT_FOUND и снятие записи.
+    """Адресное delete остатка (task-*/безымянного без lab) по vm_id. Перед delete — свежий GET с ЯВНОЙ
+    перепроверкой критерия остатка (`is_orphan`: существует, наш каталог, нет метки lab, имя task-*/
+    безымянная, возраст достигнут) — иначе ничего не делаем; совпадения действия плана недостаточно:
+    lab=assignment с истёкшим deadline тоже даёт destroy, но удаляется только через A3 под
+    assignment-блокировкой, lab=foreign — не трогается. vm_id — в `rs[ORPHANS_KEY]` ДО запроса delete
+    (потерянный ответ/ошибка CLI не оставляют state без ID), operation_id — той же записью и не
+    затирается пустым ответом на повторе. После delete — подтверждение GET NOT_FOUND и снятие записи.
     Неполные ответы и ошибки — не успех: запись остаётся, ID не теряются. Повтор безопасен."""
     vm = yc_vm.vm_get(runner, home, vm_id)
     if vm is None:
@@ -325,23 +375,25 @@ def destroy_unnamed(runner, home, cfg, state_dir, vm_id: str, name: str) -> None
         return
     if vm.get("folder_id") != cfg["folder"]:
         raise ReaperError(f"остаток {name}: ВМ в другом каталоге — не трогаю", 1)
-    err = plan_for(vm, int(time.time()), load_reaper_state(state_dir))
-    if err.action != "destroy":
-        raise ReaperError(f"остаток {name}: при свежем GET правило изменилось ({err.reason}) — пропуск цикла", 1)
+    if not is_orphan(vm, int(time.time())):
+        # не остаток по явному критерию: между list и GET ВМ получила метку lab (усыновление CLI) либо
+        # изменились имя/возраст — путь остатка не удаляет ни lab=assignment, ни lab=foreign
+        raise ReaperError(f"остаток {name}: при свежем GET ВМ больше не остаток (метка lab/имя/возраст) — не трогаю, пропуск цикла", 1)
+    # известный vm_id — в state ДО запроса delete: потерянный ответ/отказ CLI не оставит state без ID
+    remember_orphan(state_dir, vm_id, vm_name=name)
     try:
         op = yc_vm.yc(runner, home, "compute", "instance", "delete", "--id", vm_id, "--async")
     except yc_vm.YcVmError as e:
         record_reaper(state_dir, last_error=str(e))
-        raise ReaperError(f"остаток {name}: delete отклонён ({e})", 2)
+        raise ReaperError(f"остаток {name}: delete отклонён ({e}) — vm_id сохранён", 2)
     op = op if isinstance(op, dict) else {}
     op_id = op.get("id")
-    # оба идентификатора — одним сохранением ДО ожидания: неполный ответ (только operation_id) не теряется
-    known = load_reaper_state(state_dir).get(ORPHANS_KEY, {})
-    entry = {k: v for k, v in (("operation_id", op_id), ("vm_name", name), ("started_at", int(time.time()))) if v}
-    known[vm_id] = entry
-    save_reaper_state(state_dir, **{ORPHANS_KEY: known})
+    if op_id:
+        # operation_id — в ту же запись (пустой ответ на повторе не затирает ранее сохранённый)
+        remember_orphan(state_dir, vm_id, operation_id=op_id)
+    op_id = op_id or known_orphan_op(state_dir, vm_id)
     if not op_id:
-        raise ReaperError(f"остаток {name}: delete без operation_id — ID сохранён, повтор в следующем цикле", 2)
+        raise ReaperError(f"остаток {name}: delete без operation_id — vm_id сохранён, повтор в следующем цикле", 2)
     try:
         op = yc_vm.op_wait(runner, home, op_id)
     except yc_vm.YcVmError as e:

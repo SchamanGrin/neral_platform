@@ -704,6 +704,135 @@ def test_task_named_fresh_get_rule_changed_not_deleted(monkeypatch, tmp_path, ca
     assert_safe(shown(capsys), tmp_path)
 
 
+def test_orphan_adopted_with_expired_deadline_between_list_and_get_not_deleted(monkeypatch, tmp_path, capsys):
+    """Ревью 2: если остаток между list и GET получил lab=assignment и УЖЕ истёкший vm_deadline, план
+    по свежему GET тоже даёт destroy — совпадения действия недостаточно. Путь остатка обязан ЯВНО
+    перепроверить критерий остатка (нет lab) и не удалять: лаб=assignment удаляется только через A3 под
+    assignment-блокировкой, а в этом проходе ВМ пришла списком без метки (план уже построен)."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    vm = put(mod, cloud, unlabeled_vm("vmu8", created=NOW - mod.yc_vm.AGE_ORPHAN_S - 5))
+    real_run = mod.yc_vm.run
+
+    def run_adopt_expired(cmd, home, timeout=None):
+        if cmd[1:4] == ["compute", "instance", "get"]:
+            vm["labels"] = our_labels(aid="as08", dl=PAST_DL)   # усыновлена, deadline уже прошёл
+        return real_run(cmd, home)
+
+    monkeypatch.setattr(mod.yc_vm, "run", run_adopt_expired)
+    assert cli(mod, "reap") == 1
+    assert "vmu8" in cloud["vms"]
+    assert not [c for c in del_calls(cloud, "delete")]           # ни orphan-delete, ни A3 destroy
+    assert not (tmp_path / "state" / "as08.json").exists()       # A3-пути по меткам не создавались
+    assert not (tmp_path / "state" / ".as08.lock").exists()
+    assert rp_state(tmp_path).get(mod.ORPHANS_KEY, {}) == {}      # ID не записан как orphan
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_orphan_foreign_lab_between_list_and_get_not_deleted(monkeypatch, tmp_path, capsys):
+    """Ревью 2: между list и GET на остатке появилась явная чужая метка lab=foreign — не трогать."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    vm = put(mod, cloud, unlabeled_vm("vmu7", created=NOW - mod.yc_vm.AGE_ORPHAN_S - 5))
+    real_run = mod.yc_vm.run
+
+    def run_foreign(cmd, home, timeout=None):
+        if cmd[1:4] == ["compute", "instance", "get"]:
+            vm["labels"] = {"lab": "foreign"}
+        return real_run(cmd, home)
+
+    monkeypatch.setattr(mod.yc_vm, "run", run_foreign)
+    assert cli(mod, "reap") == 1
+    assert "vmu7" in cloud["vms"]
+    assert not [c for c in del_calls(cloud, "delete")]
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_orphan_delete_lost_response_keeps_vm_id_and_no_success(monkeypatch, tmp_path, capsys):
+    """Ревью 2: ответ на delete потерян (CLI-ошибка/таймаут) — vm_id должен быть сохранён в
+    rs[ORPHANS_KEY] ДО запроса delete, иначе state остаётся без известного ID; last_success не пишется.
+    Следующий цикл по сохранённому ID повторяет удаление и закрывает запись."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    put(mod, cloud, unlabeled_vm("vmu6", created=NOW - mod.yc_vm.AGE_ORPHAN_S - 5))
+    real_run = mod.yc_vm.run
+
+    def run_lost_delete(cmd, home, timeout=None):
+        if cmd[1:4] == ["compute", "instance", "delete"]:
+            raise mod.yc_vm.YcVmError(mod.yc_vm.cli_error(cmd, 1, "timed out", ""))   # ответ потерян
+        return real_run(cmd, home)
+
+    monkeypatch.setattr(mod.yc_vm, "run", run_lost_delete)
+    assert cli(mod, "reap") == 2
+    orph = rp_state(tmp_path).get(mod.ORPHANS_KEY, {})
+    assert "vmu6" in orph and "operation_id" not in orph["vmu6"]   # vm_id сохранён ДО delete, операции нет
+    assert orph["vmu6"]["vm_name"] == "(безымянная)"
+    assert rp_state(tmp_path).get("last_success") is None
+    assert_safe(shown(capsys), tmp_path)
+    # следующий цикл: повтор по известному vm_id, удаление завершено, запись закрыта
+    monkeypatch.setattr(mod.yc_vm, "run", real_run)
+    cloud["calls"].clear()
+    assert cli(mod, "reap") == 0
+    assert "vmu6" not in cloud["vms"]
+    assert rp_state(tmp_path)[mod.ORPHANS_KEY] == {}
+    assert rp_state(tmp_path).get("last_success") == NOW
+
+
+def test_orphan_delete_empty_response_on_repeat_keeps_operation_id(monkeypatch, tmp_path, capsys):
+    """Ревью 2: на повторе delete вернул пустой объект (нет id) — ранее сохранённый operation_id не
+    затирается пустым ответом: ожидание идёт по нему, запись сохраняет известные ID. Первая попытка
+    получила operation_id, но ожидание сорвалось (ошибка CLI) — запись остаётся с известным ID."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    put(mod, cloud, unlabeled_vm("vmu5", created=NOW - mod.yc_vm.AGE_ORPHAN_S - 5))
+    real_run = mod.yc_vm.run
+
+    def run_first_wait_broken(cmd, home, timeout=None):
+        if cmd[1:4] == ["compute", "instance", "delete"]:
+            return json.dumps({"id": "opKEEP", "done": False})       # delete: operation_id получен
+        if cmd[1:2] == ["operation", "get"] and cmd[2] == "opKEEP":
+            raise mod.yc_vm.YcVmError(mod.yc_vm.cli_error(cmd, 1, "timed out", ""))   # ожидание сорвано
+        return real_run(cmd, home)
+
+    monkeypatch.setattr(mod.yc_vm, "run", run_first_wait_broken)
+    assert cli(mod, "reap") == 2
+    assert rp_state(tmp_path)[mod.ORPHANS_KEY]["vmu5"]["operation_id"] == "opKEEP"
+    assert rp_state(tmp_path).get("last_success") is None
+    cloud["ops"]["opKEEP"] = {"id": "opKEEP", "done": True}       # операция завершилась между циклами
+    # повтор: delete отвечает пустым JSON-объектом (нет id) — операция из прошлой записи сохранена,
+    # ожидание по ней завершается, ВМ исчезает, запись закрыта
+    def run_empty_delete(cmd, home, timeout=None):
+        if cmd[1:4] == ["compute", "instance", "delete"]:
+            cloud["calls"].append(list(cmd))
+            cloud["vms"].pop("vmu5", None)
+            return "{}"
+        return real_run(cmd, home)
+
+    monkeypatch.setattr(mod.yc_vm, "run", run_empty_delete)
+    assert cli(mod, "reap") == 0
+    assert "vmu5" not in cloud["vms"]
+    assert rp_state(tmp_path)[mod.ORPHANS_KEY] == {}
+    assert rp_state(tmp_path).get("last_success") == NOW
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_lab_assignment_invalid_aid_is_error_without_paths(monkeypatch, tmp_path, capsys):
+    """Ревью 2: assignment_id из меток облака — недоверенный ввод. Недопустимый id (точка, путь,
+    uppercase, пустой) с lab=assignment — ошибка правил (код 1), ВМ не трогается, файлы state/lock
+    по такому id не создаются; повтор безопасен."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    bad = put(mod, cloud, other_vm("vmbad", "task-bad", labels={"lab": "assignment", "assignment_id": "../evil",
+                                                                   "vm_deadline": str(PAST_DL)}))
+    put(mod, cloud, task_vm("vmok", aid="as10", dl=PAST_DL, status="STOPPED"))
+    set_vm_state(tmp_path, {"status": "stopped", "vm_id": "vmok", "vm_deadline": PAST_DL}, aid="as10")
+    assert cli(mod, "reap") == 1                             # одна ошибка правил, корректная ВМ обработана
+    assert "vmbad" in cloud["vms"]
+    assert not [c for c in del_calls(cloud, "delete") if c[c.index("--id") + 1] == "vmbad"]
+    assert not [f for f in (tmp_path / "state").iterdir() if "evil" in f.name]
+    assert "vmok" not in cloud["vms"]                        # ВМ с корректным id удалена через A3
+    # status: та же ошибка правил, ненулевой код; пути по недоверенному id не появляются
+    cloud["calls"].clear()
+    assert cli(mod, "status") == 1
+    assert not [f for f in (tmp_path / "state").iterdir() if "evil" in f.name]
+    assert_safe(shown(capsys), tmp_path)
+
+
 def test_stopped_unavailable_diag_keeps_restarts(monkeypatch, tmp_path, capsys):
     """stopped_unavailable — диагностический статус: попытки start продолжаются; счётчики наблюдённых
     STOPPED/рестартов сохраняются; status показывает stopped_unavailable с ненулевым кодом."""
