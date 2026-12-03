@@ -125,6 +125,64 @@ inventory.env, значение не коммитится (см. `devops/servers
 часть не копировать в worktree). Проверка `ssh` с `lab-ctl`/машины владельца — в блоке облачной приёмки;
 группа `task-vm` пускает 22/443 только с адреса `lab-ctl`.
 
+## Reaper (A4, #6): перезапуск, удаление по deadline, лимит
+
+`reaper.py` — внешний цикл поверх этого клиента: systemd timer запускает `reap` раз в минуту на lab-ctl.
+Правила по ВМ каталога `neral-sanbox`:
+
+- метка `lab=assignment` + разборчивый `vm_deadline`: `now >= deadline` → destroy через `yc_vm destroy`
+  (даже STOPPED); STOPPED до срока → `yc_vm start`, адрес перечитывается в state;
+- start отклонён по ресурсам (ResourceExhausted): серия подряд неудачных циклов на ВМ; после
+  `MAX_STOPPED_STREAK` (10) подряд — `stopped_unavailable`, start больше не предпринимается, ВМ
+  доживёт до deadline и будет удалена; последующие успешные start/destroy сбрасывают серию;
+- после успешного start — необязательный хук: shell-команда из `YC_REAPER_IP_HOOK`, адрес в env
+  `NERAL_VM_PUBLIC_IP` (сейчас хук не задан); адрес и вывод хука в логи/вывод не попадают;
+- без нашей метки: только **безымянные и без меток** (потерянный ответ Create, ADR-035) старше
+  `AGE_ORPHAN_S` (600 с) → адресное delete; с именем, но без метки `lab assignment=` (Gitea и др.) —
+  не трогаются и показываются в `status`; чужие lab-метки и чужие каталоги — не трогаются;
+- наши метки с неразборчивым `vm_deadline`/`created_at` — ошибка в `status`/`reap` (код 1),
+  безопасного удаления нет.
+
+`reaper.py status`: все ВМ каталога, остаток до deadline, счётчики наблюдённых STOPPED/рестартов
+(ручной stop не доказывает прерывание провайдером — ISO-01 проверяется отдельно), ошибки, последний
+успешный reap. Успеха нет или он старше трёх периодов (`STALE_AFTER_PERIODS` × `REAP_PERIOD_S` = 180 с)
+→ код 1 — контракт предупреждения для CLI `lab` (C5): каждый вывод CLI печатает предупреждение
+о неработающем reaper при ненулевом коде этой команды. Heartbeat гостя не используется.
+
+Лимит ВМ (в `yc_vm.py`): свежий `create` отвергается (код 1) при `YC_VM_MAX_INSTANCES` (по умолчанию 3)
+**всех** ВМ каталога независимо от клиента/гостя; проверка лимита и отправка Create — под общей
+межпроцессной блокировкой create (`.create.lock`), параллельные create разных заданий не обходят лимит;
+усыновление уже имеющейся своей ВМ и start/destroy лимит не проверяют.
+
+State reaper — `<YC_VM_STATE_DIR>/.reaper.json` (600), журнал — `reaper.log` (600), оба в каталоге
+state 700 вне git; счётчики/ошибки per-assignment вложены в `rs[<assignment_id>]`; `last_success`
+обновляется только при полном успехе прохода. Повтор `reap` безопасен; перекрывающиеся запуски
+сериализованы flock-ом на весь проход. Коды выхода reaper: 0 — чисто; 1 — ошибки правил (stale,
+порог серии, неразборчивые метки); 2 — cleanup/state/hook (остатки/недостоверный state).
+
+### Установка на lab-ctl
+
+```bash
+# 1. Файлы: e2e/stand/yc/{yc_vm.py,reaper.py,task_vm_id_ed25519.pub} — например, в /opt/neral/e2e/stand/yc
+#    (скрипты и публичный ключ заданий; закрытый ключ заданий и реквизиты остаются на lab-ctl)
+# 2. Реквизиты: /etc/neral-yc-reaper.env (600, root) — тот же состав, что inventory.env:
+#    NERAL_SANBOX_INVENTORY=/devops/.../inventory.env  (или значения YC_* напрямую)
+#    YC_VM_STATE_DIR=/var/lib/neral-yc-vm               # вне git; создастся 700 автоматически
+#    при необходимости: YC_REAPER_IP_HOOK, YC_VM_MAX_INSTANCES
+# 3. Юниты:
+sudo cp neral-yc-reaper.service neral-yc-reaper.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now neral-yc-reaper.timer
+# 4. Проверка:
+sudo systemctl start neral-yc-reaper.service && journalctl -u neral-yc-reaper.service -n 20
+python3 -I reaper.py status   # код 0 — свежий успешный reap есть
+# Снятие: sudo systemctl disable --now neral-yc-reaper.timer && sudo rm /etc/systemd/system/neral-yc-reaper.{service,timer}
+```
+
+Права: минимальные — ключ SA `lab-ctl` с ролями на `neral-sanbox` (как у A3), env-файл 600, state
+700/600, никаких новых сетевых правил (правила `task-vm` не меняются и ctl-infra/infra.py apply
+в A4 не запускается). Реальные реквизиты в репозиторий не включаются.
+
 ## Тесты (локальные, без облака)
 
 ```bash
@@ -144,4 +202,16 @@ cd <корень>/e2e && /home/grin/project/Neral/neral_analitics/.venv/bin/pyth
 destroy с повтором, потерей ответа и чужой ВМ (без `lab`, другой assignment, чужой каталог);
 каталог проверяется по имени до изменений; state — 600 с первого файла, fsync, каталог 700,
 внутри рабочей копии git отклоняется; конкурирующие процессы ждут flock; `--help` и разбор
-аргументов — до inventory, без обращения к облаку; assignment_id — ограничения имени ВМ YC.
+аргументов — до inventory, без обращения к облаку; assignment_id — ограничения имени ВМ YC;
+лимит `YC_VM_MAX_INSTANCES` (по умолчанию 3, все ВМ каталога) — отказ до Create, усыновление
+без лимита, конкурентные create разных заданий сериализованы общей блокировкой create.
+
+`test_reaper.py` — тот же фиктивный слой для `reaper.py`: просроченные RUNNING/STOPPED удаляются
+(даже STOPPED), STOPPED до срока запускается с перечитыванием адреса; серия ResourceExhausted →
+порог `stopped_unavailable` → восстановление (успех сбрасывает серию); обычный отказ start — не серия;
+чужие/именованные без нашей метки не трогаются; безымянные без меток удаляются по возрасту (молодые
+и с неразборчивым `created_at` — нет); неразборчивый `vm_deadline` — ошибка без удаления; хук адреса:
+env, скрытие stdout, ошибка кода/таймаут (код 2, адрес в state); state/журнал 600/700, содержание
+журнала без адресов/ID; ошибка записи state видна; повреждённый state — код 2; перекрывающиеся
+проходы сериализованы flock-ом (включая реальную конкуренцию потоков), повтор безопасен;
+stale `status` — код 1; вывод не содержит адресов/ID/путей/сырого stderr.
