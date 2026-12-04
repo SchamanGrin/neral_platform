@@ -6,6 +6,13 @@
 # Airflow: UI доступен по /airflow (AIRFLOW__WEBSERVER__BASE_URL в compose это знает), порт 8081 —
 # тот же UI без префикса (технический резерв; UI сам редиректит на base_url). Authorization после
 # проверки basic-auth снимается (header_up -Authorization), чтобы Airflow не путал его со своим login.
+#
+# BI (/bi/*): платформенный сервис визуализации (FastAPI + React/TS, ADR-014). Authorization страницы
+# задания (basic-auth) BI НЕ передаётся — реквизит доступа кандидата не должен утекать в недоверенный
+# контур. КОНТРАКТ ОТДЕЛЬНОГО ORIGIN (C1, ещё не принятый внешний доступ): привилегированный интерфейс
+# контролёра (страница задания, /airflow, /clickhouse) и недоверенный BI НЕ смешиваются на одном origin —
+# внешне BI обязан получать ОТДЕЛЬНЫЙ origin (другой host/port), а этот локальный прокси по префиксу
+# /bi/ — только техническая связка внутри ВМ для проверок, не выданная за принятый внешний доступ.
 
 {
 	admin off
@@ -31,6 +38,13 @@
 	# Airflow UI за префиксом /airflow (совпадает с AIRFLOW__WEBSERVER__BASE_URL)
 	handle_path /airflow/* {
 		reverse_proxy airflow-webserver:8080 {
+			header_up -Authorization
+		}
+	}
+	# BI за префиксом /bi: префикс снимается (handle_path), сервис получает /api/…, /assets/… — фронтенд
+	# собран с base /bi/ и ходит в API тем же префиксом. Authorization не передаётся.
+	handle_path /bi/* {
+		reverse_proxy bi:8090 {
 			header_up -Authorization
 		}
 	}

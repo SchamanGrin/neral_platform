@@ -16,6 +16,9 @@
 #   платформа (clickhouse, postgres, airflow-init): пароли lab_loader/candidate, Postgres, ключи Airflow
 #   код решения (airflow-scheduler, airflow-webserver, dbt): ТОЛЬКО пароль ClickHouse candidate
 #   caddy: только basic-auth (пользователь и bcrypt-хеш)
+#   bi (платформенный сервис визуализации, ADR-014 — FastAPI + React/TS): ТОЛЬКО пароль ClickHouse candidate.
+#     Это НЕ код решения: он не исполняет кандидатский код (позже — только отдаёт собранный frontend из тома).
+#     Никаких loader/admin/Airflow секретов; наружу опубликован только через Caddy по префиксу /bi/.
 # Ограничение: Airflow — единый процесс с собственными DB credentials (Postgres), LocalExecutor исполняет
 # DAG-задачи как дочерние процессы контейнера scheduler — изоляция между Airflow и DAG внутри процесса
 # невозможна; граница изоляции — контейнер и учётные записи ClickHouse (DAG не получает lab_loader).
@@ -206,6 +209,9 @@ services:
       - "127.0.0.1:8081:8081"
     volumes:
       - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      bi:
+        condition: service_healthy
     # готовность Caddy — ОБА слушающих порта проксируют Airflow (/airflow/health на 8080 за префиксом,
     # /health на 8081 без префикса): техническая готовность Airflow-прокси, 401 от basic-auth — норма.
     # caddy:2.8 основан на alpine без curl — busybox wget (один вызов на порт: `-S` пишется в stderr)
@@ -221,6 +227,31 @@ services:
       start_period: 30s
     <<: *limits
 
+  bi:
+    # платформенный сервис визуализации (ADR-014: FastAPI + React/TypeScript; Evidence отклонён).
+    # Нейтральный технический пример «SELECT 1» — не решение кейса: витрин/формул/дашборда здесь нет.
+    # Получает ТОЛЬКО пароль ClickHouse candidate (solution-env); образ — платформенный, non-root uid bi,
+    # зависимости фиксированы в образе (bi/Dockerfile), при деплое/рантайме установок нет (ADR-026).
+    # Публикация — только через Caddy по префиксу /bi/ (внешний origin BI — отдельный контракт, C1).
+    # LAB_BI_OUTPUTS — опциональный bind/writable том для артефактов frontend-сборки кандидата (позже);
+    # сейчас сервис ничего на диск не пишет.
+    image: ${BI_IMAGE:-neral-lab/bi:1}
+    restart: unless-stopped
+    environment:
+      <<: *solution-env
+      BI_CLICKHOUSE_HOST: clickhouse
+      BI_CLICKHOUSE_PORT: "8123"
+      BI_CLICKHOUSE_USER: candidate
+    volumes:
+      - ${LAB_BI_OUTPUTS:-bi-outputs}:/outputs
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    <<: *limits
+
 volumes:
   ch-data:
   pg-data:
@@ -230,3 +261,5 @@ volumes:
   solution-dags:
   solution-dbt:
   airflow-logs:
+  # outputs BI (артефакты frontend-сборки; владелец — uid bi образа), через LAB_BI_OUTPUTS — bind
+  bi-outputs:

@@ -60,8 +60,10 @@ class ComposeTest(unittest.TestCase):
         vols = {v for svc in COMPOSE["services"].values() for v in svc.get("volumes", [])}
         self.assertIn("ch-data:/var/lib/clickhouse", vols)
         self.assertIn("pg-data:/var/lib/postgresql/data", vols)
-        for name in ("clickhouse", "postgres", "airflow-webserver", "airflow-scheduler", "caddy"):
+        for name in ("clickhouse", "postgres", "airflow-webserver", "airflow-scheduler", "bi", "caddy"):
             self.assertEqual(COMPOSE["services"][name]["restart"], "unless-stopped", name)
+        # BI: writable outputs — отдельный том, исходники образа не монтируются (read-only в образе)
+        self.assertIn("bi-outputs", COMPOSE["volumes"])
 
     def test_images_pinned_by_tag_without_latest(self):
         """`image: ${VAR:-имя:тег}`: default в compose совпадает с .env.example — версия закреплена в одном
@@ -93,6 +95,9 @@ class ComposeTest(unittest.TestCase):
     # ограничение. Но Airflow НЕ должен видеть пароль загрузчика, basic-auth Caddy и пароль ui-пользователя.
     AIRFLOW_OWN = {"POSTGRES_PASSWORD", "AIRFLOW_FERNET_KEY", "AIRFLOW_WEBSERVER_SECRET_KEY"}
     SOLUTION_SERVICES = {"airflow-scheduler", "airflow-webserver", "dbt"}
+    # BI — платформенный сервис визуализации (не код решения): получает ту же границу, что dbt — ТОЛЬКО
+    # пароль candidate; никаких loader/admin/Airflow/basic-auth секретов
+    BI_SERVICE = "bi"
 
     def _env_vars(self, svc):
         """Имена переменных окружения, которые сервис получает подстановкой ${VAR}."""
@@ -116,6 +121,15 @@ class ComposeTest(unittest.TestCase):
             self.assertIn("CLICKHOUSE_CANDIDATE_PASSWORD", vars_, f"{name}: нет пароля candidate")
         # dbt — не Airflow: никаких реквизитов Airflow
         self.assertEqual(self._env_vars(COMPOSE["services"]["dbt"]), {"CLICKHOUSE_CANDIDATE_PASSWORD"})
+        # BI — платформенный, не код решения: та же граница, что dbt (только пароль candidate), без подстановок
+        # секретов в literals; пароль передаётся только через ${CLICKHOUSE_CANDIDATE_PASSWORD}
+        bi_env = COMPOSE["services"][self.BI_SERVICE]["environment"]
+        self.assertEqual(self._env_vars(COMPOSE["services"][self.BI_SERVICE]), {"CLICKHOUSE_CANDIDATE_PASSWORD"})
+        self.assertEqual(bi_env["CLICKHOUSE_CANDIDATE_PASSWORD"], "${CLICKHOUSE_CANDIDATE_PASSWORD}")
+        for k, v in bi_env.items():
+            if k != "CLICKHOUSE_CANDIDATE_PASSWORD":
+                self.assertNotRegex(str(v), r"(?i)password|secret|hash|key", f"{k}:подозрение на секрет в literal")
+        self.assertFalse(COMPOSE["services"][self.BI_SERVICE].get("ports"), "BI не публикует порты — только через Caddy")
         # ClickHouse нуждается в обоих паролях (users.xml from_env) — это сервер, не код решения
         self.assertEqual(self._env_vars(COMPOSE["services"]["clickhouse"]),
                          {"CLICKHOUSE_CANDIDATE_PASSWORD", "CLICKHOUSE_LOADER_PASSWORD"})
@@ -169,15 +183,17 @@ class ComposeTest(unittest.TestCase):
     def test_healthchecks_for_every_long_running_service(self):
         """Ревью круга 2, п.4: health не проверял scheduler и caddy — частично сломанный runtime выдавался
         за готовый. У каждого долгоживущего сервиса — healthcheck; lab.sh health ждёт их все."""
-        for name in ("clickhouse", "postgres", "airflow-webserver", "airflow-scheduler", "caddy"):
+        for name in ("clickhouse", "postgres", "airflow-webserver", "airflow-scheduler", "bi", "caddy"):
             self.assertIn("healthcheck", COMPOSE["services"][name], f"{name}: нет healthcheck")
+        bi_hc = " ".join(COMPOSE["services"]["bi"]["healthcheck"]["test"])
+        self.assertIn("/healthz", bi_hc, "BI healthcheck не по /healthz")
         sched = COMPOSE["services"]["airflow-scheduler"]["healthcheck"]["test"]
         self.assertIn("SchedulerJob", " ".join(sched), "scheduler: healthcheck не по heartbeat SchedulerJob")
         lab_sh = LAB_SH.read_text(encoding="utf-8")
         m = re.search(r"^HEALTH_SERVICES=\(([^)]*)\)", lab_sh, re.M)
         self.assertTrue(m, "lab.sh: нет списка HEALTH_SERVICES")
         self.assertEqual(sorted(m.group(1).split()),
-                         ["airflow-scheduler", "airflow-webserver", "caddy", "clickhouse", "postgres"])
+                         ["airflow-scheduler", "airflow-webserver", "bi", "caddy", "clickhouse", "postgres"])
 
     def test_dbt_image_has_explicit_entrypoint(self):
         """Ревью круга 2, п.3: если базовый образ имеет ENTRYPOINT dbt, `compose run dbt dbt debug` даст
@@ -203,6 +219,13 @@ class ComposeTest(unittest.TestCase):
         caddyfile = (HERE / "caddy" / "Caddyfile").read_text(encoding="utf-8")
         self.assertIn(":8081", caddyfile)
         self.assertIn("/airflow/*", caddyfile, "Airflow UI должен быть доступен по префиксу /airflow")
+        # BI публикуется только по префиксу /bi (handle_path снимает префикс — сервис знает пути без него),
+        # Authorization страницы задания в BI не передаётся
+        m_bi = re.search(r"handle_path /bi/\* \{\n\s*reverse_proxy bi:8090 \{\n\s*header_up -Authorization\n\s*\}\n\s*\}", caddyfile)
+        self.assertTrue(m_bi, "Caddyfile: нет маршрута /bi/* → bi:8090 без Authorization")
+        self.assertEqual(caddyfile.count("reverse_proxy bi:"), 1, "BI published more than once")
+        # :8081 — только Airflow, без BI
+        self.assertNotIn("bi:8090", caddyfile.split(":8081")[1], "BI не должен публиковаться на 8081")
 
     def test_env_example_has_no_secret_values(self):
         for line in (HERE / ".env.example").read_text(encoding="utf-8").splitlines():
@@ -630,6 +653,26 @@ class LabShTest(unittest.TestCase):
         flat = "\0".join(run)
         self.assertNotIn(values["CLICKHOUSE_LOADER_PASSWORD"], flat)
 
+    def test_health_waits_for_bi(self):
+        """BI входит в HEALTH_SERVICES: сломанный BI — runtime не готов (код 1)."""
+        self._make_state()
+        sleepdir = self.tmp / "sleepbin"
+        sleepdir.mkdir()
+        (sleepdir / "sleep").write_text("#!/usr/bin/env bash\nexit 0\n")
+        (sleepdir / "sleep").chmod(0o755)
+        self.env["PATH"] = f"{sleepdir}:{self.env['PATH']}"
+        fake = self.bindir / "docker"
+        fake.write_text(FAKE_DOCKER.replace(
+            "exit 0", '[[ "$1" == compose && " ${*} " == *" ps "* ]] && { case " ${*} " in *" bi "*) printf unhealthy;; *) printf healthy;; esac; }; exit 0'))
+        r = self.run_lab("health")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("не готово", r.stdout)
+        fake.write_text(FAKE_DOCKER.replace(
+            "exit 0", '[[ "$1" == compose && " ${*} " == *" ps "* ]] && printf healthy; exit 0'))
+        r = self.run_lab("health")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("bi", r.stdout.split("healthy: ")[1].split())
+
     def test_health_waits_for_scheduler_and_caddy(self):
         """Ревью круга 2, п.4: health должен ждать scheduler и caddy, а не объявлять готовность при
         сломанном scheduler. Пауза между проверками подменяется через PATH, чтобы не ждать 5 минут."""
@@ -671,6 +714,181 @@ class LabShTest(unittest.TestCase):
         (self.state / "secret.env").chmod(0o600)
         (self.state / "dataset").mkdir()
         (self.state / "dataset" / "manifest.json").write_text("{}")
+
+
+class BiImageTest(unittest.TestCase):
+    """Платформенный образ BI (bi/Dockerfile): непривилегированный пользователь, фиксированные зависимости,
+    установки только при сборке образа; frontend собран с base /bi/ (префикс Caddy), без карт/PostgreSQL/demo."""
+
+    BI = HERE / "bi"
+
+    def test_dockerfile_non_root_pinned_no_runtime_installs(self):
+        df = (self.BI / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("USER bi", df, "образ BI не переключается на непривилегированного пользователя")
+        self.assertIn("useradd", df)
+        self.assertLess(df.index("USER bi"), df.rindex("CMD"), "CMD после USER bi — процесс не от root")
+        self.assertIn("npm ci", df, "frontend ставится ровно по lockfile (npm ci), не npm install")
+        self.assertNotIn("npm install", df)
+        self.assertIn("pip install --no-cache-dir -r requirements.txt", df)
+        self.assertRegex(df, r"(?m)^FROM node:22-alpine", "frontend stage не закреплён")
+        self.assertRegex(df, r"(?m)^FROM python:3\.12-slim", "runtime stage не закреплён")
+        self.assertIn("/healthz", df, "HEALTHCHECK образа не по /healthz")
+        self.assertNotIn("dbt deps", df)
+        # требований — только FastAPI/uvicorn фиксированных версий; никаких драйверов БД (stdlib urllib)
+        req = (self.BI / "requirements.txt").read_text(encoding="utf-8").split()
+        self.assertEqual(req, ["fastapi==0.118.0", "uvicorn==0.37.0"])
+
+    def test_lockfile_is_copy_of_demo_with_integrity(self):
+        """Lockfile — копия demo/web/frontend/package-lock.json (v3): выдумывать integrity нельзя. Все
+        пакеты имеют integrity; зависимости package.json совпадают с lock (иначе npm ci падает)."""
+        lock = json.loads((self.BI / "frontend" / "package-lock.json").read_text(encoding="utf-8"))
+        self.assertEqual(lock["lockfileVersion"], 3)
+        self.assertTrue(all(v.get("integrity") for k, v in lock["packages"].items() if k), "пакет без integrity")
+        pkg = json.loads((self.BI / "frontend" / "package.json").read_text(encoding="utf-8"))
+        root = lock["packages"][""]
+        for section in ("dependencies", "devDependencies"):
+            self.assertEqual(pkg[section], root.get(section), f"{section}: package.json и lock расходятся")
+            for name, ver in pkg[section].items():
+                self.assertEqual(lock["packages"][f"node_modules/{name}"]["version"], ver, name)
+        demo = HERE.parents[1] / "demo" / "web" / "frontend" / "package-lock.json"
+        if demo.exists():
+            demo_lock = json.loads(demo.read_text(encoding="utf-8"))
+            self.assertEqual({k: v.get("integrity") for k, v in lock["packages"].items() if k},
+                             {k: v.get("integrity") for k, v in demo_lock["packages"].items() if k},
+                             "integrity в lock BI отличается от demo (не скопирован, а изменён)")
+
+    def test_frontend_neutral_example_only(self):
+        src = "".join(p.read_text(encoding="utf-8") for p in (self.BI / "frontend" / "src").glob("*.tsx"))
+        for banned in ("maplibre", "supercluster", "romi", "aurevia", "Ауревия", "postgres", "revenue"):
+            self.assertIsNone(re.search(rf"(?i)\b{banned}\b", src), f"frontend BI содержит {banned!r}")
+        self.assertIn("/bi/api/ping", src, "frontend должен ходить в API тем же префиксом /bi")
+        self.assertIn('base: "/bi/"', (self.BI / "frontend" / "vite.config.ts").read_text(encoding="utf-8"))
+        self.assertFalse((self.BI / "frontend" / "node_modules").exists(), "node_modules вне git")
+        self.assertFalse((self.BI / "frontend" / "dist").exists(), "dist вне git")
+        api = (self.BI / "api" / "main.py").read_text(encoding="utf-8")
+        self.assertNotIn("psycopg", api, "BI подключается к ClickHouse, не к PostgreSQL")
+        self.assertIn("SELECT 1", api)
+        self.assertNotRegex(api, r"(?i)romi|revenue|orders\b.*sum", "API содержит предметный расчёт")
+
+
+class BiApiTest(unittest.TestCase):
+    """API BI без установки FastAPI: модуль загружается со stub-модулем fastapi в sys.modules (роутинг
+    FastAPI не проверяется — packages отсутствуют локально), а HTTP-клиент clickhouse_ping исполняется
+    реально с fake urlopen: пароль — только в header, не в URL; недоступность базы → (False, None, тип
+    исключения) без текста исключения (в нём может быть адрес/реквизиты), без traceback."""
+
+    def _load(self, fake_srv: Path, env_extra: dict):
+        stub = self.tmp / "stubs" / "fastapi"
+        stub.mkdir(parents=True, exist_ok=True)
+        (stub / "__init__.py").write_text(
+            "class FastAPI:\n"
+            "    def __init__(self, **kw): self.routes = {}\n"
+            "    def get(self, *a, **k):\n"
+            "        def deco(f): self.routes[a] = f; return f\n"
+            "        return deco\n"
+            "    def mount(self, *a, **k): pass\n")
+        (stub / "responses.py").write_text(
+            "def JSONResponse(body, status_code=None): return (body, status_code)\n"
+            "class FileResponse:\n    def __init__(self, *a, **k): pass\n")
+        (stub / "staticfiles.py").write_text("class StaticFiles:\n    def __init__(self, **k): pass\n")
+        runner = self.tmp / "run_bi.py"
+        runner.write_text(
+            "import json, os, pathlib, runpy, sys\n"
+            "sys.path.insert(0, " + repr(str(stub.parent)) + ")\n"
+            "sys.path.insert(0, " + repr(str(fake_srv.parent)) + ")\n"
+            "import fake_urlopen, urllib.request\n"
+            "urllib.request.urlopen = fake_urlopen.urlopen\n"
+            "ns = runpy.run_path(" + repr(str(HERE / "bi" / "api" / "main.py")) + ", run_name='bi_main')\n"
+            "fn = ns['clickhouse_ping']\n"
+            "out = {}\n"
+            "for name, kw in (('ok', {}), ('http', {}), ('net', {}), ('bad', {}), ('nopass', {'password': 'x'})):\n"
+            "    os.environ['FAKE_MODE'] = name\n"
+            "    try: out[name] = list(fn(**kw))\n"
+            "    except Exception as e: out[name] = ['EXC', type(e).__name__]\n"
+            "pathlib.Path(os.environ['FAKE_OUT']).write_text(json.dumps(out, default=str))\n")
+        return runner
+
+    def test_clickhouse_ping_fake_http(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="lab-bi-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        fake_srv = self.tmp / "fake_urlopen.py"
+        # fake: фиксирует запрос (URL, заголовки, тело) в FAKE_CAPTURE; режим FAKE_MODE: ok / http (401) /
+        # net (URLError с паролем в тексте!) / bad (не число); nopass — через аргумент password='x'
+        fake_srv.write_text(
+            "import io, json, os, pathlib, urllib.error\n"
+            "def urlopen(req, timeout=None):\n"
+            "    h = {k.lower(): v for k, v in req.headers.items()}\n"
+            "    m = os.environ['FAKE_MODE']\n"
+            "    pathlib.Path(os.environ['FAKE_CAPTURE'] + '.' + m).write_text(json.dumps({'url': req.full_url, 'method': req.method,\n"
+            "        'user': h.get('x-clickhouse-user'), 'key': h.get('x-clickhouse-key'), 'body': req.data.decode()}))\n"
+            "    if m == 'http':\n"
+            "        raise urllib.error.HTTPError(req.full_url, 401, 'err', {}, io.BytesIO(b'password rejected'))\n"
+            "    if m == 'net':\n"
+            "        raise urllib.error.URLError('refused http://candidate:' + h.get('x-clickhouse-key', '') + '@clickhouse:8123')\n"
+            "    class R:\n"
+            "        def __init__(s, b): s.status = 200; s.b = b\n"
+            "        def read(s, n=-1): return s.b\n"
+            "        def __enter__(s): return s\n"
+            "        def __exit__(s, *a): return False\n"
+            "    return R(b'1\\n' if m in ('ok', 'nopass') else b'not-a-number')\n")
+        runner = self._load(fake_srv, {})
+        captured = self.tmp / "cap.json"
+        out = self.tmp / "out.json"
+        env = {"BI_CLICKHOUSE_PASSWORD": "s3cret-candidate", "BI_CLICKHOUSE_HOST": "clickhouse", "HOME": str(self.tmp),
+               "TMPDIR": str(self.tmp), "FAKE_CAPTURE": str(captured), "FAKE_OUT": str(out)}
+        r = subprocess.run([sys.executable, "-I", str(runner)], capture_output=True, env=env, cwd=self.tmp, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
+        res = json.loads(out.read_text())
+        self.assertEqual(res["ok"], [True, 1, ""])
+        self.assertEqual(res["http"], [False, None, "HTTP401"], "HTTP-ошибка: код без текста тела")
+        self.assertEqual(res["net"], [False, None, "URLError"], "сетевой отказ: только тип исключения, без текста")
+        self.assertEqual(res["bad"], [False, None, "BadResponse"])
+        self.assertEqual(res["nopass"], [True, 1, ""])
+        req = json.loads(Path(str(captured) + ".ok").read_text())
+        self.assertEqual(req["key"], "s3cret-candidate", "пароль не в header")
+        self.assertEqual(json.loads(Path(str(captured) + ".nopass").read_text())["key"], "x", "явный аргумент password имеет приоритет")
+        self.assertEqual(req["user"], "candidate")
+        self.assertEqual(req["body"], "SELECT 1")
+        self.assertNotIn("s3cret-candidate", req["url"], "пароль в URL")
+        self.assertEqual(req["method"], "POST")
+        for text in (r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace"), out.read_text()):
+            self.assertNotIn("s3cret-candidate", text, "пароль в выводе")
+
+    def test_ping_route_maps_ok_and_503(self):
+        """Роут /api/ping: при ok → 200, при отказе → 503 (fastapi-заглушка возвращает кортеж (args, kwargs))."""
+        self.tmp = Path(tempfile.mkdtemp(prefix="lab-bi-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        stub = self.tmp / "stubs" / "fastapi"
+        stub.mkdir(parents=True)
+        (stub / "__init__.py").write_text(
+            "class FastAPI:\n"
+            "    def __init__(self, **kw): self.routes = {}\n"
+            "    def get(self, *a, **k):\n"
+            "        def deco(f): self.routes[a] = f; return f\n"
+            "        return deco\n"
+            "    def mount(self, *a, **k): pass\n")
+        (stub / "responses.py").write_text(
+            "def JSONResponse(body, status_code=None): return (body, status_code)\n"
+            "class FileResponse:\n    def __init__(self, *a, **k): pass\n")
+        (stub / "staticfiles.py").write_text("class StaticFiles:\n    def __init__(self, **k): pass\n")
+        runner = self.tmp / "run_route.py"
+        runner.write_text(
+            "import json, runpy, sys\n"
+            "sys.path.insert(0, " + repr(str(stub.parent)) + ")\n"
+            "ns = runpy.run_path(" + repr(str(HERE / "bi" / "api" / "main.py")) + ", run_name='bi_main')\n"
+            "app = ns['app']\n"
+            "route = [f for a, f in app.routes.items() if a == ('/api/ping',)][0]\n"
+            "out = []\n"
+            "for ret in ((True, 1, ''), (False, None, 'URLError')):\n"
+            # ping() смотрит clickhouse_ping в globals модуля — подменяем там, а не в копии namespace runpy
+            "    route.__globals__['clickhouse_ping'] = lambda password='', _r=ret: _r\n"
+            "    out.append(route())\n"
+            "print(json.dumps(out))\n")
+        r = subprocess.run([sys.executable, "-I", str(runner)], capture_output=True, env={"HOME": str(self.tmp)}, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
+        body_ok, body_fail = json.loads(r.stdout)  # JSON: кортежи → списки
+        self.assertEqual(body_ok, [{"ok": True, "value": 1, "error": None}, 200])
+        self.assertEqual(body_fail, [{"ok": False, "value": None, "error": "URLError"}, 503])
 
 
 if __name__ == "__main__":

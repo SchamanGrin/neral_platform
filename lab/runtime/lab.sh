@@ -3,7 +3,7 @@
 #
 #   lab.sh init                 создать state вне git: .env со случайными секретами (0600), page-password, датасет seed 42
 #   lab.sh start                docker compose up -d (идемпотентно: повторный up сохраняет данные в томах)
-#   lab.sh health               дождаться готовности ClickHouse/Postgres/Airflow(scheduler)/Caddy; состояние без секретов
+#   lab.sh health               дождаться готовности ClickHouse/Postgres/Airflow(scheduler)/BI/Caddy; состояние без секретов
 #   lab.sh reset-raw --yes      ЯВНО восстановить исходный raw: уничтожаются только 7 raw-таблиц базы retail,
 #                               рабочие таблицы/базы кандидата сохраняются; без --yes — только предупреждение (код 2)
 #   lab.sh dbt -- <args>        запустить dbt в контейнере платформы (профиль /platform)
@@ -165,7 +165,7 @@ cmd_status() { need_state; compose ps --format 'table {{.Service}}\t{{.State}}\t
 # --- health ---
 health_of() { compose ps --format '{{.Health}}' "$1" 2>/dev/null || true; }
 # сервисы с healthcheck, готовность которых ждёт lab.sh health (без них runtime частично сломан)
-HEALTH_SERVICES=(clickhouse postgres airflow-webserver airflow-scheduler caddy)
+HEALTH_SERVICES=(clickhouse postgres airflow-webserver airflow-scheduler bi caddy)
 cmd_health() {
   need_state
   local i svc
