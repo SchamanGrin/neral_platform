@@ -142,31 +142,45 @@ BI реализован как **FastAPI + React + TypeScript** в платфо�
 - **Структура `bi/` и поддержка решения (`lab.sh bi-deploy`).** Образ `runtime/bi/Dockerfile` имеет два
   target: `builder` (node 22 + `node_modules` по lockfile, uid 10001, ENTRYPOINT — платформенный
   `build.sh`: `tsc --noEmit` + `vite build` с платформенным конфигом `build/tsconfig.json` +
-  `build/vite.config.mjs`, БЕЗ npm) и `runtime` (python, FastAPI-загрузчик `api.main:app`). Пока решение
-  не задеплоено — нейтральный пример из образа (статика собрана тем же `build.sh` при сборке образа).
+  `build/vite.config.mjs`, БЕЗ npm; tsconfig копируется в `/work/tsconfig.json` и вызывается
+  `tsc -p /work/tsconfig.json` — `include: ["src"]` резолвится относительно каталога tsconfig, а не cwd)
+  и `runtime` (python, FastAPI-загрузчик `api.main:app`). Layout тома `bi-solution`: `current/{api,static}` —
+  работающий снимок, `previous/` — прошлый, `failed/` — неудачный (диагностика); нет `current/` → нейтральный
+  пример. Пока решение не задеплоено — нейтральный пример из образа (статика собрана тем же `build.sh` при сборке образа).
   **Контракт решения** — только разрешённые исходники, платформа выбирает всё остальное:
   - `api/main.py` (+ соседние `*.py`) — ASGI-приложение с атрибутом `app` (FastAPI из `requirements.txt`
-    платформы; других зависимостей нет и установить их нельзя). Загрузчик импортирует `/solution/api/main.py`
-    как модуль `solution_main`; `/healthz` (200 без базы) обязан быть — если роута нет, платформа добавляет
+    платформы; других зависимостей нет и установить их нельзя). Загрузчик импортирует `/solution/current/api/main.py`
+    как модуль `solution_main` (путь по умолчанию `/solution/current/api/main.py` — layout тома ниже);
+    `/healthz` (200 без базы) обязан быть — если роута нет, платформа добавляет
     свой. Решение, упавшее на импорте или без `app`, **не подменяется** нейтральной страницей: `/healthz`
     отвечает 503 `{"error": "Solution<Тип>"}` (без текста), контейнер unhealthy → откат.
   - `frontend/index.html`, `frontend/src/**` (`.ts .tsx .css .json .svg .png .jpg .webp .woff .woff2 .txt
     .md`), `frontend/public/**` — собирается offline в `neral-lab/bi-builder:1` (`--network none`,
-    `--user 10001:10001`, `--cap-drop ALL`, `no-new-privileges`, 1g/128 pids/1 cpu, исходники `:ro`);
-    результат — `/solution/static`, решение отдаёт его само (`BI_STATIC_DIR`, StaticFiles + index).
+    `--user 10001:10001`, `--cap-drop ALL`, `no-new-privileges`, 1g/128 pids/1 cpu). Исходники уходят в
+    контейнер **tar-потоком через stdin** (хост читает свою копию 0700, uid 10001 распаковывает в
+    `/work/src-ro`; bind из state недоступен непривилегированному контейнера); результат —
+    `/solution/current/static`, решение отдаёт его само (`BI_STATIC_DIR`, StaticFiles + index).
   - **Не допускаются** (отказ ДО любого docker, прежний результат не тронут): `package.json`, `vite.config.*`,
     `tsconfig*`, `Dockerfile`, `.npmrc`, `.gitignore`, `.env*`, `node_modules`, `__pycache__`, `.git`,
     symlink/fifo/socket, любые файлы вне `api/` и `frontend/`, файлы в `src/` других расширений (в т.ч. `.js`).
   - Команда: `./lab.sh bi-deploy <каталог решения>` (каталог готовит lab-ctl из репозитория задания —
-    C1/C3; здесь только путь). Порядок: allowlist-проверка всего дерева → копия в `state/bi/releases/<ts>`
-    (0600) → builder → снимок `next/` в томе `bi-solution` (api + static) → `previous←current,
+    C1/C3; здесь только путь). Порядок: `flock` на `state/bi/.lock` (одновременные деплои не смешиваются,
+    второй ждёт до 60 с) → allowlist-проверка всего дерева (symlink, в т.ч. на каталог и корень, отклоняется
+    до ветки каталогов) → копия в `state/bi/releases/<секунды>.<pid>` (0700, одной процедурой с проверкой
+    regular/no-symlink до и после `cp`) → подготовка томов → builder → снимок `next/` в томе `bi-solution` (api + static) → `previous←current,
     current←next` (rename в одном томе) → `compose up -d --no-deps --force-recreate bi` → ожидание healthy
-    (2 мин). Ошибка builder'а/снимка/переключения — прежний `current` не тронут; новая версия не healthy —
-    откат `previous→current` и повторный restart. Хост ничего из решения не исполняет; секретов в argv нет.
-  - Права: фиксированный uid/gid **10001** в обоих образах; именованные тома `bi-solution` (runtime читает
-    `:ro`) и `bi-outputs` (staging builder'а) принадлежат ему; при bind-каталогах (`LAB_BI_SOLUTION`,
-    `LAB_BI_OUTPUTS`) владелец должен быть `10001:10001`. Повторный деплой безопасен; `restart`/`up`
-    задеплоенное решение сохраняют.
+    (2 мин). Ошибка builder'а/снимка/переключения — прежний `current` не тронут (код и вывод в журнале);
+    новая версия не healthy — откат: есть `previous` → `previous→current` (неудачный → `failed/`), нет
+    (первый деплой) → неудачный `current→failed/`, том без `current` → нейтральный пример; затем restart и
+    ожидание healthy. В выводе — точный код/статус отката (0 выполнен и healthy / 2 после отката не healthy /
+    1 не выполнен), без обещания «восстановлен». Хост ничего из решения не исполняет; секретов в argv нет.
+  - Права: фиксированный uid/gid **10001** в обоих образах. Свежие именованные тома `bi-solution` (runtime
+    читает `:ro`) и `bi-outputs` (staging builder'а) принадлежат root:root — `bi-deploy` перед сборкой
+    выполняет **единственный** root-контейнер деплоя: образ builder'а с `--user 0:0`, `--cap-drop ALL`,
+    `no-new-privileges`, БЕЗ решения в монтированиях, только `sh mkdir/chown 10001:10001` корней томов
+    (код решения root не исполняет). Источники томов берутся из `docker compose config` (именованные или
+    bind `LAB_BI_SOLUTION`/`LAB_BI_OUTPUTS` — те же, что смонтирует runtime). Повторный деплой безопасен;
+    `restart`/`up` задеплоенное решение сохраняют.
   - Ограничения: candidate получает среду только fastapi/uvicorn (без драйверов БД, кроме stdlib urllib к
     HTTP ClickHouse); shrink lockfile — только на A2; реальная сборка/деплой/браузер пока НЕ проверены.
 - **Ограничения.** Lockfile несёт лишние пакеты demo (см. выше) — осознанная цена запрета скачиваний;
@@ -188,16 +202,19 @@ BI реализован как **FastAPI + React + TypeScript** в платфо�
   `B2_KEEP_DIR` для разбора; отказ cleanup не маскирует ошибку теста. BI: `/bi/api/ping` и `/bi/` за
   Caddy, env контейнера `bi` без платформенных секретов, BI после restart; `bi-deploy` изменённого
   собственного примера платформы (не кандидатский код): отказ package.json без повреждения, offline-сборка,
-  API+JS решения видны после deploy и restart; браузерная проверка (chrome-headless-shell из `e2e/lib`,
-  без установки) — внутри сценария при наличии браузера и отдельно `test_bi_browser_on_vm` на
-  работающем стеке (`stand.sh up`); без браузера — ошибка, не skip.
+  API+JS решения видны после deploy и restart (маркер образа из бандла ушёл, имена бандлов изменились — не
+  fallback на нейтральный пример); **обязательная** браузерная проверка (chrome-headless-shell закреплённой
+  сборки через `e2e/lib/chrome.py`, CDP) — шаг сценария до teardown, не skip и не подмена HTTP. Браузер на ВМ
+  стенда готовит рецепт `e2e/stand/a2/recipes/lab.sh` (`build`: `reports/scripts/chrome.sh`, версия + sha256,
+  ~110 МБ из сети A2 — на машине владельца запрещено; копия в `runtime/build/`, `KEEP` между кругами;
+  `REPORTS_CHROME` отдаётся в `test_env_vars`). Нет браузера — ошибка сценария.
   Запуск (каталог тестов есть
   только в ветке neral-e2e — `--tests` обязателен):
   `cd e2e && stand/a2/stand.sh run --task b2-runtime --repo lab=feature/b2-runtime --tests feature/b2-runtime --regression lab`
 
 ## Статус проверок (честно)
 
-- Проверено локально: 71 тест `test_runtime` (конфиги, команды, секреты, sql-клиент с fake HTTP; `bi-deploy`
+- Проверено локально: 78 тестов `test_runtime` (конфиги, команды, секреты, sql-клиент с fake HTTP; `bi-deploy`
   с fake docker — allowlist/offline/лимиты/откат; загрузчик решения с fastapi-заглушкой),
   `lab/gen` — 23 теста без регрессии; `images.py` стенда находит все сторонние образы.
 - **Не проверено**: живой запуск compose на ВМ (версии Airflow/dbt/Caddy, `users.xml` ClickHouse с
