@@ -18,7 +18,8 @@ Caddy по реквизитам со страницы задания. Слова
 | dbt (`--profile tools`) | `neral-lab/dbt:1.8.4` (собирается из `images/Dockerfile.dbt`: dbt-core 1.8.4 + dbt-clickhouse 1.8.4, пользователь `dbt`) | технический пример подключения `dbt/profiles.yml`; минимальный проект без моделей `dbt/dbt_project.yml` |
 | caddy | `caddy:2.8` | basic-auth: `:8080` — ClickHouse HTTP (`/clickhouse/`), Airflow UI (`/airflow/`), BI (`/bi/`), страница задания; `:8081` — тот же Airflow UI |
 | загрузчик raw / sql-клиент | `neral-lab/loader:1` (`images/Dockerfile.loader`: python 3.12 + clickhouse-driver 0.2.9 + `lab/gen` + `images/loader_entry.py`) | `lab.sh reset-raw` (режим загрузки); `lab.sh sql` (режим `sql`, stdlib) |
-| bi | `neral-lab/bi:1` (собирается из `bi/Dockerfile`: FastAPI 0.118 + uvicorn 0.37, frontend React 19.3/TypeScript 5.9/Vite 7.3; пользователь `bi`) | платформенный BI (ADR-014): нейтральный технический пример `SELECT 1` к ClickHouse, без витрин/дашборда; Caddy → `/bi/` |
+| bi | `neral-lab/bi:1` (target `runtime` образа `bi/Dockerfile`: FastAPI 0.118 + uvicorn 0.37; пользователь `bi` uid 10001) | платформенный BI (ADR-014): нейтральный технический пример `SELECT 1` к ClickHouse, без витрин/дашборда; после `bi-deploy` — API+frontend решения из тома `bi-solution:ro`; Caddy → `/bi/` |
+| (bi-builder) | `neral-lab/bi-builder:1` (target `builder`: node 22 + React 19.3/TypeScript 5.9/Vite 7.3 по lockfile) | не сервис compose: одноразовый контейнер `lab.sh bi-deploy` (`--network none`), offline-сборка frontend решения |
 
 Версии сведены в `.env.example` и в defaults `compose.yml` (тест следит за совпадением); digest можно
 закрепить в `.env` (state). `clickhouse 24.8` — LTS, на нём загрузчик B1 проверен живьём; остальные
@@ -34,6 +35,8 @@ cd lab/runtime
 ./lab.sh reset-raw       # только предупреждение (код 2); reset-raw --yes — восстановить исходный raw
 ./lab.sh dbt -- debug    # dbt -- debug в контейнере платформы (профиль /platform) — технический пример; `--` снимается
 ./lab.sh sql 'SELECT 1'  # SQL через HTTP от пользователя candidate — технический пример (одноразовый контейнер, SQL по stdin)
+./lab.sh bi-deploy <dir> # деплой решения BI из подготовленного каталога: allowlist → offline builder (--network none,
+                         #   uid 10001) → атомарное переключение API+frontend → только bi перезапущен; ошибка — прежний результат
 ./lab.sh status | stop | restart
 ./lab.sh destroy --yes   # контейнеры, тома и state — необратимо
 ~~~
@@ -136,16 +139,36 @@ BI реализован как **FastAPI + React + TypeScript** в платфо�
   на одном origin**: внешне BI обязан получать **отдельный origin** (другой host или port — за lab-ctl).
   Текущий локальный прокси по префиксу `/bi/` — только техническая связка внутри ВМ для проверок; он
   **не является** принятым внешним доступом и не выдаётся за него.
-- **Структура `bi/` и пути.** Исходники (`bi/api`, `bi/frontend/src`) — read-only внутри образа.
-  `LAB_BI_OUTPUTS` (по умолчанию именованный том `bi-outputs`, владелец — uid `bi` образа; bind-каталог
-  ВМ должен принадлежать ему) — отдельный writable том `/outputs` для артефактов; сейчас сервис на диск
-  ничего не пишет. **Кандидатский фронтенд — отдельный незавершённый блок, а не существующий контракт.**
-  Builder'а для него сейчас нет: в финальном stage образа `bi` только python (node и `node_modules`
-  остаются в stage `frontend` и в контейнер не попадают), так что offline-сборки «внутри этого образа»
-  не существует. Когда блок будет делаться, ограничения сохраняются: сборка — в госте задания из
-  предустановленных зависимостей, без `npm install`/`npm ci`, без исполнения `package.json` lifecycle-скриптов
-  репозитория решения и без запуска Dockerfile кандидата; установок и сети при деплое нет (ADR-026);
-  кандидатский код на Trusted не исполняется; платформа только отдаёт результат.
+- **Структура `bi/` и поддержка решения (`lab.sh bi-deploy`).** Образ `runtime/bi/Dockerfile` имеет два
+  target: `builder` (node 22 + `node_modules` по lockfile, uid 10001, ENTRYPOINT — платформенный
+  `build.sh`: `tsc --noEmit` + `vite build` с платформенным конфигом `build/tsconfig.json` +
+  `build/vite.config.mjs`, БЕЗ npm) и `runtime` (python, FastAPI-загрузчик `api.main:app`). Пока решение
+  не задеплоено — нейтральный пример из образа (статика собрана тем же `build.sh` при сборке образа).
+  **Контракт решения** — только разрешённые исходники, платформа выбирает всё остальное:
+  - `api/main.py` (+ соседние `*.py`) — ASGI-приложение с атрибутом `app` (FastAPI из `requirements.txt`
+    платформы; других зависимостей нет и установить их нельзя). Загрузчик импортирует `/solution/api/main.py`
+    как модуль `solution_main`; `/healthz` (200 без базы) обязан быть — если роута нет, платформа добавляет
+    свой. Решение, упавшее на импорте или без `app`, **не подменяется** нейтральной страницей: `/healthz`
+    отвечает 503 `{"error": "Solution<Тип>"}` (без текста), контейнер unhealthy → откат.
+  - `frontend/index.html`, `frontend/src/**` (`.ts .tsx .css .json .svg .png .jpg .webp .woff .woff2 .txt
+    .md`), `frontend/public/**` — собирается offline в `neral-lab/bi-builder:1` (`--network none`,
+    `--user 10001:10001`, `--cap-drop ALL`, `no-new-privileges`, 1g/128 pids/1 cpu, исходники `:ro`);
+    результат — `/solution/static`, решение отдаёт его само (`BI_STATIC_DIR`, StaticFiles + index).
+  - **Не допускаются** (отказ ДО любого docker, прежний результат не тронут): `package.json`, `vite.config.*`,
+    `tsconfig*`, `Dockerfile`, `.npmrc`, `.gitignore`, `.env*`, `node_modules`, `__pycache__`, `.git`,
+    symlink/fifo/socket, любые файлы вне `api/` и `frontend/`, файлы в `src/` других расширений (в т.ч. `.js`).
+  - Команда: `./lab.sh bi-deploy <каталог решения>` (каталог готовит lab-ctl из репозитория задания —
+    C1/C3; здесь только путь). Порядок: allowlist-проверка всего дерева → копия в `state/bi/releases/<ts>`
+    (0600) → builder → снимок `next/` в томе `bi-solution` (api + static) → `previous←current,
+    current←next` (rename в одном томе) → `compose up -d --no-deps --force-recreate bi` → ожидание healthy
+    (2 мин). Ошибка builder'а/снимка/переключения — прежний `current` не тронут; новая версия не healthy —
+    откат `previous→current` и повторный restart. Хост ничего из решения не исполняет; секретов в argv нет.
+  - Права: фиксированный uid/gid **10001** в обоих образах; именованные тома `bi-solution` (runtime читает
+    `:ro`) и `bi-outputs` (staging builder'а) принадлежат ему; при bind-каталогах (`LAB_BI_SOLUTION`,
+    `LAB_BI_OUTPUTS`) владелец должен быть `10001:10001`. Повторный деплой безопасен; `restart`/`up`
+    задеплоенное решение сохраняют.
+  - Ограничения: candidate получает среду только fastapi/uvicorn (без драйверов БД, кроме stdlib urllib к
+    HTTP ClickHouse); shrink lockfile — только на A2; реальная сборка/деплой/браузер пока НЕ проверены.
 - **Ограничения.** Lockfile несёт лишние пакеты demo (см. выше) — осознанная цена запрета скачиваний;
   на A2 при первом прогоне можно решить, сократить ли его там (с сетью стенда). BI не даёт кандидату
   готовых инструментов визуализации (графиков/конструктора) — это следующий шаг после живой приёмки.
@@ -163,16 +186,23 @@ BI реализован как **FastAPI + React + TypeScript** в платфо�
   Airflow за basic-auth (`:8080/airflow/` и `:8081`) → разделение секретов (env контейнера scheduler) →
   секреты вне вывода → destroy. Нет Docker — ошибка, не skip. State и журнал сохраняются в
   `B2_KEEP_DIR` для разбора; отказ cleanup не маскирует ошибку теста. BI: `/bi/api/ping` и `/bi/` за
-  Caddy (HTTP-проверка, не браузер), env контейнера `bi` без платформенных секретов, BI после restart.
+  Caddy, env контейнера `bi` без платформенных секретов, BI после restart; `bi-deploy` изменённого
+  собственного примера платформы (не кандидатский код): отказ package.json без повреждения, offline-сборка,
+  API+JS решения видны после deploy и restart; браузерная проверка (chrome-headless-shell из `e2e/lib`,
+  без установки) — внутри сценария при наличии браузера и отдельно `test_bi_browser_on_vm` на
+  работающем стеке (`stand.sh up`); без браузера — ошибка, не skip.
   Запуск (каталог тестов есть
   только в ветке neral-e2e — `--tests` обязателен):
   `cd e2e && stand/a2/stand.sh run --task b2-runtime --repo lab=feature/b2-runtime --tests feature/b2-runtime --regression lab`
 
 ## Статус проверок (честно)
 
-- Проверено локально: 35+ тестов `test_runtime` (конфиги, команды, секреты, sql-клиент с fake HTTP),
+- Проверено локально: 71 тест `test_runtime` (конфиги, команды, секреты, sql-клиент с fake HTTP; `bi-deploy`
+  с fake docker — allowlist/offline/лимиты/откат; загрузчик решения с fastapi-заглушкой),
   `lab/gen` — 23 теста без регрессии; `images.py` стенда находит все сторонние образы.
 - **Не проверено**: живой запуск compose на ВМ (версии Airflow/dbt/Caddy, `users.xml` ClickHouse с
   `from_env`, Caddyfile, healthcheck Airflow и Caddy на оба порта, `loader_entry.py sql` против
-  реального HTTP ClickHouse), интеграционный сценарий целиком, замеры ресурсов.
-  Всё это — отдельный запуск ведущего на временной A2 после ревью (блок 2).
+  реального HTTP ClickHouse), интеграционный сценарий целиком, замеры ресурсов. BI: сборка обоих target
+  (`npm ci` по lockfile-копии, `tsc`/`vite build`, `pip install`), реальный роутинг FastAPI, `bi-deploy`
+  на реальном Docker (права uid 10001 в именованных томах, `--network none` builder'а, rename-переключение,
+  откат), браузерная проверка. Всё это — блок живой приёмки на временной A2.

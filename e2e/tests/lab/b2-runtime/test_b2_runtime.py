@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import subprocess
 import tempfile
 import time
@@ -254,7 +255,113 @@ def _scenario(rt: "Runtime"):
     code, body = _http("http://127.0.0.1:8080/bi/api/ping", {"Authorization": rt._basic()})
     assert code == 200 and json.loads(body)["value"] == 1, f"BI после restart: HTTP {code}"
 
+    # 7c. поддержка решения bi/ (lab.sh bi-deploy): деплой ИЗМЕНЁННОГО СОБСТВЕННОГО нейтрального примера платформы
+    #     (копия lab/runtime/bi с маркером в src/App.tsx и доп. роутом в api/main.py; НЕ кандидатский код — он
+    #     готовится здесь же, на ВМ стенда, из файлов репозитория). Проверяется механизм, а не решение: allowlist,
+    #     offline-сборка в builder (--network none), согласованное переключение API+frontend, переживание restart,
+    #     отказ от package.json без повреждения работающего результата. Браузерная проверка — test_bi_browser.
+    sol = tmp / "solution-bi"
+    shutil.copytree(RUNTIME / "bi" / "frontend", sol / "frontend", ignore=shutil.ignore_patterns("node_modules", "dist"))
+    for junk in ("package.json", "package-lock.json", "vite.config.ts", "tsconfig.json", ".gitignore"):
+        (sol / "frontend" / junk).unlink()
+    shutil.copytree(RUNTIME / "bi" / "api", sol / "api", ignore=shutil.ignore_patterns("__pycache__"))
+    app_tsx = sol / "frontend" / "src" / "App.tsx"
+    app_tsx.write_text(app_tsx.read_text().replace('<h1>BI Lab — технический пример</h1>',
+                                                     '<h1 data-testid="deployed">BI Lab — deployed 7c</h1>'))
+    api_main = sol / "api" / "main.py"
+    api_main.write_text(api_main.read_text().replace('app = build_app()',
+        'app = build_app()\n\n\n@app.get("/api/deployed", include_in_schema=False)\n'
+        'def deployed():\n    return {"deployed": "7c"}\n'))
+    # лишний файл (package.json) — отказ ДО docker, работающий BI не тронут
+    (sol / "frontend" / "package.json").write_text('{"scripts": {"build": "touch /tmp/pwned"}}')
+    p = rt.run("bi-deploy", str(sol), check=False)
+    assert p.returncode == 1 and "allowlist" in p.stderr and "package.json" in p.stderr, f"{p.stdout}{p.stderr}"
+    code, body = _http("http://127.0.0.1:8080/bi/", {"Authorization": rt._basic()})
+    assert code == 200 and b"deployed 7c" not in body, "BI изменился несмотря на отказ allowlist"
+    (sol / "frontend" / "package.json").unlink()
+    # успешный деплой: builder без сети, переключение, только bi пересоздан
+    p = rt.run("bi-deploy", str(sol))
+    assert "задеплоено" in p.stdout, p.stdout
+    assert not Path("/tmp/pwned").exists(), "lifecycle-скрипт решения исполнен"
+    code, body = _http("http://127.0.0.1:8080/bi/", {"Authorization": rt._basic()})
+    assert code == 200 and b'<div id="root"></div>' in body, f"BI страница после deploy: HTTP {code}"
+    code, body = _http("http://127.0.0.1:8080/bi/api/deployed", {"Authorization": rt._basic()})
+    assert code == 200 and json.loads(body) == {"deployed": "7c"}, f"API решения после deploy: HTTP {code} {body!r}"
+    code, body = _http("http://127.0.0.1:8080/bi/api/ping", {"Authorization": rt._basic()})
+    assert code == 200 and json.loads(body)["value"] == 1, f"ping после deploy: HTTP {code}"
+    # JS после деплоя — новая сборка (маркер в исходнике попал в bundle), не старая статика образа
+    assets = sorted(set(m.group(1).decode() for m in re.finditer(rb'<script[^>]+src="(/bi/assets/[^"]+\.js)"', body)))
+    assert assets, f"после deploy в странице нет JS assets:\n{body[:400]!r}"
+    js = b"".join(_http(f"http://127.0.0.1:8080{a}", {"Authorization": rt._basic()})[1] for a in assets)
+    assert b"deployed 7c" in js, "собранный frontend не содержит маркер решения (статика образа, не сборка)"
+    for s_ in rt.secrets:
+        assert s_ not in js.decode("utf-8", "replace"), "секрет в JS после deploy"
+    # 7d. restart сохраняет задеплоенное решение (том bi-solution), оно снова видно
+    rt.run("restart")
+    rt.run("health")
+    code, body = _http("http://127.0.0.1:8080/bi/api/deployed", {"Authorization": rt._basic()})
+    assert code == 200 and json.loads(body) == {"deployed": "7c"}, f"API решения после restart: HTTP {code}"
+    code, body = _http("http://127.0.0.1:8080/bi/", {"Authorization": rt._basic()})
+    assets = sorted(set(m.group(1).decode() for m in re.finditer(rb'<script[^>]+src="(/bi/assets/[^"]+\.js)"', body)))
+    js = b"".join(_http(f"http://127.0.0.1:8080{a}", {"Authorization": rt._basic()})[1] for a in assets)
+    assert b"deployed 7c" in js, "frontend решения после restart не виден"
+    # браузерная проверка — если на ВМ стенда есть закреплённый chrome-headless-shell (e2e/lib/chrome.py);
+    # иначе отдельный test_bi_browser_on_vm после `stand.sh up` (HTTP не подменяет браузерную приёмку)
+    try:
+        _browser_check(rt)
+        browser = "выполнена"
+    except RuntimeError as e:
+        assert "chrome-headless-shell" in str(e), f"браузерная проверка упала не из-за отсутствия браузера: {e}"
+        browser = f"НЕ выполнена ({e})"
+    print(f"\n[b2-runtime] браузерная проверка BI: {browser}")
+
     # 8. секреты не попадают в вывод команд
     text = rt.log.read_text(encoding="utf-8")
     leaked = [i for i, s in enumerate(rt.secrets) if s in text]
     assert not leaked, f"в выводе команд {len(leaked)} секрет(ов) (индексы {leaked}; значения не печатаются)"
+
+
+def _browser_check(rt: "Runtime"):
+    """Реальная браузерная проверка (chrome-headless-shell через CDP, e2e/lib/chrome.py — без установки):
+    страница BI исполняет JS, React рендерит результат /bi/api/ping (data-testid=ok), консоль без ошибок,
+    secrets в network-запросах нет. Вызывается из сценария после deploy (7d) и отдельно test_bi_browser_on_vm."""
+    sys.path.insert(0, str(E2E / "lib"))
+    import chrome  # e2e/lib/chrome.py
+
+    with chrome.Chrome() as c:
+        # basic-auth страницы — в URL не передаём (пароль не должен попадать в историю/журнал браузера): CDP Fetch
+        # проще заменить одноразовым cookie невозможным для basic-auth, поэтому авторизация через заголовок
+        # через Network.setExtraHTTPHeaders
+        c.open("about:blank")
+        c.call("Network.setExtraHTTPHeaders", {"headers": {"Authorization": rt._basic()}})
+        c.call("Page.navigate", {"url": "http://127.0.0.1:8080/bi/"})
+        end = time.time() + 60
+        rendered = ""
+        while time.time() < end:
+            rendered = c.eval("document.body ? document.body.innerText : ''") or ""
+            if "Подключение работает" in rendered or "База недоступна" in rendered:
+                break
+            time.sleep(0.3)
+        assert "BI Lab" in rendered, f"браузер: страница BI не отрендерена:\n{rendered[:400]!r}"
+        assert "Подключение работает, результат: 1" in rendered, f"браузер: ping не отрендерен:\n{rendered[:400]!r}"
+        assert c.eval("!!document.querySelector('[data-testid=\"ok\"]')"), "браузер: нет data-testid=ok"
+        assert "deployed 7c" in rendered, "браузер: задеплоенное решение не отрендерено (старая статика)"
+        errs = c.console_errors()
+        assert not errs, f"браузер: ошибки консоли {errs}"
+        reqs = c.requests()
+        assert any(r.endswith("/bi/api/ping") for r in reqs), f"браузер: страница не ходила в API {reqs}"
+        for s_ in rt.secrets:
+            assert s_ not in " ".join(reqs), "браузер: секрет в URL запросов"
+
+
+def test_bi_browser_on_vm():
+    """Отдельная браузерная проверка на работающем стеке (stand.sh up + сценарий с B2_KEEP_DIR): без браузера —
+    ошибка, не skip. Пересоздаёт state из B2_KEEP_DIR/state (секреты читаются только в память)."""
+    assert shutil.which("docker"), "нет docker: только на ВМ стенда"
+    keep = Path(os.environ.get("B2_KEEP_DIR", "")) / "state"
+    assert keep.is_dir(), "B2_KEEP_DIR/state не найден: сначала test_runtime_scenario_on_vm с сохранённым state"
+    rt = Runtime(keep, keep.parent / "browser.log")
+    rt.read_env()
+    code, body = _http("http://127.0.0.1:8080/bi/api/ping", {"Authorization": rt._basic()})
+    assert code == 200, f"стек не работает (BI {code}): выполните stand.sh up"
+    _browser_check(rt)
