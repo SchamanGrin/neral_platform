@@ -242,8 +242,31 @@ cmd_sql() {
 # Подготовленный каталог решения (вне git, его собирает lab-ctl из репозитория задания — C1/C3, здесь только путь).
 # Из него в state/bi/releases/<ts> копируются ТОЛЬКО разрешённые обычные файлы:
 #   api/main.py, api/**/*.py (не считая __pycache__), frontend/src/**, frontend/index.html, frontend/public/**
-# Всё остальное (package.json, vite/tsconfig, Dockerfile, tests, .env, symlink, fifo/socket, dirs like node_modules)
-# — отказ: деплой не начинается, прежний результат не тронут. Хост ничего из решения не исполняет.
+# Всё остальное (package.json, vite/tsconfig, Dockerfile, tests, .env, symlink (в т.ч. на каталог и в корне),
+# fifo/socket, dirs like node_modules) — отказ ДО docker: деплой не начинается, прежний результат не тронут.
+# Хост ничего из решения не исполняет. Права (согласованы с uid 10001 = bi в образах):
+#   state/ и state/bi/ — 0700 владельца хоста: в контейнеры исходники попадают НЕ bind'ом из state (хост-путь
+#   0700 для uid 10001 непроходим), а tar-потоком через stdin одноразового контейнера (хост читает свою копию,
+#   контейнер-uid 10001 распаковывает в свой рабочий каталог). Том bi-solution runtime читает :ro;
+#   bi-outputs — staging builder'а. Свежие именованные тома принадлежат root:root, поэтому перед первым
+#   использованием одноразовый КОНТРОЛИРУЕМЫЙ платформенный контейнер (--user 0, ТОЛЬКО sh mkdir/chown,
+#   без монтирования решения и без запуска кода) отдаёт корни томов uid 10001. Это узкая доверенная операция
+#   подготовки storage, единственное место деплоя с root в контейнере.
+# Layout тома bi-solution (согласован с compose: BI_SOLUTION_DIR=/solution/current, BI_STATIC_DIR=.../static):
+#   current/{api,static} — работающий снимок; previous/ — прошлый (для отката); failed/ — неудачный (диагностика).
+#   current нет → runtime отвечает нейтральным примером платформы (легитимный fallback до первого деплоя и
+#   после отказа первого деплоя).
+# Одновременные деплои исключены flock'ом на state/bi/.lock (второй ждёт или отказывает, не смешиваясь).
+# имена источников томов bi (bi-solution, bi-outputs) — ровно те, что смонтирует compose (docker compose config:
+# named volume → <project>_<name>, LAB_BI_* в base.env → bind-путь), чтобы снимок не ушёл в другой том
+bi_vol() {  # $1 — точка монтирования в контейнере bi (/solution, /outputs); stdout — источник
+  docker compose --project-directory "$HERE" --env-file "$BASE_ENV" --env-file "$SECRET_ENV" -f "$HERE/compose.yml" \
+    config --format json 2>/dev/null | python3 -c 'import json,sys
+c = json.load(sys.stdin)
+for v in c["services"]["bi"]["volumes"]:
+    if v["target"] == sys.argv[1]:
+        print(v["source"]); break' "$1"
+}
 BI_API_FILES=(main.py)
 bi_allowed_rel() {  # $1 — путь относительно корня решения (без ./); stdout — причина отказа, код 1 — отказ
   local rel=$1
@@ -255,7 +278,11 @@ bi_allowed_rel() {  # $1 — путь относительно корня реш
         *.ts | *.tsx | *.css | *.json | *.svg | *.png | *.jpg | *.webp | *.woff | *.woff2 | *.txt | *.md) ;;
         *) printf "не allowlist-расширение: %s\n" "$rel"; return 1 ;;
       esac ;;
-    frontend/public/* | frontend/public/*/* | frontend/public/*/*/* | frontend/public/*/*/*/* | frontend/public/*/*/*/*/*) ;;
+    frontend/public/* | frontend/public/*/* | frontend/public/*/*/* | frontend/public/*/*/*/* | frontend/public/*/*/*/*/*)
+      case $rel in
+        *.ico | *.svg | *.png | *.jpg | *.webp | *.woff | *.woff2 | *.txt | *.html | *.webmanifest | *.json) ;;
+        *) printf "не allowlist-расширение: %s\n" "$rel"; return 1 ;;
+      esac ;;
     *) printf "не в allowlist: %s\n" "$rel"; return 1 ;;
   esac
   case $rel in *node_modules* | *__pycache__* | */.env | */.env.* | */.git/* | */package.json | */Dockerfile* \
@@ -264,21 +291,41 @@ bi_allowed_rel() {  # $1 — путь относительно корня реш
   esac
   return 0
 }
+# копирование ОДНОГО обычного файла в release с проверкой до и после: источник — regular file, не symlink
+# (find -P не следует symlink, но файл могли подменить между обходом и копированием); копия — regular file.
+bi_copy_file() {  # $1 — корень решения, $2 — rel, $3 — release; код 1 — отказ (причина в stdout)
+  local src_f=$1/$2 dst=$3/$2
+  if [[ -L $src_f || ! -f $src_f ]]; then printf "отказ: не обычный файл (изменён во время деплоя): %s\n" "$2"; return 1; fi
+  mkdir -p "${dst%/*}" && cp -- "$src_f" "$dst" || { printf "отказ: не скопировать: %s\n" "$2"; return 1; }
+  if [[ -L $dst || ! -f $dst ]]; then printf "отказ: копия не обычный файл: %s\n" "$2"; return 1; fi
+  chmod 644 "$dst"
+}
 cmd_bi_deploy() {
   need_state
   local src=${1:-}
   [[ -n $src ]] || die "укажите каталог решения, например: lab.sh bi-deploy /srv/task/solution-bi"
-  [[ -d $src ]] || die "нет каталога решения: $src"
+  [[ -d $src && ! -L $src ]] || die "нет каталога решения (или это symlink): $src"
   src=$(cd "$src" && pwd -P)
-  [[ -f $src/api/main.py ]] || die "в решении нет api/main.py — деплой не начинается"
-  # 1. проверка allowlist по ВСЕМУ дереву: любой посторонний файл — отказ ДО копирования (ничего не трогаем)
+  [[ -f $src/api/main.py && ! -L $src/api/main.py ]] || die "в решении нет api/main.py (обычного файла) — деплой не начинается"
+  mkdir -p "$STATE/bi" && chmod 700 "$STATE" "$STATE/bi"
+  # источники томов из compose (те же, что увидит runtime); пустой ответ — отказ, не хардкод
+  local vol_solution vol_outputs
+  vol_solution=$(bi_vol /solution) || vol_solution=
+  vol_outputs=$(bi_vol /outputs) || vol_outputs=
+  [[ -n $vol_solution && -n $vol_outputs && $vol_solution != "$vol_outputs" ]] \
+    || die "не удалось определить тома bi в compose (bi-solution/bi-outputs): docker compose config"
+  # 0. lock: одновременные деплои не смешиваются (flock ждёт; lock-файл пустой, вне git)
+  exec 9<>"$STATE/bi/.lock"
+  flock -w 60 9 || die "другой bi-deploy выполняется (lock занят более 60 с)"
+  # 1. проверка allowlist по ВСЕМУ дереву (find -P: symlink не разрешается): любой посторонний файл/ссылка —
+  #    отказ ДО копирования (ничего не трогаем). Symlink отклоняется ДО ветки каталогов — symlink на каталог
+  #    не является каталогом дерева.
   local rel files=() bad=0
   while IFS= read -r -d '' f; do
     rel=${f#"$src"/}
-    if [[ -L $f || ! -f $f ]]; then
-      if [[ -d $f ]]; then continue; fi
-      say "отказ: не обычный файл: $rel"; bad=1; continue
-    fi
+    if [[ -L $f ]]; then say "отказ: symlink не разрешён: $rel"; bad=1; continue; fi
+    if [[ -d $f ]]; then continue; fi
+    if [[ ! -f $f ]]; then say "отказ: не обычный файл: $rel"; bad=1; continue; fi
     if ! bi_allowed_rel "$rel" >/dev/null; then
       if [[ $rel == api/* || $rel == frontend/* ]]; then say "отказ: $rel — вне allowlist"; bad=1
       else say "отказ: лишний файл вне api/ и frontend/: $rel"; bad=1; fi
@@ -287,56 +334,82 @@ cmd_bi_deploy() {
   ((bad == 0)) || die "решение не прошло allowlist — прежний результат не тронут"
   files=(api/main.py)
   while IFS= read -r -d '' f; do files+=("${f#"$src"/}"); done < <(find "$src/api" "$src/frontend" -type f -print0 | sort -z)
-  # 2. копирование по allowlist в новый release (0600/0700 — чтение только владельцем state)
+  # 2. копирование по allowlist в новый release: ОДНА процедура с повторной проверкой каждого файла; release
+  #    остаётся в state (0700/0644 внутри — для контейнеров он уходит tar'ом через stdin, см. выше)
   local ts release
   ts=$(date -u +%Y%m%dT%H%M%SZ)
-  release=$STATE/bi/releases/$ts
-  mkdir -p "$release" "$STATE/bi/keep" && chmod 700 "$STATE/bi" "$STATE/bi/releases" "$release"
+  release=$STATE/bi/releases/$ts.$$
+  mkdir -p "$release" && chmod 700 "$STATE/bi" "$STATE/bi/releases" "$release"
   for rel in "${files[@]}"; do
-    mkdir -p "$release/$(dirname "$rel")" && cp -- "$src/$rel" "$release/$rel" && chmod 600 "$release/$rel"
+    bi_copy_file "$src" "$rel" "$release" || bad=1
   done
+  if ((bad)); then rm -rf "$release"; die "решение изменилось во время копирования — release удалён, прежний результат не тронут"; fi
   log "bi-deploy: allowlist ok, release $ts (${#files[@]} файлов)"
-  # 3. offline-сборка frontend: одноразовый контейнер builder'а, БЕЗ сети, от фиксированного uid, с лимитами;
-  #    исходники — read-only, результат — в staging-каталог тома bi-outputs (writable builder'у). Хост не исполняет
-  #    ничего из решения. Прямые платформенные команды (tsc, vite build) — внутри build.sh образа; npm не запускается.
-  local stage="deploy-$ts" rc=0
-  docker run --rm --network none --user "$BI_UID:$BI_UID" --cap-drop ALL --security-opt no-new-privileges \
-    --memory 1g --memory-swap 1g --pids-limit 128 --cpus 1 \
-    -v "$release/frontend:/work:ro" -v "neral-lab_bi-outputs:/outputs" \
-    -e OUT_DIR="/outputs/$stage/static" "$BI_BUILDER_IMAGE" 2>&1 | mask | tee -a "$LOG" || rc=${PIPESTATUS[0]}
-  ((rc == 0)) || { log "bi-deploy: builder failed rc=$rc ($ts)"; die "сборка frontend не удалась (код $rc) — прежний результат продолжает работать; вывод выше"; }
-  # 4. сборка снимка решения: api/ (read-only копия с хоста) + static/ (из staging) → next/ в томе bi-solution.
-  #    Копирует одноразовый контейнер образа builder'а (sh + cp + test, uid 10001): docker cp в именованный том
-  #    не умеет, хост в том не пишет и ничего из решения не исполняет. Результат builder'а проверяется здесь же:
-  #    нет index.html или assets/*.js (пустой/сломанный билд) — отказ, прежний результат продолжает работать.
-  docker run --rm --network none --user "$BI_UID:$BI_UID" --cap-drop ALL --security-opt no-new-privileges \
-    --memory 256m --pids-limit 32 --entrypoint sh \
-    -v "$release/api:/src-api:ro" -v "neral-lab_bi-outputs:/outputs:ro" -v "neral-lab_bi-solution:/solution" \
-    "$BI_BUILDER_IMAGE" -c "set -eu; test -s /outputs/$stage/static/index.html; ls /outputs/$stage/static/assets/*.js >/dev/null; \
-      rm -rf /solution/next; mkdir -p /solution/next; cp -R /src-api /solution/next/api; \
-      cp -R /outputs/$stage/static /solution/next/static; chmod -R u=rwX,go=rX /solution/next" \
+  # 3. подготовка storage: корни томов bi-outputs/bi-solution → uid 10001 (свежие тома root:root; именованные
+  #    и bind LAB_BI_*). Доверенный контейнер платформенного образа, --user 0, ТОЛЬКО sh с mkdir/chown,
+  #    решение не смонтировано, код не исполняется. Идемпотентно.
+  local rc=0
+  docker run --rm -i --network none --user 0:0 --cap-drop ALL --security-opt no-new-privileges \
+    --memory 128m --pids-limit 16 --entrypoint sh \
+    -v "$vol_outputs:/outputs" -v "$vol_solution:/solution" "$BI_BUILDER_IMAGE" -c \
+    'set -eu; mkdir -p /outputs /solution; chown 10001:10001 /outputs /solution; chmod 755 /outputs /solution' \
     2>&1 | mask | tee -a "$LOG" || rc=${PIPESTATUS[0]}
+  ((rc == 0)) || { log "bi-deploy: storage prepare failed rc=$rc ($ts)"; die "подготовка томов BI не удалась (код $rc) — прежний результат продолжает работать"; }
+  # 4. offline-сборка frontend: одноразовый контейнер builder'а, БЕЗ сети, uid 10001, лимиты. Исходники —
+  #    tar-потоком через stdin (хост читает свою копию 0700; контейнер распаковывает в /work/src-ro — рабочий
+  #    каталог bi в образе, не tmpfs решения) и уходят в build.sh образа: cp в /work + symlink node_modules,
+  #    tsc + vite прямыми путями. Результат — staging-каталог тома bi-outputs (writable uid 10001).
+  #    Хост не исполняет ничего из решения; npm не запускается.
+  local stage="deploy-$ts.$$"
+  tar -C "$release/frontend" -cf - . | docker run --rm -i --network none --user "$BI_UID:$BI_UID" --cap-drop ALL \
+    --security-opt no-new-privileges --memory 1g --memory-swap 1g --pids-limit 128 --cpus 1 --entrypoint sh \
+    -v "$vol_outputs:/outputs" "$BI_BUILDER_IMAGE" -c \
+    "set -eu; mkdir -p /work/src-ro; tar -xf - -C /work/src-ro; exec /platform/build.sh /work/src-ro /outputs/$stage/static" \
+    2>&1 | mask | tee -a "$LOG" || rc=${PIPESTATUS[1]}
+  ((rc == 0)) || { log "bi-deploy: builder failed rc=$rc ($ts)"; die "сборка frontend не удалась (код $rc) — прежний результат продолжает работать; вывод выше"; }
+  # 5. сборка снимка решения: api/ (tar через stdin из release) + static/ (из staging) → next/ в томе bi-solution.
+  #    Копирует одноразовый контейнер образа builder'а (uid 10001, sh + tar + cp + test): результат builder'а
+  #    проверяется здесь же: нет index.html или assets/*.js (пустой/сломанный билд) — отказ, прежний результат
+  #    продолжает работать. Файлы a+rX: runtime (тот же uid) читает :ro.
+  tar -C "$release/api" -cf - . | docker run --rm -i --network none --user "$BI_UID:$BI_UID" --cap-drop ALL \
+    --security-opt no-new-privileges --memory 256m --pids-limit 32 --entrypoint sh \
+    -v "$vol_outputs:/outputs:ro" -v "$vol_solution:/solution" "$BI_BUILDER_IMAGE" -c \
+    "set -eu; test -s /outputs/$stage/static/index.html; ls /outputs/$stage/static/assets/*.js >/dev/null; \
+      rm -rf /solution/next; mkdir -p /solution/next/api; tar -xf - -C /solution/next/api; \
+      cp -R /outputs/$stage/static /solution/next/static; chmod -R u=rwX,go=rX /solution/next" \
+    2>&1 | mask | tee -a "$LOG" || rc=${PIPESTATUS[1]}
   ((rc == 0)) || { log "bi-deploy: snapshot failed rc=$rc ($ts)"; die "не удалось собрать снимок решения (код $rc) — прежний результат продолжает работать"; }
-  # 5. переключение: previous ← current (если был), current ← next. Rename внутри одного тома атомарен;
+  # 6. переключение: previous ← current (если был), current ← next. Rename внутри одного тома атомарен;
   #    если current нет (первый деплой) — просто переименовываем next.
   docker run --rm --network none --user "$BI_UID:$BI_UID" --cap-drop ALL --security-opt no-new-privileges \
     --memory 128m --pids-limit 16 --entrypoint sh \
-    -v "neral-lab_bi-solution:/solution" "$BI_BUILDER_IMAGE" -c "set -eu; cd /solution; \
-      if [ -d current ]; then rm -rf previous; mv current previous; fi; mv next current; ls current" \
+    -v "$vol_solution:/solution" "$BI_BUILDER_IMAGE" -c "set -eu; cd /solution; \
+      if [ -d current ]; then rm -rf previous; mv current previous; fi; rm -rf failed; mv next current; ls current" \
     2>&1 | mask | tee -a "$LOG" || rc=${PIPESTATUS[0]}
   ((rc == 0)) || { log "bi-deploy: switch failed rc=$rc ($ts)"; die "переключение не удалось (код $rc) — прежний результат продолжает работать"; }
   docker run --rm --network none --user "$BI_UID:$BI_UID" --cap-drop ALL --security-opt no-new-privileges \
-    --memory 128m --pids-limit 16 --entrypoint sh -v "neral-lab_bi-outputs:/outputs" "$BI_BUILDER_IMAGE" \
+    --memory 128m --pids-limit 16 --entrypoint sh -v "$vol_outputs:/outputs" "$BI_BUILDER_IMAGE" \
     -c "rm -rf /outputs/$stage" >/dev/null 2>&1 || true
-  # 6. рестарт только bi и ожидание готовности; неготовность → откат на previous и повторный рестарт
+  # 7. рестарт только bi и ожидание готовности; неготовность → откат (previous → current, иначе — снятие failed
+  #    current, чтобы включился нейтральный пример) и повторный рестарт с точным результатом
   compose up -d --no-deps --force-recreate bi 2>&1 | mask | tee -a "$LOG" || rc=$?
-  ((rc == 0)) || { bi_rollback "$ts" || true; die "bi не перезапущен (код $rc) — прежний результат восстановлен"; }
+  if ((rc != 0)); then
+    bi_rollback "$ts" && rr=0 || rr=$?
+    die "bi не перезапущен (код $rc); откат: $(bi_rollback_status "$rr")"
+  fi
   if ! bi_wait_healthy; then
-    bi_rollback "$ts" || true  # rc отката не должен глушить диагностическое сообщение ниже (set -e)
-    die "новая версия BI не стала healthy за отведённое время — прежний результат восстановлен (см. выше, healthy после отката может не успеть)"
+    bi_rollback "$ts" && rr=0 || rr=$?  # rc отката не должен глушить диагностическое сообщение ниже (set -e)
+    die "новая версия BI не стала healthy за отведённое время; откат: $(bi_rollback_status "$rr")"
   fi
   log "bi-deploy: ok $ts"
   say "BI: решение задеплоено ($ts): api + frontend переключены, сервис healthy"
+}
+bi_rollback_status() {  # $1 — код bi_rollback: текст для пользователя (без обещания «восстановлен»)
+  case $1 in
+    0) printf "выполнен, прежний результат healthy" ;;
+    2) printf "НЕ выполнен: после отката BI не healthy — проверьте 'lab.sh status'" ;;
+    *) printf "НЕ выполнен (код %s): проверьте 'lab.sh status' и журнал" "$1" ;;
+  esac
 }
 bi_wait_healthy() {
   local i
@@ -346,18 +419,23 @@ bi_wait_healthy() {
   done
   return 1
 }
-bi_rollback() {  # $1 — метка неудачного release: previous → current, bi перезапускается, результат ждём
+# откат: $1 — метка неудачного release. previous есть → previous→current (неудачный → failed, для диагностики);
+# previous нет (первый деплой) → неудачный current → failed, tom без current → runtime отвечает нейтральным
+# примером платформы. Затем bi перезапускается и ждётся healthy. Коды: 0 — откат и healthy; 1 — операция
+# в томе не выполнена; 2 — откат выполнен, но BI не healthy. Ошибки не подавляются.
+bi_rollback() {
   local rc=0
   docker run --rm --network none --user "$BI_UID:$BI_UID" --cap-drop ALL --security-opt no-new-privileges \
     --memory 128m --pids-limit 16 --entrypoint sh \
-    -v "neral-lab_bi-solution:/solution" "$BI_BUILDER_IMAGE" -c "set -eu; cd /solution; \
-      if [ -d previous ]; then rm -rf failed; mv current failed; mv previous current; fi; ls" \
+    -v "$vol_solution:/solution" "$BI_BUILDER_IMAGE" -c "set -eu; cd /solution; \
+      rm -rf failed; if [ -d previous ]; then mv current failed; mv previous current; else mv current failed; fi; ls" \
     2>&1 | mask | tee -a "$LOG" || rc=$?
   ((rc == 0)) || { log "bi-deploy: ROLLBACK FAILED rc=$rc ($1)"; say "ОШИБКА: откат не выполнен (код $rc) — проверьте состояние bi"; return 1; }
-  compose up -d --no-deps --force-recreate bi >/dev/null 2>&1 || true
-  bi_wait_healthy || { log "bi-deploy: rollback bi unhealthy ($1)"; say "ВНИМАНИЕ: BI после отката не healthy"; return 1; }
+  compose up -d --no-deps --force-recreate bi 2>&1 | mask | tee -a "$LOG" || rc=$?
+  ((rc == 0)) || { log "bi-deploy: rollback restart failed rc=$rc ($1)"; say "ОШИБКА: bi не перезапущен после отката (код $rc)"; return 1; }
+  bi_wait_healthy || { log "bi-deploy: rollback bi unhealthy ($1)"; say "ВНИМАНИЕ: BI после отката не healthy"; return 2; }
   log "bi-deploy: rollback ok ($1)"
-  say "BI: откат на прежний результат выполнен, сервис healthy"
+  return 0
 }
 
 # --- destroy ---

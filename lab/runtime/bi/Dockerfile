@@ -18,7 +18,8 @@
 # его нельзя — integrity выдумывать нельзя), поэтому maplibre-gl/supercluster тоже установятся, но фронтенд
 # BI их не импортирует и в сборку не попадут.
 FROM node:22-alpine AS builder
-ENV NODE_ENV=production
+# NODE_ENV здесь НЕ production: tsc, vite и @vitejs/plugin-react — devDependencies платформенного package.json,
+# при NODE_ENV=production npm ci их не ставит и builder остаётся без инструментов (ругалось в ревью круга 1).
 WORKDIR /platform
 # платформенный конфиг сборки: tsc + vite (без конфига решения); node_modules — только здесь, при сборке образа
 COPY runtime/bi/frontend/package.json runtime/bi/frontend/package-lock.json ./
@@ -31,20 +32,22 @@ RUN chmod 755 /platform/build.sh \
     && addgroup -g 10001 -S bi && adduser -u 10001 -S -G bi -h /work -s /sbin/nologin bi \
     && mkdir -p /work /out && chown bi:bi /work /out
 # нейтральный пример платформы собирается тем же build.sh, что и решение (здесь — от root, при сборке образа;
-# его статика переходит в runtime как default). /work очищается: решение монтируется сюда при bi-deploy.
-COPY runtime/bi/frontend/src/ /work/src/
-COPY runtime/bi/frontend/index.html /work/index.html
-RUN /platform/build.sh && rm -rf /work/src /work/index.html && chown bi:bi /work /out
+# его статика переходит в runtime как default). /work — рабочий каталог bi (writable): build.sh копирует туда
+# исходники и кладёт symlink node_modules → /platform/node_modules, поэтому импорты пакетов из src/ разрешаются
+# в предустановленные зависимости образа: у решения нет и не может быть своего node_modules.
+COPY runtime/bi/frontend/src/ /work/src-ro/src/
+COPY runtime/bi/frontend/index.html /work/src-ro/index.html
+RUN /platform/build.sh /work/src-ro /out && rm -rf /work/src-ro /work/src /work/public /work/index.html /work/node_modules && chown bi:bi /work /out
 USER bi
 WORKDIR /work
-ENTRYPOINT ["/platform/build.sh"]
+ENTRYPOINT ["/platform/build.sh", "/work/src-ro", "/out"]
 
 FROM python:3.12-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    BI_STATIC_DIR=/solution/static \
+    BI_STATIC_DIR=/solution/current/static \
     BI_FALLBACK_STATIC_DIR=/app/static \
-    BI_SOLUTION_DIR=/solution \
+    BI_SOLUTION_DIR=/solution/current \
     BI_HOST=0.0.0.0 \
     BI_PORT=8090
 WORKDIR /app
@@ -52,7 +55,8 @@ COPY runtime/bi/requirements.txt requirements.txt
 RUN python -m pip install --no-cache-dir -r requirements.txt \
     && groupadd --gid 10001 bi && useradd --system --gid bi --uid 10001 --home-dir /app bi
 COPY --chown=bi:bi runtime/bi/api/ api/
-# нейтральный пример — статика в образе; она же fallback, пока в томе решения нет static/ (до первого bi-deploy)
+# нейтральный пример — статика в образе; она же fallback, пока в томе bi-solution нет current/static (до первого
+# bi-deploy и после отказа первого деплоя: failed снимок убирается, tom остаётся без current)
 COPY --from=builder --chown=bi:bi /out/ /app/static/
 USER bi
 EXPOSE 8090

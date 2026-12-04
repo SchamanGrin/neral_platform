@@ -1,14 +1,16 @@
 """BI ВМ задания (B2, ADR-014): платформенный FastAPI-загрузчик сервиса визуализации.
 
 Это НЕ решение кейса. Платформа здесь выбирает всё, кроме самого решения: фреймворк и версии (requirements.txt),
-точку входа (uvicorn → api.main:app), каталоги (решение — /solution/api/main.py read-only, собранный frontend —
+точку входа (uvicorn → api.main:app), каталоги (решение — $BI_SOLUTION_DIR/api/main.py read-only, по умолчанию
+/solution/current/api/main.py — layout тома bi-solution, который переключает lab.sh bi-deploy; собранный frontend —
 BI_STATIC_DIR read-only), secrets (только пароль ClickHouse candidate). Из репозитория решения в контейнер
 попадают только разрешённые исходники (lab.sh bi-deploy, allowlist) — никаких package.json, конфигов и
 lifecycle-скриптов.
 
 Два режима:
-  нет /solution/api/main.py — нейтральный технический пример платформы (SELECT 1 к ClickHouse, страница
-                            «подключение работает»); так стартует штатный стек без кандидатского решения;
+  нет $BI_SOLUTION_DIR/api/main.py — нейтральный технический пример платформы (SELECT 1 к ClickHouse, страница
+                            «подключение работает»): штатный стек без решения (current/ в томе нет) и после отказа
+                            первого деплоя (снимок убран в failed/); статика — тоже из образа (BI_FALLBACK_STATIC_DIR);
   есть main.py      — платформа импортирует его как модуль `solution_main` (один фиксированный путь, не exec
                      произвольного кода хостом) и обслуживает его ASGI-приложение `app`. Решение получает те же
                      окружение (CLICKHOUSE_CANDIDATE_PASSWORD, BI_CLICKHOUSE_*) и те же ограничения контейнера.
@@ -102,7 +104,7 @@ if static_dir.exists():
 
 
 # --- решение bi/api (lab.sh bi-deploy) -----------------------------------------------------------------
-# Один фиксированный путь: /solution/api/main.py (read-only том). Он импортируется как модуль `solution_main`
+# Один фиксированный путь: $BI_SOLUTION_DIR/api/main.py (read-only том, layout bi-deploy). Он импортируется как модуль `solution_main`
 # с корнем /solution/api в sys.path (его собственные импорты — только соседние файлы решения и зависимости
 # платформы из requirements.txt). Платформа не исполняет на хосте ничего из решения.
 def load_solution() -> FastAPI | None:

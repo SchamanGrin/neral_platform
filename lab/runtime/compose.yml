@@ -242,9 +242,13 @@ services:
       BI_CLICKHOUSE_HOST: clickhouse
       BI_CLICKHOUSE_PORT: "8123"
       BI_CLICKHOUSE_USER: candidate
-      BI_SOLUTION_DIR: /solution
+      # layout тома bi-solution согласован с lab.sh bi-deploy (current/{api,static} — снимок, previous/failed —
+      # откат/диагностика). current нет (до первого деплоя / после отказа первого) — runtime отвечает нейтральным
+      # примером платформы из образа. Проверка связи путей — test_runtime (BiPathsTest), e2e отвергает fallback.
+      BI_SOLUTION_DIR: /solution/current
+      BI_STATIC_DIR: /solution/current/static
     volumes:
-      # снимок решения (api/ + static/), который переключает lab.sh bi-deploy; владелец uid 10001 — пишет builder
+      # снимок решения (current/{api,static}), который переключает lab.sh bi-deploy; владелец uid 10001, runtime читает :ro
       - ${LAB_BI_SOLUTION:-bi-solution}:/solution:ro
       - ${LAB_BI_OUTPUTS:-bi-outputs}:/outputs:ro
     healthcheck:

@@ -25,12 +25,21 @@ import yaml
 
 HERE = Path(__file__).resolve().parent
 LAB_SH = HERE / "lab.sh"
+RUNTIME = HERE
+BI = HERE / "bi"
 COMPOSE = yaml.safe_load((HERE / "compose.yml").read_text(encoding="utf-8"))
 
 FAKE_DOCKER = r"""#!/usr/bin/env bash
-# fake docker: пишет argv построчно (NUL-разделённые) в $FAKE_LOG, код 0
+# fake docker: пишет argv построчно (NUL-разделённые) в $FAKE_LOG, код 0. `compose config --format json` для
+# bi-deploy отдаёт тома bi так, как их смонтирует compose (project neral-lab → neral-lab_bi-*), если FAKE_LOG
+# задан; источник можно переопределить FAKE_BI_VOL_SOLUTION/FAKE_BI_VOL_OUTPUTS (bind из base.env)
 printf '%s\0' "$@" >>"$FAKE_LOG"
 printf '\0\0' >>"$FAKE_LOG"
+if [[ "$1" == compose && " $* " == *" config --format json "* && -n "${FAKE_LOG:-}" ]]; then
+  printf '{"services":{"bi":{"volumes":[{"type":"volume","source":"%s","target":"/solution"},{"type":"volume","source":"%s","target":"/outputs"}]}}}\n' \
+    "${FAKE_BI_VOL_SOLUTION:-neral-lab_bi-solution}" "${FAKE_BI_VOL_OUTPUTS:-neral-lab_bi-outputs}"
+  exit 0
+fi
 exit 0
 """
 
@@ -831,14 +840,23 @@ class BiImageTest(unittest.TestCase):
         self.assertNotRegex(builder.split("USER bi")[-1], r"(?m)^RUN ", "в builder есть RUN после USER bi (сборка уходит под bi)")
         self.assertIn("adduser -u 10001", builder, "uid пользователя bi в builder не фиксирован")
         self.assertIn("groupadd --gid 10001", runtime, "gid пользователя bi в runtime не фиксирован")
-        self.assertIn('ENTRYPOINT ["/platform/build.sh"]', builder)
+        self.assertIn('ENTRYPOINT ["/platform/build.sh", "/work/src-ro", "/out"]', builder)
+        # devDeps (tsc, vite, @vitejs/plugin-react) — devDependencies: NODE_ENV=production до npm ci их бы исключил
+        self.assertNotRegex(builder, r"(?m)^ENV NODE_ENV=production", "NODE_ENV=production до npm ci исключает devDeps")
+        self.assertLess(builder.index("npm ci"), builder.index("USER bi"), "npm ci должен идти до USER bi")
+        # нейтральный пример собирается тем же build.sh от root до USER bi; конфиги лежат в /platform/build/ —
+        # те же пути, что использует build.sh (дефект круга 1: tsconfig искали в /platform/)
+        self.assertIn("COPY runtime/bi/build/ /platform/build/", builder)
+        self.assertIn("/platform/build.sh /work/src-ro /out", builder)
         self.assertLess(builder.rindex("USER bi"), builder.rindex("ENTRYPOINT"), "ENTRYPOINT после USER bi")
         self.assertIn("COPY --from=builder --chown=bi:bi /out/ /app/static/", df, "нейтральный пример не берётся из builder")
-        self.assertIn("rm -rf /work/src /work/index.html", builder, "пример не очищается из /work (решение монтируется в /work)")
+        self.assertIn("rm -rf /work/src-ro /work/src /work/public /work/index.html /work/node_modules", builder,
+                      "рабочий каталог /work не очищается после сборки примера (там работает build.sh решения)")
         build_sh = (self.BI / "build.sh").read_text(encoding="utf-8")
-        self.assertNotIn("npm ", build_sh, "build.sh не должен запускать npm (lifecycle-скрипты решения)")
-        self.assertIn("tsc --noEmit -p /platform/tsconfig.json", build_sh)
-        self.assertIn("vite build --config /platform/vite.config.mjs", build_sh)
+        self.assertFalse([l for l in build_sh.splitlines() if l.strip() and not l.strip().startswith("#") and re.search(r'(^|[\s;"\'])npm\b', l)],
+                         "build.sh запускает npm (lifecycle-скрипты решения)")
+        self.assertIn('"$NODE/tsc" --noEmit -p /platform/build/tsconfig.json', build_sh)
+        self.assertIn('"$NODE/vite" build --config /platform/build/vite.config.mjs', build_sh)
         self.assertIn("/work/src", (self.BI / "build" / "tsconfig.json").read_text(encoding="utf-8"))
         recipe = (HERE.parents[1] / "e2e" / "stand" / "a2" / "recipes" / "lab.sh").read_text(encoding="utf-8")
         self.assertRegex(recipe, r"--target builder -f runtime/bi/Dockerfile \.", "рецепт не собирает target builder")
@@ -1111,6 +1129,170 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class BiBuildShTest(unittest.TestCase):
+    """build.sh образа builder'а с fake tsc/vite (PATH): инструменты вызываются прямыми путями из
+    /platform/node_modules/.bin (не из PATH и не через npm), конфиги — из /platform/build/, результат пишется
+    в OUT_DIR — второй аргумент (дефект круга 1: всегда /out, а helper искал /outputs/deploy-*/static),
+    cwd = /work, где лежат копия исходников и symlink node_modules → /platform/node_modules."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="lab-bi-build-"))
+        # макет образа: /platform → tmp/platform, /work → tmp/work; build.sh параметризуем через те же пути
+        self.platform = self.tmp / "platform"
+        (self.platform / "node_modules" / ".bin").mkdir(parents=True)
+        (self.platform / "build").mkdir()
+        for f in ("tsconfig.json", "vite.config.mjs"):
+            shutil.copy(BI / "build" / f, self.platform / "build" / f)
+        self.work = self.tmp / "work"
+        self.work.mkdir()
+        self.calls = self.tmp / "calls.log"
+        for tool in ("tsc", "vite"):
+            exe = self.platform / "node_modules" / ".bin" / tool
+            exe.write_text(f'#!/bin/sh\nprintf "%s cwd=%s args=%s\\n" "{tool}" "$PWD" "$*" >>"{self.calls}"\n'
+                           + ('[ -s "$OUT_INDEX" ] && printf x > "$(dirname "$OUT_INDEX")/assets/a.js"\n' if tool == "vite" else ""))
+            exe.chmod(0o755)
+        self.fake_paths = ["tsc", "vite"]  # в PATH их нет — build.sh обязан использовать прямые пути
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run(self, src: Path, out: Path, ok=True):
+        sh = (BI / "build.sh").read_text(encoding="utf-8")
+        # абсолютные пути образа заменяем на макет — сам скрипт не меняем (только корни)
+        sh = sh.replace("/platform", str(self.platform)).replace("/work", str(self.work))
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "assets").mkdir(exist_ok=True)
+        script = self.tmp / "build.sh"
+        script.write_text(sh)
+        # PATH — только каталоги с системными утилитами (sh/cp/ln/ls), без tsc/vite/npm/npx: если build.sh ищет
+        # инструменты в PATH — упадёт (прямые пути из node_modules образа — единственный способ)
+        path = ":".join(d for d in os.environ["PATH"].split(":")
+                       if d and not any((Path(d) / t).exists() for t in ("tsc", "vite", "npm", "npx")) and (Path(d) / "sh").exists())
+        self.assertTrue(path, "в PATH нет системного каталога с sh")
+        for tool in ("tsc", "vite", "npm", "npx"):
+            self.assertIsNone(shutil.which(tool, path=path), f"в PATH уже есть {tool}")
+        env = {**os.environ, "OUT_INDEX": str(out / "index.html"), "PATH": path}
+        return subprocess.run(["sh", str(script), str(src), str(out)], env=env, capture_output=True, text=True, timeout=60)
+
+    def _sources(self):
+        src = self.tmp / "src-ro"
+        (src / "src").mkdir(parents=True)
+        (src / "src" / "main.tsx").write_text("export default 1\n")
+        (src / "index.html").write_text("<html><div id=\"root\"></div></html>\n")
+        (src / "public").mkdir()
+        (src / "public" / "robots.txt").write_text("x")
+        return src
+
+    def test_build_uses_direct_tool_paths_platform_config_out_dir_and_node_modules_link(self):
+        src = self._sources()
+        out = self.tmp / "outputs" / "deploy-abc" / "static"  # OUT_DIR bi-deploy, не /out
+        # vite fake пишет результат туда; index.html появляется после «сборки»
+        vite = self.platform / "node_modules" / ".bin" / "vite"
+        vite.write_text(vite.read_text().replace('[ -s "$OUT_INDEX" ] && printf x', f'cp "{src}/index.html" "$OUT_INDEX" && printf x'))
+        r = self._run(src, out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls.read_text().splitlines()
+        self.assertEqual(len(calls), 2, calls)
+        self.assertTrue(calls[0].startswith("tsc "), calls)
+        self.assertIn(f"cwd={self.work}", calls[0], "build.sh не переходит в /work")
+        self.assertIn("--noEmit -p " + str(self.platform / "build" / "tsconfig.json"), calls[0], "tsconfig не из /platform/build/")
+        self.assertIn(f"cwd={self.work}", calls[1])
+        self.assertIn("--config " + str(self.platform / "build" / "vite.config.mjs"), calls[1], "vite config не из /platform/build/")
+        self.assertIn(f"--outDir {out}", calls[1], "OUT_DIR (второй аргумент) не передан vite")
+        self.assertIn("--emptyOutDir", calls[1])
+        self.assertTrue((out / "index.html").is_file() and (out / "assets" / "a.js").is_file(), "результат не в OUT_DIR")
+        self.assertFalse((self.tmp / "out").exists(), "build.sh писал в /out вместо OUT_DIR")
+        # исходники скопированы в /work (включая public/), symlink node_modules → platform
+        self.assertTrue((self.work / "src" / "main.tsx").is_file())
+        self.assertTrue((self.work / "public" / "robots.txt").is_file())
+        self.assertEqual((self.work / "node_modules").is_symlink() and (self.work / "node_modules").resolve(),
+                         (self.platform / "node_modules").resolve())
+        # исходники (ro bind) не изменены
+        self.assertFalse((src / "node_modules").exists())
+
+    def test_build_fails_when_tools_missing_or_sources_incomplete(self):
+        # tsc «падает» (как при ошибках типов) → build.sh nonzero, vite не вызывается, «результат» не принимается
+        tsc = self.platform / "node_modules" / ".bin" / "tsc"
+        tsc.write_text("#!/bin/sh\nexit 2\n")
+        out = self.tmp / "outputs" / "deploy-x" / "static"
+        r = self._run(self._sources(), out)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(self.calls.exists() and any(l.startswith("vite") for l in self.calls.read_text().splitlines()))
+        # нет index.html → отказ до инструментов
+        tsc.write_text('#!/bin/sh\nprintf "tsc\\n" >>"' + str(self.calls) + '"\n')
+        src = self._sources()
+        (src / "index.html").unlink()
+        r = self._run(src, out)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(self.calls.exists() and self.calls.read_text().strip())
+
+    def test_build_sh_never_uses_npm_or_path_tools(self):
+        sh = (BI / "build.sh").read_text(encoding="utf-8")
+        self.assertNotRegex(sh, r"(?m)^\s*(npm|npx|yarn|pnpm)\b", "build.sh запускает npm (lifecycle-скрипты решения)")
+        self.assertRegex(sh, r'"\$NODE/tsc"', "tsc вызывается не прямым путём")
+        self.assertRegex(sh, r'"\$NODE/vite" build', "vite вызывается не прямым путём")
+        self.assertIn("/platform/build/tsconfig.json", sh)
+        self.assertIn("/platform/build/vite.config.mjs", sh)
+        self.assertIn('OUT=${2:-/out}', sh)
+        self.assertIn('--outDir "$OUT"', sh)
+        self.assertIn("ln -sfn /platform/node_modules /work/node_modules", sh)
+
+
+class BiPathsTest(unittest.TestCase):
+    """Связь путей: lab.sh bi-deploy (helper-контейнеры пишут /solution/next → current/{api,static}) ↔ compose
+    (bi: bi-solution:/solution:ro, BI_SOLUTION_DIR, BI_STATIC_DIR) ↔ загрузчик (main.py: SOLUTION/api/main.py,
+    STATIC/index.html) ↔ Dockerfile ENV (те же значения по умолчанию). Рассогласование = вечный fallback
+    к нейтральному примеру (дефект круга 1: runtime искал /solution/api, снимок лежал в /solution/current/api)."""
+
+    def test_solution_layout_consistent_helper_compose_runtime_dockerfile(self):
+        compose = yaml.safe_load((RUNTIME / "compose.yml").read_text(encoding="utf-8"))
+        bi = compose["services"]["bi"]
+        env = bi["environment"]
+        # "${LAB_BI_SOLUTION:-bi-solution}:/solution:ro" → target/ro; источник — rsplit справа
+        vols = {v.rsplit(":", 2)[1]: v.rsplit(":", 2) for v in bi["volumes"]}
+        sol_mount = vols["/solution"]
+        self.assertEqual(sol_mount[2], "ro", "том решения для runtime должен быть :ro")
+        self.assertIn("bi-solution}", sol_mount[0], "источник тома решения не bi-solution")
+        self.assertEqual(vols["/outputs"][2], "ro")
+        root = env["BI_SOLUTION_DIR"]
+        self.assertEqual(root, "/solution/current", "layout снимка: lab.sh bi-deploy переключает current/")
+        self.assertEqual(env["BI_STATIC_DIR"], root + "/static")
+        # Dockerfile: те же ENV по умолчанию
+        df = (BI / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn(f"BI_STATIC_DIR={root}/static", df)
+        self.assertIn(f"BI_SOLUTION_DIR={root}", df)
+        # lab.sh: snapshot пишет /solution/next/{api,static}, switch → mv next current, rollback → previous→current
+        lab = LAB_SH.read_text(encoding="utf-8")
+        self.assertIn("tar -xf - -C /solution/next/api", lab)
+        self.assertIn("/solution/next/static", lab)
+        self.assertIn("mv next current", lab)
+        self.assertIn("mv previous current", lab)
+        # загрузчик читает ровно эти пути: SOLUTION/api/main.py и STATIC/index.html, fallback — /app/static
+        api = (BI / "api" / "main.py").read_text(encoding="utf-8")
+        self.assertIn('SOLUTION / "api" / "main.py"', api)
+        self.assertIn('STATIC / "index.html"', api)
+        self.assertIn('Path(os.environ.get("BI_STATIC_DIR", "/solution/current/static"))', api)
+        self.assertIn('Path(os.environ.get("BI_SOLUTION_DIR", "/solution/current"))', api)
+        self.assertIn("BI_FALLBACK_STATIC_DIR", api)
+        # compose volume names: lab.sh монтирует neral-lab_bi-solution / neral-lab_bi-outputs — те же имена,
+        # что объявлены в compose (project neral-lab)
+        self.assertIn("bi-solution", compose["volumes"])
+        self.assertIn("bi-outputs", compose["volumes"])
+        self.assertEqual(compose["name"], "neral-lab")
+
+    def test_compose_binds_can_be_overridden_but_lab_uses_compose_names(self):
+        """LAB_BI_SOLUTION/OUTPUTS в base.env могут задать bind-каталоги (рецепт стенда/владелец 10001): lab.sh
+        bi-deploy должен монтировать те же имена, что compose, иначе снимок уйдёт в другой том."""
+        compose = yaml.safe_load((RUNTIME / "compose.yml").read_text(encoding="utf-8"))
+        bi = compose["services"]["bi"]
+        names = {v.rsplit(":", 2)[0] for v in bi["volumes"]}
+        self.assertEqual(names, {"${LAB_BI_SOLUTION:-bi-solution}", "${LAB_BI_OUTPUTS:-bi-outputs}"}, names)
+        self.assertEqual(names, {"${LAB_BI_SOLUTION:-bi-solution}", "${LAB_BI_OUTPUTS:-bi-outputs}"}, names)
+        lab = LAB_SH.read_text(encoding="utf-8")
+        self.assertNotIn("neral-lab_bi-", lab, "lab.sh хардкодит имена томов вместо источников из compose config")
+        self.assertIn("bi_vol() {", lab)
+        self.assertIn("config --format json", lab)
+
 class BiDeployTest(LabShTest):
     """lab.sh bi-deploy с fake docker: allowlist (symlink/лишние файлы/package.json — отказ ДО docker),
     offline builder (--network none, --user 10001, cap-drop ALL, no-new-privileges, лимиты, исходники :ro),
@@ -1135,19 +1317,26 @@ class BiDeployTest(LabShTest):
         return [c for c in self.argv_calls() if c[0] == "run"]
 
     def _mode_docker(self, mode: str):
-        """fake docker: builder (argv содержит /platform/build.sh или образ builder'а последним) — по FAKE_MODE;
-        ps bi — healthy/unhealthy по FAKE_BI_HEALTH (по умолчанию healthy)."""
+        """fake docker: ps bi — healthy/unhealthy по FAKE_BI_HEALTH; контейнер builder'а (argv содержит build.sh)
+        — FAKE_BUILDER_RC; compose up — FAKE_UP_RC (по умолчанию 0). Хвост вставляется ПОСЛЕ базового FAKE_DOCKER
+        (заменять «exit 0» внутри нельзя: в базовом fake есть exit 0 в ветке compose config — круг 1 ревью:
+        сломанный fake не возвращал rc builder'а, и тест «builder failed» проходил на чужом отказе)."""
         fake = self.bindir / "docker"
-        fake.write_text(FAKE_DOCKER.replace("exit 0", f'''
+        head = FAKE_DOCKER.rsplit("\nexit 0", 1)[0]  # без последнего exit 0
+        fake.write_text(head + f'''
 [[ "$1" == compose && " ${{*}} " == *" ps "* && " ${{*}} " == *" bi "* ]] && {{ printf "%s" "${{FAKE_BI_HEALTH:-healthy}}"; exit 0; }}
-[[ "$1" == run ]] && exit "${{FAKE_BUILDER_RC:-0}}"
-exit 0'''))
+[[ "$1" == compose && " ${{*}} " == *" up "* ]] && exit "${{FAKE_UP_RC:-0}}"
+[[ "$1" == run && " ${{*}} " == *" build.sh "* ]] && exit "${{FAKE_BUILDER_RC:-0}}"
+exit 0''')
 
     def test_refuses_symlink_extra_files_and_package_json_before_docker(self):
         self._make_state()
         self._mode_docker("ok")
         bad_cases = {
             "symlink": lambda s: (s / "api" / "evil.py").symlink_to("/etc/passwd"),
+            "symlink-dir": lambda s: (s / "frontend" / "src" / "lib").symlink_to("/etc"),  # каталог-ссылка не каталог
+            "symlink-dir-empty": lambda s: (s / "frontend" / "public").symlink_to("/usr/share"),
+            "root symlink": lambda s: (shutil.move(str(s), str(s) + "-real"), s.symlink_to(s.name + "-real")),
             "package.json": lambda s: (s / "frontend" / "package.json").write_text('{"scripts":{"build":"x"}}'),
             "vite.config": lambda s: (s / "frontend" / "vite.config.ts").write_text("export default {}"),
             "extra top-level": lambda s: (s / "Dockerfile").write_text("FROM x"),
@@ -1162,7 +1351,7 @@ exit 0'''))
                 mutate(sol)
                 r = self.run_lab("bi-deploy", str(sol))
                 self.assertEqual(r.returncode, 1, f"{name}: {r.stdout}{r.stderr}")
-                self.assertIn("allowlist", r.stderr, name)
+                self.assertIn("allowlist" if name != "root symlink" else "symlink", r.stderr, name)
                 self.assertEqual(self._runs(), [], f"{name}: docker run вызван несмотря на отказ")
                 self.assertFalse((self.state / "bi" / "releases").exists() and any((self.state / "bi" / "releases").iterdir()),
                                  f"{name}: release создан несмотря на отказ")
@@ -1182,48 +1371,113 @@ exit 0'''))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("задеплоено", r.stdout)
         runs = self._runs()
-        self.assertEqual(len(runs), 4, runs)  # builder, snapshot, switch, cleanup outputs; rollback — нет
-        builder = runs[0]
-        for flag, val in (("--network", "none"), ("--user", "10001:10001"), ("--cap-drop", "ALL"),
-                          ("--security-opt", "no-new-privileges"), ("--memory", "1g"), ("--pids-limit", "128"), ("--cpus", "1")):
+        self.assertEqual(len(runs), 5, runs)  # storage-prepare, builder, snapshot, switch, cleanup outputs
+        prep, builder, snapshot, switch, cleanup = runs
+        # 3. подготовка storage — единственный root-контейнер деплоя: ТОЛЬКО sh с mkdir/chown корней томов,
+        #    решение не смонтировано, без сети
+        self.assertEqual(prep[prep.index("--user") + 1], "0:0", "подготовка томов должна быть явно от root")
+        self.assertIn("--network", prep); self.assertEqual(prep[prep.index("--network") + 1], "none")
+        self.assertIn("--cap-drop", prep); self.assertIn("no-new-privileges", prep)
+        self.assertIn("chown 10001:10001 /outputs /solution", prep[-1])
+        self.assertFalse(any(str(sol) in a or "releases" in a for a in prep), "подготовка storage видит решение")
+        self.assertNotIn("node", prep[-1]); self.assertNotIn("python", prep[-1]); self.assertNotIn("build.sh", prep[-1])
+        # 4. builder: без сети, uid 10001, cap-drop ALL, no-new-privileges, лимиты; исходники — НЕ bind'ом из
+        #    state (там 0700 хоста) и не каталогом решения, а tar-потоком stdin; вывод — staging в bi-outputs
+        self.assertEqual(builder[builder.index("--user") + 1], "10001:10001")
+        for flag, val in (("--network", "none"), ("--cap-drop", "ALL"), ("--security-opt", "no-new-privileges"),
+                          ("--memory", "1g"), ("--memory-swap", "1g"), ("--pids-limit", "128"), ("--cpus", "1")):
             self.assertIn(flag, builder, f"{flag} нет в docker run builder'а")
-            if val:
-                self.assertEqual(builder[builder.index(flag) + 1], val, flag)
+            self.assertEqual(builder[builder.index(flag) + 1], val, flag)
         self.assertNotIn("--privileged", builder)
-        self.assertNotIn("-e", builder[:1])
-        # исходники решения — read-only, из state (копия по allowlist), не из каталога решения
-        mounts = [a for a in builder if a.startswith("-v") or "=" in a and ":" in a]
-        self.assertTrue(any(a.endswith(":/work:ro") and a.startswith(str(self.state / "bi" / "releases")) for a in builder[1:]), builder)
-        self.assertFalse(any(str(sol) in a for a in builder[1:]), "каталог решения смонтирован в builder напрямую")
-        self.assertTrue(any(a == "neral-lab_bi-outputs:/outputs" for a in builder), "builder не пишет в bi-outputs")
-        self.assertEqual(builder[-1], "neral-lab/bi-builder:1", "образ builder'а не из .env.example")
+        self.assertIn("-i", builder, "builder не получает tar-поток stdin")
+        self.assertFalse(any(a.endswith(":/work:ro") for a in builder), "исходники bind'ятся в /work (0700 хоста недоступен uid 10001)")
+        self.assertFalse(any(str(sol) in a for a in builder), "каталог решения смонтирован в builder напрямую")
+        self.assertFalse(any("releases" in a for a in builder), "release из state смонтирован в builder (0700 хоста)")
+        self.assertEqual(builder[builder.index("-c") - 1], "neral-lab/bi-builder:1", "образ builder'а не из .env.example")
+        script = builder[-1]
+        self.assertIn("tar -xf - -C /work/src-ro", script)
+        self.assertIn("exec /platform/build.sh /work/src-ro /outputs/deploy-", script)  # OUT_DIR — staging тома
+        self.assertNotIn("/out", script.replace("/outputs", ""), "build.sh пишет мимо staging (/out)")
+        self.assertNotIn("npm ", script)
+        self.assertNotIn("python", script)
         self.assertTrue(all("--network" in c and "none" in c for c in runs), "какой-то контейнер деплоя с сетью")
+        self.assertTrue(all("--user" in c for c in runs), "контейнер деплоя без явного --user")
         # в argv хоста нет секретов и путей решения
         for s_ in ("s3cret-candidate", "s3cret-loader", "pw-postgres"):
             self.assertNotIn(s_, " ".join(" ".join(c) for c in self.argv_calls()))
-        # копия release содержит только allowlist-файлы
-        release = next((self.state / "bi" / "releases").iterdir())
+        # копия release (0700 владельца хоста — в контейнеры уходит tar'ом) содержит только allowlist-файлы
+        releases = self.state / "bi" / "releases"
+        release = next(releases.iterdir())
+        self.assertEqual(releases.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(release.stat().st_mode & 0o777, 0o700)
         copied = sorted(str(p.relative_to(release)) for p in release.rglob("*") if p.is_file())
         self.assertEqual(copied, ["api/helper.py", "api/main.py", "frontend/index.html", "frontend/public/logo.svg", "frontend/src/main.tsx"])
-        for p in release.rglob("*"):
-            if p.is_file():
-                self.assertEqual(p.stat().st_mode & 0o777, 0o600, p)
-        # переключение: snapshot копирует api + static в next, switch делает previous←current, current←next
-        snapshot, switch = " ".join(runs[1]), " ".join(runs[2])
-        self.assertIn("/src-api:ro", snapshot)
-        self.assertIn("cp -R /src-api /solution/next/api", snapshot)
-        self.assertIn("cp -R /outputs/deploy-", snapshot)
-        self.assertIn("/solution/next/static", snapshot)
-        self.assertIn("ls /outputs/deploy-", snapshot)  # результат builder'а проверяется до переключения
+        self.assertRegex(release.name, r"^\d{8}T\d{6}Z\.\d+$", "release id: секунды + pid — уникален и без collide")
+        # 5. снимок: api — tar stdin в next/api, static — из staging; проверка результата builder'а до переключения
+        self.assertEqual(snapshot[snapshot.index("--user") + 1], "10001:10001")
+        self.assertIn("neral-lab_bi-outputs:/outputs:ro", snapshot)  # источник из compose config (fake), не хардкод
         self.assertIn("neral-lab_bi-solution:/solution", snapshot)
-        self.assertIn("mv current previous", switch)
-        self.assertIn("mv next current", switch)
-        self.assertIn("rm -rf /outputs/deploy-", " ".join(runs[3]))
+        self.assertIn("neral-lab_bi-solution:/solution", switch)
+        self.assertIn("neral-lab_bi-outputs:/outputs", cleanup)
+        self.assertIn("test -s /outputs/deploy-", snapshot[-1])
+        self.assertIn("tar -xf - -C /solution/next/api", snapshot[-1])
+        self.assertIn("cp -R /outputs/deploy-", snapshot[-1])
+        self.assertIn("/solution/next/static", snapshot[-1])
+        self.assertFalse(any("releases" in a for a in snapshot), "release из state смонтирован в snapshot-контейнер")
+        # 6. переключение: previous←current, current←next (layout /solution/current — как ищет runtime)
+        self.assertEqual(switch[switch.index("--user") + 1], "10001:10001")
+        self.assertIn("neral-lab_bi-solution:/solution", switch)
+        self.assertIn("mv current previous", switch[-1])
+        self.assertIn("mv next current", switch[-1])
+        self.assertIn("rm -rf /outputs/deploy-", cleanup[-1])
         # после переключения перезапускается только bi и ждётся healthy
         ups = [c for c in self.argv_calls() if c[0] == "compose" and "up" in c]
         self.assertEqual(len(ups), 1, ups)
         self.assertTrue("bi" in ups[0] and "--no-deps" in ups[0] and "--force-recreate" in ups[0], ups[0])
         self.assertEqual(len([c for c in self.argv_calls() if c[0] == "compose" and "ps" in c and "bi" in c]), 1)
+
+    def test_first_deploy_unhealthy_removes_failed_current_for_neutral_fallback(self):
+        """Первый деплой (previous нет): неготовность → неудачный current убирается в failed/, том без current
+        → runtime отвечает нейтральным примером платформы (не сломанным снимком); bi перезапущен, healthy;
+        в выводе точный результат отката, код 1."""
+        self._make_state()
+        sleepdir = self.tmp / "sleepbin"
+        sleepdir.mkdir()
+        (sleepdir / "sleep").write_text("#!/bin/sh\nexit 0\n")
+        (sleepdir / "sleep").chmod(0o755)
+        self.env["PATH"] = f"{sleepdir}:{self.env['PATH']}"
+        # unhealthy на первый up после переключения (ups == 0 в журнале до него), healthy — после отката
+        fake = self.bindir / "docker"
+        # fake docker считает `compose up` по журналу argv (ps bi отвечает unhealthy после 1-го up, healthy после 2-го)
+        fake.write_text(FAKE_DOCKER.rsplit("\nexit 0", 1)[0] + r'''
+ups=$(tr "\0" "\n" <"$FAKE_LOG" | grep -c "^up$"); ups=$((ups - 1))  # текущий вызов ps уже в журнале? нет: ps ≠ up
+[[ "$1" == compose && " $* " == *" ps "* && " $* " == *" bi "* ]] && { if ((ups >= 1)); then printf healthy; else printf unhealthy; fi; exit 0; }
+exit 0''')
+        r = self.run_lab("bi-deploy", str(self._solution()))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("не стала healthy", r.stderr)
+        self.assertIn("откат:", r.stderr)
+        self.assertNotIn("восстановлен", r.stderr, "первый деплой: нечего восстанавливать — нейтральный пример, не «восстановлено»")
+        rollback = " ".join(self._runs()[-1])
+        self.assertIn("if [ -d previous ]; then mv current failed; mv previous current; else mv current failed; fi", rollback)
+        self.assertIn("rm -rf failed", rollback)
+        self.assertIn("ls", rollback)
+        ups = [c for c in self.argv_calls() if c[0] == "compose" and "up" in c]
+        self.assertEqual(len(ups), 2, "после отката bi не перезапущен")
+        self.assertNotIn("задеплоено", r.stdout)
+
+    def test_volumes_taken_from_compose_config_not_hardcoded(self):
+        """LAB_BI_SOLUTION/OUTPUTS в base.env (bind-каталоги ВМ): lab.sh монтирует источники из `compose config`,
+        те же, что смонтирует runtime — иначе снимок уйдёт в именованный том, которого у bi нет."""
+        self._make_state()
+        self._mode_docker("ok")
+        self.env["FAKE_BI_VOL_SOLUTION"] = "/srv/bi/solution"
+        self.env["FAKE_BI_VOL_OUTPUTS"] = "/srv/bi/outputs"
+        r = self.run_lab("bi-deploy", str(self._solution()))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        mounts = sorted({a for c in self._runs() for a in c if a.endswith(":/solution") or a.endswith(":/outputs") or a.endswith(":/outputs:ro")})
+        self.assertEqual(mounts, ["/srv/bi/outputs:/outputs", "/srv/bi/outputs:/outputs:ro", "/srv/bi/solution:/solution"], mounts)
+        self.assertFalse(any("neral-lab_bi-" in a for c in self._runs() for a in c), "хардкод neral-lab_bi-* использован")
 
     def test_builder_failure_keeps_previous_result(self):
         self._make_state()
@@ -1233,7 +1487,7 @@ exit 0'''))
         self.assertEqual(r.returncode, 1)
         self.assertIn("прежний результат продолжает работать", r.stderr)
         runs = self._runs()
-        self.assertEqual(len(runs), 1, runs)  # только builder; snapshot/switch не было
+        self.assertEqual(len(runs), 2, runs)  # storage-prepare + builder; snapshot/switch не было
         self.assertFalse(any("mv next current" in " ".join(c) for c in runs))
         self.assertEqual([c for c in self.argv_calls() if c[0] == "compose" and "up" in c], [], "bi перезапущен после ошибки builder'а")
 
@@ -1247,9 +1501,11 @@ exit 0'''))
         (sleepdir / "sleep").chmod(0o755)
         self.env["PATH"] = f"{sleepdir}:{self.env['PATH']}"
         r = self.run_lab("bi-deploy", str(self._solution()))
-        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("не стала healthy", r.stderr)
+        self.assertIn("откат: НЕ выполнен: после отката BI не healthy", r.stderr, "нет точного статуса отката")
         self.assertIn("BI после отката не healthy", r.stdout, "предупреждение о неготовности после отката проглочено")
+        self.assertNotIn("восстановлен", r.stderr, "откат не выполнен, а обещано «восстановлен»")
         runs = self._runs()
         rollback = " ".join(runs[-1])
         self.assertIn("mv current failed", rollback)
