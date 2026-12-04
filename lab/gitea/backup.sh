@@ -35,21 +35,24 @@ archive="$BACKUP_DIR/$name.tar.gz"
 [[ ! -e $archive ]] || { echo "архив $archive уже есть — не перезаписываю" >&2; exit 1; }
 
 cd "$GITEA_HOME"
-was_running=0
-docker compose ps --status running --services 2>/dev/null | grep -qx gitea && was_running=1
-tmp=""
+# docker ps: ошибка = fail-closed до stop/архива (иначе tar делался бы «будто сервис остановлен» без доказательства)
+if ! running=$(docker compose ps --status running --services 2>/dev/null); then
+  echo "docker compose ps не удался — состояние контейнеров неизвестно, backup прерван ДО остановки" >&2; exit 1
+fi
+if grep -qx gitea <<<"$running"; then need_restore=1; else need_restore=0; fi   # решаем ДО stop: после частичного stop сервис надо поднять
 stopped=0
+tmp=""
 finish() {
   local rc=$1
   if [[ -n $tmp && -e $tmp ]]; then rm -f -- "$tmp"; fi
-  if [[ $stopped == 1 ]]; then
+  if [[ $need_restore == 1 ]]; then
     if ! docker compose up -d >/dev/null 2>&1; then
       echo "ОШИБКА: контейнеры не поднялись после backup — Gitea остановлена, требуется вмешательство (docker compose up -d в $GITEA_HOME); архив $archive создан, но успех не подтверждён" >&2
       rc=1
-    elif [[ $rc == 0 ]]; then
+    elif [[ $stopped == 1 ]]; then
       for i in $(seq 1 60); do curl -fsS -o /dev/null http://127.0.0.1:3000/api/healthz 2>/dev/null && break; sleep 2; done
       curl -fsS -o /dev/null http://127.0.0.1:3000/api/healthz 2>/dev/null \
-        || { echo "ОШИБКА: Gitea не отвечила на healthz после restart — проверьте вручную" >&2; rc=1; }
+        || { echo "ОШИБКА: Gitea не ответила на healthz после restart — проверьте вручную" >&2; rc=1; }
     fi
   fi
   [[ $rc == 0 ]] && echo "$archive"      # путь — только после подтверждённого restart
@@ -58,9 +61,18 @@ finish() {
 trap 'finish $?' EXIT
 
 echo "останавливаю gitea и caddy (согласованный snapshot)…" >&2
-if [[ $was_running == 1 ]]; then
-  docker compose stop gitea caddy >/dev/null || { echo "не удалось остановить контейнеры — backup прерван, ничего не менялось" >&2; exit 1; }
-  stopped=1
+if [[ $need_restore == 1 ]]; then
+  stopped=1          # с этого момента stop мог сработать частично — восстановление обязательно независимо от результата
+  if ! docker compose stop gitea caddy >/dev/null 2>&1; then
+    echo "stop не удался (возможно, частично) — архив не создаётся, контейнеры восстанавливаются" >&2; exit 1
+  fi
+  # доказательство остановки перед tar: оба сервиса не в running
+  if ! still=$(docker compose ps --status running --services 2>/dev/null); then
+    echo "stop выполнен, но ps не подтверждает состояние — архив не создаётся" >&2; exit 1
+  fi
+  if grep -qx -e gitea -e caddy <<<"$still"; then
+    echo "после stop работает: $(grep -x -e gitea -e caddy <<<"$still" | tr '\n' ' ')— архив не создаётся" >&2; exit 1
+  fi
 fi
 sqlite3 "file:$GITEA_HOME/$db?mode=ro" 'PRAGMA quick_check;' | grep -qx ok || { echo "SQLite quick_check не ok — backup прерван" >&2; exit 1; }
 

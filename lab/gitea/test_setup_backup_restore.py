@@ -47,11 +47,16 @@ class Env:
         self.log = self.root / "log"
         self.binp = self.root / "bin"
         self.binp.mkdir()
-        self.docker_fail_ps = False          # docker ps возвращает ошибку
+        self.docker_fail_ps = False          # docker compose ps возвращает ошибку
         self.docker_fail_up = False           # docker compose up возвращает ошибку
         self.compose_running = False          # compose ps сообщает gitea running
+        self.stop_fails = False               # compose stop возвращает ошибку
+        self.partial_stop = False             # после ошибки stop gitea всё ещё running (частичный stop)
+        self.stop_no_restart = False          # compose stop «успешен», но gitea остаётся running (ps после stop)
         self.admin_stdout = None              # что печатает `docker exec gitea gitea ... admin user create`
         self.admin_rc = 0
+        self.admin_list = None                # что печатает `admin user list --admin` (None -> rc 1)
+        self.openssl_fail_req = False
         self.write_fakes()
 
     def cleanup(self):
@@ -60,31 +65,58 @@ class Env:
     def write_fakes(self):
         cfg = self.root / "fake.cfg"
         cfg.write_text(f"FAIL_PS={int(self.docker_fail_ps)}\nFAIL_UP={int(self.docker_fail_up)}\n"
-                       f"RUNNING={int(self.compose_running)}\nADMIN_RC={self.admin_rc}\n")
+                       f"RUNNING={int(self.compose_running)}\nSTOP_FAILS={int(self.stop_fails)}\n"
+                       f"PARTIAL={int(self.partial_stop)}\nNO_RESTART={int(self.stop_no_restart)}\nADMIN_RC={self.admin_rc}\n"
+                       f"ADMIN_LIST_FILE={self.root / 'admin.list'}\n")
         admin_file = self.root / "admin.out"
         if self.admin_stdout is not None:
             admin_file.write_text(self.admin_stdout)
+        list_file = self.root / "admin.list"
+        if self.admin_list is not None:
+            list_file.write_text(self.admin_list)
         (self.binp / "docker").write_text(f'''#!/usr/bin/env bash
 echo "docker $*" >>"{self.log}"
 . "{cfg}"
+# состояние gitea: RUNNING на старте; stop -> stopped (или частично/ложно)
+state_file="{self.root}/gitea.state"
+[[ -f "$state_file" ]] || echo "$RUNNING" >"$state_file"
+is_running() {{ [[ $(cat "$state_file") == 1 ]]; }}
 case "$1 $2" in
-  "compose ps") [[ $RUNNING == 1 ]] && echo gitea; exit 0;;
-  "compose up") [[ $FAIL_UP == 1 ]] && exit 1; exit 0;;
-  "compose stop") exit 0;;
+  "compose ps")
+    [[ $FAIL_PS == 1 ]] && exit 1
+    is_running && echo gitea
+    exit 0;;
+  "compose up")
+    echo 1 >"$state_file"                       # up -d: контейнер поднимается (новый/создан заново)
+    [[ $FAIL_UP == 1 ]] && exit 1; exit 0;;
+  "compose stop")
+    if [[ $STOP_FAILS == 1 ]]; then [[ $PARTIAL == 1 ]] || echo 0 >"$state_file"; exit 1; fi
+    [[ $NO_RESTART == 1 ]] || echo 0 >"$state_file"; exit 0;;
+  "compose restart") exit 0;;
   "compose pull") exit 0;;
 esac
-if [[ "$1" == "ps" ]]; then [[ $FAIL_PS == 1 ]] && exit 1; [[ $RUNNING == 1 ]] && echo gitea-caddy; exit 0; fi
+if [[ "$1" == "ps" ]]; then [[ $FAIL_PS == 1 ]] && exit 1; is_running && echo gitea-caddy; exit 0; fi
 if [[ "$1" == "exec" ]]; then
-  # argv целиком в лог — тест проверяет, что в нём нет --password и есть --config
-  if [[ $ADMIN_RC != 0 ]]; then exit $ADMIN_RC; fi
-  [[ -f "{admin_file}" ]] && cat "{admin_file}"
+  case "$*" in
+    *"admin user create"*) [[ $ADMIN_RC == 0 ]] || exit $ADMIN_RC; [[ -f "{admin_file}" ]] && cat "{admin_file}"; exit 0;;
+    *"admin user list"*) [[ -f "{list_file}" ]] && cat "{list_file}"; exit $?;;
+    *"admin user create"*) [[ -f "{admin_file}" ]] && cat "{admin_file}"; exit 0;;
+  esac
   exit 0
 fi
 exit 0
 ''')
+        (self.binp / "openssl").write_text(
+            '#!/usr/bin/env bash\nOPENSSL_FAIL=' + str(int(self.openssl_fail_req)) + '\n'
+            'echo "openssl $*" >>"' + str(self.log) + '"\n'
+            'for a in "$@"; do [[ $prev == "-keyout" || $prev == "-out" ]] && { echo fake >"$a"; chmod 600 "$a"; }; '
+            '[[ $prev == "-addext" ]] && echo "$a" >>"' + str(self.root / "san") + '"; prev=$a; done\n'
+            'case "$1 $2" in\n'
+            '  "req -x509") [[ $OPENSSL_FAIL == 1 ]] && exit 1; exit 0;;\n'
+            '  "x509 -in") [[ -s $3 ]] || exit 1; exit 0;;\n'
+            '  "pkey -in") [[ -s $3 ]] || exit 1; exit 0;;\n'
+            'esac\nexit 0\n')
         (self.binp / "curl").write_text('#!/usr/bin/env bash\necho "curl $*" >>"' + str(self.log) + '"\nexit 0\n')
-        (self.binp / "openssl").write_text('#!/usr/bin/env bash\necho "openssl $*" >>"' + str(self.log) + '"\n'
-                                              'for a in "$@"; do [[ $prev == "-keyout" || $prev == "-out" ]] && echo fake >"$a"; prev=$a; done\nexit 0\n')
         (self.binp / "sqlite3").write_text('#!/usr/bin/env bash\nf=${1#file:}; f=${f%%\\?*}; [ -f "$f" ] && echo ok || exit 1\n')
         for f in self.binp.iterdir():
             f.chmod(0o755)
@@ -216,7 +248,9 @@ class AppIni(unittest.TestCase):
         self.assertIn(': "${GITEA_HOST:?', setup)
         self.assertIn(': "${GITEA_ADMIN_USER:?', setup)
         self.assertNotIn("--password", setup)            # пароль не в argv gitea CLI
-        self.assertIn("gitea --config /etc/gitea/app.ini admin user create", setup)
+        self.assertIn('gitea_cli() { docker exec gitea gitea --config /etc/gitea/app.ini "$@"; }', setup)
+        self.assertIn("admin user list --admin", setup)
+        self.assertIn("'user=%s\\n' \"$GITEA_ADMIN_USER\" >\"$DONE\"", setup)
         self.assertIn("--random-password", setup)
         self.assertIn("--must-change-password=false", setup)
         self.assertIn("--access-token", setup)
@@ -224,7 +258,7 @@ class AppIni(unittest.TestCase):
         self.assertNotIn("--raw", setup.split("admin user create")[1].split("\n")[1])   # --raw у user create нет
         # intent пишется до docker exec, снимается после успешной записи секретов
         i_intent = setup.index(': >"$INTENT"')
-        i_exec = setup.index("docker exec gitea gitea --config")
+        i_exec = setup.index("gitea_cli admin user create")
         i_unlink = setup.index("rm -f \"$INTENT\"")
         self.assertLess(i_intent, i_exec)
         self.assertLess(setup.index('>"$SECRETS/admin-token"'), i_unlink)
@@ -241,6 +275,8 @@ class Bootstrap(unittest.TestCase):
         self.secrets = self.env.root / "secrets"
         self.secrets.mkdir()
         self.home = self.env.install()
+        self.env.admin_list = "ID\tUsername\tEmail\tIsActive\tType\n"
+        self.env.write_fakes()
         setup = (HERE / "setup.sh").read_text()
         start = setup.index(self.SECTION[0])
         end = setup.index(self.SECTION[1])
@@ -248,6 +284,13 @@ class Bootstrap(unittest.TestCase):
         (self.home / "bootstrap.sh").write_text(
             "set -euo pipefail\nexec </dev/null\numask 027\nsource '" + str(self.home / "lib.sh") + "'\n"
             f"SECRETS={self.secrets}\nGITEA_ADMIN_USER=${{GITEA_ADMIN_USER:?}}\nPATH={self.env.binp}:$PATH\n" + self.section)
+
+    def admins(self, *names):
+        """Что отвечает `admin user list --admin` (tab-separated, как в исходнике v28.4.0)."""
+        rows = "".join(f"{i + 1}\t{n}\t{n}@localhost\ttrue\tUser\n" for i, n in enumerate(names))
+        self.env.admin_list = "ID\tUsername\tEmail\tIsActive\tType\n" + rows
+        self.env.write_fakes()
+        self.env.binp.joinpath("docker").write_text(self.env.binp.joinpath("docker").read_text())
 
     def run_boot(self):
         return self.env.run(self.home / "bootstrap.sh", env_extra={"GITEA_ADMIN_USER": "labadmin"})
@@ -260,18 +303,83 @@ class Bootstrap(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.secrets / "admin-password").read_text(), "S3cretPass\n")
         self.assertEqual((self.secrets / "admin-token").read_text(), "T0ken\n")
-        for f in ("admin-password", "admin-token"):
+        for f in ("admin-password", "admin-token", "bootstrap.done"):
             self.assertEqual(stat.S_IMODE((self.secrets / f).stat().st_mode), 0o600)
+        self.assertEqual((self.secrets / "bootstrap.done").read_text(), "user=labadmin\n")
         self.assertFalse((self.secrets / ".admin-create.intent").exists())
         self.assertNotIn("S3cretPass", r.stdout + r.stderr + self.env.log.read_text())
         self.assertNotIn("T0ken", r.stdout + r.stderr + self.env.log.read_text())
         self.assertIn("--config /etc/gitea/app.ini admin user create", self.env.log.read_text())
         self.assertIn("--must-change-password=false", self.env.log.read_text())
-        # повтор — пропуск без вызова docker exec
+        # повтор при секретах — пропуск, read-only list, без create
+        self.admins("labadmin")
         self.env.log.write_text("")
         r2 = self.run_boot()
         self.assertEqual(r2.returncode, 0, r2.stderr)
-        self.assertNotIn("docker exec", self.env.log.read_text())
+        self.assertIn("admin user list --admin", self.env.log.read_text())
+        self.assertNotIn("admin user create", self.env.log.read_text())
+
+    def test_bootstrap_forget_setup_never_creates_second_admin(self):
+        """Последовательность bootstrap -> forget -> setup: постоянный маркер остаётся, setup сверяет admin read-only,
+        ни одного второго admin create. Неполные состояния (нет маркера) — STOP/adopt, тоже без create."""
+        self.env.admin_stdout = "generated random password is 'p'\nAccess token was successfully created... t\n"
+        self.env.write_fakes()
+        self.assertEqual(self.run_boot().returncode, 0)
+        # forget удаляет ровно временные секреты, маркер остаётся
+        self.assertEqual(self.env.run(self.home / "admin-creds.sh", "forget", "--yes",
+                                      env_extra={"GITEA_SECRETS_DIR": str(self.secrets)}).returncode, 0)
+        self.assertFalse((self.secrets / "admin-password").exists())
+        self.assertTrue((self.secrets / "bootstrap.done").exists(), "маркер forget не удаляет")
+        # штатный повтор setup: admin есть в БД -> read-only подтверждение, ни одного create
+        self.admins("labadmin")
+        self.env.log.write_text("")
+        r = self.run_boot()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("admin user create", self.env.log.read_text())
+        self.assertIn("admin user list --admin", self.env.log.read_text())
+        self.assertIn("не хранятся", r.stdout)
+        # маркер есть, админа в БД нет (восстановлена чужая БД) -> STOP, без create
+        self.admins()
+        self.env.log.write_text("")
+        r = self.run_boot()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("STOP", r.stderr)
+        self.assertNotIn("admin user create", self.env.log.read_text())
+        # маркер другого пользователя -> STOP
+        (self.secrets / "bootstrap.done").write_text("user=someone\n")
+        r = self.run_boot()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("другому администратору", r.stderr)
+        # admin list не удался при маркере -> STOP, без create
+        (self.secrets / "bootstrap.done").write_text("user=labadmin\n")
+        self.env.binp.joinpath("docker").write_text(self.env.binp.joinpath("docker").read_text().replace(
+            '*"admin user list"*)', '*"admin user list"*) exit 3;;*"never"*)'))      # сам CLI list падает
+        r = self.run_boot()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("не удался", r.stderr)
+        self.assertNotIn("admin user create", self.env.log.read_text())
+
+    def test_incomplete_state_without_marker_is_stop_not_create(self):
+        """Секреты без маркера / admin в БД без маркера (restored DB) / list failed — STOP без create."""
+        (self.secrets / "admin-password").write_text("x\n")
+        (self.secrets / "admin-token").write_text("y\n")
+        r = self.run_boot()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("неполное", r.stderr)
+        self.assertNotIn("admin user create", self.env.log.read_text() if self.env.log.exists() else "")
+        (self.secrets / "admin-password").unlink(); (self.secrets / "admin-token").unlink()
+        self.admins("labadmin")                       # восстановленная БД: admin есть, маркера нет
+        r = self.run_boot()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("adopt", r.stderr)
+        self.assertNotIn("admin user create", self.env.log.read_text())
+        self.env.binp.joinpath("docker").write_text(self.env.binp.joinpath("docker").read_text().replace(
+            '*"admin user list"*)', '*"admin user list"*) exit 3;;*"never"*)'))   # list не удался
+        r = self.run_boot()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("нельзя доказать", r.stderr)
+        self.assertNotIn("admin user create", self.env.log.read_text())
+        self.assertFalse((self.secrets / ".admin-create.intent").exists())
 
     def test_cli_failure_keeps_intent_and_blocks_retry(self):
         self.env.admin_rc = 1
@@ -298,10 +406,13 @@ class Bootstrap(unittest.TestCase):
 
     def test_intent_present_before_docker_exec(self):
         self.env.admin_stdout = "generated random password is 'p'\nAccess token was successfully created... t\n"
+        self.env.admin_list = "ID\tUsername\tEmail\tIsActive\tType\n"
         self.env.write_fakes()
         hook = self.env.binp / "docker"
-        hook.write_text(hook.read_text().replace('if [[ "$1" == "exec" ]]; then',
-                                                 'if [[ "$1" == "exec" ]]; then [[ -f "' + str(self.secrets / ".admin-create.intent") + '" ]] || { echo "NO INTENT" >&2; exit 99; }'))
+        hook.write_text(hook.read_text().replace(
+            '*"admin user create"*) [[ $ADMIN_RC == 0 ]]',
+            '*"admin user create"*) [[ -f "' + str(self.secrets / ".admin-create.intent") + '" ]] || { echo "NO INTENT" >&2; exit 99; }; [[ $ADMIN_RC == 0 ]]'))
+        self.assertIn("NO INTENT", hook.read_text())
         r = self.run_boot()
         self.assertEqual(r.returncode, 0, r.stderr)
 
@@ -411,6 +522,82 @@ class Backup(unittest.TestCase):
         self.assertEqual(list(self.bdir.glob(".tmp.*")), [])
 
 
+class BackupFailureModes(unittest.TestCase):
+    """Круг ревью 2: ошибка ps — fail-closed до stop/tar; частичный stop — восстановление и nonzero без tar."""
+    def setUp(self):
+        self.env = Env()
+        self.addCleanup(self.env.cleanup)
+        self.home = self.env.install()
+        self.bdir = self.env.root / "bk"
+        self.env.compose_running = True
+        self.env.write_fakes()
+
+    def backup(self):
+        return self.env.run(self.home / "backup.sh", env_extra={"GITEA_HOME": str(self.home), "GITEA_BACKUP_DIR": str(self.bdir)})
+
+    def tar_count(self):
+        return len(list(self.bdir.glob("*.tar.gz"))) + len(list(self.bdir.glob(".tmp.*"))) if self.bdir.exists() else 0
+
+    def test_ps_failure_is_fail_closed_before_stop_and_tar(self):
+        self.env.docker_fail_ps = True
+        self.env.write_fakes()
+        r = self.backup()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("compose ps не удался", r.stderr)
+        log = self.env.log.read_text()
+        self.assertNotIn("compose stop", log, "ошибка ps — до остановки")
+        self.assertEqual(self.tar_count(), 0, "архив не создаётся")
+        self.assertEqual(r.stdout.strip(), "")
+
+    def test_partial_stop_restarts_without_tar(self):
+        """stop вернул ошибку, но gitea могла быть остановлена частично: tar не создаётся, up -d обязателен, rc 1."""
+        self.env.stop_fails = True
+        self.env.partial_stop = True          # после ошибки stop gitea всё ещё running
+        self.env.write_fakes()
+        r = self.backup()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("stop не удался", r.stderr)
+        log = self.env.log.read_text()
+        self.assertIn("compose stop gitea caddy", log)
+        self.assertIn("compose up -d", log, "восстановление после неуспешного stop")
+        self.assertEqual(self.tar_count(), 0)
+        self.assertEqual(r.stdout.strip(), "")
+
+    def test_partial_stop_when_gitea_actually_stopped_is_restarted(self):
+        """stop вернул ошибку и gitea действительно остановлена: без up -d сервис остался бы лежать."""
+        self.env.stop_fails = True
+        self.env.partial_stop = False         # state -> stopped, но stop ответил ошибкой
+        self.env.write_fakes()
+        r = self.backup()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("compose up -d", self.env.log.read_text())
+        self.assertEqual(self.tar_count(), 0)
+
+    def test_stop_reports_ok_but_service_still_running_no_tar(self):
+        self.env.stop_no_restart = True
+        self.env.write_fakes()
+        r = self.backup()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("после stop работает", r.stderr)
+        self.assertNotIn("tar czf", self.env.log.read_text())   # tar вызывается напрямую — проверяем по отсутствию архива
+        self.assertEqual(self.tar_count(), 0)
+        self.assertIn("compose up -d", self.env.log.read_text(), "восстановление после частичного stop")
+
+    def test_retry_after_failure_is_a_fresh_backup_not_a_success_of_the_failed_one(self):
+        """Неудачный backup (stop failed) не оставляет архива/теневого успеха; повтор — новый независимый архив."""
+        self.env.stop_fails = True
+        self.env.write_fakes()
+        self.assertEqual(self.backup().returncode, 1)
+        self.assertEqual(self.tar_count(), 0)
+        self.env.stop_fails = False
+        self.env.write_fakes()
+        (self.env.root / "gitea.state").write_text("1")
+        r = self.backup()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(list(self.bdir.glob("*.tar.gz"))), 1)
+        self.assertEqual(r.stdout.strip(), str(next(self.bdir.glob("*.tar.gz"))))
+
+
 class Restore(unittest.TestCase):
     def setUp(self):
         self.env = Env()
@@ -463,6 +650,7 @@ class Restore(unittest.TestCase):
     def test_refuses_running_containers(self):
         self.env.compose_running = True
         self.env.write_fakes()
+        (self.env.root / "gitea.state").write_text("1")
         r = self.restore("--yes")
         self.assertEqual(r.returncode, 1)
         self.assertIn("запущены", r.stderr)
@@ -539,23 +727,75 @@ class Restore(unittest.TestCase):
 
 
 class Rehost(unittest.TestCase):
-    def test_rehost_changes_only_domain_root_url_and_cert(self):
-        env = Env()
-        self.addCleanup(env.cleanup)
-        home = env.install()
-        before = (home / "config" / "app.ini").read_text()
-        r = env.run(home / "rehost.sh", env_extra={"GITEA_HOME": str(home)})
-        self.assertEqual(r.returncode, 1, "--yes обязателен")
-        r = env.run(home / "rehost.sh", "198.51.100.4", "--yes", env_extra={"GITEA_HOME": str(home)})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        after = (home / "config" / "app.ini").read_text()
+    def setUp(self):
+        self.env = Env()
+        self.addCleanup(self.env.cleanup)
+        self.home = self.env.install()
+        self.env.compose_running = True           # gitea работает (compose up не перезапускает её)
+        self.env.write_fakes()
+        self.before = (self.home / "config" / "app.ini").read_text()
+        self.old_crt = (self.home / "certs" / "gitea.crt").read_text()
+        self.old_key = (self.home / "certs" / "gitea.key").read_text()
+
+    def rehost(self, *args, **kw):
+        return self.env.run(self.home / "rehost.sh", *args, env_extra={"GITEA_HOME": str(self.home), **kw})
+
+    def test_rehost_requires_running_gitea_and_yes(self):
+        r = self.rehost("198.51.100.4")
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("compose stop", self.env.log.read_text() if self.env.log.exists() else "")
+        self.env.compose_running = False; self.env.write_fakes()
+        (self.env.root / "gitea.state").unlink(missing_ok=True)
+        r = self.rehost("198.51.100.4", "--yes")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("не работает", r.stderr)
+        self.assertEqual((self.home / "config" / "app.ini").read_text(), self.before)
+
+    def test_rehost_restarts_gitea_and_waits_health(self):
+        """compose up не перезапускает работающую gitea — нужен явный recreate/restart; проверяется по журналу fake docker
+        и по тому, что gitea была остановлена перед заменой app.ini."""
+        r = self.rehost("198.51.100.4", "--yes")
+        self.assertEqual(r.returncode, 0, r.stderr)       # fake curl отвечает 0: TLS не моделируется, только последовательность
+        self.assertIn("перенастроено", r.stdout)
+        log = self.env.log.read_text()
+        self.assertIn("https://198.51.100.4/api/healthz", log, "проверка HTTPS с новым CA — после readiness")
+        self.assertLess(log.index("http://127.0.0.1:3000/api/healthz"), log.index("https://198.51.100.4/api/healthz"))
+        self.assertLess(log.index("compose stop gitea"), log.index("up -d --force-recreate gitea"),
+                        "gitea остановлена до замены app.ini и явно пересоздана после")
+        self.assertIn("compose restart caddy", log)
+        self.assertIn("http://127.0.0.1:3000/api/healthz", log, "ожидание health после restart")
+        after = (self.home / "config" / "app.ini").read_text()
         self.assertIn("DOMAIN = 198.51.100.4\n", after)
         self.assertIn("ROOT_URL = https://198.51.100.4/\n", after)
-        self.assertNotIn(GITEA_HOST, after)
-        stripped = after.replace("DOMAIN = 198.51.100.4", f"DOMAIN = {GITEA_HOST}").replace("ROOT_URL = https://198.51.100.4/", f"ROOT_URL = https://{GITEA_HOST}/")
-        self.assertEqual(stripped, before, "остальной app.ini не меняется (секреты, пути)")
-        self.assertIn("subjectAltName=IP:198.51.100.4", env.log.read_text())
+        stripped = after.replace("DOMAIN = 198.51.100.4", f"DOMAIN = {GITEA_HOST}").replace(
+            "ROOT_URL = https://198.51.100.4/", f"ROOT_URL = https://{GITEA_HOST}/")
+        self.assertEqual(stripped, self.before, "остальной app.ini не меняется (секреты, пути)")
+        self.assertIn("subjectAltName=IP:198.51.100.4", (self.env.root / "san").read_text())
+        self.assertEqual(stat.S_IMODE((self.home / "certs" / "gitea.key").stat().st_mode), 0o600)
+        self.assertEqual(list((self.home / "certs").glob(".rehost-*")), [], "временные файлы убраны")
+        self.assertEqual(list((self.home / "config").glob(".app.ini.rehost-*")), [])
         self.assertNotIn("RANDb64RANDb64", r.stdout + r.stderr)
+
+    def test_rehost_cert_failure_keeps_old_cert_key_and_ini(self):
+        self.env.openssl_fail_req = True
+        self.env.write_fakes()
+        r = self.rehost("198.51.100.4", "--yes")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("старые cert/key сохранены", r.stderr)
+        self.assertEqual((self.home / "certs" / "gitea.crt").read_text(), self.old_crt)
+        self.assertEqual((self.home / "certs" / "gitea.key").read_text(), self.old_key)
+        self.assertEqual((self.home / "config" / "app.ini").read_text(), self.before)
+        self.assertNotIn("compose stop", self.env.log.read_text(), "до успешного выпуска gitea не трогается")
+
+    def test_rehost_failed_ini_verification_changes_nothing(self):
+        """Если новый app.ini не прошёл сверку — ничего не заменяется, gitea не останавливается."""
+        (self.home / "lib.sh").write_text((self.home / "lib.sh").read_text().replace(
+            'gitea_ini_key() {', 'gitea_ini_key() { [[ "$3" == ROOT_URL ]] && { echo broken; return; };'))
+        r = self.rehost("198.51.100.4", "--yes")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual((self.home / "config" / "app.ini").read_text(), self.before)
+        self.assertEqual((self.home / "certs" / "gitea.key").read_text(), self.old_key)
+        self.assertNotIn("compose stop", self.env.log.read_text())
 
 
 if __name__ == "__main__":

@@ -4,10 +4,11 @@
 # защищённым способом (README) — и только тогда удаляются здесь. Скрипт ничего не читает и не печатает:
 #   admin-creds.sh status          -> какие временные файлы ещё есть (только имена)
 #   admin-creds.sh forget --yes    -> удалить ровно admin-password и admin-token (иначе rc 1, ничего не делает)
-# Не трогает intent-файл (.admin-create.intent) — его снимает только оператор после сверки неудачного bootstrap.
+# Не трогает .admin-create.intent (снимает оператор) и ПОСТОЯННЫЙ маркер bootstrap.done — без маркера setup повторил бы bootstrap.
 set -euo pipefail
 exec </dev/null
 SECRETS=${GITEA_SECRETS_DIR:-/etc/gitea-secrets}
+# bootstrap.done — постоянный несекретный маркер, НЕ удаляется (иначе setup повторил бы bootstrap)
 files=("$SECRETS/admin-password" "$SECRETS/admin-token")
 cmd=${1:-}
 case $cmd in

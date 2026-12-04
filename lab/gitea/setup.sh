@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Установка Gitea v28.4.0 + Caddy на отдельной ВМ `gitea` (A2, проект Neral_test), neral_platform#12 блок 3.
-# Повторный запуск безопасен: конфиги рендерятся через write_if_changed, администратор и токен создаются
-# один раз (пока есть файл /etc/gitea-secrets/admin-password), ничего не перезаписывает и не печатает секреты.
+# Повторный запуск безопасен: конфиги рендерятся через write_if_changed, администратор и токен создаются строго
+# один раз (постоянный маркер /etc/gitea-secrets/bootstrap.done; повтор — read-only сверка), секреты не печатаются.
 #
 # Запуск с машины разработки (значения — inventory.env lab-ctl/gitea, вне git; адрес ВМ — из state после
 # `a2.py gitea-wait`):
@@ -198,21 +198,59 @@ done
 curl -fsS -o /dev/null http://127.0.0.1:3000/api/healthz || { echo "Gitea не готова за 120 с" >&2; exit 1; }
 
 # --- bootstrap администратора — один раз, с намерением до вызова (lost result = STOP, не повтор).
-# CLI: глобальный флаг --config (cmd/main.go v28.4.0, PrepareSubcommandWithConfig → prepareWorkPathAndCustomConf)
-# явно задаёт /etc/gitea/app.ini — entrypoint/ENV не предполагаются. Пароль генерирует Gitea (--random-password),
-# stdout команды перехватывается в переменные и пишется в файлы 0600; наружу ничего не печатается.
+# CLI: глобальный флаг --config (cmd/main.go v28.4.0) явно задаёт /etc/gitea/app.ini. Пароль генерирует Gitea
+# (--random-password), stdout перехватывается в переменные и пишется в файлы 0600; наружу ничего не печатается.
+# Состояния (все файлы в $SECRETS, root):
+#   .admin-create.intent  — create вызван, результат не подтверждён; повтор запрещён до ручной сверки (снимает оператор)
+#   admin-password/token  — ВРЕМЕННЫЕ секреты до переноса на lab-ctl; удаляет admin-creds.sh forget --yes
+#   bootstrap.done        — ПОСТОЯННЫЙ несекретный маркер завершённого bootstrap (user=<login>); forget его не трогает.
+# Повторный setup при маркере НЕ создаёт администратора, а сверяет его read-only (`admin user list --admin`).
 INTENT=$SECRETS/.admin-create.intent
-if [[ -s $SECRETS/admin-token && -s $SECRETS/admin-password ]]; then
-  echo "bootstrap: временные файлы admin-password/admin-token ещё на ВМ — перенесите на lab-ctl и удалите: admin-creds.sh forget --yes"
+DONE=$SECRETS/bootstrap.done
+gitea_cli() { docker exec gitea gitea --config /etc/gitea/app.ini "$@"; }
+admin_exists() {   # read-only: есть ли ровно пользователь $GITEA_ADMIN_USER среди admin (tab-separated)
+  local listing
+  listing=$(gitea_cli admin user list --admin 2>/dev/null) || return 2
+  awk -F'\t' -v u="$GITEA_ADMIN_USER" 'NR > 1 && $2 == u { found = 1 } END { exit !found }' <<<"$listing"
+}
+if [[ -e $DONE ]]; then
+  # завершённый bootstrap (возможно, секреты уже перенесены и удалены): только read-only сверка, без create
+  if [[ $(cat "$DONE" 2>/dev/null) != "user=$GITEA_ADMIN_USER" ]]; then
+    echo "STOP: $DONE принадлежит другому администратору — сменить admin можно только вручную (README)" >&2; exit 1
+  fi
+  admin_exists && rc=0 || rc=$?
+  if [[ $rc != 0 ]]; then
+    if [[ $rc == 2 ]]; then echo "STOP: admin user list не удался — состояние администратора неизвестно; без create" >&2
+    else echo "STOP: маркер bootstrap.done есть, а администратора $GITEA_ADMIN_USER в БД нет — восстановлены данные без админа? это операторский adopt, не create" >&2; fi
+    exit 1
+  fi
+  if [[ -s $SECRETS/admin-token && -s $SECRETS/admin-password ]]; then
+    echo "bootstrap: администратор $GITEA_ADMIN_USER подтверждён (read-only); временные admin-password/admin-token ещё на ВМ — перенесите на lab-ctl и удалите: admin-creds.sh forget --yes"
+  else
+    echo "bootstrap: администратор $GITEA_ADMIN_USER подтверждён (read-only), секреты на ВМ не хранятся"
+  fi
 elif [[ -e $INTENT ]]; then
   echo "STOP: найден $INTENT — предыдущий bootstrap не подтвердил результат (сбой/потерянный вывод)." >&2
   echo "      Повторное создание администратора запрещено: сверьте пользователя/токен вручную (README, «Bootstrap»), удалите intent только после сверки." >&2
   exit 1
+elif [[ -s $SECRETS/admin-token || -s $SECRETS/admin-password ]]; then
+  echo "STOP: есть admin-password/admin-token без $DONE — состояние неполное (bootstrap прерван между записью секретов и маркером)." >&2
+  echo "      Сверьте администратора вручную; после подтверждения создайте маркер: echo 'user=$GITEA_ADMIN_USER' > $DONE (root 600). Без create." >&2
+  exit 1
 else
+  # маркера и intent нет: admin мог появиться только извне (восстановленная БД, ручное) — тогда это adopt, не create
+  admin_exists && rc=0 || rc=$?
+  if [[ $rc == 0 ]]; then
+    echo "STOP: администратор $GITEA_ADMIN_USER уже есть в БД, а маркера bootstrap нет (восстановление/ручное создание)." >&2
+    echo "      Это операторский adopt: подтвердив состояние, создайте маркер и токен вручную (README). Без create." >&2
+    exit 1
+  elif [[ $rc == 2 ]]; then
+    echo "STOP: admin user list не удался — нельзя доказать отсутствие администратора; без create" >&2
+    exit 1
+  fi
   umask 077
   : >"$INTENT"; chmod 600 "$INTENT"
-  out=$(docker exec gitea gitea --config /etc/gitea/app.ini admin user create \
-          --username "$GITEA_ADMIN_USER" --email "gitea-admin@localhost" \
+  out=$(gitea_cli admin user create --username "$GITEA_ADMIN_USER" --email "gitea-admin@localhost" \
           --admin --random-password --random-password-length 32 --must-change-password=false \
           --access-token --access-token-name lab-ctl --access-token-scopes all 2>/dev/null) \
     || { echo "bootstrap: создание администратора не удалось; intent сохранён ($INTENT) — повтор запрещён до сверки" >&2; exit 1; }
@@ -230,6 +268,7 @@ else
   printf '%s\n' "$token" >"$SECRETS/admin-token"
   unset password token
   chmod 600 "$SECRETS/admin-password" "$SECRETS/admin-token"
+  printf 'user=%s\n' "$GITEA_ADMIN_USER" >"$DONE"; chmod 600 "$DONE"
   rm -f "$INTENT"
   echo "bootstrap: администратор $GITEA_ADMIN_USER создан; пароль и токен — ВО ВРЕМЕННЫХ файлах $SECRETS (не печатаются)."
   echo "          Перенесите на lab-ctl (README), затем удалите временную копию: admin-creds.sh forget --yes"
