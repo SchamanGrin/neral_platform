@@ -770,6 +770,49 @@ class BiImageTest(unittest.TestCase):
         self.assertIn("SELECT 1", api)
         self.assertNotRegex(api, r"(?i)romi|revenue|orders\b.*sum", "API содержит предметный расчёт")
 
+    def test_dockerfile_copy_sources_resolve_against_lab_build_context(self):
+        """Контекст сборки — lab/ (recipes/lab.sh build: `docker build -f runtime/bi/Dockerfile .` из lab/,
+        как и у остальных платформенных образов). Каждый COPY-источник Dockerfile должен существовать
+        относительно lab/ — иначе сборка падает до любого RUN (дефект круга 1: пути были `bi/...`).
+        Разбираем инструкции реально (продолжение строк через \\), а не ищем одну строку."""
+        lab = HERE.parent
+        # HERE = lab/runtime → корень репозитория parents[1]; рецепт может отсутствовать в другом дереве (e2e-ветка)
+        recipe_path = HERE.parents[1] / "e2e" / "stand" / "a2" / "recipes" / "lab.sh"
+        self.assertTrue(recipe_path.exists(), f"нет {recipe_path}: рецепт стенда обязателен для согласования контекста")
+        recipe = recipe_path.read_text(encoding="utf-8")
+        # рецепт и Dockerfile согласованы: контекст в рецепте — тот же каталог, относительно которого
+        # записаны COPY-источники (lab/, «.» после -f runtime/bi/Dockerfile)
+        m = re.search(r'docker build[^\n]*-f runtime/bi/Dockerfile (?P<ctx>\S+)', recipe)
+        self.assertIsNotNone(m, "в рецепте стенда нет docker build для runtime/bi/Dockerfile")
+        self.assertEqual(m.group("ctx"), ".", "контекст сборки BI в рецепте должен быть lab/ ('.')")
+        df = (self.BI / "Dockerfile").read_text(encoding="utf-8")
+        logical = []
+        for line in df.splitlines():
+            s = line.strip()
+            if s.startswith("#"):
+                continue
+            if logical and logical[-1].endswith("\\"):
+                logical[-1] = logical[-1][:-1] + " " + s
+            else:
+                logical.append(s)
+        copies = [l for l in logical if l and l.split()[0].upper() == "COPY"]
+        self.assertGreaterEqual(len(copies), 4, "в Dockerfile ожидается ≥4 COPY")
+        resolved = []
+        for c in copies:
+            parts = [p for p in c.split()[1:] if not p.startswith("--")]
+            srcs, dest = parts[:-1], parts[-1]
+            if "--from=" in c:
+                self.assertTrue(srcs[0].startswith("/"), f"COPY --from: {srcs[0]} должен быть абсолютным в stage")
+                continue
+            for src in srcs:
+                p = lab / src.rstrip("/")
+                self.assertTrue(p.exists(), f"COPY-источник {src!r} не существует относительно контекста lab/")
+                resolved.append(src)
+        self.assertTrue(all(s.startswith("runtime/bi/") for s in resolved), resolved)
+        self.assertIn("runtime/bi/api/", resolved, "исходники API не копируются в образ")
+        self.assertIn("runtime/bi/frontend/", resolved, "исходники frontend не копируются в образ")
+        self.assertIn("runtime/bi/requirements.txt", resolved)
+
 
 class BiApiTest(unittest.TestCase):
     """API BI без установки FastAPI: модуль загружается со stub-модулем fastapi в sys.modules (роутинг
@@ -834,7 +877,9 @@ class BiApiTest(unittest.TestCase):
         runner = self._load(fake_srv, {})
         captured = self.tmp / "cap.json"
         out = self.tmp / "out.json"
-        env = {"BI_CLICKHOUSE_PASSWORD": "s3cret-candidate", "BI_CLICKHOUSE_HOST": "clickhouse", "HOME": str(self.tmp),
+        # env — как у сервиса bi в compose (пароль candidate под тем же именем; тест с env из самого compose —
+        # test_app_loads_with_env_derived_from_compose_and_pings)
+        env = {"CLICKHOUSE_CANDIDATE_PASSWORD": "s3cret-candidate", "BI_CLICKHOUSE_HOST": "clickhouse", "HOME": str(self.tmp),
                "TMPDIR": str(self.tmp), "FAKE_CAPTURE": str(captured), "FAKE_OUT": str(out)}
         r = subprocess.run([sys.executable, "-I", str(runner)], capture_output=True, env=env, cwd=self.tmp, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
@@ -854,7 +899,74 @@ class BiApiTest(unittest.TestCase):
         for text in (r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace"), out.read_text()):
             self.assertNotIn("s3cret-candidate", text, "пароль в выводе")
 
+    def test_app_loads_with_env_derived_from_compose_and_pings(self):
+        """Окружение сервиса bi берётся ИЗ compose (services.bi.environment + solution-env), а не задаётся
+        вручную — дефект круга 1: API читал BI_CLICKHOUSE_PASSWORD, которого compose не отдаёт, и на ВМ
+        всегда был бы ConfigError/503, а unit с самописным env этого не видел. Значение пароля подставляем
+        синтетическое (как делает `docker compose --env-file` для ${CLICKHOUSE_CANDIDATE_PASSWORD}).
+        Приложение загружается ровно с этим env и fake HTTP должен увидеть пароль из него."""
+        self.tmp = Path(tempfile.mkdtemp(prefix="lab-bi-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        synthetic = "synthetic-candidate-pwd-7f3a"
+        env = {}
+        for k, v in COMPOSE["services"]["bi"]["environment"].items():
+            # интерполяция ${...} как в compose с --env-file secret.env
+            env[k] = re.sub(r"\$\{(\w+)\}", lambda m: synthetic if m.group(1) == "CLICKHOUSE_CANDIDATE_PASSWORD" else "", str(v))
+        self.assertEqual(env["CLICKHOUSE_CANDIDATE_PASSWORD"], synthetic)
+        self.assertFalse([k for k in env if k.startswith("BI_CLICKHOUSE_PASSWORD")], "compose не должен отдавать BI_* секрет")
+        fake_srv = self.tmp / "fake_urlopen.py"
+        fake_srv.write_text(
+            "import io, json, os, pathlib, urllib.error\n"
+            "def urlopen(req, timeout=None):\n"
+            "    h = {k.lower(): v for k, v in req.headers.items()}\n"
+            "    pathlib.Path(os.environ['FAKE_CAPTURE']).write_text(json.dumps({'url': req.full_url, 'method': req.method,\n"
+            "        'user': h.get('x-clickhouse-user'), 'key': h.get('x-clickhouse-key'), 'body': req.data.decode()}))\n"
+            "    class R:\n"
+            "        def __init__(s, b): s.status = 200; s.b = b\n"
+            "        def read(s, n=-1): return s.b\n"
+            "        def __enter__(s): return s\n"
+            "        def __exit__(s, *a): return False\n"
+            "    return R(b'1\\n')\n")
+        stub = self.tmp / "stubs" / "fastapi"
+        stub.mkdir(parents=True)
+        (stub / "__init__.py").write_text(
+            "class FastAPI:\n"
+            "    def __init__(self, **kw): self.routes = {}\n"
+            "    def get(self, *a, **k):\n"
+            "        def deco(f): self.routes[a] = f; return f\n"
+            "        return deco\n"
+            "    def mount(self, *a, **k): pass\n")
+        (stub / "responses.py").write_text(
+            "def JSONResponse(body, status_code=None): return (body, status_code)\n"
+            "class FileResponse:\n    def __init__(self, *a, **k): pass\n")
+        (stub / "staticfiles.py").write_text("class StaticFiles:\n    def __init__(self, **k): pass\n")
+        captured = self.tmp / "cap.json"
+        runner = self.tmp / "run_from_compose.py"
+        # приложение загружается с env ТОЛЬКО из compose (+ HOME/TMPDIR процесса, + пути fake) — ничего своего
+        runner.write_text(
+            "import json, os, pathlib, runpy, sys\n"
+            "sys.path.insert(0, " + repr(str(stub.parent)) + ")\n"
+            "sys.path.insert(0, " + repr(str(fake_srv.parent)) + ")\n"
+            "import fake_urlopen, urllib.request\n"
+            "urllib.request.urlopen = fake_urlopen.urlopen\n"
+            "ns = runpy.run_path(" + repr(str(HERE / "bi" / "api" / "main.py")) + ", run_name='bi_main')\n"
+            "body, status = ns['ping']()\n"
+            "pathlib.Path(os.environ['FAKE_OUT']).write_text(json.dumps({'body': body, 'status': status}))\n")
+        r = subprocess.run([sys.executable, "-I", str(runner)], capture_output=True, timeout=60,
+                           env=dict(env, HOME=str(self.tmp), TMPDIR=str(self.tmp), FAKE_CAPTURE=str(captured),
+                                    FAKE_OUT=str(self.tmp / "out.json")), cwd=self.tmp)
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
+        out = json.loads((self.tmp / "out.json").read_text())
+        self.assertEqual(out, {"body": {"ok": True, "value": 1, "error": None}, "status": 200},
+                            "приложение с env из compose не смогло выполнить ping")
+        req = json.loads(captured.read_text())
+        self.assertEqual(req["key"], synthetic, "к ClickHouse ушёл не тот пароль, что передал compose")
+        self.assertNotIn(synthetic, req["url"])
+        for text in (r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")):
+            self.assertNotIn(synthetic, text, "пароль в выводе")
+
     def test_ping_route_maps_ok_and_503(self):
+        """Роут /api/ping: при ok → 200, при отказе → 503 (fastapi-заглушка возвращает кортеж (args, kwargs))."""
         """Роут /api/ping: при ok → 200, при отказе → 503 (fastapi-заглушка возвращает кортеж (args, kwargs))."""
         self.tmp = Path(tempfile.mkdtemp(prefix="lab-bi-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)

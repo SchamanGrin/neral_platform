@@ -6,18 +6,25 @@
 # владельца — запрещено. Все npm/pip зависимости — фиксированные версии, ставятся здесь; при деплое и в
 # рантайме установок и сети нет (ADR-026). Контейнер работает от непривилегированного пользователя bi.
 #
+# КОНТЕКСТ СБОРКИ — каталог lab/ (так строятся и остальные платформенные образы: recipes/lab.sh build
+# выполняет `docker build -f runtime/bi/Dockerfile .` из lab/). Поэтому пути COPY начинаются с runtime/bi/;
+# тест test_runtime проверяет, что каждый COPY-источник реально существует относительно lab/.
+#
 # Lockfile — копия demo/web/frontend/package-lock.json (v3, integrity у всех 147 пакетов; без сети сократить
 # его нельзя — integrity выдумывать нельзя), поэтому maplibre-gl/supercluster тоже установятся, но фронтенд
-# BI их не импортирует и в сборку они не попадут. Кандидатский фронтенд (позже, отдельный блок) должен
-# собираться offline внутри этого образа из уже установленных node_modules — без установки пакетов
-# и без исполнения package lifecycle-скриптов репозитория решения.
+# BI их не импортирует и в сборку они не попадут.
+#
+# Кандидатский фронтенд — ОТДЕЛЬНЫЙ НЕЗАВЕРШЁННЫЙ БЛОК: в финальном stage нет ни node, ни node_modules
+# (остаются только в stage frontend), т.е. offline-сборки «внутри этого образа» сейчас НЕ существует.
+# Когда блок будет делаться — потребуется отдельный builder-образ с предустановленными зависимостями;
+# запрет установок и network при деплое (ADR-026) и неисполнение кандидатского кода на Trusted сохраняются.
 FROM node:22-alpine AS frontend
 WORKDIR /build
-COPY bi/frontend/package.json bi/frontend/package-lock.json ./
+COPY runtime/bi/frontend/package.json runtime/bi/frontend/package-lock.json ./
 # npm ci ставит ровно lockfile (integrity проверяется); это доверенный платформенный образ, lifecycle-скрипты
 # зависимостей (esbuild postinstall-проверка бинарника) нужны для корректной сборки
 RUN npm ci --no-audit --no-fund
-COPY bi/frontend/ ./
+COPY runtime/bi/frontend/ ./
 RUN npm run build
 
 FROM python:3.12-slim
@@ -27,10 +34,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     BI_HOST=0.0.0.0 \
     BI_PORT=8090
 WORKDIR /app
-COPY bi/requirements.txt requirements.txt
+COPY runtime/bi/requirements.txt requirements.txt
 RUN python -m pip install --no-cache-dir -r requirements.txt \
     && groupadd --system bi && useradd --system --gid bi --home-dir /app bi
-COPY --chown=bi:bi bi/api/ api/
+COPY --chown=bi:bi runtime/bi/api/ api/
 COPY --from=frontend --chown=bi:bi /build/dist/ static/
 USER bi
 EXPOSE 8090

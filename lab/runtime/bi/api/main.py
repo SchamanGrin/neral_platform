@@ -15,7 +15,8 @@
 /bi/assets/… и ходит в /bi/api/…): сам сервис про префикс не знает и слушает пути без него.
 API вызывается с того же origin.
 
-Секреты: пароль candidate приходит только из окружения (BI_CLICKHOUSE_PASSWORD), в ответах и журнале
+Секреты: пароль candidate приходит только из окружения (CLICKHOUSE_CANDIDATE_PASSWORD — то же имя, что
+compose отдаёт сервису bi через solution-env, никаких других секретов bi не получает), в ответах и журнале
 его нет; текст исключений наружу не отдаётся (в нём может быть адрес/реквизиты) — только имя класса.
 """
 
@@ -35,7 +36,7 @@ STATIC = Path(os.environ.get("BI_STATIC_DIR", "/app/static"))
 CH_HOST = os.environ.get("BI_CLICKHOUSE_HOST", "clickhouse")
 CH_PORT = os.environ.get("BI_CLICKHOUSE_PORT", "8123")
 CH_USER = os.environ.get("BI_CLICKHOUSE_USER", "candidate")
-CH_PASSWORD = os.environ.get("BI_CLICKHOUSE_PASSWORD", "")
+CH_PASSWORD = os.environ.get("CLICKHOUSE_CANDIDATE_PASSWORD", "")
 CH_TIMEOUT = float(os.environ.get("BI_CLICKHOUSE_TIMEOUT", "5"))
 
 app = FastAPI(title="Neral BI Lab — BI", docs_url=None, redoc_url=None, openapi_url=None)
