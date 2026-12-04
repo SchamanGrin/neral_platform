@@ -132,11 +132,12 @@ def build_app() -> FastAPI:
     try:
         solution_app = load_solution()
     except Exception as e:
+        error_type = "Solution" + type(e).__name__  # e удаляется по выходе из except — фиксируем до замыкания
         broken = FastAPI(title="Neral BI Lab — BI (solution failed)", docs_url=None, redoc_url=None, openapi_url=None)
 
         @broken.get("/healthz")
         def healthz_broken():
-            return JSONResponse({"ok": False, "error": "Solution" + type(e).__name__}, status_code=503)
+            return JSONResponse({"ok": False, "error": error_type}, status_code=503)
 
         return broken
     if solution_app is None:

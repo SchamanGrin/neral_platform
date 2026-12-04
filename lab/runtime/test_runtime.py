@@ -913,7 +913,7 @@ class BiImageTest(unittest.TestCase):
                          ("raise ValueError('s3cret-token')\n", "SolutionValueError")):
             (sol / "api" / "main.py").write_text(src)
             out = run()
-            self.assertEqual(out["/healthz"], ({"ok": False, "error": err}, 503))
+            self.assertEqual(out["/healthz"], [{"ok": False, "error": err}, 503])
             self.assertNotIn("/api/ping", out["routes"], "сломанное решение молча подменено нейтральной страницей")
             self.assertNotIn("s3cret-token", json.dumps(out))
 
