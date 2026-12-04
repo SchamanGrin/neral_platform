@@ -139,7 +139,7 @@ def _cleanup(rt: "Runtime", tmp: Path):
     keep = Path(os.environ.get("B2_KEEP_DIR", f"/tmp/b2-runtime-keep-{int(time.time())}"))
     if not (rt.state / "secret.env").exists():  # init не дошёл — стек не поднимался, destroy не нужен
         shutil.move(str(tmp), str(keep))
-        print(f"\n[b2-runtime] state и журнал сохранены: {keep}")
+        print(f"\n[b2-runtime] state и журнал сохранены: {keep}", flush=True)
         return
     try:
         _diagnose_services(rt)
@@ -150,15 +150,20 @@ def _cleanup(rt: "Runtime", tmp: Path):
                 raise AssertionError(f"cleanup: destroy вернул {p.returncode}\n{p.stdout}\n{p.stderr}")
         finally:
             shutil.move(str(tmp), str(keep))
-            print(f"\n[b2-runtime] state и журнал сохранены: {keep}")
+            print(f"\n[b2-runtime] state и журнал сохранены: {keep}", flush=True)
 
 
 def _diagnose_services(rt: "Runtime"):
     """Диагностика ДО destroy по state, который ещё на месте: `compose ps -a` (с exit-кодами одноразовых
-    контейнеров) и хвост логов сервисов — тем же compose-вызовом, что и шаг 7 (exec env), в общий журнал
-    теста; каждое значение секретов из state заменяется на *** (в журнале секретов нет — проверяет шаг 8).
-    Без этого run2 на A2 показал только `airflow-init exit 1` от `up` без причины. Ошибка диагностики не
-    глушится (в журнал с кодом/исключением) и не прерывает cleanup."""
+    контейнеров) и хвост логов сервисов — тем же compose-вызовом, что и шаг 7 (exec env); каждое значение
+    секретов из state заменяется на *** (в журнале секретов нет — проверяет шаг 8).
+    Без этого run2 на A2 показал только `airflow-init exit 1` от `up` без причины.
+
+    Текст пишется в журнал теста И печатается в stdout теста: журнал лежит во временном каталоге на
+    удаляемой ВМ (B2_KEEP_DIR stand не собирает), а stdout набора pytest попадает в штатно собираемый
+    `out/<набор>.log` (remote.sh `tee`), для упавшего теста — и в junit/отчёт pytest. Печатается только
+    замаскированный текст: raw state/secret.env никогда не собираются. Ошибка диагностики не глушится
+    (в текст с кодом/исключением) и не прерывает cleanup."""
     if not rt.secrets:  # сценарий упал до read_env — маскировать всё равно нужно, файлы state ещё на месте
         rt.read_env()
     base = ["docker", "compose", "--project-directory", str(RUNTIME), "--env-file", str(rt.state / "base.env"),
@@ -175,6 +180,7 @@ def _diagnose_services(rt: "Runtime"):
             text = text.replace(s_, "***")
         with rt.log.open("a", encoding="utf-8") as f:
             f.write(text)
+        print(text, end="", flush=True)  # только замаскированный текст — уходит в собираемый out/<набор>.log
 
 
 def _scenario(rt: "Runtime"):

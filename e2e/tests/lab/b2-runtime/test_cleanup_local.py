@@ -4,12 +4,16 @@
 по старым путям state → FileNotFoundError на открытии журнала, destroy не выполнялся. Здесь тот же модуль
 сценария исполняется с фейковыми `lab.sh` и `docker` в PATH (через LAB_REPO) и падающим на `start` сценарием:
 проверяется порядок cleanup (диагностика → destroy по старому state → перенос в keep), маскировка секретов
-в диагностике и то, что отказ destroy не глушится. Запуск: `python3 -m unittest tests.lab.b2-runtime.test_cleanup_local`
+в диагностике и то, что отказ destroy не глушится. Журнал теста и keep остаются на удаляемой ВМ, поэтому
+диагностика обязана уйти в stdout теста (remote.sh `tee` → собираемый out/<набор>.log): проверяется, что
+stdout содержит причину отказа и не содержит секретов. Запуск: `python3 -m unittest tests.lab.b2-runtime.test_cleanup_local`
 из `e2e/` (стандартная библиотека; pytest подменяется заглушкой только если он не установлен).
 """
 
 import importlib.util
+import io
 import os
+import contextlib
 import shutil
 import stat
 import subprocess
@@ -106,13 +110,15 @@ class CleanupLocalTest(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _run_failing_scenario(self):
+        """Падающий сценарий → (текст исключения, stdout теста) — stdout это то, что pytest отдаёт в out/<набор>.log."""
         mod = _load_scenario(self.fake)
-        with self.assertRaises(AssertionError) as cm:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(AssertionError) as cm:
             mod.test_runtime_scenario_on_vm()
-        return str(cm.exception)
+        return str(cm.exception), out.getvalue()
 
     def test_cleanup_runs_destroy_before_move_and_keeps_masked_diagnostics(self):
-        out = self._run_failing_scenario()
+        out, stdout = self._run_failing_scenario()
         # исходная ошибка сценария видна (start: код 1), а не FileNotFoundError из cleanup
         self.assertIn("lab.sh ('start',): код 1", out)
         self.assertNotIn("FileNotFoundError", out)
@@ -134,16 +140,30 @@ class CleanupLocalTest(unittest.TestCase):
         self.assertIn("airflow:***@postgres", log)
         # destroy выполнен по старым путям state: lab.sh видел state до переноса
         self.assertIn("destroy: 0", calls[-1])
+        # диагностика уходит со ВМ: stdout теста (→ out/<набор>.log стенда) содержит причину отказа airflow-init
+        # и exit-код, секреты state — замаскированы; сырой state не печатается
+        self.assertIn("$ diagnose compose ps: код 0", stdout)
+        self.assertIn("$ diagnose compose logs: код 0", stdout)
+        self.assertIn("airflow-init\texited\tunhealthy\t1", stdout)
+        self.assertIn("password authentication failed for user \"airflow\"", stdout, "причина не уйдёт в out/<набор>.log")
+        self.assertIn("airflow:***@postgres", stdout)
+        for secret in ("pg-secret-7f3a", "cand-secret-9b1c", "page-secret-55d1"):
+            self.assertNotIn(secret, stdout)
+        self.assertNotIn("POSTGRES_PASSWORD=", stdout)
+        self.assertIn("[b2-runtime] state и журнал сохранены:", stdout)
 
     def test_destroy_failure_is_reported_not_swallowed(self):
         os.environ["DESTROY_RC"] = "3"
         try:
-            out = self._run_failing_scenario()
+            out, stdout = self._run_failing_scenario()
         finally:
             os.environ.pop("DESTROY_RC", None)
         # отказ destroy — отдельная ошибка cleanup (в цепочке исключений исходная сохраняется pytest'ом)
         self.assertIn("cleanup: destroy вернул 3", out)
         self.assertTrue(Path(os.environ["B2_KEEP_DIR"], "state").exists(), "state не сохранён при отказе destroy")
+        # диагностика собрана и напечатана ДО отказа destroy — причина не теряется вместе с cleanup
+        self.assertIn("password authentication failed", stdout)
+        self.assertNotIn("pg-secret-7f3a", stdout)
 
     def test_no_state_after_init_failure_moves_without_destroy(self):
         # init не создал secret.env (упал) — destroy не вызывается, каталог сохранён в keep
