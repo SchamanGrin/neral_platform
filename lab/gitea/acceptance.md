@@ -88,3 +88,45 @@ Gitea, lab-ctl, общего `reap`, записи в консоль — 0. Вт�
 - `GET /servers/{id}` не отдаёт `network_ids`/`security_group_ids`/`ssh_key_ids`/`image_id` — сверка сделана по `firewall`/`interfaces` (фактическое состояние порта), а не по телу запроса create.
 - Console-log — последние 500 строк; journal sshd внутри гостя не читался. Автоклассификатор SSH в сценарии по строке таймача ставил «TCP timeout» — вручную исправлено на «banner-timeout» по `Connection established`; `ssh_classes.json` содержит исходные (неточные) метки.
 - ID/адрес/сырые логи — в защищённом каталоге вне git, для независимой проверки ведущим (файлы не удалялись).
+
+## Блок 7 — SSH к временной VM открыт (исправление IP владельца подтверждено), прогон не начат: дефект оснастки
+
+**Начало/конец:** 2026-12-04 19:30Z (preflight)–19:37Z (финальная API-сверка). Base `e7eb28a`, ветка `feature/c2-gitea`.
+Один create штатным `a2.py create` (`m1.2small`, ttl 30 мин), один bounded-сценарий вне git, `finally` — штатный `delete`, API-сверка.
+Второй create не выполнялся (запрещён заданием; supervisor подтвердил). Установок, Gitea, pytest, SG/DNS/ключей — 0.
+
+### Подтверждено
+
+| № | Факт | Источник |
+| --- | --- | --- |
+| 1 | Preflight: в проекте 2 ВМ (`lab-ctl`, `neral-exp-e14-cold`), `e2e-*` 0, безымянных 0, `c2-manual-diag` нет, томов 2 (обе `in-use`), detached 0, `floating_ips used` 0; тариф/образ/ключ/сеть находятся штатными `find_*`. | API read-only, `pre_ids.txt` |
+| 2 | Create: однозначный ответ, id сохранён сразу, `active/installing` → `active/on` за 21 с. | state, `create.log`, `wait.log` |
+| 3 | **SSH открыт:** probe 1 (через 13 с после `active/on`) — нет, probe 2 (через ~25 с) — `ssh-ok` (ключ стенда, accept-new). Сообщение владельца об исправлении IP **подтверждено фактически**; для сравнения в блоках 4/6 за 600 с banner не получен ни разу. | `ssh_probe.txt`, `orch.log` |
+| 4 | Remote-сценарий завершился rc 10 на первом шаге: `stage: command not found` (в защищённом сценарии при правке было удалено определение `stage()`), затем `apt update failed` (вывод apt не сохранялся — **причина apt не диагностирована**, за проблему сети/образа не выдаётся). До pytest/setup/API/backup не дошло. | `remote.out`, `ssh.err` |
+| 5 | Cleanup: внешний адрес освобождён, ВМ удалена (`delete ok` через 2 с). Сверка по ID сразу после: ВМ нет, `e2e-*` 0, floating 0; boot-том в первый опрос ещё значился за удалённой ВМ — через ~60 с исчез (асинхронно, как в блоке 6), томов 2 (прежние), detached 0. **Остатки: 0.** | `delete.log`, `post_check.txt`, повторный `postcheck.py` |
+
+### Вероятная причина `apt update failed` (гипотеза, подтверждаемая кодом стенда)
+
+`stand.sh ready` перед работой ждёт `cloud-init status --wait` и освобождения `dpkg`/`apt` locks (`stand.sh`, блок `ready`): SSH на образе
+открывается **раньше** завершения cloud-init (по console-log блока 6 `ssh.service` стартует до финальной стадии cloud-init, которая ставит
+пакеты). Сценарий блока 7 вызвал `apt-get update` через ~10 с после `ssh-ok`, без ожидания cloud-init/locks. В исправленном сценарий
+добавлено `cloud-init status --wait` (bounded) + ожидание locks до 180 с, хвост вывода apt — в лог. Это **не доказано** на живой ВМ.
+
+### Стоимость
+
+ВМ существовала 19:33:22Z–19:34:15Z ≈ 53 с по тарифу 5,38 ₽/ч → **≈0,1 ₽** (оценка, не списания). Сумма задачи ≈2,9 ₽ из 1000.
+
+### Защищённые доказательства (вне git, 0700/0600)
+
+`~/.local/state/neral/c2-b7/`: `state/{id.copy,name,ip,mask,pre_ids.txt,post_check.txt}`, `orch.log`, `create.log`, `wait.log`,
+`delete.log`, `ssh.err`, `ssh_probe.txt`, `remote.out`, `orch.out`; исправленный bounded-сценарий — `remote.sh` (sha256 `b451bc25…`),
+оркестратор — `orch.sh` (sha256 `cf9a82f7…`), `bash -n` чистый; dry-run определений `mask`/`stage` локально без сети — OK.
+Прогон удалённой части на живой ВМ — **не проверен**.
+
+### Ограничения блока 7
+
+- `apt update failed` без вывода — причина не диагностирована; гипотеза cloud-init/lock не подтверждена.
+- pytest fake A2, unittest, `setup.sh`, bootstrap, TLS, API, backup/restore — **не проверены**; критерии #12 не засчитаны.
+- IDs/адрес сырые — только в защищённом state; orch-лог маскирован не был (имя ВМ не секретно, IP в файле не печатался: вывод orch в файл 0600).
+
+Следующий шаг — новый блок ведущего после независимого разбора оснастки: тот же исправленный `remote.sh` (cloud-init/lock wait), один create.
