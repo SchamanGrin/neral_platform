@@ -1,0 +1,13 @@
+# Gitea тестового этапа BI Lab: единственный публичный вход — HTTPS 443 (neral_platform#12).
+# Сертификат самоподписанный, SAN — стабильный адрес из защищённой конфигурации (certs/ вне git, см. setup.sh).
+# Gitea доступна Caddy только по внутренней сети compose (gitea:3000); снаружи только 443.
+{
+	admin off
+	auto_https off
+}
+
+https://gitea.internal:443 {
+	tls /certs/gitea.crt /certs/gitea.key
+	encode zstd gzip
+	reverse_proxy gitea:3000
+}

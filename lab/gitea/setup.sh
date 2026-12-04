@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# Установка Gitea v28.4.0 + Caddy на отдельной ВМ `gitea` (A2, проект Neral_test), neral_platform#12 блок 3.
+# Повторный запуск безопасен: конфиги рендерятся через write_if_changed, администратор и токен создаются
+# один раз (пока есть файл /etc/gitea-secrets/admin-password), ничего не перезаписывает и не печатает секреты.
+#
+# Запуск с машины разработки (значения — inventory.env lab-ctl/gitea, вне git; адрес ВМ — из state после
+# `a2.py gitea-wait`):
+#   ssh -i "$KEYS_DIR/$GITEA_SSH_KEY_FILE" e2e@<адрес ВМ> \
+#     'sudo GITEA_HOST=<адрес или имя из inventory> GITEA_ADMIN_USER=<логин> bash -c "$(cat)"' \
+#     < setup.sh
+# Скрипт передаётся аргументом (`bash -c "$(cat)"`), не `bash -s`: иначе apt-get читает остаток скрипта из stdin.
+# Внутри stdin закрыт (`exec </dev/null`). Ничего не скачивает на машине разработки — всё ставится на ВМ.
+#
+# Вход (только окружение, не argv — argv виден в `ps`):
+#   GITEA_HOST       — SAN сертификата и ROOT_URL: стабильный публичный адрес ВМ (IPv4/DNS) из inventory;
+#                      самоподписанный сертификат тестового этапа выпускается именно на него.
+#   GITEA_ADMIN_USER — логин первого администратора (создаётся один раз). Не секрет, но задаётся окружением.
+# Выход: каталог /etc/gitea-secrets (root:root 700): admin-password, admin-token (0600). Токен переносится
+# на lab-ctl защищённым способом (README, «Перенос токена на lab-ctl») — скрипт его не печатает и не копирует.
+set -euo pipefail
+exec </dev/null
+export DEBIAN_FRONTEND=noninteractive
+umask 027
+
+# --- закреплённые версии
+GITEA_IMAGE="gitea/gitea:28.4.0-rootless"
+CADDY_IMAGE="caddy:2.10.2-alpine"
+DOCKER_MAJOR=27
+GITEA_UID=1000
+GITEA_HOME=/opt/gitea
+SECRETS=/etc/gitea-secrets
+
+: "${GITEA_HOST:?нужен GITEA_HOST — стабильный адрес/имя ВМ из inventory (SAN сертификата и ROOT_URL)}"
+: "${GITEA_ADMIN_USER:?нужен GITEA_ADMIN_USER — логин первого администратора Gitea}"
+[[ $GITEA_HOST =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || { echo "GITEA_HOST не адрес/имя" >&2; exit 1; }
+[[ $GITEA_ADMIN_USER =~ ^[A-Za-z0-9][A-Za-z0-9_-]{1,39}$ ]] || { echo "GITEA_ADMIN_USER: 2–40 символов [A-Za-z0-9_-]" >&2; exit 1; }
+
+CHANGED=0
+write_if_changed() {   # write_if_changed <файл> <права> <владелец> ; содержимое — stdin
+  local f=$1 mode=$2 owner=$3 tmp
+  tmp=$(mktemp "$(dirname "$f")/.gitea.XXXXXX")
+  cat >"$tmp"
+  if [[ -f $f ]] && cmp -s "$f" "$tmp" && [[ $(stat -c '%a %U:%G' "$f") == "$mode $owner" ]]; then
+    rm -f "$tmp"; return 0
+  fi
+  chmod "$mode" "$tmp"; chown "$owner" "$tmp"; mv -f "$tmp" "$f"; CHANGED=1; echo "изменён: $f"
+}
+
+# --- пакеты ВМ (docker ставится как на lab-ctl — закреплённая major-версия из официального репозитория)
+apt-get update -q
+apt-get install -y -q --no-install-recommends ca-certificates curl openssl sqlite3 jq
+if ! apt-cache policy docker-ce 2>/dev/null | grep -q download.docker.com; then
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL --retry 3 https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  chmod a+r /etc/apt/keyrings/docker.asc
+  cat >/etc/apt/sources.list.d/docker.sources <<SRC
+Types: deb
+URIs: https://download.docker.com/linux/ubuntu
+Suites: $(. /etc/os-release; echo "$VERSION_CODENAME")
+Components: stable
+Signed-By: /etc/apt/keyrings/docker.asc
+SRC
+  apt-get update -q
+fi
+if ! dpkg -s docker-ce >/dev/null 2>&1; then
+  DOCKER_PKG=$(apt-cache madison docker-ce | awk -v m="$DOCKER_MAJOR" -F'|' '{gsub(/ /, "", $2)} $2 ~ "^5:" m "\\." {print $2; exit}')
+  [[ -n $DOCKER_PKG ]] || { echo "docker-ce ${DOCKER_MAJOR}.x нет в репозитории" >&2; exit 1; }
+  apt-get install -y -q "docker-ce=$DOCKER_PKG" "docker-ce-cli=$DOCKER_PKG" containerd.io docker-compose-plugin
+fi
+apt-mark hold docker-ce docker-ce-cli >/dev/null
+systemctl enable --now docker >/dev/null 2>&1 || true
+systemctl is-active --quiet docker || systemctl start docker
+
+# --- каталоги: данные Gitea принадлежат uid 1000 (rootless-образ), конфиги — root, секреты — root 700
+install -d -m 755 "$GITEA_HOME"
+install -d -m 755 -o "$GITEA_UID" -g "$GITEA_UID" "$GITEA_HOME/data" "$GITEA_HOME/config"
+install -d -m 755 "$GITEA_HOME/certs" "$GITEA_HOME/caddy"
+install -d -m 700 "$SECRETS"
+
+# --- самоподписанный сертификат (ECDSA P-256, 10 лет, SAN = GITEA_HOST; IP-адрес — как IP SAN)
+if [[ ! -s $GITEA_HOME/certs/gitea.crt ]]; then
+  if [[ $GITEA_HOST =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then SAN="IP:$GITEA_HOST"; else SAN="DNS:$GITEA_HOST"; fi
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+    -subj "/CN=$GITEA_HOST" -addext "subjectAltName=$SAN" \
+    -keyout "$GITEA_HOME/certs/gitea.key" -out "$GITEA_HOME/certs/gitea.crt" >/dev/null 2>&1
+  chmod 644 "$GITEA_HOME/certs/gitea.crt"; chmod 600 "$GITEA_HOME/certs/gitea.key"
+  echo "сертификат: выпущен самоподписанный (SAN $SAN)"
+fi
+[[ -s $GITEA_HOME/certs/gitea.crt && -s $GITEA_HOME/certs/gitea.key ]] || { echo "нет сертификата в certs/" >&2; exit 1; }
+
+# --- compose и Caddyfile (из этого каталога репозитория; передаются тем же способом, что и этот скрипт — см. README)
+for f in compose.yaml Caddyfile; do
+  [[ -s $GITEA_HOME/$f ]] || { echo "нет $GITEA_HOME/$f — скопируйте compose.yaml и Caddyfile из lab/gitea (README, «Сборка»)" >&2; exit 1; }
+done
+
+# --- app.ini: рендерится один раз (SECRET_KEY/INTERNAL_TOKEN — случайные, дальше не меняются: их потеря
+# = потеря шифрованных данных и сессий). Повторный запуск file-секцию и секреты не трогает.
+APP_INI=$GITEA_HOME/config/app.ini
+if [[ ! -s $APP_INI ]]; then
+  install -d -m 755 "$GITEA_HOME/config"
+  umask 077
+  cat >"$APP_INI" <<INI
+APP_NAME = Neral BI Lab Gitea
+RUN_USER = git
+RUN_MODE = prod
+WORK_PATH = /var/lib/gitea
+
+[database]
+DB_TYPE = sqlite3
+PATH = /var/lib/gitea/data/gitea.db
+LOG_SQL = false
+
+[repository]
+ROOT = /var/lib/gitea/data/gitea/repositories
+DEFAULT_PRIVATE = private
+FORCE_PRIVATE = true
+DISABLED_REPO_UNITS = repo.packages,repo.actions
+
+[server]
+DOMAIN = $GITEA_HOST
+ROOT_URL = https://$GITEA_HOST/
+PROTOCOL = http
+HTTP_ADDR = 0.0.0.0
+HTTP_PORT = 3000
+APP_DATA_PATH = /var/lib/gitea/data
+DISABLE_SSH = true
+OFFLINE_MODE = true
+LFS_START_SERVER = false
+LANDING_PAGE = login
+
+[security]
+INSTALL_LOCK = true
+SECRET_KEY = $(openssl rand -base64 32 | tr -d '\n')
+INTERNAL_TOKEN = $(openssl rand -hex 32)
+ENABLE_BASIC_AUTHENTICATION = true
+LOGIN_REMEMBER_DAYS = 7
+MIN_PASSWORD_LENGTH = 16
+PASSWORD_COMPLEXITY = lower,upper,digit
+
+[service]
+DISABLE_REGISTRATION = true
+ALLOW_ONLY_INTERNAL_REGISTRATION = true
+REQUIRE_SIGNIN_VIEW = true
+ENABLE_NOTIFY_MAIL = false
+DEFAULT_ALLOW_CREATE_ORGANIZATION = false
+DEFAULT_KEEP_EMAIL_PRIVATE = true
+DISABLE_WEBHOOKS = true
+DISABLE_GIT_HOOKS = true
+DEFAULT_REPO_UNITS = repo.code,repo.releases
+
+[actions]
+ENABLED = false
+
+[packages]
+ENABLED = false
+
+[webhook]
+ENABLED = false
+
+[session]
+PROVIDER = file
+PROVIDER_CONFIG = /var/lib/gitea/data/sessions
+
+[log]
+LEVEL = Info
+ROOT_PATH = /var/lib/gitea/log
+
+[admin]
+DISABLE_REGULAR_ORG_CREATION = true
+
+[api]
+ENABLE_SWAGGER = false
+
+[ui]
+SHOW_USER_EMAIL = false
+
+[other]
+SHOW_FOOTER_VERSION = false
+INI
+  chown "$GITEA_UID:$GITEA_UID" "$APP_INI"; chmod 600 "$APP_INI"
+  echo "изменён: $APP_INI"
+fi
+
+# --- контейнеры (повтор: up -d идемпотентен; recreate только при изменении образа/конфига compose)
+cd "$GITEA_HOME"
+docker compose pull -q
+docker compose up -d
+# обновлённый образ той же версии (digest) и конфиг в volumes — пересоздания не требуется, но дождёмся готовности
+for i in $(seq 1 60); do
+  if curl -fsS -o /dev/null http://127.0.0.1:3000/api/healthz; then break; fi
+  sleep 2
+done
+curl -fsS -o /dev/null http://127.0.0.1:3000/api/healthz || { echo "Gitea не готова за 120 с" >&2; exit 1; }
+
+# --- администратор и токен — один раз. Пароль и токен генерирует сам Gitea (--random-password, --access-token --raw),
+# в argv их нет; stdout команды перехватывается в переменные и пишется в файлы 0600, наружу не печатается.
+if [[ ! -s $SECRETS/admin-token ]]; then
+  umask 077
+  out=$(docker exec gitea gitea admin user create --username "$GITEA_ADMIN_USER" --email "gitea-admin@localhost" \
+          --admin --random-password --random-password-length 32 --must-change-password=false \
+          --access-token --access-token-name lab-ctl --access-token-scopes all 2>/dev/null) \
+    || { echo "создание администратора не удалось (пользователь уже есть? — см. README, «Восстановление admin»)" >&2; exit 1; }
+  # Gitea v28.4.0 пишет в stdout (cmd/admin_user_create.go, cprintf): "generated random password is '…'" и
+  # "Access token was successfully created... <token>"; в argv были только имена флагов, без значений секретов
+  password=$(sed -n "s/^generated random password is '\(.*\)'$/\1/p" <<<"$out")
+  token=$(sed -n 's/^Access token was successfully created\.\.\. //p' <<<"$out")
+  unset out
+  [[ -n $password && -n $token ]] || { unset password token; echo "Gitea не вернула пароль/токен в ожидаемом виде — STOP, файлы не записаны" >&2; exit 1; }
+  printf '%s\n' "$password" >"$SECRETS/admin-password"
+  printf '%s\n' "$token" >"$SECRETS/admin-token"
+  unset password token
+  chmod 600 "$SECRETS/admin-password" "$SECRETS/admin-token"
+  echo "администратор $GITEA_ADMIN_USER: создан; пароль и токен — в $SECRETS (не печатаются)"
+else
+  echo "администратор: уже есть (файл admin-token существует), повторное создание пропущено"
+fi
+
+echo "готово: gitea $(docker exec gitea gitea --version 2>/dev/null | head -1 | cut -d' ' -f3), https://$GITEA_HOST/ (самоподписанный сертификат — проверка клиента через GITEA_CA_FILE)"
