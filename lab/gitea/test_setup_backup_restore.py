@@ -782,6 +782,8 @@ class Rehost(unittest.TestCase):
         r = self.rehost("198.51.100.4", "--yes")
         self.assertEqual(r.returncode, 1)
         self.assertIn("старые cert/key сохранены", r.stderr)
+        self.assertNotIn("unbound variable", r.stderr, "trap cleanup не должен падать на ещё не присвоенном app.ini")
+        self.assertEqual(list((self.home / "certs").glob(".rehost-*")), [], "временные cert/key неудачного выпуска убраны")
         self.assertEqual((self.home / "certs" / "gitea.crt").read_text(), self.old_crt)
         self.assertEqual((self.home / "certs" / "gitea.key").read_text(), self.old_key)
         self.assertEqual((self.home / "config" / "app.ini").read_text(), self.before)

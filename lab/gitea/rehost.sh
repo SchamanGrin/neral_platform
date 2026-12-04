@@ -32,7 +32,8 @@ if [[ $new_host =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then SAN="IP:$new_host";
 # --- 1. новые сертификат и ключ во временных файлах (600), проверка, только потом замена
 ts=$(date +%s)
 new_crt=$GITEA_HOME/certs/.rehost-$ts.crt; new_key=$GITEA_HOME/certs/.rehost-$ts.key
-trap 'rm -f -- "$new_crt" "$new_key" "$new_ini"' EXIT
+new_ini=                                    # пусто, пока не подготовлен: trap (set -u) срабатывает и при неудаче openssl
+trap 'rm -f -- "$new_crt" "$new_key" ${new_ini:+"$new_ini"}' EXIT
 if ! openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
      -subj "/CN=$new_host" -addext "subjectAltName=$SAN" -keyout "$new_key" -out "$new_crt" >/dev/null 2>&1; then
   echo "выпуск сертификата не удался — старые cert/key сохранены, ничего не изменено" >&2; exit 1
