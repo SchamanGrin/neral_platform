@@ -304,10 +304,16 @@ class NoLeakTest(NoSocketCase):
         self.assertNotIn(TOKEN, err + out)
 
     def test_no_network_on_import(self):
+        # Модуль загружается заново по файлу в отдельное имя: importlib.reload(gitea_api) пересоздавал
+        # бы классы исключений в основном модуле, и последующие assertRaises(GiteaError) переставали
+        # ловить исключения клиента (дефект теста, найден в круге 2).
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("gitea_api_import_probe", gitea_api.__file__)
+        probe = importlib.util.module_from_spec(spec)
         with mock.patch.object(gitea_api.urllib.request, "build_opener") as bo:
-            import importlib
-            importlib.reload(gitea_api)
+            spec.loader.exec_module(probe)
         bo.assert_not_called()
+        self.assertIsNot(probe.GiteaError, gitea_api.GiteaError)
 
 
 class HeadMalformedResponseTest(NoSocketCase):
@@ -418,6 +424,17 @@ class FakeGitea:
         self._id = key_id if key_id is not None else self._id + 1
         self.users[name]["keys"].append({"id": self._id, "key": "ssh-ed25519 AAA"})
 
+    def _basic_user(self, req):
+        auth = req.get_header("Authorization") or ""
+        if not auth.startswith("Basic "):
+            return None
+        try:
+            user, _, pw = base64.b64decode(auth[6:]).decode("utf-8").partition(":")
+        except (ValueError, UnicodeDecodeError):
+            return None
+        target = self.users.get(user)
+        return target if target is not None and target.get("password") == pw else None
+
     def _auth_ok(self, req, basic):
         auth = req.get_header("Authorization") or ""
         if basic:
@@ -446,19 +463,20 @@ class FakeGitea:
         parts = path.strip("/").split("/")
         unq = [urllib.parse.unquote(p) for p in parts]
         # /users/{u}/tokens[/...] — только Basic (reqBasicOrRevProxyAuth), иначе admin token.
+        # /users/{u}/tokens — только Basic admin; /user — аутентифицированный субъект (reqToken);
+        # /users/{u} (профиль) читается анонимно и доказательством аутентификации не является.
+        if method == "GET" and path == "/user":
+            user = self._basic_user(req)
+            if user is None:
+                return 401, {"message": "token is required"}
+            if user.get("prohibit_login"):
+                return 403, {"message": "prohibited"}
+            return 200, self._public_user(user)
+        # Неверный Basic → 401 до любого обработчика (services/auth AuthShared).
+        # /users/{u}/tokens — только Basic admin; остальное — admin token.
         basic_only = len(parts) >= 3 and parts[0] == "users" and parts[2] == "tokens"
         if not self._auth_ok(req, basic=basic_only):
-            # Basic от имени кандидата (проверка пароля) — как Gitea: неверный пароль → 401.
-            auth = req.get_header("Authorization") or ""
-            if basic_only or not auth.startswith("Basic "):
-                return 401, {"message": "auth required"}
-            try:
-                user, _, pw = base64.b64decode(auth[6:]).decode("utf-8").partition(":")
-            except (ValueError, UnicodeDecodeError):
-                return 401, {"message": "auth required"}
-            target = self.users.get(user)
-            if target is None or target.get("password") != pw:
-                return 401, {"message": "auth required"}
+            return 401, {"message": "auth required"}
         page, limit = int(query.get("page", 1)), int(query.get("limit", 50))
         if parts[0] == "admin" and len(parts) > 2 and parts[1] == "users":
             u = self.users.get(parts[2])
@@ -571,10 +589,17 @@ def writes(fake, start=0):
     return [r for r in fake.requests[start:] if r[0] in ("POST", "PUT", "PATCH", "DELETE")]
 
 
-class CreateAssignmentTest(NoSocketCase):
+class StateDirCase(NoSocketCase):
     def setUp(self):
         super().setUp()
         self.state_dir = make_state_dir(self)
+
+    def _read_state(self, assignment):
+        with open(os.path.join(self.state_dir, assignment + ".json")) as fh:
+            return json.load(fh)
+
+
+class CreateAssignmentTest(StateDirCase):
 
     def test_full_flow(self):
         fake = FakeGitea()
@@ -655,7 +680,7 @@ class CreateAssignmentTest(NoSocketCase):
         self.assertEqual(cm.exception.code, 409)
         self.assertEqual(writes(fake, first), [])
         self.assertNotIn("dbt/models.sql", repo["files"])
-        self.assertEqual(json.load(open(os.path.join(self.state_dir, "hw-01.json")))["phase"], "planned")
+        self.assertEqual(self._read_state("hw-01")["phase"], "planned")
 
     def test_lost_response_create_user_keeps_planned_password(self):
         # Пароль и идентичность запланированы ДО create; после потери ответа повтор использует
@@ -675,7 +700,7 @@ class CreateAssignmentTest(NoSocketCase):
         with self.assertRaises(gitea_api.GiteaError):
             client.create_assignment("hw-01", template, state_dir=self.state_dir)
         fake._handle = real_handle
-        planned = json.load(open(os.path.join(self.state_dir, "hw-01.json")))
+        planned = self._read_state("hw-01")
         self.assertEqual(planned["phase"], "planned")
         out = client.create_assignment("hw-01", template, state_dir=self.state_dir)
         self.assertEqual(out["user"], "cand-hw-01")
@@ -686,7 +711,7 @@ class CreateAssignmentTest(NoSocketCase):
         self.assertEqual(user["password"], planned["password"])
         self.assertNotIn(user["password"], json.dumps(out))
         self.assertNotEqual(user["password"], ADMIN_BASIC["GITEA_ADMIN_PASSWORD"])
-        final = json.load(open(os.path.join(self.state_dir, "hw-01.json")))
+        final = self._read_state("hw-01")
         self.assertEqual((final["user_id"], final["phase"]), (user["id"], "ready"))
         self.assertEqual(oct(os.stat(os.path.join(self.state_dir, "hw-01.json")).st_mode & 0o777), "0o600")
         self.assertEqual(oct(os.stat(self.state_dir).st_mode & 0o777), "0o700")
@@ -774,10 +799,7 @@ class CreateAssignmentTest(NoSocketCase):
         self.assertNotIn(ADMIN_BASIC["GITEA_ADMIN_PASSWORD"], out.getvalue() + err.getvalue())
 
 
-class RevokeTest(NoSocketCase):
-    def setUp(self):
-        super().setUp()
-        self.state_dir = make_state_dir(self)
+class RevokeTest(StateDirCase):
 
     def _created(self, fake):
         client = make_client(fake)
@@ -867,7 +889,7 @@ class RevokeTest(NoSocketCase):
         fake = FakeGitea()
         client = self._created(fake)
         state_path = os.path.join(self.state_dir, "hw-01.json")
-        state = json.load(open(state_path))
+        state = self._read_state("hw-01")
         state["user_id"] = state["user_id"] + 1
         client._save_state(state, self.state_dir)
         with self.assertRaises(gitea_api.OwnershipError):
@@ -918,17 +940,14 @@ class RevokeTest(NoSocketCase):
         self.assertNotIn(TOKEN, out.getvalue() + err.getvalue())
 
 
-class CreateReturnedFlagsTest(NoSocketCase):
-    def setUp(self):
-        super().setUp()
-        self.state_dir = make_state_dir(self)
+class CreateReturnedFlagsTest(StateDirCase):
 
     def test_created_flags_and_password_not_changed_on_repeat(self):
         fake = FakeGitea()
         client = make_client(fake)
         template = make_template_dir(self)
         client.create_assignment("hw-01", template, state_dir=self.state_dir)
-        state = json.load(open(os.path.join(self.state_dir, "hw-01.json")))
+        state = self._read_state("hw-01")
         self.assertEqual(client._ensure_user("cand-hw-01", dict(state), self.state_dir)["created"], False)
         before = fake.users["cand-hw-01"]["password"]
         fake.users["cand-hw-01"]["password"] = "changed-by-candidate"
@@ -947,7 +966,257 @@ class CreateReturnedFlagsTest(NoSocketCase):
         self.assertEqual(client._ensure_user("cand-hw-01", state, self.state_dir)["created"], False)
 
 
-class AssignmentStatusTest(NoSocketCase):
+class PasswordProofTest(StateDirCase):
+    """Доказательство владения — только authenticated GET /user (reqToken), не публичный профиль."""
+
+    def _lost_user_create(self, fake):
+        real = fake._handle
+
+        def lost(req, method, path, query, body):
+            status, doc = real(req, method, path, query, body)
+            if method == "POST" and path == "/admin/users":
+                raise gitea_api.GiteaError("gitea transport error")
+            return status, doc
+
+        fake._handle = lost
+        client = make_client(fake)
+        with self.assertRaises(gitea_api.GiteaError):
+            client.create_assignment("hw-01", make_template_dir(self), state_dir=self.state_dir)
+        fake._handle = real
+        return client
+
+    def test_foreign_same_name_user_with_public_profile_is_not_adopted(self):
+        # Посторонний аккаунт с тем же именем: профиль /users/u читается, но пароль наш не принимает.
+        fake = FakeGitea()
+        fake.add_user("cand-hw-01", visibility="private", password="foreign-password")
+        template = make_template_dir(self)
+        digests = {rel: hashlib.sha256(content).hexdigest()
+                   for rel, content in gitea_api.load_template_files(template)}
+        state = {"assignment": "hw-01", "user": "cand-hw-01", "phase": "planned", "password": "our-planned",
+                 "template": digests, "user_id": None, "repo_id": None}
+        client = make_client(fake)
+        client._save_state(state, self.state_dir)
+        with self.assertRaises(gitea_api.OwnershipError):
+            client.create_assignment("hw-01", template, state_dir=self.state_dir)
+        self.assertTrue(all(r[0] == "GET" for r in fake.requests))
+        # По профилю пароль не проверяется: единственный Basic-запрос — authenticated /user.
+        self.assertEqual([r[1] for r in fake.requests if r[3].startswith("Basic ")], ["/user"])
+        self.assertIsNone(self._read_state("hw-01")["user_id"])
+        self.assertEqual(fake.users["cand-hw-01"]["password"], "foreign-password")
+
+    def test_correct_password_confirms_authenticated_identity(self):
+        fake = FakeGitea()
+        client = self._lost_user_create(fake)
+        planned = self._read_state("hw-01")
+        out = client.create_assignment("hw-01", make_template_dir(self), state_dir=self.state_dir)
+        self.assertEqual(self._read_state("hw-01")["user_id"], fake.users["cand-hw-01"]["id"])
+        self.assertEqual(fake.users["cand-hw-01"]["password"], planned["password"])
+        auth = [r[3] for r in fake.requests if r[1] == "/user"]
+        self.assertEqual(len(auth), 1)
+        self.assertEqual(base64.b64decode(auth[0][6:]).decode(), "cand-hw-01:" + planned["password"])
+        self.assertEqual(len([r for r in fake.requests if r[0] == "POST" and r[1] == "/admin/users"]), 1)
+        self.assertNotIn(planned["password"], json.dumps(out))
+
+    def test_wrong_password_is_refused(self):
+        fake = FakeGitea()
+        client = self._lost_user_create(fake)
+        fake.users["cand-hw-01"]["password"] = "changed-on-server"
+        first = len(fake.requests)
+        with self.assertRaises(gitea_api.OwnershipError):
+            client.create_assignment("hw-01", make_template_dir(self), state_dir=self.state_dir)
+        self.assertEqual(writes(fake, first), [])
+        self.assertIsNone(self._read_state("hw-01")["user_id"])
+
+    def test_blocked_user_is_not_adopted(self):
+        fake = FakeGitea()
+        client = self._lost_user_create(fake)
+        fake.users["cand-hw-01"]["prohibit_login"] = True
+        with self.assertRaises(gitea_api.OwnershipError):
+            client.create_assignment("hw-01", make_template_dir(self), state_dir=self.state_dir)
+        self.assertIsNone(self._read_state("hw-01")["user_id"])
+
+    def test_authenticated_id_mismatch_is_refused(self):
+        fake = FakeGitea()
+        client = self._lost_user_create(fake)
+        real = fake._handle
+
+        def other(req, method, path, query, body):
+            status, doc = real(req, method, path, query, body)
+            return (200, dict(doc, id=doc["id"] + 1)) if path == "/user" else (status, doc)
+
+        fake._handle = other
+        with self.assertRaises(gitea_api.OwnershipError):
+            client.create_assignment("hw-01", make_template_dir(self), state_dir=self.state_dir)
+
+
+class SecureStateTest(StateDirCase):
+    def _created_client(self):
+        fake = FakeGitea()
+        client = make_client(fake)
+        client.create_assignment("hw-01", make_template_dir(self), state_dir=self.state_dir)
+        return fake, client
+
+    def test_existing_0755_directory_is_refused_not_chmodded(self):
+        wide = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, wide)
+        os.chmod(wide, 0o755)
+        fake = FakeGitea()
+        client = make_client(fake)
+        with self.assertRaises(gitea_api.GiteaError) as cm:
+            client.create_assignment("hw-01", make_template_dir(self), state_dir=wide)
+        self.assertIn("not changed", str(cm.exception))
+        self.assertEqual(oct(os.lstat(wide).st_mode & 0o777), "0o755")
+        self.assertEqual(os.listdir(wide), [])
+        self.assertEqual(fake.requests, [])
+
+    def test_0644_file_is_refused_without_reading(self):
+        fake, client = self._created_client()
+        path = os.path.join(self.state_dir, "hw-01.json")
+        os.chmod(path, 0o644)
+        with open(path, "w") as fh:
+            fh.write("not json and not read")
+        first = len(fake.requests)
+        with self.assertRaises(gitea_api.GiteaError) as cm:
+            client.create_assignment("hw-01", make_template_dir(self), state_dir=self.state_dir)
+        self.assertIn("mode 600", str(cm.exception))
+        self.assertNotIn("json", str(cm.exception).lower())
+        self.assertEqual(fake.requests[first:], [])
+        self.assertEqual(oct(os.lstat(path).st_mode & 0o777), "0o644")
+        with open(path) as fh:
+            self.assertEqual(fh.read(), "not json and not read")
+
+    def test_symlink_file_is_refused_without_reading_target(self):
+        fake, client = self._created_client()
+        target_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, target_dir)
+        target = os.path.join(target_dir, "target.json")
+        with open(target, "w") as fh:
+            fh.write("{}")
+        os.chmod(target, 0o600)
+        path = os.path.join(self.state_dir, "hw-01.json")
+        os.remove(path)
+        os.symlink(target, path)
+        with self.assertRaises(gitea_api.GiteaError):
+            client._load_state("hw-01", self.state_dir)
+        self.assertTrue(os.path.islink(path))
+        self.assertEqual(oct(os.lstat(target).st_mode & 0o777), "0o600")
+
+    def test_symlinked_state_directory_is_refused(self):
+        real_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, real_dir)
+        link_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, link_dir)
+        link = os.path.join(link_dir, "state")
+        os.symlink(real_dir, link)
+        fake = FakeGitea()
+        client = make_client(fake)
+        with self.assertRaises(gitea_api.GiteaError):
+            client.create_assignment("hw-01", make_template_dir(self), state_dir=link)
+        self.assertEqual(os.listdir(real_dir), [])
+        self.assertEqual(fake.requests, [])
+
+    def test_new_state_tree_is_created_700_600(self):
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base)
+        target = os.path.join(base, "a", "b", "state")
+        fake = FakeGitea()
+        client = make_client(fake)
+        client.create_assignment("hw-01", make_template_dir(self), state_dir=target)
+        for part in (os.path.join(base, "a"), os.path.join(base, "a", "b"), target):
+            self.assertEqual(oct(os.lstat(part).st_mode & 0o777), "0o700", part)
+        self.assertEqual(oct(os.lstat(os.path.join(target, "hw-01.json")).st_mode & 0o777), "0o600")
+        self.assertEqual([n for n in os.listdir(target) if n.startswith(".state-")], [])
+
+    def test_missing_state_dir_without_create_is_not_created(self):
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base)
+        fake = FakeGitea()
+        client = make_client(fake)
+        with self.assertRaises(gitea_api.GiteaError):
+            client.revoke("hw-01", state_dir=os.path.join(base, "absent"))
+        self.assertEqual(os.listdir(base), [])
+        self.assertEqual(fake.requests, [])
+
+    def test_relative_state_dir_is_refused(self):
+        fake = FakeGitea()
+        client = make_client(fake)
+        with self.assertRaises(gitea_api.GiteaError):
+            client.create_assignment("hw-01", make_template_dir(self), state_dir="relative/state")
+        self.assertEqual(fake.requests, [])
+
+
+class ReadyRepeatTest(StateDirCase):
+    def _ready(self):
+        fake = FakeGitea()
+        client = make_client(fake)
+        client.create_assignment("hw-01", make_template_dir(self), state_dir=self.state_dir)
+        return fake, client
+
+    def _assert_refused_readonly(self, fake, client, exception=gitea_api.GiteaError):
+        first = len(fake.requests)
+        with self.assertRaises(exception):
+            client.create_assignment("hw-01", make_template_dir(self), state_dir=self.state_dir)
+        self.assertEqual(writes(fake, first), [])
+
+    def test_ready_repo_deleted(self):
+        fake, client = self._ready()
+        del fake.repos["assignments/hw-01"]
+        self._assert_refused_readonly(fake, client)
+
+    def test_ready_repo_replaced(self):
+        fake, client = self._ready()
+        fake.repos["assignments/hw-01"]["id"] += 1
+        self._assert_refused_readonly(fake, client, gitea_api.OwnershipError)
+
+    def test_ready_repo_made_public(self):
+        fake, client = self._ready()
+        fake.repos["assignments/hw-01"]["private"] = False
+        self._assert_refused_readonly(fake, client)
+
+    def test_ready_repo_owner_changed(self):
+        fake, client = self._ready()
+        fake.repos["assignments/hw-01"]["owner"] = {"login": "someone"}
+        self._assert_refused_readonly(fake, client, gitea_api.OwnershipError)
+
+    def test_ready_user_became_admin(self):
+        fake, client = self._ready()
+        fake.users["cand-hw-01"]["is_admin"] = True
+        self._assert_refused_readonly(fake, client)
+
+    def test_ready_collaborator_access_lost(self):
+        fake, client = self._ready()
+        fake.repos["assignments/hw-01"]["collaborators"].clear()
+        self._assert_refused_readonly(fake, client)
+
+    def test_revoked_phase_stays_revoked_after_manual_unblock(self):
+        fake, client = self._ready()
+        client.revoke("hw-01", state_dir=self.state_dir)
+        fake.users["cand-hw-01"]["prohibit_login"] = False  # ручное снятие block администратором
+        first = len(fake.requests)
+        with self.assertRaises(gitea_api.GiteaError) as cm:
+            client.create_assignment("hw-01", make_template_dir(self), state_dir=self.state_dir)
+        self.assertEqual(cm.exception.code, 409)
+        self.assertEqual(writes(fake, first), [])
+        self.assertEqual([r for r in fake.requests[first:] if "/contents/" in r[1]], [])
+        self.assertEqual(self._read_state("hw-01")["phase"], "revoked")
+
+    def test_planned_with_prohibit_login_is_marked_revoked(self):
+        # phase ещё planned, но аккаунт уже prohibit_login: доступ не восстанавливаем.
+        fake = FakeGitea()
+        client = make_client(fake)
+        template = make_template_dir(self)
+        fake.fail_once = ("POST", "/contents/dbt/models.sql")
+        with self.assertRaises(gitea_api.GiteaError):
+            client.create_assignment("hw-01", template, state_dir=self.state_dir)
+        fake.users["cand-hw-01"]["prohibit_login"] = True
+        first = len(fake.requests)
+        with self.assertRaises(gitea_api.GiteaError):
+            client.create_assignment("hw-01", template, state_dir=self.state_dir)
+        self.assertEqual(writes(fake, first), [])
+        self.assertEqual(self._read_state("hw-01")["phase"], "revoked")
+
+
+class AssignmentStatusTest(StateDirCase):
     def test_status_schema_errors_are_explicit(self):
         fake = FakeGitea()
         client = make_client(fake)

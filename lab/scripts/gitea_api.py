@@ -19,6 +19,7 @@ import os
 import re
 import secrets
 import ssl
+import stat
 import tempfile
 import sys
 import urllib.error
@@ -94,6 +95,7 @@ class GiteaClient:
                 raise ConfigError("GITEA_ADMIN_USERNAME/GITEA_ADMIN_PASSWORD are invalid")
         self._basic = (basic_user, basic_password) if basic_user else None
         self.state_dir = None  # каталог защищённого state назначений (GITEA_STATE_DIR)
+        self._auth_uid = None  # ожидаемый id аутентифицированного пользователя для _password_is_ours
         if not token or any(c in token for c in "\r\n"):
             raise ConfigError("GITEA_ADMIN_TOKEN is empty or contains invalid characters")
         try:
@@ -283,16 +285,24 @@ class GiteaClient:
         return {"created": False}
 
     def _password_is_ours(self, username, password):
-        """True, только если Gitea принял login/password кандидата (Basic). Ошибки транспорта — False."""
+        """Доказательство владения после потерянного ответа create: Basic login/password кандидата к
+        auth-required `GET /api/v1/user` (reqToken, v28.4.0), в ответе — сам аутентифицированный
+        пользователь. Профиль `/users/{u}` читается анонимно и доказательством не является.
+        True — только если authenticated login и id совпали; 2FA/блокировка/любая ошибка — False (STOP)."""
         pair = (username + ":" + password).encode("utf-8")
-        req = urllib.request.Request(self.base_url + _user_path(username), method="GET", headers={
+        req = urllib.request.Request(self.base_url + "/api/v1/user", method="GET", headers={
             "Authorization": "Basic " + base64.b64encode(pair).decode("ascii"), "Accept": "application/json"})
         try:
             status, data = self._transport(req)
             doc = json.loads(data.decode("utf-8")) if data else None
         except (GiteaError, ValueError, UnicodeDecodeError, OSError, urllib.error.URLError, ssl.SSLError):
             return False
-        return status == 200 and isinstance(doc, dict) and doc.get("login") == username
+        if status != 200 or not isinstance(doc, dict):
+            return False
+        try:
+            return doc.get("login") == username and self._int_id(doc, "authenticated user") == self._auth_uid
+        except GiteaError:
+            return False
 
     def _get_user(self, username):
         try:
@@ -406,6 +416,45 @@ class GiteaClient:
                                  "refusing to overwrite" % rel, code=409)
         return changed
 
+    def _verify_ready(self, assignment_id, state):
+        """Read-only подтверждение готового назначения: пользователь (id, не admin, не blocked),
+        repo (id, owner, private), collaborator write. Несовпадение — STOP без мутаций и шаблона."""
+        username = state["user"]
+        user = self._get_user(username)
+        if user is None or self._int_id(user, "user") != state.get("user_id"):
+            raise OwnershipError("assignment state does not match gitea user %s" % username)
+        if user.get("is_admin"):
+            raise GiteaError("gitea user %s became a site admin; refusing" % username, code=409)
+        if user.get("prohibit_login"):
+            raise GiteaError("assignment %s is revoked; create is not allowed" % assignment_id, code=409)
+        repo = self._check_owned_repo(assignment_id, state)
+        path = self._repo_path(assignment_id) + "/collaborators/" + urllib.parse.quote(username, safe="")
+        try:
+            perm = self._request("GET", path + "/permission")
+        except GiteaError as exc:
+            if exc.code == 404:
+                raise GiteaError("assignment collaborator %s is missing" % username, code=409) from None
+            raise
+        if not isinstance(perm, dict) or perm.get("permission") != "write":
+            raise GiteaError("assignment collaborator %s has no confirmed write access" % username, code=409)
+        return repo
+
+    def _check_owned_repo(self, assignment_id, state):
+        try:
+            doc = self._request("GET", self._repo_path(assignment_id))
+        except GiteaError as exc:
+            if exc.code == 404:
+                raise GiteaError("assignment repo assignments/%s is missing" % assignment_id, code=409) from None
+            raise
+        owner = doc.get("owner") if isinstance(doc, dict) else None
+        if not isinstance(owner, dict) or owner.get("login") != ORG or doc.get("name") != assignment_id:
+            raise OwnershipError("gitea repo assignments/%s is not owned by %s" % (assignment_id, ORG))
+        if not doc.get("private"):
+            raise GiteaError("assignment repo assignments/%s is not private" % assignment_id, code=409)
+        if self._int_id(doc, "repo") != state.get("repo_id"):
+            raise OwnershipError("assignment repo assignments/%s id differs from state" % assignment_id)
+        return doc
+
     def _grant_write(self, assignment_id, username):
         path = self._repo_path(assignment_id) + "/collaborators/" + urllib.parse.quote(username, safe="")
         self._request("PUT", path, payload={"permission": "write"})
@@ -435,12 +484,11 @@ class GiteaClient:
             # Локальный шаблон изменён: уже запланированное намерение не переписываем.
             raise GiteaError("template changed since the assignment was planned; create is not repeated "
                              "with another template", code=409)
+        if state.get("phase") == "revoked":
+            # Отзыв необратим этим клиентом: даже при ручном снятии prohibit_login доступ не восстанавливаем.
+            raise GiteaError("assignment %s is revoked; create is not allowed" % assignment_id, code=409)
         if state.get("phase") == "ready":
-            user = self._get_user(username)
-            if user is None or self._int_id(user, "user") != state.get("user_id"):
-                raise OwnershipError("assignment state does not match gitea user %s" % username)
-            if user.get("prohibit_login"):
-                raise GiteaError("assignment %s is revoked; create is not allowed" % assignment_id, code=409)
+            self._verify_ready(assignment_id, state)
             return {"assignment": assignment_id, "user": username, "repo": "assignments/" + assignment_id,
                     "private": True, "template_files": len(files), "template_files_changed": 0,
                     "access": "write", "credentials": "saved in assignment state (not printed)"}
@@ -449,7 +497,9 @@ class GiteaClient:
         if existing_user is not None and state.get("user_id") is None:
             # Ответ POST /admin/users мог быть потерян. Единственное доступное доказательство, что
             # это наш аккаунт, — он принимает запланированный нами пароль (Basic auth кандидата).
+            self._auth_uid = self._int_id(existing_user, "user")
             if not self._password_is_ours(username, state["password"]):
+                self._auth_uid = None
                 raise OwnershipError("gitea user %s exists but is not owned by assignment state" % username)
             state["user_id"] = self._int_id(existing_user, "user")
             self._save_state(state, state_dir)
@@ -467,6 +517,8 @@ class GiteaClient:
         self._ensure_org()
         user = self._ensure_user(username, state, state_dir)
         if user["prohibit_login"]:
+            state["phase"] = "revoked"
+            self._save_state(state, state_dir)
             raise GiteaError("assignment %s is revoked; create is not allowed" % assignment_id, code=409)
         self._ensure_repo(assignment_id, state, state_dir)
         changed = self._upload_template(assignment_id, state, files)
@@ -572,13 +624,60 @@ class GiteaClient:
             raise ConfigError("GITEA_STATE_DIR is not set")
         return os.path.join(state_dir, assignment_id + ".json")
 
+    @staticmethod
+    def _check_secure_dir(directory, create=False):
+        """Как secure_state_dir в e2e/stand/yc: итоговый каталог — наш владелец, не symlink, без прав
+        group/other (700); права существующего каталога не меняются, небезопасный отвергается.
+        Новые недостающие уровни создаются с 0700 (небезопасных новых родителей не бывает);
+        существующие промежуточные уровни (/, /tmp, HOME) должны быть каталогами, не symlink."""
+        if not directory or not os.path.isabs(directory):
+            raise GiteaError("GITEA_STATE_DIR must be an absolute path")
+        current = os.sep
+        for part in directory.rstrip(os.sep).split(os.sep):
+            if not part:
+                continue
+            current = os.path.join(current, part)
+            try:
+                st = os.lstat(current)
+            except FileNotFoundError:
+                if not create:
+                    raise GiteaError("assignment state directory is missing") from None
+                try:
+                    os.mkdir(current, 0o700)
+                except OSError:
+                    raise GiteaError("cannot create assignment state directory") from None
+                continue
+            except OSError:
+                raise GiteaError("cannot inspect assignment state directory") from None
+            if not stat.S_ISDIR(st.st_mode):
+                raise GiteaError("assignment state directory path contains a non-directory or symlink")
+        st = os.lstat(current)
+        if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) & 0o077:
+            raise GiteaError("assignment state directory is not a secure directory owned by the current "
+                             "user (expected mode 700); its permissions are not changed")
+        return current
+
     def _load_state(self, assignment_id, state_dir=None):
         path = self._state_path(assignment_id, state_dir)
         try:
-            with open(path, "rb") as fh:
-                data = fh.read(65536)
+            self._check_secure_dir(os.path.dirname(path))
+        except GiteaError as exc:
+            # Отсутствующий каталог (create не выполнялся) — состояния нет; небезопасный — отказ.
+            if exc.code is None and str(exc).endswith("is missing"):
+                return None
+            raise
+        try:
+            st = os.lstat(path)
         except FileNotFoundError:
             return None
+        except OSError:
+            raise GiteaError("cannot inspect assignment state") from None
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o600:
+            raise GiteaError("assignment state file must be a regular file owned by the current user "
+                             "with mode 600; nothing is read or changed")
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read(65536)
         except OSError:
             raise GiteaError("cannot read assignment state") from None
         try:
@@ -591,11 +690,18 @@ class GiteaClient:
         return state
 
     def _save_state(self, state, state_dir=None):
-        """Каталог 0700, файл 0600, атомарная замена; содержимое не печатается."""
+        """Каталог 0700 (новый — создаётся, существующий — проверяется, права не меняются), файл 0600,
+        атомарная замена; содержимое не печатается."""
         path = self._state_path(state["assignment"], state_dir)
-        directory = os.path.dirname(path)
+        directory = self._check_secure_dir(os.path.dirname(path), create=True)
         try:
-            os.makedirs(directory, mode=0o700, exist_ok=True)
+            try:
+                st = os.lstat(path)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o600:
+                    raise GiteaError("assignment state file must be a regular file owned by the current "
+                                     "user with mode 600; it is not overwritten")
+            except FileNotFoundError:
+                pass
             fd, tmp = tempfile.mkstemp(prefix=".state-", dir=directory)
             try:
                 with os.fdopen(fd, "wb") as fh:
