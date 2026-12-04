@@ -249,23 +249,44 @@ cmd_sql() {
 #   0700 для uid 10001 непроходим), а tar-потоком через stdin одноразового контейнера (хост читает свою копию,
 #   контейнер-uid 10001 распаковывает в свой рабочий каталог). Том bi-solution runtime читает :ro;
 #   bi-outputs — staging builder'а. Свежие именованные тома принадлежат root:root, поэтому перед первым
-#   использованием одноразовый КОНТРОЛИРУЕМЫЙ платформенный контейнер (--user 0, ТОЛЬКО sh mkdir/chown,
+#   использованием одноразовый КОНТРОЛИРУЕМЫЙ платформенный контейнер (--user 0, ТОЛЬКО sh mkdir/chmod/chown,
 #   без монтирования решения и без запуска кода) отдаёт корни томов uid 10001. Это узкая доверенная операция
-#   подготовки storage, единственное место деплоя с root в контейнере.
+#   подготовки storage, единственное место деплоя с root в контейнере. Единственная добавленная capability —
+#   CAP_CHOWN (--cap-drop ALL --cap-add CHOWN): uid 0 без caps не может chown. Права корня (755) выставляются
+#   ДО chown и только пока корень принадлежит root: после chown uid 0 не владелец, и chmod потребовал бы
+#   CAP_FOWNER (в т.ч. на каждом повторном деплое, когда том уже uid 10001). Идемпотентно.
 # Layout тома bi-solution (согласован с compose: BI_SOLUTION_DIR=/solution/current, BI_STATIC_DIR=.../static):
 #   current/{api,static} — работающий снимок; previous/ — прошлый (для отката); failed/ — неудачный (диагностика).
 #   current нет → runtime отвечает нейтральным примером платформы (легитимный fallback до первого деплоя и
 #   после отказа первого деплоя).
 # Одновременные деплои исключены flock'ом на state/bi/.lock (второй ждёт или отказывает, не смешиваясь).
-# имена источников томов bi (bi-solution, bi-outputs) — ровно те, что смонтирует compose (docker compose config:
-# named volume → <project>_<name>, LAB_BI_* в base.env → bind-путь), чтобы снимок не ушёл в другой том
-bi_vol() {  # $1 — точка монтирования в контейнере bi (/solution, /outputs); stdout — источник
+# Источник тома bi для `docker run -v` — ровно то, что смонтирует compose к bi (схема `compose config --format
+# json`): named volume → services.bi.volumes[].type=volume, source=логическое имя (bi-solution), а фактическое
+# имя (<project>_<name>) — в top-level volumes["bi-solution"].name; bind (LAB_BI_* в base.env) → type=bind,
+# source=путь хоста. Монтировать логическое имя значило бы создать ДРУГОЙ том (bi-solution без neral-lab_),
+# а runtime видел бы пустоту. Не определено — код 1, deploys отказывает, не хардкод.
+bi_vol() {  # $1 — точка монтирования в контейнере bi (/solution, /outputs); stdout — источник; код 1 — не определён
   docker compose --project-directory "$HERE" --env-file "$BASE_ENV" --env-file "$SECRET_ENV" -f "$HERE/compose.yml" \
-    config --format json 2>/dev/null | python3 -c 'import json,sys
+    config --format json 2>/dev/null | python3 -c 'import json, sys
 c = json.load(sys.stdin)
+t = sys.argv[1]
 for v in c["services"]["bi"]["volumes"]:
-    if v["target"] == sys.argv[1]:
-        print(v["source"]); break' "$1"
+    if v.get("target") != t:
+        continue
+    kind = v.get("type")
+    src = v.get("source")
+    if kind == "volume":
+        name = c.get("volumes", {}).get(src, {}).get("name")
+        if not name:
+            sys.exit("compose: у named volume %r нет фактического имени (volumes.<source>.name)" % (src,))
+        print(name)
+    elif kind == "bind":
+        print(src)
+    else:
+        sys.exit("compose: неизвестный тип монтирования bi %s: %r" % (t, kind))
+    break
+else:
+    sys.exit("compose: у bi нет монтирования %s" % t)' "$1"
 }
 BI_API_FILES=(main.py)
 bi_allowed_rel() {  # $1 — путь относительно корня решения (без ./); stdout — причина отказа, код 1 — отказ
@@ -346,13 +367,15 @@ cmd_bi_deploy() {
   if ((bad)); then rm -rf "$release"; die "решение изменилось во время копирования — release удалён, прежний результат не тронут"; fi
   log "bi-deploy: allowlist ok, release $ts (${#files[@]} файлов)"
   # 3. подготовка storage: корни томов bi-outputs/bi-solution → uid 10001 (свежие тома root:root; именованные
-  #    и bind LAB_BI_*). Доверенный контейнер платформенного образа, --user 0, ТОЛЬКО sh с mkdir/chown,
-  #    решение не смонтировано, код не исполняется. Идемпотентно.
+  #    и bind LAB_BI_*). Доверенный контейнер платформенного образа, --user 0, ТОЛЬКО sh с mkdir/chmod/chown,
+  #    решение не смонтировано, код не исполняется. Единственная capability preparer'а — CHOWN (uid 0 без caps
+  #    не может chown); chmod 755 — ДО chown и только для root-владельца (после chown нужен был бы CAP_FOWNER).
+  #    Идемпотентно: на повторном деплое том уже uid 10001 — только chown.
   local rc=0
-  docker run --rm -i --network none --user 0:0 --cap-drop ALL --security-opt no-new-privileges \
+  docker run --rm -i --network none --user 0:0 --cap-drop ALL --cap-add CHOWN --security-opt no-new-privileges \
     --memory 128m --pids-limit 16 --entrypoint sh \
     -v "$vol_outputs:/outputs" -v "$vol_solution:/solution" "$BI_BUILDER_IMAGE" -c \
-    'set -eu; mkdir -p /outputs /solution; chown 10001:10001 /outputs /solution; chmod 755 /outputs /solution' \
+    'set -eu; for d in /outputs /solution; do mkdir -p "$d"; if [ "$(stat -c %u "$d")" = 0 ]; then chmod 755 "$d"; fi; chown 10001:10001 "$d"; done' \
     2>&1 | mask | tee -a "$LOG" || rc=${PIPESTATUS[0]}
   ((rc == 0)) || { log "bi-deploy: storage prepare failed rc=$rc ($ts)"; die "подготовка томов BI не удалась (код $rc) — прежний результат продолжает работать"; }
   # 4. offline-сборка frontend: одноразовый контейнер builder'а, БЕЗ сети, uid 10001, лимиты. Исходники —

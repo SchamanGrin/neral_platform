@@ -29,19 +29,33 @@ RUNTIME = HERE
 BI = HERE / "bi"
 COMPOSE = yaml.safe_load((HERE / "compose.yml").read_text(encoding="utf-8"))
 
+# Структура: общая часть (журнал) → # FAKE-TAIL (сюда _mode_docker вставляет свои правила) → config-ветка.
+# ВАЖНО: внутри общей части и config-ветки ровно ОДИН `exit 0` — в самом конце: _mode_docker отрезает fake по
+# последнему `\nexit 0`, и лишний exit в config-ветке (круг 3) выключал ps/up/build.sh правила, а без `ps bi`
+# health_of пуст → lab.sh честно ждёт 2 мин → зависание всего прогона.
 FAKE_DOCKER = r"""#!/usr/bin/env bash
 # fake docker: пишет argv построчно (NUL-разделённые) в $FAKE_LOG, код 0. `compose config --format json` для
-# bi-deploy отдаёт тома bi так, как их смонтирует compose (project neral-lab → neral-lab_bi-*), если FAKE_LOG
-# задан; источник можно переопределить FAKE_BI_VOL_SOLUTION/FAKE_BI_VOL_OUTPUTS (bind из base.env)
+# bi-deploy отдаёт тома bi В СХЕМЕ compose (long syntax): named volume → services.bi.volumes[].type=volume,
+# source=ЛОГИЧЕСКОЕ имя (bi-solution), фактическое имя (<project>_<name>) — в top-level volumes[<source>].name
+# (дефект круга 3: lab.sh монтировал логическое имя → другой том, runtime видел пустоту). FAKE_BI_VOL_SOLUTION/
+# FAKE_BI_VOL_OUTPUTS — путь хоста → bind (type=bind, source=путь, без записи в top-level volumes).
 printf '%s\0' "$@" >>"$FAKE_LOG"
 printf '\0\0' >>"$FAKE_LOG"
-if [[ "$1" == compose && " $* " == *" config --format json "* && -n "${FAKE_LOG:-}" ]]; then
-  printf '{"services":{"bi":{"volumes":[{"type":"volume","source":"%s","target":"/solution"},{"type":"volume","source":"%s","target":"/outputs"}]}}}\n' \
-    "${FAKE_BI_VOL_SOLUTION:-neral-lab_bi-solution}" "${FAKE_BI_VOL_OUTPUTS:-neral-lab_bi-outputs}"
-  exit 0
+# FAKE-TAIL
+if [[ "$1" == compose && " $* " == *" config --format json "* ]]; then
+  if [[ -z "${FAKE_LOG:-}" ]]; then exit 0; fi
+  # FAKE_COMPOSE_CONFIG (файл с готовым ответом в схеме compose) приоритетнее встроенных шаблонов
+  if [[ -n "${FAKE_COMPOSE_CONFIG:-}" ]]; then cat "$FAKE_COMPOSE_CONFIG"
+  elif [[ -n "${FAKE_BI_VOL_SOLUTION:-}${FAKE_BI_VOL_OUTPUTS:-}" ]]; then
+    printf '{"name":"neral-lab","services":{"bi":{"volumes":[{"type":"bind","source":"%s","target":"/solution"},{"type":"bind","source":"%s","target":"/outputs"}]}},"volumes":{"clickhouse-data":{},"airflow-logs":{}}}\n' \
+      "${FAKE_BI_VOL_SOLUTION:-/srv/bi/solution}" "${FAKE_BI_VOL_OUTPUTS:-/srv/bi/outputs}"
+  else
+    printf '{"name":"neral-lab","services":{"bi":{"volumes":[{"type":"volume","source":"bi-solution","target":"/solution","read_only":true},{"type":"volume","source":"bi-outputs","target":"/outputs","read_only":true}]}},"volumes":{"bi-solution":{"name":"neral-lab_bi-solution"},"bi-outputs":{"name":"neral-lab_bi-outputs"},"clickhouse-data":{"name":"neral-lab_clickhouse-data"}}}\n'
+  fi
 fi
 exit 0
 """
+FAKE_TAIL_MARK = "# FAKE-TAIL"
 
 
 class ComposeTest(unittest.TestCase):
@@ -1335,6 +1349,11 @@ class BiDeployTest(LabShTest):
         """Вызовы docker run (список argv) без compose-вызовов."""
         return [c for c in self.argv_calls() if c[0] == "run"]
 
+    def _releases(self):
+        """Имена release в state/bi/releases (пусто, если каталога нет) — для проверки «отказ ничего не создал»."""
+        rel = self.state / "bi" / "releases"
+        return sorted(p.name for p in rel.iterdir()) if rel.exists() else []
+
     def _mode_docker(self, mode: str):
         """fake docker: ps bi — healthy/unhealthy по FAKE_BI_HEALTH; контейнер builder'а (argv содержит
         /platform/build.sh — с путём: шаблон « build.sh » не совпадал с `exec /platform/build.sh /work`, слэш перед
@@ -1348,7 +1367,7 @@ class BiDeployTest(LabShTest):
 [[ "$1" == compose && " ${{*}} " == *" ps "* && " ${{*}} " == *" bi "* ]] && {{ printf "%s" "${{FAKE_BI_HEALTH:-healthy}}"; exit 0; }}
 [[ "$1" == compose && " ${{*}} " == *" up "* ]] && exit "${{FAKE_UP_RC:-0}}"
 [[ "$1" == run && " ${{*}} " == *"/platform/build.sh "* ]] && exit "${{FAKE_BUILDER_RC:-0}}"
-exit 0''')
+exit 0''')  # config-ветка остаётся из базового FAKE_DOCKER (в т.ч. FAKE_COMPOSE_CONFIG), ps/up/build.sh — здесь
 
     def test_refuses_symlink_extra_files_and_package_json_before_docker(self):
         self._make_state()
@@ -1394,14 +1413,31 @@ exit 0''')
         runs = self._runs()
         self.assertEqual(len(runs), 5, runs)  # storage-prepare, builder, snapshot, switch, cleanup outputs
         prep, builder, snapshot, switch, cleanup = runs
-        # 3. подготовка storage — единственный root-контейнер деплоя: ТОЛЬКО sh с mkdir/chown корней томов,
-        #    решение не смонтировано, без сети
+        # 3. подготовка storage — единственный root-контейнер деплоя: ТОЛЬКО sh с mkdir/chmod/chown корней томов,
+        #    решение не смонтировано, без сети. uid 0 с --cap-drop ALL НЕ может chown (нет CAP_CHOWN) — preparer
+        #    получает ровно одну добавленную capability CHOWN; все остальные контейнеры деплоя — без добавленных caps
         self.assertEqual(prep[prep.index("--user") + 1], "0:0", "подготовка томов должна быть явно от root")
         self.assertIn("--network", prep); self.assertEqual(prep[prep.index("--network") + 1], "none")
-        self.assertIn("--cap-drop", prep); self.assertIn("no-new-privileges", prep)
-        self.assertIn("chown 10001:10001 /outputs /solution", prep[-1])
+        self.assertEqual(prep[prep.index("--cap-drop") + 1], "ALL")
+        self.assertEqual(prep[prep.index("--cap-add") + 1], "CHOWN", "preparer без CAP_CHOWN: chown от uid 0 запрещён, fresh volume остаётся root:root")
+        self.assertNotIn("--privileged", prep)
+        self.assertIn("no-new-privileges", prep)
+        self.assertEqual(prep[-1].count("--cap-add"), 0, "cap-add не в argv")
+        for c, name in ((builder, "builder"), (snapshot, "snapshot"), (switch, "switch"), (cleanup, "cleanup")):
+            self.assertNotIn("--cap-add", c, f"{name}: добавленные caps нужны только preparer'у")
+            self.assertEqual(c[c.index("--cap-drop") + 1], "ALL", name)
+        # chmod 755 ДО chown и только для root-владельца: после chown uid 0 не владелец, chmod потребовал бы
+        # CAP_FOWNER (в т.ч. на повторном деплое, когда том уже uid 10001 — тогда только chown)
+        script = prep[-1]
+        self.assertLess(script.index("chmod 755"), script.index("chown 10001:10001"), "chmod после chown требует CAP_FOWNER")
+        self.assertIn('if [ "$(stat -c %u "$d")" = 0 ]; then chmod 755 "$d"; fi; chown 10001:10001 "$d"', script)
+        self.assertNotIn("chmod -R", script, "рекурсивный chmod корня тома трогает снимок решения (не только корень)")
         self.assertFalse(any(str(sol) in a or "releases" in a for a in prep), "подготовка storage видит решение")
-        self.assertNotIn("node", prep[-1]); self.assertNotIn("python", prep[-1]); self.assertNotIn("build.sh", prep[-1])
+        self.assertNotIn("node", script); self.assertNotIn("python", script); self.assertNotIn("build.sh", script)
+        # источник томов — фактические имена из volumes.<source>.name compose config, не логические bi-solution/bi-outputs
+        self.assertIn("neral-lab_bi-outputs:/outputs", prep)
+        self.assertIn("neral-lab_bi-solution:/solution", prep)
+        self.assertFalse(any(a in ("bi-solution:/solution", "bi-outputs:/outputs") for a in prep), "монтируется логическое имя = ДРУГОЙ том, runtime видит пустоту")
         # 4. builder: без сети, uid 10001, cap-drop ALL, no-new-privileges, лимиты; исходники — НЕ bind'ом из
         #    state (там 0700 хоста) и не каталогом решения, а tar-потоком stdin; вывод — staging в bi-outputs
         self.assertEqual(builder[builder.index("--user") + 1], "10001:10001")
@@ -1415,6 +1451,9 @@ exit 0''')
         self.assertFalse(any(str(sol) in a for a in builder), "каталог решения смонтирован в builder напрямую")
         self.assertFalse(any("releases" in a for a in builder), "release из state смонтирован в builder (0700 хоста)")
         self.assertEqual(builder[builder.index("-c") - 1], "neral-lab/bi-builder:1", "образ builder'а не из .env.example")
+        # источники томов = volumes.<source>.name из compose config (fake: source=bi-solution, name=neral-lab_bi-solution),
+        # не хардкод и не логическое имя
+        self.assertIn("neral-lab_bi-outputs:/outputs", builder)
         script = builder[-1]
         self.assertIn("tar -xf - -C /work/src-ro", script)
         self.assertIn("exec /platform/build.sh /work/src-ro /outputs/deploy-", script)  # OUT_DIR — staging тома
@@ -1488,8 +1527,9 @@ exit 0''')
         self.assertNotIn("задеплоено", r.stdout)
 
     def test_volumes_taken_from_compose_config_not_hardcoded(self):
-        """LAB_BI_SOLUTION/OUTPUTS в base.env (bind-каталоги ВМ): lab.sh монтирует источники из `compose config`,
-        те же, что смонтирует runtime — иначе снимок уйдёт в именованный том, которого у bi нет."""
+        """LAB_BI_SOLUTION/OUTPUTS в base.env (bind-каталоги ВМ): compose config отдаёт type=bind, source=путь хоста
+        (без top-level volumes.<name>) — lab.sh монтирует путь, те же, что смонтирует runtime; иначе снимок уйдёт
+        в именованный том, которого у bi нет."""
         self._make_state()
         self._mode_docker("ok")
         self.env["FAKE_BI_VOL_SOLUTION"] = "/srv/bi/solution"
@@ -1498,7 +1538,68 @@ exit 0''')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         mounts = sorted({a for c in self._runs() for a in c if a.endswith(":/solution") or a.endswith(":/outputs") or a.endswith(":/outputs:ro")})
         self.assertEqual(mounts, ["/srv/bi/outputs:/outputs", "/srv/bi/outputs:/outputs:ro", "/srv/bi/solution:/solution"], mounts)
-        self.assertFalse(any("neral-lab_bi-" in a for c in self._runs() for a in c), "хардкод neral-lab_bi-* использован")
+        self.assertFalse(any("neral-lab_bi-" in a or "bi-solution:/" in a for c in self._runs() for a in c), "хардкод neral-lab_bi-* или логическое имя использован")
+
+    def test_bi_vol_resolves_named_volume_actual_name_and_bind(self):
+        """Поведенчески, через сам bi-deploy (bi_vol — внутренняя функция lab.sh): fake docker отдаёт `compose config
+        --format json` из файла FAKE_COMPOSE_CONFIG в реалистичной схеме (long syntax). Named volume задаётся
+        логическим source (bi-solution), фактическое имя — volumes.<source>.name: монтировать логическое имя =
+        создать ДРУГОЙ том (дефект круга 3: runtime видел пустоту). Bind — type=bind, source=путь. Отсутствие
+        имени/типа/монтирования — отказ ДО docker run, без release, прежний результат не тронут."""
+        self._make_state()
+        self._mode_docker("ok")  # config-ветка базового fake читает FAKE_COMPOSE_CONFIG, ps bi/up — из _mode_docker
+        sol = self._solution()
+        named = {"name": "neral-lab", "services": {"bi": {"volumes": [
+            {"type": "volume", "source": "bi-solution", "target": "/solution", "read_only": True},
+            {"type": "volume", "source": "bi-outputs", "target": "/outputs", "read_only": True}]}},
+            "volumes": {"bi-solution": {"name": "neral-lab_bi-solution"}, "bi-outputs": {"name": "neral-lab_bi-outputs"},
+                        "clickhouse-data": {"name": "neral-lab_clickhouse-data"}}}
+        bind = {"name": "neral-lab", "services": {"bi": {"volumes": [
+            {"type": "bind", "source": "/srv/bi/solution", "target": "/solution", "read_only": True},
+            {"type": "volume", "source": "bi-outputs", "target": "/outputs"}]}},
+            "volumes": {"bi-outputs": {"name": "neral-lab_bi-outputs"}}}
+        # логическое имя без volumes.<name>.name — не хардкодить <project>_<name>, а отказать
+        no_name = {"name": "neral-lab", "services": {"bi": {"volumes": [
+            {"type": "volume", "source": "bi-solution", "target": "/solution"},
+            {"type": "volume", "source": "bi-outputs", "target": "/outputs"}]}}, "volumes": {}}
+        # логический source совпадает с фактическим (без project-префикса) — тоже корректно
+        same = {"name": "bi", "services": {"bi": {"volumes": [
+            {"type": "volume", "source": "bi-solution", "target": "/solution"},
+            {"type": "volume", "source": "bi-outputs", "target": "/outputs"}]}},
+            "volumes": {"bi-solution": {"name": "bi-solution"}, "bi-outputs": {"name": "bi-outputs"}}}
+        broken = {
+            "no name": {"name": "neral-lab", "services": {"bi": {"volumes": [{"type": "volume", "source": "bi-solution", "target": "/solution"}]}}, "volumes": {}},
+            "unknown type": {"name": "neral-lab", "services": {"bi": {"volumes": [{"type": "tmpfs", "target": "/solution"}]}}},
+            "no mount": {"name": "neral-lab", "services": {"bi": {"volumes": []}}},
+            "no type": {"name": "neral-lab", "services": {"bi": {"volumes": [{"source": "x", "target": "/solution"}]}}},
+            "no source": {"name": "neral-lab", "services": {"bi": {"volumes": [{"type": "volume", "target": "/solution"}]}}},
+        }
+        cfg = self.tmp / "compose-config.json"
+        self.env["FAKE_COMPOSE_CONFIG"] = str(cfg)
+        for name, conf, mounts_expect in (
+                ("named", named, {"neral-lab_bi-solution:/solution", "neral-lab_bi-outputs:/outputs"}),
+                ("bind", bind, {"/srv/bi/solution:/solution", "neral-lab_bi-outputs:/outputs"}),
+                ("same", same, {"bi-solution:/solution", "bi-outputs:/outputs"})):
+            with self.subTest(name):
+                self.log.write_text("")
+                cfg.write_text(json.dumps(conf))
+                r = self.run_lab("bi-deploy", str(sol))
+                self.assertEqual(r.returncode, 0, f"{name}: {r.stdout}{r.stderr}")
+                # источник тома без суффикса :ro (snapshot монтирует outputs:ro) — это то, что ушло в `docker run -v`
+                mounts = {a[:-3] if a.endswith(":ro") else a
+                          for c in self._runs() for a in c
+                          if a.endswith(":/solution") or a.endswith(":/outputs") or a.endswith(":/outputs:ro")}
+                self.assertEqual(mounts, mounts_expect)
+        for name, conf in broken.items():
+            with self.subTest(name):
+                self.log.write_text("")
+                cfg.write_text(json.dumps(conf))
+                releases_before = self._releases()
+                r = self.run_lab("bi-deploy", str(sol))
+                self.assertEqual(r.returncode, 1, f"{name}: {r.stdout}{r.stderr}")
+                self.assertIn("не удалось определить тома bi", r.stderr, name)
+                self.assertEqual(self._runs(), [], f"{name}: docker run вызван с неопределённым томом")
+                self.assertEqual(self._releases(), releases_before, f"{name}: release создан при отказе bi_vol (до копирования)")
 
     def test_builder_failure_keeps_previous_result(self):
         self._make_state()
