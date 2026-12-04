@@ -9,16 +9,20 @@ Source of truth по назначению: `lab/docs/architecture.md` (разд�
   Кандидат — write только своего приватного repo `assignments/<assignment_id>`.
 - Admin-токен Gitea — только на `lab-ctl`, в защищённом окружении процесса, вне git.
 - Отдельная Gitea VM в A2, compose и живая приёмка — следующие блоки #12.
+- **Закреплённая версия для этого клиента — Gitea v28.4.0** (тег go-gitea/gitea, 2026-11-15, не pre-release).
+  Все endpoints и правила auth ниже подтверждены чтением исходников этого тега; при смене версии
+  их нужно перепроверить. Наличие образа и запуск не проверялись (живой приёмки не было).
 
 ## Состав блока
 
 | Файл | Ответственность |
 | --- | --- |
-| `lab/scripts/gitea_api.py` | единственный клиент admin API Gitea (stdlib `urllib`), CLI `head` / `status` / `set-status` |
-| `lab/scripts/test_gitea_api.py` | unittest с подменённым транспортом/opener; `socket.create_connection` и `socket.connect` запрещены в каждом тесте |
+| `lab/scripts/gitea_api.py` | единственный клиент admin API Gitea (stdlib `urllib`), CLI `head` / `status` / `set-status` / `create-assignment` / `revoke` / `assignment-status` |
+| `lab/scripts/test_gitea_api.py` | unittest с подменённым транспортом/opener и stateful `FakeGitea`; `socket.create_connection` и `socket.connect` запрещены в каждом тесте |
 
-Сессия: ветка `feature/c2-gitea` от base `31a0a99d31d82021005280a8ca2fc2419777eb6b`;
-ведущий openai-codex/gpt-6.1-sol/pi, исполнитель zai/glm-5.4:low/pi.
+Сессии: блок 1 — base `31a0a99d31d82021005280a8ca2fc2419777eb6b`; блок 2 (create/revoke) —
+base `c6657b538ba68b2ae6e625dd935138911217ba28`; ведущий openai-codex/gpt-6.1-sol,
+исполнитель zai/glm-5.4:low.
 
 ## Что проверено локально, а что нет
 
@@ -27,9 +31,20 @@ Source of truth по назначению: `lab/docs/architecture.md` (разд�
 отклонение небезопасных `assignment_id`/`sha`/`state` до запроса; отсутствие токена в stdout/stderr
 и в URL. Транспорт подменён, реального Gitea в тестах нет.
 
+**Проверено (fake evidence, блок 2):** `create-assignment` — org/кандидат/приватный repo/шаблон/collaborator
+по устойчивым именам, идемпотентный повтор (нет повторных POST содержимого), потерянный ответ
+создания reconciled по имени, отказ на чужом/публичном/заблокированном пользователе, чужом или
+неприватном repo, отсутствие admin у кандидата, запрет unsafe-путей шаблона; `revoke` — блокировка
+→ удаление PAT через Basic → удаление SSH-ключей, повтор, пагинация, fail-closed при отсутствии/ошибке
+Basic, отказ трогать admin/чужого; secret-и не попадают в URL/stdout/stderr; cookie-сессия честно
+описана как «заблокирована», а не «удалена».
+
 **Не проверено:** отказ redirect реальным обработчиком urllib (в тестах — только статус 3xx от fake-транспорта); совместимость с реальным Gitea REST API (версия API, точные поля ответов
 `/branches/{branch}` и `/statuses/{sha}`), TLS с самоподписанным сертификатом, реальный
-clone/push/revoke/restore кандидата, период опроса 30 с. Тесты не доказывают ничего про 30 с —
+clone/push/revoke/restore кандидата, период опроса 30 с; **поведение реального Gitea v28.4.0** для
+`create-assignment`/`revoke` (все ответы — из fake, совпадение полей ответов с реальным сервером —
+только по исходникам); что старая cookie/токен/ключ реально перестают работать после `revoke` —
+живая приёмка. Шаблон B3 не интегрирован (не в main); в тестах — синтетический fixture. Тесты не доказывают ничего про 30 с —
 это требование к будущему опрос-демону, а не к этому клиенту.
 
 Эти пункты закрываются живой приёмкой в A2 (отдельные блоки #12): Gitea VM + compose,
@@ -46,6 +61,7 @@ create-assignment (аккаунт, приватный repo из шаблона),
 | `GITEA_URL` | только `https://<host>[:<port>]` (порт 1–65535); path (кроме `/`), userinfo, query, fragment и malformed URL отклоняются до запроса |
 | `GITEA_ADMIN_TOKEN` | admin-токен; уходит только в header `Authorization: token …` |
 | `GITEA_CA_FILE` | необязательно: PEM-файл CA для самоподписанного TLS тестового этапа |
+| `GITEA_ADMIN_USERNAME` / `GITEA_ADMIN_PASSWORD` | логин/пароль **существующего** администратора Gitea; нужны только `revoke` для удаления personal access tokens (`/users/{u}/tokens` принимает только Basic auth). Задаются вместе, только из защищённого окружения lab-ctl. Без них `revoke` блокирует аккаунт и завершается с ошибкой «revoke is incomplete» (rc 1), полный успех не сообщается |
 
 Тесты (без сети — socket.connect/create_connection замоканы на падение, артефактов и секретов):
 
@@ -60,7 +76,14 @@ CLI (из корня репозитория; переменные уже зад�
 python3 -B lab/scripts/gitea_api.py head <assignment_id>                 # SHA main
 python3 -B lab/scripts/gitea_api.py status <assignment_id>               # доступность repo
 python3 -B lab/scripts/gitea_api.py set-status <assignment_id> <sha> <state> <text>
+python3 -B lab/scripts/gitea_api.py create-assignment <assignment_id> --template-dir <dir>
+python3 -B lab/scripts/gitea_api.py revoke <assignment_id>
+python3 -B lab/scripts/gitea_api.py assignment-status <assignment_id>
 ```
+
+`--template-dir` — доверенный локальный каталог (в будущем — распакованный на точном ref шаблон B3,
+в тестах — синтетический fixture). Каталог только читается в память: `.git` и symlink пропускаются,
+ничего не исполняется и не импортируется; лимиты — 1 МиБ на файл, 20 МиБ и 2000 файлов на шаблон.
 
 ## Контракт операций
 
@@ -84,6 +107,44 @@ Gitea хранит **историю** статусов коммита: кажд�
 Клиент не ретраит запросы: при таймауте `POST` состояние на стороне Gitea неизвестно,
 вызывающий повторяет вызов только по своему решению.
 
+## Контракт create-assignment / revoke (Gitea v28.4.0)
+
+Подтверждено по исходникам тега `v28.4.0` (raw.githubusercontent.com/go-gitea/gitea/v28.4.0/…):
+
+| Шаг | Endpoint | Источник |
+| --- | --- | --- |
+| org | `GET/POST /api/v1/orgs[/{org}]`, visibility `private` | `routers/api/v1/api.go` (`/orgs`), `routers/api/v1/org/org.go` `Create` |
+| кандидат | `POST /api/v1/admin/users` (`username`, `email`, `password`, `admin:false`, `visibility:private`, `must_change_password:false`) | `routers/api/v1/admin/user.go` `CreateUser` |
+| приватный repo | `POST /api/v1/orgs/assignments/repos` (`private:true`, `auto_init:true`, `default_branch:main`) | `routers/api/v1/org/org.go`, `modules/structs/repo.go` `CreateRepoOption` |
+| шаблон → main | `GET/POST/PUT /api/v1/repos/assignments/<id>/contents/<path>` (base64, `sha` при update) | `routers/api/v1/repo/file.go` `CreateFile`/`UpdateFile` |
+| write только свой repo | `PUT /repos/assignments/<id>/collaborators/<user>` (`{"permission":"write"}`) + подтверждение `GET …/permission` | `routers/api/v1/repo/collaborators.go` `AddOrUpdateCollaborator` |
+| блокировка | `PATCH /api/v1/admin/users/<u>` `{"prohibit_login": true}` + подтверждение `GET /api/v1/users/<u>` | `admin/user.go` `EditUser`, `routers/common/auth.go` `CheckSignedInUser` |
+| PAT | `GET /api/v1/users/<u>/tokens?page=&limit=` → `DELETE /api/v1/users/<u>/tokens/{id}` — **только Basic admin** | `api.go` (`reqSelfOrAdmin(), reqBasicOrRevProxyAuth()`), `user/app.go` `DeleteAccessToken` |
+| SSH-ключи | `GET /api/v1/users/<u>/keys` → `DELETE /api/v1/admin/users/<u>/keys/{id}` (admin token) | `admin/user.go` `DeleteUserPublicKey` |
+
+Имена устойчивые: пользователь `cand-<assignment_id>` (при длине > 40 — `cand-<sha256[:35]>`),
+repo `assignments/<assignment_id>`, поэтому повтор после потерянного ответа не создаёт дубль, а
+находит объект по имени. Чужие объекты (admin, публичный пользователь, repo не у `assignments`,
+неприватный repo) не присваиваются и не удаляются — ошибка 409. `create-assignment` для
+отозванного (заблокированного) назначения запрещён.
+
+### Что такое «revoke» и чем он не является
+
+- `prohibit_login` заставляет Gitea отвергать **каждый** запрос заблокированного пользователя: web
+  (`routers/web/web.go` `verifyAuthWithOptionsWeb`) и API (`api.go` `verifyAuthWithOptionsAPI`) отвечают
+  запретом. Старая cookie-сессия, PAT и SSH-ключ перестают работать.
+- **Cookie-сессия физически не удаляется** из session store — записи остаются, пока Gitea сам их не
+  приберёт. Штатного admin API для этого нет (в v28.4.0 `prohibit_login` не трогает session store).
+  После административного снятия блокировки старая cookie может снова стать действительной —
+  снятие блокировки и «restore» вне этого контракта.
+- Personal access tokens и SSH-ключи **удаляются реально** (списки после удаления перепроверяются
+  пустыми). Пароль кандидата не меняется.
+- Порядок и fail-closed: сначала `prohibit_login` (подтверждается повторным GET), затем PAT, затем ключи.
+  Если после блокировки любой шаг не удался — `PartialRevokeError`: в stdout печатается фактически
+  достигнутое (`blocked`, счётчики), в stderr — ошибка, rc 1. **Полный успех не сообщается**, пока все
+  шаги не подтверждены. Повторный `revoke` безопасен.
+- Клиент не ретраит запросы сам.
+
 ## Границы TLS и секретов
 
 - Разрешён только `https://`; `http://`, userinfo в URL, query/fragment отклоняются.
@@ -92,6 +153,9 @@ Gitea хранит **историю** статусов коммита: кажд�
   `GITEA_CA_FILE`; `verify=false` не предусмотрен.
 - Redirect не выполняется: ответ 3xx — ошибка, токен не уйдёт на другой origin.
 - Токен читается только из окружения, уходит только в header, не попадает в URL, argv и вывод.
+- Basic-заголовок строится только для `/users/<u>/tokens` (и их DELETE); на остальных запросах — admin token.
+  Заголовки `Authorization` не смешиваются; Basic-пары в URL, argv и выводе нет.
+- Пароль кандидата генерируется случайно (`secrets.token_urlsafe(32)`), не сохраняется и не печатается.
   Сообщения об ошибках не включают тело ответа, URL с userinfo и текст transport-исключений;
   `__cause__` подавлен, traceback не печатается.
 - Один запрос — ограниченный timeout (по умолчанию 10 с, `--timeout`), без retry.
@@ -105,3 +169,10 @@ Gitea хранит **историю** статусов коммита: кажд�
   query, fragment — контролируемый `ConfigError` без вывода значения. `--timeout nan/±inf/<=0` — rc 1 до транспорта.
 - Тест реального соединения к `127.0.0.1:9` удалён (нарушал запрет сети): настоящий `_urllib_transport`
   проверяется с подменённым opener; все тесты блока блокируют socket.
+
+## Блок 2: известные ограничения
+
+- Basic auth на сервере должен быть включён (`ENABLE_BASIC_AUTHENTICATION`, по умолчанию `true`).
+  Если он выключен, `revoke` сообщает partial.
+- Совпадение fake с реальным Gitea проверено только по исходникам; живой приёмки не было.
+- Compose, provisioning и облако в этом блоке не затрагивались.
