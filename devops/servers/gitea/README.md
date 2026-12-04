@@ -32,8 +32,9 @@ Git SSH **выключен** (`DISABLE_SSH`): кандидаты работаю�
   backup `/srv/gitea-backup` (700).
 - Адрес: `ROOT_URL` и SAN сертификата завязаны на `GITEA_HOST`; при смене адреса — явный `rehost.sh <новый host> --yes`
   (`DOMAIN`/`ROOT_URL` + новый сертификат, `app.ini` иначе не рендерится повторно). Адрес постоянный на время эпика — как у lab-ctl.
-- Секреты `/etc/gitea-secrets/{admin-password,admin-token}` — **временные** файлы bootstrap (root 600): после переноса на
-  lab-ctl удаляются `admin-creds.sh forget --yes`; `.admin-create.intent` — маркер неподтверждённого bootstrap (снимает оператор).
+- `/etc/gitea-secrets`: `admin-password`/`admin-token` — **временные** файлы bootstrap (root 600), после переноса на lab-ctl
+  удаляются `admin-creds.sh forget --yes`; `bootstrap.done` — **постоянный** несекретный маркер (forget не трогает; при нём
+  повторный `setup.sh` только сверяет admin read-only); `.admin-create.intent` — неподтверждённый bootstrap (снимает оператор).
 
 ## Цена (ориентир, НЕ измеренная цена Gitea)
 
@@ -113,9 +114,11 @@ scp -i "$KEYS_DIR/$GITEA_KEY_FILE" -r e2e@<адрес gitea>:/srv/gitea-backup/ 
 /opt/gitea/rehost.sh <новый адрес ВМ> --yes      # если адрес изменился: DOMAIN/ROOT_URL/сертификат
 ```
 
-Backup — согласованный: `compose stop` → `quick_check` SQLite (путь из реального `app.ini` + mount compose) → архив
+Backup — согласованный: `compose ps` (ошибка — fail-closed до stop) → `compose stop` (частичный stop — нет tar,
+`up -d`, rc 1) → подтверждение остановки → `quick_check` SQLite (путь из реального `app.ini` + mount compose) → архив
 `data config certs` (БД, repositories, сессии, `app.ini`, сертификат) → `compose up` (trap). Неудачный restart — rc 1,
-путь к архиву не публикуется. Restore отказывает на непустом каталоге/symlink, при ошибке `docker ps` (fail-closed),
+путь к архиву не публикуется. `rehost.sh` после успешной подготовки конфига/сертификата явно пересоздаёт gitea
+(`up -d --force-recreate`), ждёт health, перезапускает caddy; при неудаче подготовки старые файлы сохранены. Restore отказывает на непустом каталоге/symlink, при ошибке `docker ps` (fail-closed),
 запущенных контейнерах, чужом архиве, symlink/hardlink/спецфайлах; архив не удаляется. **Plaintext admin-пароля в архиве
 нет** — он на lab-ctl (вне git) и хранится отдельно; PAT lab-ctl восстанавливается с БД. Временные admin-файлы bootstrap
 на ВМ удаляются после переноса (`admin-creds.sh forget --yes`).
@@ -124,8 +127,8 @@ Backup — согласованный: `compose stop` → `quick_check` SQLite (
 
 ## Проверки
 
-**Проверено (локально, блок 3 круг ревью 1):** 87 unittest `test_gitea_api.py` OK; 23 stdlib-теста
-`lab/gitea/test_setup_backup_restore.py` (реальный bash, фейковый docker/curl/sqlite3/openssl): маршрут Caddy catch-all,
+**Проверено (локально, блок 3 круги ревью 1–2):** 87 unittest `test_gitea_api.py` OK; 33 stdlib-теста
+`lab/gitea/test_setup_backup_restore.py` (реальный bash, фейковый docker/curl/sqlite3/openssl): bootstrap→forget→setup без второго create, частичный stop/ps failure, явный restart gitea в rehost, маршрут Caddy catch-all,
 путь SQLite из реального `app.ini`+mount, bootstrap (intent/`--config`/STOP/секреты не в выводе), backup (restart failure
 = rc 1, tmp удаляется), restore (fail-closed `docker ps`, чужой/битый архив, hardlink/спецфайлы), `admin-creds.sh`,
 `rehost.sh`; 15 fake-тестов `e2e-stand-a2/test_gitea.py` + 6 `test_ctl.py` (регрессия `ctl-*`); `bash -n`; `git diff --check`.
