@@ -198,8 +198,10 @@ BI реализован как **FastAPI + React + TypeScript** в платфо�
   manifest → произвольный SQL → рабочая таблица → restart/повторный up → порча raw → `reset-raw`
   без `--yes` (предупреждение) и с `--yes` (raw восстановлен, рабочая таблица сохранена) → dbt debug,
   Airflow за basic-auth (`:8080/airflow/` и `:8081`) → разделение секретов (env контейнера scheduler) →
-  секреты вне вывода → destroy. Нет Docker — ошибка, не skip. State и журнал сохраняются в
-  `B2_KEEP_DIR` для разбора; отказ cleanup не маскирует ошибку теста. BI: `/bi/api/ping` и `/bi/` за
+  секреты вне вывода → destroy. Нет Docker — ошибка, не skip. При любом исходе ДО destroy в журнал
+  собирается диагностика сервисов (`compose ps -a` с exit-кодами, хвост логов, секреты замаскированы),
+  затем state и журнал сохраняются в `B2_KEEP_DIR` для разбора; отказ cleanup не маскирует ошибку теста.
+  Порядок cleanup (`e2e/tests/lab/b2-runtime/test_cleanup_local.py`, без Docker) проверен локально. BI: `/bi/api/ping` и `/bi/` за
   Caddy, env контейнера `bi` без платформенных секретов, BI после restart; `bi-deploy` изменённого
   собственного примера платформы (не кандидатский код): отказ package.json без повреждения, offline-сборка,
   API+JS решения видны после deploy и restart (маркер образа из бандла ушёл, имена бандлов изменились — не
@@ -223,12 +225,21 @@ BI реализован как **FastAPI + React + TypeScript** в платфо�
   остановился на первом же образе: `FROM ghcr.io/dbt-labs/dbt-core:1.8.4` не существует upstream
   (`not found` в `build.log`). Остальные образы (loader, BI builder/runtime, chrome), pull и все тесты не
   запускались; ВМ удалена самим стендом. Исправление — база `python:3.12-slim` + явные версии — проверено
-  только локально (контракт Dockerfile), **вживую не пересобиралось**.
-- **Не проверено**: сборка `Dockerfile.dbt` реальным Docker (`pip install dbt-core==1.8.4
-  dbt-clickhouse==1.8.4`, `groupadd`/`useradd` в python:3.12-slim, `dbt debug` через compose run), живой
-  запуск compose на ВМ (версии Airflow/dbt/Caddy, `users.xml` ClickHouse с
-  `from_env`, Caddyfile, healthcheck Airflow и Caddy на оба порта, `loader_entry.py sql` против
-  реального HTTP ClickHouse), интеграционный сценарий целиком, замеры ресурсов. BI: сборка обоих target
-  (`npm ci` по lockfile-копии, `tsc`/`vite build`, `pip install`), реальный роутинг FastAPI, `bi-deploy`
-  на реальном Docker (права uid 10001 в именованных томах, `--network none` builder'а, rename-переключение,
-  откат), браузерная проверка. Всё это — блок живой приёмки на временной A2.
+  только локально (контракт Dockerfile).
+- **Второй живой прогон A2 (04.12, `16446b1`)**: `build` (loader, dbt из `python:3.12-slim`, оба target
+  BI, chrome-headless-shell 151.0.7922.34), `pull` (6 сторонних образов) и `check` (23 gen + 81 runtime)
+  — зелёные. Сценарий упал на первом же `lab.sh start`: compose не дождался `airflow-init`
+  (`exit 1`, webserver/scheduler не запущены) — то есть ClickHouse/Postgres/BI/Caddy поднялись и были
+  healthy, Airflow — нет. **Причина `exit 1` не установлена**: лог контейнера `airflow-init` в артефакты
+  не попал (тест сохранял только вывод `up`), по нему не угадываем. Дефект cleanup подтверждён
+  (`shutil.move` до `destroy` → `FileNotFoundError`, destroy не выполнен) — исправлен: диагностика
+  (`ps -a` + логи с маскировкой секретов) и destroy идут до переноса state. Регрессия `--regression lab`
+  дала код 4: каталога `tests/lab` нет в `main`, следующий запуск — без регрессии.
+- **Не проверено** (всё, что идёт в сценарии после `start`): запуск `airflow-init`/Airflow (причина
+  `exit 1` — по логу контейнера на следующем прогоне), `dbt debug` через compose run, `users.xml`
+  ClickHouse с `from_env` и загрузка raw, Caddyfile/basic-auth на оба порта, `loader_entry.py sql` против
+  реального HTTP ClickHouse, `reset-raw`, restart, разделение секретов по реальным env контейнеров,
+  `bi-deploy` на реальном Docker (права uid 10001 в именованных томах, `--network none` builder'а,
+  переключение, откат), браузерная проверка, замеры ресурсов. Сборка всех платформенных образов
+  (`Dockerfile.dbt` из `python:3.12-slim`, loader, оба target BI) реальным Docker **проверена** вторым
+  прогоном (шаг `build` = 0), но их содержимое (пользователь dbt, `dbt --help`) вживую не вызывалось.

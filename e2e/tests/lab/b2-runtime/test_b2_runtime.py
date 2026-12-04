@@ -10,8 +10,10 @@ basic-auth Caddy) доступны, BI (FastAPI + React/TS) за префикс�
 `stand.sh run/test --task b2-runtime --repo lab=<ветка>` (маркер cloud): локально Docker запрещён.
 Пути: `LAB_REPO` (рецепт `lab.sh` стенда, `test_env_vars`; по умолчанию `<e2e>/../lab`). Состояние — во
 временном каталоге теста; после теста стек уничтожается (`destroy --yes`). Отказ cleanup виден как
-отдельная ошибка и НЕ маскирует исходную ошибку теста; при любом исходе state и журнал сохраняются
-в `B2_KEEP_DIR` (по умолчанию `/tmp/b2-runtime-keep-<ts>`) для разбора — в журнале секретов нет.
+отдельная ошибка и НЕ маскирует исходную ошибку теста; при любом исходе ДО destroy в журнал собирается
+диагностика сервисов (`compose ps -a` с exit-кодами, хвост логов — секреты замаскированы), затем state и
+журнал сохраняются в `B2_KEEP_DIR` (по умолчанию `/tmp/b2-runtime-keep-<ts>`) для разбора — в журнале
+секретов нет.
 Нет Docker на машине — ошибка (не skip): проверка не считается пройденной.
 """
 
@@ -127,13 +129,52 @@ def test_runtime_scenario_on_vm():
         _scenario(rt)
     finally:
         # cleanup НЕ маскирует исходную ошибку: отказ destroy добавляется отдельной ошибкой (pytest
-        # покажет обе), state и журнал сохраняются для разбора — в журнале секретов нет
-        keep = Path(os.environ.get("B2_KEEP_DIR", f"/tmp/b2-runtime-keep-{int(time.time())}"))
+        # покажет обе), state и журнал сохраняются для разбора — в журнале секретов нет.
+        # Порядок обязателен (дефект run2 на A2: move → FileNotFoundError, destroy не выполнен): сначала
+        # диагностика упавших контейнеров и destroy ПО СТАРЫМ путям state, затем перенос каталога в keep.
+        _cleanup(rt, tmp)
+
+
+def _cleanup(rt: "Runtime", tmp: Path):
+    keep = Path(os.environ.get("B2_KEEP_DIR", f"/tmp/b2-runtime-keep-{int(time.time())}"))
+    if not (rt.state / "secret.env").exists():  # init не дошёл — стек не поднимался, destroy не нужен
         shutil.move(str(tmp), str(keep))
         print(f"\n[b2-runtime] state и журнал сохранены: {keep}")
-        p = rt.run("destroy", "--yes", check=False)
-        if p.returncode != 0:
-            raise AssertionError(f"cleanup: destroy вернул {p.returncode}\n{p.stdout}\n{p.stderr}")
+        return
+    try:
+        _diagnose_services(rt)
+    finally:
+        try:
+            p = rt.run("destroy", "--yes", check=False)
+            if p.returncode != 0:
+                raise AssertionError(f"cleanup: destroy вернул {p.returncode}\n{p.stdout}\n{p.stderr}")
+        finally:
+            shutil.move(str(tmp), str(keep))
+            print(f"\n[b2-runtime] state и журнал сохранены: {keep}")
+
+
+def _diagnose_services(rt: "Runtime"):
+    """Диагностика ДО destroy по state, который ещё на месте: `compose ps -a` (с exit-кодами одноразовых
+    контейнеров) и хвост логов сервисов — тем же compose-вызовом, что и шаг 7 (exec env), в общий журнал
+    теста; каждое значение секретов из state заменяется на *** (в журнале секретов нет — проверяет шаг 8).
+    Без этого run2 на A2 показал только `airflow-init exit 1` от `up` без причины. Ошибка диагностики не
+    глушится (в журнал с кодом/исключением) и не прерывает cleanup."""
+    if not rt.secrets:  # сценарий упал до read_env — маскировать всё равно нужно, файлы state ещё на месте
+        rt.read_env()
+    base = ["docker", "compose", "--project-directory", str(RUNTIME), "--env-file", str(rt.state / "base.env"),
+            "--env-file", str(rt.state / "secret.env"), "-f", str(RUNTIME / "compose.yml")]
+    for args in (("ps", "-a", "--format", "table {{.Service}}\t{{.State}}\t{{.Health}}\t{{.ExitCode}}"),
+                 ("logs", "--no-color", "--tail", "60", "airflow-init", "airflow-webserver", "airflow-scheduler",
+                  "clickhouse", "postgres", "bi", "caddy")):
+        try:
+            p = subprocess.run([*base, *args], capture_output=True, text=True, timeout=120)
+            text = f"$ diagnose compose {args[0]}: код {p.returncode}\n{p.stdout}{p.stderr}"
+        except Exception as e:  # noqa: BLE001 — диагностика не должна прервать cleanup
+            text = f"$ diagnose compose {args[0]}: исключение {type(e).__name__}\n"
+        for s_ in rt.secrets:
+            text = text.replace(s_, "***")
+        with rt.log.open("a", encoding="utf-8") as f:
+            f.write(text)
 
 
 def _scenario(rt: "Runtime"):
