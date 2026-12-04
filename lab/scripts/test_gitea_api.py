@@ -6,7 +6,9 @@
 
 import contextlib
 import io
+import contextlib
 import json
+import socket
 import sys
 import unittest
 import urllib.error
@@ -46,17 +48,34 @@ def make_client(transport, environ=None, timeout=5):
     return client
 
 
+class NoSocketCase(unittest.TestCase):
+    """Базовый класс: socket.create_connection и socket.connect запрещены в каждом тесте,
+    случайный сетевой вызов падает с AssertionError."""
+
+    def setUp(self):
+        guard = mock.Mock(side_effect=AssertionError("real network is forbidden in tests"))
+        for target, attr in ((socket, "create_connection"),
+                             (socket.socket, "connect"), (socket.socket, "connect_ex")):
+            patcher = mock.patch.object(target, attr, guard)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+
 def run_cli(argv, transport, environ=None):
-    """Настоящий main() с настоящим GiteaClient.from_env; подменён только транспорт."""
+    """Настоящий main() с настоящим GiteaClient.from_env; подменён только транспорт.
+    transport=None оставляет настоящий _urllib_transport (opener подменяет тест)."""
     environ = ENV if environ is None else environ
     out, err = io.StringIO(), io.StringIO()
-    with mock.patch.dict(gitea_api.os.environ, environ, clear=True), \
-            mock.patch.object(gitea_api.GiteaClient, "_urllib_transport", transport):
+    real_transport = gitea_api.GiteaClient._urllib_transport
+    patched = mock.patch.object(gitea_api.GiteaClient, "_urllib_transport", real_transport)
+    if transport is not None:
+        patched = mock.patch.object(gitea_api.GiteaClient, "_urllib_transport", transport)
+    with mock.patch.dict(gitea_api.os.environ, environ, clear=True), patched:
         code = gitea_api.main(argv, stdout=out, stderr=err)
     return code, out.getvalue(), err.getvalue()
 
 
-class HeadTest(unittest.TestCase):
+class HeadTest(NoSocketCase):
     def test_head_request_and_sha(self):
         t = FakeTransport((200, {"commit": {"id": SHA}}))
         self.assertEqual(make_client(t).head("asg-1"), SHA)
@@ -91,7 +110,7 @@ class HeadTest(unittest.TestCase):
         self.assertEqual(err, "")
 
 
-class RepoStatusTest(unittest.TestCase):
+class RepoStatusTest(NoSocketCase):
     def test_status_available_minimal_output(self):
         t = FakeTransport((200, {
             "full_name": "assignments/asg-1", "private": True,
@@ -125,7 +144,7 @@ class RepoStatusTest(unittest.TestCase):
             make_client(t).repo_status("asg-1")
 
 
-class SetStatusTest(unittest.TestCase):
+class SetStatusTest(NoSocketCase):
     def test_set_status_payload(self):
         t = FakeTransport((200, {"id": 7, "state": "success"}))
         doc = make_client(t).set_status("asg-1", SHA, "success", "deployed")
@@ -172,7 +191,7 @@ class SetStatusTest(unittest.TestCase):
         self.assertEqual(t.requests, [])
 
 
-class ValidationTest(unittest.TestCase):
+class ValidationTest(NoSocketCase):
     def test_unsafe_identifiers_rejected_before_request(self):
         t = FakeTransport()
         client = make_client(t)
@@ -197,7 +216,7 @@ class ValidationTest(unittest.TestCase):
         self.assertEqual(client._repo_path("a-b_c"), "/api/v1/repos/assignments/a-b_c")
 
 
-class FailureTest(unittest.TestCase):
+class FailureTest(NoSocketCase):
     def test_unauthorized_sanitized(self):
         t = FakeTransport((401, None))
         code, out, err = run_cli(["head", "asg-1"], t)
@@ -242,7 +261,7 @@ class FailureTest(unittest.TestCase):
         self.assertNotIn(TOKEN, err + out)
 
 
-class ConfigTest(unittest.TestCase):
+class ConfigTest(NoSocketCase):
     def test_missing_env(self):
         for env in ({}, {"GITEA_URL": "https://x"}, {"GITEA_ADMIN_TOKEN": "t"}):
             code, out, err = run_cli(["status", "a"], FakeTransport(), env)
@@ -267,21 +286,92 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(client._ssl_context, "ctx")
 
 
-class NoLeakTest(unittest.TestCase):
-    def test_real_transport_failure_does_not_leak_via_traceback(self):
-        # Реальный urllib-транспорт на порт без слушателя: таймаут/отказ.
-        real = gitea_api.GiteaClient.from_env(dict(ENV, GITEA_URL="https://127.0.0.1:9"))
-        real.timeout = 1
-        with self.assertRaises(gitea_api.GiteaError) as ctx:
-            real.head("asg-1")
-        self.assertNotIn(TOKEN, str(ctx.exception))
-        self.assertIsNone(ctx.exception.__cause__)
+class NoLeakTest(NoSocketCase):
+    def test_urllib_transport_failure_is_sanitized(self):
+        # Настоящий _urllib_transport, но opener подменён: socket не используется.
+        client = gitea_api.GiteaClient.from_env(ENV)
+        opener = mock.Mock()
+        opener.open.side_effect = urllib.error.URLError("refused " + TOKEN)
+        with mock.patch.object(gitea_api.urllib.request, "build_opener", return_value=opener) as bo:
+            code, out, err = run_cli(["head", "asg-1"], None)
+        bo.assert_called_once()
+        self.assertEqual(code, 1)
+        self.assertIn("transport error", err)
+        self.assertNotIn(TOKEN, err + out)
 
     def test_no_network_on_import(self):
         with mock.patch.object(gitea_api.urllib.request, "build_opener") as bo:
             import importlib
             importlib.reload(gitea_api)
         bo.assert_not_called()
+
+
+class HeadMalformedResponseTest(NoSocketCase):
+    """Формы ответа /branches/main, на которых клиент падал с AttributeError (ревью C2 #12)."""
+
+    MALFORMED = [
+        {"commit": None},
+        {"commit": []},
+        {"commit": "abc"},
+        {"commit": 1},
+        {"commit": {"id": None}},
+        {"commit": {"id": ["x"]}},
+        {"commit": {"id": {"a": 1}}},
+        [],
+        "abc",
+        None,
+    ]
+
+    def test_malformed_forms_raise_gitea_error(self):
+        for body in self.MALFORMED:
+            t = FakeTransport((200, body))
+            with self.assertRaisesRegex(gitea_api.GiteaError, "schema"):
+                make_client(t).head("asg-1")
+
+    def test_malformed_forms_cli_rc1_no_traceback(self):
+        for body in self.MALFORMED:
+            t = FakeTransport((200, body))
+            code, out, err = run_cli(["head", "asg-1"], t)
+            self.assertEqual(code, 1, body)
+            self.assertEqual(out, "", body)
+            self.assertIn("schema error", err, body)
+            self.assertNotIn("Traceback", err, body)
+            self.assertNotIn(TOKEN, err, body)
+
+
+class ConfigValidationRegressionTest(NoSocketCase):
+    """Ревью C2 #12: malformed URL/port и не конечный timeout (раньше — ValueError/проходили)."""
+
+    def test_malformed_url_is_config_error_without_leak(self):
+        for url in ("https://[invalid", "https://host:bad", "https://host:0", "https://host:65536",
+                    "https://host:-1", "https://host:99999999999999999999", "https://[::1]:x"):
+            with mock.patch.dict(gitea_api.os.environ, dict(ENV, GITEA_URL=url), clear=True):
+                with self.assertRaises(gitea_api.ConfigError) as ctx:
+                    gitea_api.GiteaClient.from_env()
+            self.assertNotIn(TOKEN, str(ctx.exception))
+            self.assertIsNone(ctx.exception.__cause__)
+
+    def test_cli_malformed_url_rc1(self):
+        for url in ("https://[invalid", "https://host:bad"):
+            code, out, err = run_cli(["head", "asg-1"], FakeTransport(), dict(ENV, GITEA_URL=url))
+            self.assertEqual(code, 1)
+            self.assertIn("GITEA_URL", err)
+            self.assertNotIn("Traceback", err)
+
+    def test_url_with_path_rejected_but_bare_port_kept(self):
+        for url in ("https://h/x", "https://h/api/v1", "https://user@h", "https://h?x", "https://h#f"):
+            with self.assertRaises(gitea_api.ConfigError):
+                gitea_api.GiteaClient.from_env(dict(ENV, GITEA_URL=url))
+        client = gitea_api.GiteaClient.from_env(dict(ENV, GITEA_URL="https://h.test:8443/"))
+        self.assertEqual(client.base_url, "https://h.test:8443")
+
+    def test_bad_timeout_rejected_before_transport(self):
+        for value in ("nan", "inf", "-inf", "0", "-1", "-0.5"):
+            t = FakeTransport()
+            code, out, err = run_cli(["--timeout=" + value, "status", "asg-1"], t)
+            self.assertEqual(code, 1, value)
+            self.assertIn("--timeout", err, value)
+            self.assertEqual(t.requests, [], value)
 
 
 if __name__ == "__main__":

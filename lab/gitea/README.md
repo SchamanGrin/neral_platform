@@ -15,7 +15,7 @@ Source of truth по назначению: `lab/docs/architecture.md` (разд�
 | Файл | Ответственность |
 | --- | --- |
 | `lab/scripts/gitea_api.py` | единственный клиент admin API Gitea (stdlib `urllib`), CLI `head` / `status` / `set-status` |
-| `lab/scripts/test_gitea_api.py` | unittest с подменённым транспортом, без сети |
+| `lab/scripts/test_gitea_api.py` | unittest с подменённым транспортом/opener; `socket.create_connection` и `socket.connect` запрещены в каждом тесте |
 
 Сессия: ветка `feature/c2-gitea` от base `31a0a99d31d82021005280a8ca2fc2419777eb6b`;
 ведущий openai-codex/gpt-6.1-sol/pi, исполнитель zai/glm-5.4:low/pi.
@@ -27,7 +27,7 @@ Source of truth по назначению: `lab/docs/architecture.md` (разд�
 отклонение небезопасных `assignment_id`/`sha`/`state` до запроса; отсутствие токена в stdout/stderr
 и в URL. Транспорт подменён, реального Gitea в тестах нет.
 
-**Не проверено:** совместимость с реальным Gitea REST API (версия API, точные поля ответов
+**Не проверено:** отказ redirect реальным обработчиком urllib (в тестах — только статус 3xx от fake-транспорта); совместимость с реальным Gitea REST API (версия API, точные поля ответов
 `/branches/{branch}` и `/statuses/{sha}`), TLS с самоподписанным сертификатом, реальный
 clone/push/revoke/restore кандидата, период опроса 30 с. Тесты не доказывают ничего про 30 с —
 это требование к будущему опрос-демону, а не к этому клиенту.
@@ -43,11 +43,11 @@ create-assignment (аккаунт, приватный repo из шаблона),
 
 | Переменная | Назначение |
 | --- | --- |
-| `GITEA_URL` | базовый `https://`-адрес Gitea без path/query/userinfo, например `https://<host>` |
+| `GITEA_URL` | только `https://<host>[:<port>]` (порт 1–65535); path (кроме `/`), userinfo, query, fragment и malformed URL отклоняются до запроса |
 | `GITEA_ADMIN_TOKEN` | admin-токен; уходит только в header `Authorization: token …` |
 | `GITEA_CA_FILE` | необязательно: PEM-файл CA для самоподписанного TLS тестового этапа |
 
-Тесты (без сети, артефактов и секретов):
+Тесты (без сети — socket.connect/create_connection замоканы на падение, артефактов и секретов):
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s lab/scripts -p 'test_gitea_api.py' -v
@@ -87,6 +87,7 @@ Gitea хранит **историю** статусов коммита: кажд�
 ## Границы TLS и секретов
 
 - Разрешён только `https://`; `http://`, userinfo в URL, query/fragment отклоняются.
+- `--timeout` — конечное положительное число; `nan`, `±inf`, `0` и отрицательные отклоняются до транспорта.
 - Проверка сертификата всегда включена. Для самоподписанного сертификата тестового этапа —
   `GITEA_CA_FILE`; `verify=false` не предусмотрен.
 - Redirect не выполняется: ответ 3xx — ошибка, токен не уйдёт на другой origin.
@@ -95,3 +96,12 @@ Gitea хранит **историю** статусов коммита: кажд�
   `__cause__` подавлен, traceback не печатается.
 - Один запрос — ограниченный timeout (по умолчанию 10 с, `--timeout`), без retry.
 - Сетевых вызовов на import нет.
+
+## Исправления после ревью (круг 1)
+
+- `head`: ответ с `commit: null`/списком/строкой или другими неверными формами даёт `GiteaError`
+  «schema error» и rc 1 вместо AttributeError.
+- `GITEA_URL`: malformed URL (`https://[invalid`), порт вне 1–65535 или не числовой, path, userinfo,
+  query, fragment — контролируемый `ConfigError` без вывода значения. `--timeout nan/±inf/<=0` — rc 1 до транспорта.
+- Тест реального соединения к `127.0.0.1:9` удалён (нарушал запрет сети): настоящий `_urllib_transport`
+  проверяется с подменённым opener; все тесты блока блокируют socket.

@@ -8,6 +8,7 @@ import нет. Репозиторий задания: assignments/<assignment_id
 
 import argparse
 import json
+import math
 import os
 import re
 import ssl
@@ -61,11 +62,19 @@ class GiteaClient:
     def __init__(self, base_url, token, ca_file=None, timeout=DEFAULT_TIMEOUT, transport=None):
         if not token or any(c in token for c in "\r\n"):
             raise ConfigError("GITEA_ADMIN_TOKEN is empty or contains invalid characters")
-        parsed = urllib.parse.urlsplit(base_url)
-        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
-                or parsed.password is not None or parsed.query or parsed.fragment):
-            raise ConfigError("GITEA_URL must be a plain https:// URL")
-        self.base_url = base_url.rstrip("/")
+        try:
+            parsed = urllib.parse.urlsplit(base_url)
+            # hostname/port вызывают ValueError на 'https://[invalid' и ':bad'.
+            host, port, parsed = parsed.hostname, parsed.port, parsed
+        except ValueError:
+            raise ConfigError("GITEA_URL must be a bare https://host[:port] URL without path, "
+                              "userinfo, query or fragment") from None
+        if (parsed.scheme != "https" or not host or port is not None and not 1 <= port <= 65535
+                or parsed.username is not None or parsed.password is not None
+                or parsed.query or parsed.fragment or parsed.path not in ("", "/")):
+            raise ConfigError("GITEA_URL must be a bare https://host[:port] URL without path, "
+                              "userinfo, query or fragment")
+        self.base_url = "https://" + parsed.netloc.rstrip("/")
         self._token = token
         self.timeout = timeout
         self._transport = transport or self._urllib_transport
@@ -146,7 +155,8 @@ class GiteaClient:
         """SHA ветки main репозитория задания."""
         path = self._repo_path(assignment_id) + "/branches/" + BRANCH
         doc = self._request("GET", path)
-        sha = doc.get("commit", {}).get("id") if isinstance(doc, dict) else None
+        commit = doc.get("commit") if isinstance(doc, dict) else None
+        sha = commit.get("id") if isinstance(commit, dict) else None
         if not isinstance(sha, str):
             raise GiteaError("gitea schema error: branch response has no commit.id")
         return _validate_sha(sha)
@@ -221,8 +231,8 @@ def main(argv=None, environ=None, stdout=None, stderr=None):
     stderr = stderr or sys.stderr
     args = build_parser().parse_args(argv)
     try:
-        if not args.timeout or args.timeout <= 0:
-            raise GiteaError("invalid --timeout: positive number expected")
+        if not (math.isfinite(args.timeout) and args.timeout > 0):
+            raise GiteaError("invalid --timeout: finite positive number expected")
         client = GiteaClient.from_env(environ)
         client.timeout = args.timeout
         if args.command == "head":
