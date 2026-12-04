@@ -2,7 +2,7 @@
 
 Code-first, AI-native BI playground for skills assessment, training and experimentation.
 
-Статус: MVP v0.3 (2026-12-01), план работ — эпик [neral_platform#1](https://github.com/SchamanGrin/neral_platform/issues/1) и его issues. BI Lab — функциональный модуль Neral Platform. Реализованы стенд и `lab-ctl` (трек A, A0–A2) и кейс данных B1; платформенный runtime и шаблон кандидата — задачи B2/B3.
+Статус: MVP v0.3 (2026-12-01), план работ — эпик [neral_platform#1](https://github.com/SchamanGrin/neral_platform/issues/1) и его issues. BI Lab — функциональный модуль Neral Platform. Реализованы стенд и `lab-ctl` (трек A, A0–A2), кейс данных B1 (слит в main) и минимальный комплект кандидата B3 (`lab/template/`, материалы); платформенный runtime — задача B2, реальная пробная сдача — после B2.
 
 ## Назначение
 
@@ -42,12 +42,14 @@ GitHub — хостинг исходного кода самой платфор�
 - [Требования](docs/requirements.md)
 - [Кейс B1: открытый кейс ROMI — бизнес-запрос, данные, заменяемый raw](docs/case.md)
 - [Набор данных retail_small: платформенная инструкция](docs/dataset.md)
+- [Комплект кандидата B3 и порядок выдачи](docs/handout-b3.md) — allowlist, инструкции оператору, внутренний прогон
 - [Sandbox: границы доверия и контракт](docs/sandbox.md)
 - [Архитектура и стек](docs/architecture.md)
 - [Реестр решений](docs/decisions.md)
 - [План и статус](docs/roadmap.md)
 - [Первый бизнес-кейс](docs/retail-case.md)
 - [Правила для AI-агентов](AGENTS.md)
+- Выдаваемый комплект кандидата — `lab/template/` (выдача только по [handout-b3](docs/handout-b3.md), allowlist; файлы набора данных выдаёт оператор при выдаче, в git шаблона не входят)
 
 ## Принцип реализации
 
