@@ -103,8 +103,16 @@ services:
     <<: *limits
 
   airflow-init:
-    # разовая миграция БД и создание пользователя Airflow. Идемпотентно: если пользователь уже есть,
-    # `users create` не вызывается; прочие ошибки миграции/создания НЕ подавляются (контейнер падает).
+    # разовая миграция БД, синхронизация ролей и создание пользователя Airflow. Идемпотентно: если пользователь
+    # уже есть, `users create` не вызывается; прочие ошибки миграции/синхронизации/создания НЕ подавляются
+    # (контейнер падает).
+    #
+    # `airflow db migrate` создаёт таблицы FAB, но НЕ роли: `create_db` создаёт только Admin/Public, поэтому
+    # `users create -r User` падает с `User is not a valid role. Valid roles are: [Admin, Public]`
+    # (подтверждено живым прогоном A2 run3). Стандартные роли Viewer/User/Op создаёт `airflow sync-perm`
+    # (Airflow 2.9.3: `appbuilder.sm.sync_roles()` → `bulk_sync_roles(ROLE_CONFIGS)`, недостающие роли
+    # добавляются, существующие — дополняются разрешениями; источник — исходники тега 2.9.3).
+    # Роль кандидата остаётся непривилегированной `User`, default НЕ повышается до Admin.
     # Этот контейнер — платформенный: единственный, кто видит пароль ui-пользователя Airflow и лоадера.
     image: ${AIRFLOW_IMAGE:-apache/airflow:2.9.3-python3.11}
     restart: "no"
@@ -122,6 +130,7 @@ services:
       - |
         set -euo pipefail
         airflow db migrate
+        airflow sync-perm
         if airflow users list -o plain 2>/dev/null | grep -qw "$$AIRFLOW_USERNAME"; then
           echo "airflow user '$$AIRFLOW_USERNAME' already exists"
         else

@@ -171,6 +171,100 @@ class ComposeTest(unittest.TestCase):
         self.assertIn("$AIRFLOW_ROLE", cmd.replace("$$AIRFLOW_ROLE", "$AIRFLOW_ROLE"))
         self.assertEqual(COMPOSE["services"]["airflow-init"]["restart"], "no")
 
+    def test_airflow_init_migrate_then_sync_perm_then_users_create(self):
+        """run3 A2: `airflow db migrate` создаёт таблицы FAB, но не роли (create_db — только Admin/Public),
+        поэтому `users create -r User` падал: `User is not a valid role. Valid roles are: [Admin, Public]`.
+        Роли Viewer/User/Op создаёт `airflow sync-perm` — он идёт после migrate и до users create.
+        Отказ sync-perm НЕ глушится: set -e без `|| true`, без условного запуска — контейнер падает,
+        пользователь с непроверенной ролью не создаётся."""
+        script = COMPOSE["services"]["airflow-init"]["command"][-1]
+        lines = [l.strip() for l in script.splitlines() if l.strip() and not l.strip().startswith("#")]
+        self.assertEqual(lines[0], "set -euo pipefail")
+        self.assertEqual(lines[1], "airflow db migrate")
+        self.assertEqual(lines[2], "airflow sync-perm")
+        i_list = lines.index('if airflow users list -o plain 2>/dev/null | grep -qw "$$AIRFLOW_USERNAME"; then')
+        self.assertEqual(lines[i_list + 1], "echo \"airflow user '$$AIRFLOW_USERNAME' already exists\"")
+        self.assertEqual(lines[i_list + 2], "else")
+        self.assertEqual(lines[i_list + 3].replace("\\", "").strip(),
+                         "airflow users create -u \"$$AIRFLOW_USERNAME\" -p \"$$AIRFLOW_PASSWORD\" -r \"$$AIRFLOW_ROLE\"")
+        self.assertEqual(lines[i_list + 4].strip(), "-f Lab -l Candidate -e lab@example.invalid")
+        self.assertEqual(lines[i_list + 5:], ["fi"])
+        self.assertNotRegex(script, r"\|\|\s*(true|:)", "отказ команды init подавляется")
+        self.assertNotRegex(script, r"(?m)^\s*(if\s+)?airflow sync-perm\b.*;\s*then", "sync-perm запускается условно")
+        # $$ в compose — экранирование интерполяции; после раскрытия — обычные переменные контейнера
+        self.assertIn("$$AIRFLOW_USERNAME", script, "compose не должен интерполировать секреты в команду init")
+        self.assertNotIn("${AIRFLOW_", script, "compose не должен интерполовать значения ${VAR} в команду init")
+
+    def _run_airflow_init(self, fake_airflow, env):
+        """Исполняет команду airflow-init из compose реальным bash с fake `airflow` в PATH (без Docker
+        и реального Airflow). Возвращает (rc, вызовы CLI). $$VAR → $VAR, как делает compose."""
+        cmd = COMPOSE["services"]["airflow-init"]["command"]
+        self.assertEqual(cmd[:2], ["bash", "-c"])
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = Path(tmp) / "bin"
+            bindir.mkdir()
+            fake = bindir / "airflow"
+            fake.write_text(fake_airflow, encoding="utf-8")
+            fake.chmod(0o755)
+            log = Path(tmp) / "calls.log"
+            r = subprocess.run(["bash", "-c", cmd[2].replace("$$", "$")], capture_output=True, text=True,
+                               env={**env, "PATH": f"{bindir}:/usr/bin:/bin", "FAKE_CALLS": str(log)},
+                               timeout=60)
+            calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+        return r, calls
+
+    FAKE_AIRFLOW_OK = r"""#!/usr/bin/env bash
+# fake airflow CLI: пишет argv в $FAKE_CALLS. Роли появляются только после sync-perm (как в 2.9.3:
+# migrate → таблицы FAB без ролей; sync-perm → Admin/Viewer/User/Op/Public). users create без роли падает.
+printf '%s\n' "$*" >>"$FAKE_CALLS"
+case "$1 $2" in
+  "db migrate") exit 0;;
+  "sync-perm ") printf '%s\n' Admin Viewer User Op Public >"$FAKE_ROLES"; exit 0;;
+  "users list") [[ -s "$FAKE_ROLES" ]] || exit 1; cat "$FAKE_ROLES.user" 2>/dev/null; exit 0;;
+  "users create")
+    role="$(printf '%s\n' "$@" | sed -n '/^-r$/{n;p}')"
+    grep -qx -- "$role" "$FAKE_ROLES" 2>/dev/null || { echo "$role is not a valid role. Valid roles are: [Admin, Public]" >&2; exit 1; }
+    printf '%s\n' "$FAKE_USER" >"$FAKE_ROLES.user"; echo "user created with role $role"; exit 0;;
+  *) echo "fake airflow: unknown command $*" >&2; exit 2;;
+esac
+"""
+
+    def test_airflow_init_bootstraps_roles_before_user_with_fake_cli(self):
+        """Первый запуск: migrate → sync-perm → users list (пусто) → users create -r User (роль уже есть).
+        Повторный запуск: тот же порядок, users create НЕ вызывается (идемпотентность).
+        Отказ sync-perm (rc 3): users create не вызывается, init падает с кодом 3 — отказ не глушится,
+        непривилегированный пользователь не создаётся с непроверенной ролью."""
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp)
+            env = {"AIRFLOW_USERNAME": "candidate", "AIRFLOW_PASSWORD": "pazz-word", "AIRFLOW_ROLE": "User",
+                   "FAKE_ROLES": str(st / "roles"), "FAKE_USER": "candidate"}
+            r, calls = self._run_airflow_init(self.FAKE_AIRFLOW_OK, env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(calls, ["db migrate", "sync-perm", "users list -o plain",
+                                     "users create -u candidate -p pazz-word -r User -f Lab -l Candidate -e lab@example.invalid"])
+            self.assertEqual((st / "roles").read_text().split(), ["Admin", "Viewer", "User", "Op", "Public"])
+            # повторный up: пользователь есть — sync-perm и migrate выполняются, users create не вызывается
+            r2, calls2 = self._run_airflow_init(self.FAKE_AIRFLOW_OK, env)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual(calls2, ["db migrate", "sync-perm", "users list -o plain"])
+            self.assertIn("already exists", r2.stdout)
+            # отказ sync-perm: падает ДО users create, rc синхронизации проходит наружу
+            broken = self.FAKE_AIRFLOW_OK.replace('printf \'%s\\n\' Admin Viewer User Op Public >"$FAKE_ROLES"; exit 0;;',
+                                                  'echo "sync-perm failed" >&2; exit 3;;')
+            self.assertNotEqual(broken, self.FAKE_AIRFLOW_OK, "fake не изменён")
+            (st / "roles").unlink()
+            r3, calls3 = self._run_airflow_init(broken, env)
+            self.assertEqual(r3.returncode, 3, (r3.stdout, r3.stderr))
+            self.assertEqual(calls3, ["db migrate", "sync-perm"], "после отказа sync-perm users create не вызывается")
+            self.assertIn("sync-perm failed", r3.stderr)
+
+    def test_airflow_role_default_stays_user(self):
+        """Ведущий: default роли НЕ повышается до Admin — это было бы повышением привилегий вместо
+        исправления инициализации. compose/lab.sh/.env.example — везде User."""
+        self.assertEqual(COMPOSE["services"]["airflow-init"]["environment"]["AIRFLOW_ROLE"], "${AIRFLOW_ROLE:-User}")
+        self.assertRegex(LAB_SH.read_text(encoding="utf-8"), r'(?m)^\s+secrets\+="AIRFLOW_ROLE=\$\{AIRFLOW_ROLE:-User\}"\$\'\\n\'$')
+        self.assertRegex((HERE / ".env.example").read_text(encoding="utf-8"), r"(?m)^AIRFLOW_ROLE=User$")
+
     def test_airflow_shares_dags_and_logs_volumes(self):
         ws, sch = COMPOSE["services"]["airflow-webserver"], COMPOSE["services"]["airflow-scheduler"]
         for svc in (ws, sch):

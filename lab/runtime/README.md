@@ -88,8 +88,12 @@ cd lab/runtime
   `/home/dbt` образа — `DBT_TARGET_PATH`/`DBT_LOG_PATH` в compose). DAG **не может** запустить dbt: у контейнеров DAG нет
   Docker socket, dbt живёт в отдельном контейнере — dbt запускается только `lab.sh dbt -- <args>`.
   Пользователь Airflow `candidate` создаётся с ролью `User` (`AIRFLOW_ROLE` в `secret.env`): видит и
-  запускает свои DAG, не управляет пользователями/конфигурацией Airflow. `airflow-init` идемпотентен:
-  при повторном `up` пользователь уже есть — `users create` не вызывается, прочие ошибки не подавляются.
+  запускает свои DAG, не управляет пользователями/конфигурацией Airflow. `airflow-init`: `airflow db migrate`
+  (таблицы FAB, но НЕ роли) → `airflow sync-perm` (стандартные роли Viewer/User/Op — без него `users create
+  -r User` падает: `User is not a valid role. Valid roles are: [Admin, Public]`, подтверждено живым прогоном
+  run3) → `users create`. Идемпотентен: при повторном `up` пользователь уже есть — `users create` не
+  вызывается; прочие ошибки миграции/синхронизации/создания не подавляются. Роль кандидата НЕ повышается
+  до Admin (default `User` в compose/lab.sh/.env.example — закреплено тестом).
 - Пользователь ClickHouse `candidate` — полный доступ к данным своей ВМ, без управления пользователями
   (`access_management=0`); `lab_loader` — отдельный платформенный, чтобы реквизиты страницы задания
   не подходили к `reset-raw`; `default` закрыт. Профили ограничивают память/время/потоки на запрос.
@@ -218,10 +222,11 @@ BI реализован как **FastAPI + React + TypeScript** в платфо�
 
 ## Статус проверок (честно)
 
-- Проверено локально: 81 тест `test_runtime` (конфиги, команды, секреты, sql-клиент с fake HTTP; `bi-deploy`
+- Проверено локально: 84 теста `test_runtime` (конфиги, команды, секреты, sql-клиент с fake HTTP; `bi-deploy`
   с fake docker — allowlist/offline/лимиты/откат; загрузчик решения с fastapi-заглушкой; контракт
   `Dockerfile.dbt` — база python:3.12-slim, закреплённые dbt-core/dbt-clickhouse, пользователь без
-  двусмысленных `||`/`&&`),
+  двусмысленных `||`/`&&`; порядок bootstrap Airflow migrate→sync-perm→users create и отказ sync-perm
+  на fake CLI),
   `lab/gen` — 23 теста без регрессии; `images.py` стенда находит все сторонние образа.
 - **Первый живой прогон A2 (neral_platform#9, 04.12)**: стенд создал ВМ, доставил код, поставил Docker — и
   остановился на первом же образе: `FROM ghcr.io/dbt-labs/dbt-core:1.8.4` не существует upstream
@@ -238,8 +243,20 @@ BI реализован как **FastAPI + React + TypeScript** в платфо�
   (`ps -a` + логи с маскировкой секретов) и destroy идут до переноса state, диагностика печатается
   в stdout теста → собираемый `out/task.log` (в run2 единственный лог остался на ВМ). Регрессия `--regression lab`
   дала код 4: каталога `tests/lab` нет в `main`, следующий запуск — без регрессии.
-- **Не проверено** (всё, что идёт в сценарии после `start`): запуск `airflow-init`/Airflow (причина
-  `exit 1` — по логу контейнера на следующем прогоне), `dbt debug` через compose run, `users.xml`
+- **Третий живой прогон A2 (04.12, `9814948`, диагностический)**: build/pull/check снова зелёные, `init` дошёл
+  до state, `start` дошёл до `compose up`: bi/caddy/postgres healthy, clickhouse running, `airflow-init`
+  — **exit 1**. Диагностика (`compose ps -a` + логи с маскировкой секретов) попала в собираемый `task.log`,
+  **причина установлена достоверно по логу контейнера**: `DB: postgresql+psycopg2://airflow:***@postgres/airflow`
+  → `Performing upgrade` → `Database migrating done!` → `No user yet created, use flask fab command to do it.`
+  → **`User is not a valid role. Valid roles are: [Admin, Public]`**. То есть миграция проходит, а падает
+  `airflow users create -r "$AIRFLOW_ROLE"` (`User`): `airflow db migrate` создаёт таблицы FAB, но не роли
+  (`create_db` — только Admin/Public), роли Viewer/User/Op в 2.9.3 создаёт `airflow sync-perm`. Тот же дефект
+  был причиной exit 1 в run2. Исправление — `airflow sync-perm` между migrate и users create (роль `User`
+  сохранена, до Admin не повышается) — **проверено только локально** (порядок и отказ sync-perm на fake CLI,
+  по первоисточникам тега 2.9.3); вживую не запускалось.
+- **Не проверено** (всё, что идёт в сценарии после `start`): запуск `airflow-init`/Airflow с `sync-perm` на
+  реальном образе 2.9.3 (создаёт ли роль `User` в реальной БД, проходит ли `users create -r User`, стартуют
+  ли webserver/scheduler), `dbt debug` через compose run, `users.xml`
   ClickHouse с `from_env` и загрузка raw, Caddyfile/basic-auth на оба порта, `loader_entry.py sql` против
   реального HTTP ClickHouse, `reset-raw`, restart, разделение секретов по реальным env контейнеров,
   `bi-deploy` на реальном Docker (права uid 10001 в именованных томах, `--network none` builder'а,
