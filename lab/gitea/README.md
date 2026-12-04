@@ -21,10 +21,11 @@ Source of truth по назначению: `lab/docs/architecture.md` (разд�
 | --- | --- |
 | `lab/scripts/gitea_api.py` | единственный клиент admin API Gitea (stdlib `urllib`), CLI `head` / `status` / `set-status` / `create-assignment` / `revoke` / `assignment-status` |
 | `lab/scripts/test_gitea_api.py` | unittest с подменённым транспортом/opener и stateful `FakeGitea`; `socket.create_connection` и `socket.connect` запрещены в каждом тесте |
-| `lab/gitea/compose.yaml`, `Caddyfile` | (блок 3) pinned Gitea 28.4.0-rootless + Caddy 2.10.2-alpine; публично только HTTPS 443, Gitea только `127.0.0.1:3000` |
-| `lab/gitea/setup.sh` | (блок 3) воспроизводимая установка на пустой ВМ `gitea`: docker, самоподписанный сертификат, `app.ini`, `compose up`, администратор и токен — один раз, без печати секретов |
-| `lab/gitea/backup.sh`, `restore.sh` | (блок 3) согласованный snapshot (stop → архив → start с trap) и восстановление только на пустой каталог |
-| `lab/gitea/test_setup_backup_restore.py` | (блок 3) stdlib-тесты конфигов и безопасных отказов на реальном bash с фейковым `docker`; socket запрещён |
+| `lab/gitea/compose.yaml`, `Caddyfile` | (блок 3) pinned Gitea 28.4.0-rootless + Caddy 2.10.2-alpine; публично только HTTPS 443 (catch-all `https://:443`), Gitea только `127.0.0.1:3000` |
+| `lab/gitea/setup.sh`, `lib.sh` | (блок 3) воспроизводимая установка на пустой ВМ `gitea`: docker, самоподписанный сертификат, `app.ini`, `compose up`, bootstrap администратора с intent; `lib.sh` — путь SQLite из реального `app.ini` + mount |
+| `lab/gitea/admin-creds.sh`, `rehost.sh` | (блок 3) адресное удаление временных admin-файлов с ВМ (`forget --yes`); явная перенастройка на новый host после restore |
+| `lab/gitea/backup.sh`, `restore.sh` | (блок 3) согласованный snapshot (stop → архив → start с trap, неудачный restart = rc 1) и восстановление только на пустой каталог (fail-closed) |
+| `lab/gitea/test_setup_backup_restore.py` | (блок 3) stdlib-тесты конфигов, bootstrap и безопасных отказов на реальном bash с фейковым `docker`; socket запрещён |
 | `e2e/stand/a2/a2.py` (`gitea-*`) | (блок 3) команды существующего клиента A2: `gitea-infra` / `gitea-create` / `gitea-wait` / `gitea-delete`; поведение `ctl-*` не меняется |
 | `e2e/tests/platform/e2e-stand-a2/test_gitea.py` | (блок 3) pytest на фиктивном API: правила группы, идентичность, отказы |
 
@@ -67,68 +68,100 @@ create-assignment (аккаунт, приватный repo из шаблона),
 
 ## Блок 3: установка, backup/restore, команды A2 (без облачного применения)
 
-### Установка (`setup.sh`)
+### Установка (`setup.sh`) — круг ревью 1
 
-Запуск — по паспорту `devops/servers/gitea/README.md` (ssh с машины разработки, скрипт аргументом `bash -c "$(cat)"`,
-вход — только окружение `GITEA_HOST`, `GITEA_ADMIN_USER`; секретов в argv нет). Порядок:
+Запуск — по паспорту `devops/servers/gitea/README.md` (ssh с машины разработки, скрипт аргументом `bash -c "$(cat)"`;
+в `/opt/gitea/` заранее лежат `compose.yaml`, `Caddyfile`, `lib.sh`). Вход — только окружение `GITEA_HOST`,
+`GITEA_ADMIN_USER`; секретов в argv нет. Порядок:
 
 1. Пакеты ВМ и Docker Engine 27.x из официального репозитория (как на lab-ctl, `apt-mark hold`).
 2. Каталоги `/opt/gitea/{data,config,certs,caddy}`; `data`/`config` принадлежат uid 1000 (rootless-образ).
 3. Самоподписанный сертификат ECDSA P-256, 10 лет, **SAN = `GITEA_HOST`** (IPv4 → `IP:`, иначе `DNS:`);
    `certs/gitea.key` 600. Тестовый этап: клиенты доверяют через `GITEA_CA_FILE`.
-4. `config/app.ini` рендерится **один раз** (600): SQLite, `ROOT_URL = https://$GITEA_HOST/`, отключены регистрация,
-   Actions, packages, webhooks, git hooks, SSH-сервер, LFS; `REQUIRE_SIGNIN_VIEW`, `INSTALL_LOCK`, случайные
-   `SECRET_KEY`/`INTERNAL_TOKEN`, `ENABLE_BASIC_AUTHENTICATION = true` (нужен `revoke` PAT). Повторный запуск
-   файл не трогает — потеря ключей = потеря сессий/2FA.
+4. `config/app.ini` рендерится **один раз** (600): SQLite `PATH = /var/lib/gitea/data/gitea.db`, `ROOT_URL = https://$GITEA_HOST/`,
+   отключены регистрация, Actions, packages, webhooks, git hooks, SSH-сервер, LFS; `REQUIRE_SIGNIN_VIEW`, `INSTALL_LOCK`,
+   случайные `SECRET_KEY`/`INTERNAL_TOKEN`, `ENABLE_BASIC_AUTHENTICATION = true` (нужен `revoke` PAT). Повторный
+   запуск файл не трогает — потеря ключей = потеря сессий/2FA.
 5. `docker compose pull && up -d`, ожидание `/api/healthz` на `127.0.0.1:3000`.
-6. Администратор — **один раз** (пока нет `/etc/gitea-secrets/admin-token`):
-   `gitea admin user create --admin --random-password --random-password-length 32 --must-change-password=false
-   --access-token --access-token-name lab-ctl --access-token-scopes all` (флаги — `cmd/admin_user_create.go` тега
-   v28.4.0; `--raw` и `--visibility` у этой команды **нет**). Пароль генерирует Gitea, stdout перехватывается в
-   переменные и пишется в `/etc/gitea-secrets/admin-password` и `admin-token` (root 600, каталог 700).
-   **Скрипт ничего не печатает.** Файл есть — пропуск; пользователь с тем же именем без файла — ошибка и STOP.
+6. **Bootstrap администратора** (см. ниже) — один раз, с намерением до вызова.
 
-Compose: Gitea публикует `127.0.0.1:3000` только на хосте, Caddy — `443:443`, `reverse_proxy gitea:3000`,
-`tls /certs/gitea.crt /certs/gitea.key`. Порты 22 и 3000 наружу не публикуются. Имя сайта в Caddyfile — только
-метка block (`auto_https off`, `admin off`), совпадение с `Host` не требуется.
+**Схема путей (важно для backup/restore).** compose монтирует `./data:/var/lib/gitea` и `./config:/etc/gitea`,
+поэтому SQLite на хосте — **`/opt/gitea/data/data/gitea.db`** (`[database] PATH` + mount), repositories —
+`data/data/gitea/repositories`, сессии — `data/data/sessions`, `app.ini` — `config/app.ini`. Скрипты не хардкодят
+этот путь: `lib.sh::gitea_db_host_path` читает `[database] PATH` из реального `app.ini` и подставляет mount из
+реального `compose.yaml`; при изменении mount backup/restore следуют за ним, а не за фиктивной схемой.
 
-**Перенос токена на lab-ctl.** Токен нужен только на lab-ctl (`LAB_CTL_GITEA_TOKEN_FILE`). Перенос — защищённым
-способом владелец→lab-ctl (scp по ключу, вне git, 600); скрипты его не копируют. `GITEA_CA_FILE` на lab-ctl —
-открытая часть `certs/gitea.crt`.
+**Маршрут Caddy.** `Caddyfile` — site `https://:443` (пустой host = catch-all, подтверждено по `caddyconfig/httpcaddyfile/addresses.go`
+Caddy 2.10.2: `https` + порт 443, пустой host), `tls` из `certs/`, `reverse_proxy gitea:3000`. Любой `Host`/IP —
+`GITEA_HOST` — попадает на маршрут; фиксированного `gitea.internal` больше нет, нового DNS нет.
 
-**Admin после restore.** `restore.sh` восстанавливает `app.ini` и SQLite — **пользователи и пароли сохраняются**;
-`/etc/gitea-secrets/*` в архив не входит. На новой машине токен перевыпускается оператором:
-`docker exec gitea gitea admin user generate-access-token --username <admin> --token-name lab-ctl --scopes all --raw`
-(stdout → файл 600, не на экран; имя токена `lab-ctl` уже занято в восстановленной БД — удалить старый через API
-или выбрать новое имя). Операторская процедура, не auto deploy.
+### Bootstrap администратора и его границы
+
+```
+docker exec gitea gitea --config /etc/gitea/app.ini admin user create --username "$GITEA_ADMIN_USER" \
+  --email gitea-admin@localhost --admin --random-password --random-password-length 32 --must-change-password=false \
+  --access-token --access-token-name lab-ctl --access-token-scopes all
+```
+
+- `--config` — глобальный флаг CLI (`cmd/main.go` v28.4.0: `PrepareSubcommandWithConfig` → `prepareWorkPathAndCustomConf`
+  читает `--config`), поэтому `GITEA_APP_INI`/entrypoint не предполагаются.
+- Флаги — `cmd/admin_user_create.go` тега v28.4.0 (`--raw` и `--visibility` у команды **нет**). Пароль генерирует Gitea
+  (`--random-password`), в argv его нет. stdout (по исходнику `cprintf` → `c.Writer`): `generated random password is '…'`
+  и `Access token was successfully created... <token>` — **формат подтверждён чтением исходника, не живым запуском**;
+  если реальный вывод отличается, bootstrap даёт STOP (ниже), ничего не ломая.
+- **Намерение до вызова:** `/etc/gitea-secrets/.admin-create.intent` пишется до `docker exec`. Успех → `admin-password`,
+  `admin-token` (root 600) и intent снят; CLI-ошибка или неожиданный stdout → intent сохранён, файлы не записаны.
+  Пока intent есть — повторный `setup.sh` **отказывает** (`STOP`) без вызова admin create: сверьте пользователя/токен
+  вручную (`docker exec gitea gitea --config /etc/gitea/app.ini admin user list`), intent снимает только оператор.
+  Автоповтора bootstrap нет.
+- **Секреты на ВМ — временные.** `setup.sh` их не печатает. Перенос на lab-ctl — защищённым способом (scp по ключу, 600,
+  `LAB_CTL_GITEA_TOKEN_FILE`), затем владелец удаляет временную копию: `admin-creds.sh status` / `admin-creds.sh forget --yes`
+  (удаляет ровно два файла, ничего не читая; intent не трогает). Пока файлы на ВМ, `setup.sh` напоминает об этом и
+  bootstrap не повторяет.
+- `GITEA_CA_FILE` на lab-ctl — открытая часть `certs/gitea.crt`.
 
 ### Backup и restore
 
 ```sh
 # на ВМ gitea (root/sudo)
-lab/gitea/backup.sh [имя]                 # -> /srv/gitea-backup/<имя>.tar.gz (600; каталог 700); stdout — путь
+lab/gitea/backup.sh [имя]                 # -> /srv/gitea-backup/<имя>.tar.gz (600; каталог 700); stdout — путь ТОЛЬКО при успехе
 lab/gitea/restore.sh /srv/gitea-backup/<имя>.tar.gz --yes    # только на пустой /opt/gitea
+lab/gitea/rehost.sh <новый host> --yes                       # после restore на ВМ с другим адресом
 ```
 
-Backup: `docker compose stop gitea caddy` → `PRAGMA quick_check` SQLite (readonly) → `tar data config certs` →
-`compose up` в `trap` (даже при ошибке; если контейнеры не работали — не запускает). Существующий архив не
-перезаписывается (имя `[A-Za-z0-9._-]`, без пути), архивы не удаляются, содержимое не логируется.
+Backup: `compose stop gitea caddy` (если работали) → `PRAGMA quick_check` SQLite по пути из `app.ini`+compose (readonly)
+→ `tar data config certs` (SQLite, repositories, сессии, `app.ini`, сертификат) → `compose up` в `trap`. При ошибке после
+stop контейнеры поднимаются обратно; **неудачный restart → rc 1 и отчёт, путь к архиву в stdout не публикуется**;
+неполный tmp-архив (только известный `$tmp`) удаляется, готовый архив сохраняется. Существующий архив не перезаписывается
+(имя `[A-Za-z0-9._-]`, без пути, без `..`), архивы не удаляются, содержимое не логируется.
 
-Restore — только на пустой `$GITEA_HOME` (нет `data`/`config`/`certs`/`caddy`, контейнеры `gitea`/`gitea-caddy`
-не запущены, `compose.yaml` и `Caddyfile` на месте) и с явным `--yes`. Отказ до действий: архив не regular file /
-symlink; нет `data/gitea.db`, `config/app.ini`, `certs/gitea.crt`, `certs/gitea.key`; путь с `..`/absolute или
-symlink в архиве; `quick_check` не ok. Распаковка во временный каталог → проверка → перенос → `compose up` → healthz.
-**Архив не удаляется.** `caddy_data` в backup не входит — не нужно.
+Restore — только на пустой `$GITEA_HOME` (нет `data`/`config`/`certs`/`caddy`; `$GITEA_HOME` и его путь — не symlink;
+`compose.yaml`, `Caddyfile`, `lib.sh` на месте) и с явным `--yes`. Отказ до действий: архив не regular file / symlink в его
+пути; `docker ps` недоступен или ошибся (**fail-closed**: нельзя доказать, что контейнеры не запущены) либо контейнеры
+`gitea`/`gitea-caddy` запущены; в архиве есть что-либо кроме regular files/directories (symlink, hardlink, спецфайл),
+путь с `..`/absolute, посторонние записи верхнего уровня; нет `config/app.ini`, `certs/gitea.*`, SQLite по пути из `app.ini`
+архива + mount целевого `compose.yaml`; `quick_check` ≠ ok. Распаковка во временный каталог → проверка → перенос → `compose up`
+→ healthz. **Архив не удаляется.** `caddy_data` в backup не входит — не нужно.
+
+**Что восстанавливается, а что нет.** БД (hashes паролей, PAT, в т.ч. токен lab-ctl), repositories, сессии, `app.ini`
+(ключи шифрования), сертификат. **Plaintext admin-пароля не восстанавливается и не хранится в архиве/`app.ini** — его там
+нет; он есть только на lab-ctl (вне git) и хранится отдельно от backup. `admin-password`/`admin-token` — временные
+файлы bootstrap, в архив не входят.
+
+**Restore на ВМ с другим адресом.** `ROOT_URL`/`DOMAIN`/SAN в архиве — старый host. Явная перенастройка:
+`rehost.sh <новый host> --yes` — правит в `app.ini` ровно `DOMAIN` и `ROOT_URL` (секреты и пути не трогает), перевыпускает
+сертификат с SAN = новый host, `compose up`, проверяет `https://<host>/api/healthz` с новым CA. Затем на lab-ctl обновить
+`GITEA_URL`/`GITEA_CA_FILE`. Ничего из секретов не печатается. Это операторская процедура, не auto deploy.
 
 ### Команды A2 (`e2e/stand/a2/a2.py gitea-*`)
 
-По образцу `ctl-*`, тот же API, без нового оркестратора; `ctl-*` и `lab-ctl` не меняются (общая `ensure_group`,
+По образцу `ctl-*`, тот же API, без нового оркестратора; поведение `ctl-*` и `lab-ctl` не меняется (общая `ensure_group`,
 `test_ctl.py` зелёный). Подробности — паспорт `devops/servers/gitea/README.md`.
 
 | Команда | Что делает |
 | --- | --- |
-| `gitea-infra` | группа `gitea`: найти/создать; ingress ровно `tcp 22 <GITEA_SSH_FROM>` (**только IPv4 /32**, иначе отказ до API) и `tcp 443 0.0.0.0/0`; лишние входящие снимаются; `e2e-ssh` и `lab-ctl` не трогает |
-| `gitea-create <state>` | заказать ВМ `gitea` (имя фиксировано, без `e2e-`): `m1.2small`, SSD 40, сеть `e2e-net`, группа `gitea`, ключ `GITEA_SSH_KEY` (по умолчанию тестовый `neral-e2e-test-vm`), комментарий `neral-gitea: постоянная ВМ Gitea, без срока`; `state/id` — сразу после ответа. Существующая ВМ `gitea` → отказ до создания |
+| `gitea-infra` | группа `gitea`: найти/создать; ingress ровно `tcp 22 <GITEA_SSH_FROM>` (**только IPv4 /32**, иначе отказ до API) и `tcp 443 0.0.0.0/0`; лишние входящие снимаются. **Принадлежность — только по описанию-маркеру `neral-gitea: …`:** группа `gitea` без маркера — чужая (STOP до мутаций, не правится); несколько таких групп — STOP (неоднозначно) |
+| `gitea-create <state>` | заказать ВМ `gitea` (имя фиксировано, без `e2e-`): `m1.2small`, SSD 40, сеть `e2e-net`, группа `gitea`, ключ `GITEA_SSH_KEY` (по умолчанию тестовый `neral-e2e-test-vm`), комментарий `neral-gitea: постоянная ВМ Gitea, без срока`. **Намерение `<state>/gitea-create.intent` пишется до `POST`, `state/id` — сразу после ответа, intent снимается после `PATCH`.** Повтор с тем же state без id (потерянный ответ/неизвестный результат) — отказ без единого запроса; intent снимает только оператор после сверки через `status`. Существующая ВМ `gitea` или `state/id` — отказ до создания |
 | `gitea-wait <state> <timeout_s>` | как `ctl-wait`: active/on + публичный адрес в `state/ip` |
 | `gitea-delete <state>` | только по `state/id` + имя `gitea` + комментарий принадлежности; без state / чужая / не найдена — отказ, ничего не удаляется |
 
@@ -136,28 +169,36 @@ symlink в архиве; `quick_check` не ok. Распаковка во вре
 
 ### Что проверено в блоке 3, а что нет
 
-**Проверено (fake evidence):** на реальном bash с фейковым `docker`/`curl`/`sqlite3`: compose/Caddy — pinned образы,
-Gitea только `127.0.0.1:3000`, публично только 443; `app.ini` (реальный heredoc `setup.sh`) — регистрация/Actions/
-webhooks/git hooks/SSH/LFS отключены, Basic включён, секреты случайные, файл 600; в исходнике `setup.sh` нет
-`--password`; backup — отказ без установки, на существующий архив, на путь в имени, `stop → архив → start`, архив 600/
-каталог 700, секрет из `app.ini` не попадает в stdout/stderr/лог, при ошибке после stop контейнеры запускаются (trap);
-restore — отказ без `--yes`, на непустой каталог (каталог и symlink), на запущенные контейнеры, на чужой архив, на
-`..`/symlink в архиве; успешный restore в пустой каталог сохраняет архив, ключ 600, data 700. A2 fake: группа `gitea`
-— ровно 22/32 + 443, CIDR ≠ /32 — отказ до API, повтор — только чтение, широкие/лишние правила снимаются,
-`e2e-ssh`/`lab-ctl` не трогаются, `ctl-*` через общий helper — правила прежние; `gitea-create` — тело запроса
-(тариф, SSD 40, группа, ключ), `state/id` до `PATCH`, отказ при существующем имени, потерянный ответ — ничего
-не записано; `gitea-delete` — только state id + имя + комментарий; `reap` не трогает `gitea`.
+**Проверено (fake evidence, круг 1):** на реальном bash с фейковым `docker`/`curl`/`sqlite3`/`openssl`: compose/Caddy — pinned
+образы, Gitea только `127.0.0.1:3000`, публично только 443; **маршрут — site `https://:443` без host** (парсинг site blocks
+Caddyfile, не grep 443); `lib.sh` выводит `data/data/gitea.db` из **реального** `app.ini` (heredoc `setup.sh`) + **реального**
+`compose.yaml`, следует за изменённым mount, чужой путь → rc 1; `app.ini` — hardening, случайные секреты, 600; bootstrap —
+`--config` в argv, intent до `docker exec`, секреты 600 и не в stdout/stderr/логе, intent снят, повтор — пропуск без вызова;
+CLI-ошибка/неожиданный stdout → intent сохранён, файлов нет, повтор → STOP без вызова; `admin-creds.sh forget` — только
+с --yes и ровно два файла, intent не трогает, status не печатает значений; backup — отказ до docker при отсутствии SQLite по
+пути из `app.ini`, отказ на существующий архив/путь/`..` в имени, stop→архив→up, архив 600/каталог 700, в архиве SQLite,
+repositories, сессии, `app.ini`, сертификат, ошибка после stop → tmp удалён, контейнеры подняты, rc 1 без пути; **неудачный
+restart → rc 1, stdout пуст, архив сохранён**; restore — отказ без `--yes` (ни docker, ни распаковки), на непустой каталог/
+symlink-каталог/symlink в пути home, **`docker ps` ошибка → fail-closed**, запущенные контейнеры, чужой архив, SQLite не по
+пути из `app.ini`, symlink/hardlink/посторонний верхний уровень; успешный restore сохраняет архив, ключ 600, data 700;
+`rehost.sh` меняет только `DOMAIN`/`ROOT_URL` (остальной `app.ini` побайтно равен), SAN = новый host, --yes обязателен.
+A2 fake: группа `gitea` — ровно 22/32 + 443, CIDR ≠ /32 — отказ до API, повтор только чтение, широкие/лишние правила снимаются,
+`e2e-ssh`/`lab-ctl` не трогаются, `ctl-*` через общий helper — правила прежние; **чужая одноимённая группа без маркера и
+дубликаты → STOP до мутаций**; `gitea-create` — тело запроса, intent до `POST`, `state/id` до `PATCH`, **потерянный ответ →
+intent сохранён, второй вызов — ни одного обращения к API**, успех снимает intent, повтор с id — отказ; `gitea-delete` —
+идентичность; `reap` не трогает `gitea`.
 
-**Смоделировано по официальным источникам (read-only, без запуска):** флаги `gitea admin user create` и формат
-stdout (`cprintf` → `c.Writer`: `generated random password is '…'`, `Access token was successfully created... <token>`),
-ключи `app.ini` (`custom/conf/app.example.ini`, `modules/setting/*.go`), rootless-образ (`Dockerfile.rootless`:
-`USER 1000`, `GITEA_APP_INI=/etc/gitea/app.ini`), наличие тегов `gitea/gitea:28.4.0-rootless` и `caddy:2.10.2-alpine`
-на Docker Hub (по digest amd64, без скачивания).
+**Смоделировано по официальным исходникам (read-only, без запуска):** `gitea admin user create` — флаги и stdout
+(`cmd/admin_user_create.go`, `cmd/helper.go` `cprintf` → `c.Writer`, v28.4.0); глобальный `--config` (`cmd/main.go`);
+ключи `app.ini` (`app.example.ini`, `modules/setting/*.go`); rootless `Dockerfile.rootless` (`USER 1000`,
+`GITEA_APP_INI=/etc/gitea/app.ini`); Caddy 2.10.2 — `:443`/`https://:443` catch-all (`caddyconfig/httpcaddyfile/addresses.go`,
+`modules/caddyhttp/autohttps.go`); наличие тегов `gitea/gitea:28.4.0-rootless`, `caddy:2.10.2-alpine` на Docker Hub.
 
-**Не проверено:** реальный запуск `setup.sh` на ВМ (apt/docker, `compose pull`, entrypoint rootless с нашим
-`app.ini`, права bind-mount, healthz), реальный stdout `gitea admin user create` и `docker exec gitea gitea …`;
-TLS с `GITEA_CA_FILE`; реальные backup/restore на контейнерах; группа `gitea` в реальном API A2. pytest локально
-не установлен — `test_gitea.py`/`test_ctl.py` прогнаны одноразовым mini-раннером (monkeypatch/tmp_path/raises).
+**Не проверено:** реальный запуск `setup.sh` на ВМ (apt/docker, `compose pull`, entrypoint rootless, права bind-mount,
+healthz), **реальный stdout `gitea admin user create` и работа `docker exec gitea gitea --config …`** (формат — только по
+исходнику; при расхождении bootstrap даёт STOP, но это не доказательство), **реальная маршрутизация Caddy `https://:443`**;
+TLS + `GITEA_CA_FILE`; реальные backup/restore/rehost на контейнерах; группа `gitea` и create в реальном API A2. pytest
+локально не установлен — `test_gitea.py`/`test_ctl.py` прогнаны одноразовым mini-раннером (monkeypatch/tmp_path/raises).
 
 Всё это закрывается облачной приёмкой в A2 (следующий блок #12). До этой приёмки C2 и ISO-05 не считаются принятыми.
 

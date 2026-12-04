@@ -21,17 +21,19 @@ Git SSH **выключен** (`DISABLE_SSH`): кандидаты работаю�
 - Облако A2, проект `Neral_test`, сеть `e2e-net` (общая с тестовыми ВМ стенда и lab-ctl), тариф **`m1.2small`**
   (2 vCPU / 4 ГБ), Ubuntu 24.04, **SSD 40 ГБ**, публичный адрес, вход только по ключу. Имя **`gitea`** — без префикса
   `e2e-`: `stand.sh reap` удаляет только `e2e-…` и безымянные. Комментарий ВМ `neral-gitea: постоянная ВМ Gitea, без срока` —
-  по нему `gitea-delete` подтверждает принадлежность.
+  по нему `gitea-delete` подтверждает принадлежность. `gitea-create` пишет намерение `<state>/gitea-create.intent` до запроса.
 - Группа безопасности **`gitea`** (своя, не `e2e-ssh` и не `lab-ctl`): ingress tcp 22 — только с адреса владельца
   (**ровно /32**, `GITEA_SSH_FROM`), tcp 443 — от всех; больше ничего ingress, лишние правила снимаются повторным
-  `gitea-infra`. Egress — всё (образы Docker Hub, обновления).
+  `gitea-infra`. **Принадлежность группы — только по описанию-маркеру `neral-gitea: …`**: группа `gitea` без маркера — чужая
+  (STOP, не правится), несколько — STOP. Egress — всё (образы Docker Hub, обновления).
 - ПО: Docker Engine 27.x + compose plugin (как lab-ctl, hold), `gitea/gitea:28.4.0-rootless`, `caddy:2.10.2-alpine`,
   SQLite (`/opt/gitea/data/gitea.db`), самоподписанный сертификат (SAN = `GITEA_HOST`), каталоги
   `/opt/gitea/{data,config,certs,caddy}`, секреты `/etc/gitea-secrets/{admin-password,admin-token}` (root 600),
   backup `/srv/gitea-backup` (700).
-- Адрес: `ROOT_URL` и SAN сертификата завязаны на `GITEA_HOST` — при смене адреса ВМ сертификат перевыпускается
-  удалением `certs/gitea.*` и повторным `setup.sh`, а в `app.ini` правятся `DOMAIN`/`ROOT_URL` вручную (файл рендерится
-  один раз). Адрес постоянный на время эпика — как у lab-ctl.
+- Адрес: `ROOT_URL` и SAN сертификата завязаны на `GITEA_HOST`; при смене адреса — явный `rehost.sh <новый host> --yes`
+  (`DOMAIN`/`ROOT_URL` + новый сертификат, `app.ini` иначе не рендерится повторно). Адрес постоянный на время эпика — как у lab-ctl.
+- Секреты `/etc/gitea-secrets/{admin-password,admin-token}` — **временные** файлы bootstrap (root 600): после переноса на
+  lab-ctl удаляются `admin-creds.sh forget --yes`; `.admin-create.intent` — маркер неподтверждённого bootstrap (снимает оператор).
 
 ## Цена (ориентир, НЕ измеренная цена Gitea)
 
@@ -66,11 +68,23 @@ python3 -I stand/a2/a2.py gitea-create "$state"           # заказать В�
 python3 -I stand/a2/a2.py gitea-wait "$state" 600         # ждать active/on и публичный адрес; адрес — в $state/ip
 ```
 
-Далее — установка (`lab/gitea/setup.sh`), скрипт и конфиги передаются на ВМ по ssh (тот же приём, что lab-ctl):
-`compose.yaml`, `Caddyfile` и `setup.sh` — в `/opt/gitea/` (`sudo install -m 644 … /opt/gitea/`), затем `setup.sh`
-аргументом, не `bash -s` (иначе apt-get съедает stdin). Точная последовательность команд — `lab/gitea/README.md`,
-«Установка». `GITEA_HOST` — адрес из `$state/ip` (или DNS-имя, если владелец его направит; новых DNS/SA/keys нет).
-После установки: перенести токен на lab-ctl, `GITEA_CA_FILE` — `certs/gitea.crt`, проверка `gitea_api.py status`.
+Далее — установка (`lab/gitea/setup.sh`). На ВМ в `/opt/gitea/` заранее кладутся `compose.yaml`, `Caddyfile`, `lib.sh`
+и все `*.sh` из `lab/gitea/` (`sudo install -m 644 … /opt/gitea/` для конфигов, `-m 755` для скриптов; они нужны и для
+backup/restore/rehost), затем `setup.sh` аргументом, не `bash -s` (иначе apt-get съедает stdin):
+
+```bash
+ssh -i "$KEYS_DIR/$GITEA_KEY_FILE" e2e@<адрес ВМ> \
+  'sudo GITEA_HOST=<адрес ВМ или имя> GITEA_ADMIN_USER=<логин> bash -c "$(cat)"' < lab/gitea/setup.sh
+```
+
+`GITEA_HOST` — адрес из `$state/ip` (или DNS-имя владельца; новых DNS/SA/keys нет). Схема путей, bootstrap администратора
+(intent, `--config`, временные секреты → lab-ctl → `admin-creds.sh forget --yes`), backup/restore/rehost — `lab/gitea/README.md`,
+«Блок 3». После установки: перенести токен на lab-ctl (scp, 600), `GITEA_CA_FILE` = `certs/gitea.crt`, проверить
+`gitea_api.py status`, удалить временную копию с ВМ.
+
+Повтор при потерянном ответе `gitea-create`: если `state/id` не появился, intent `<state>/gitea-create.intent` остаётся,
+второй вызов отказывает без запроса. Сверка: `python3 -I stand/a2/a2.py status` (есть ли ВМ `gitea`) с владельцем;
+intent снимает только оператор вручную.
 
 Удаление — `python3 -I stand/a2/a2.py gitea-delete "$state"` (с адресом и дисками), только по решению владельца
 в конце эпика; команда работает только по `state/id` + имя + комментарий, поиск по имени не делает. Перед удалением —
@@ -91,28 +105,34 @@ python3 -I stand/a2/a2.py gitea-wait "$state" 600         # ждать active/on
 
 ```bash
 # на ВМ gitea (root/sudo), вручную или cron владельца; каталог 700, архивы 600, ничего не удаляется
-/opt/gitea/backup.sh nightly
+/opt/gitea/backup.sh nightly                      # stdout — путь, ТОЛЬКО если restart подтверждён
 # вынос на машину разработки (вне git)
 scp -i "$KEYS_DIR/$GITEA_KEY_FILE" -r e2e@<адрес gitea>:/srv/gitea-backup/ "$KEYS_DIR"/gitea-backup/
-# восстановление — ТОЛЬКО на пустую машину: compose.yaml/Caddyfile на месте, $GITEA_HOME пуст, --yes
+# восстановление — ТОЛЬКО на пустую машину: compose.yaml/Caddyfile/lib.sh на месте, $GITEA_HOME пуст, --yes
 /opt/gitea/restore.sh /srv/gitea-backup/nightly.tar.gz --yes
+/opt/gitea/rehost.sh <новый адрес ВМ> --yes      # если адрес изменился: DOMAIN/ROOT_URL/сертификат
 ```
 
-Backup — согласованный: `compose stop` → `quick_check` SQLite → архив `data config certs` → `compose up` (trap).
-Restore отказывает на непустом каталоге, запущенных контейнерах, чужом/повреждённом архиве; архив не удаляется.
-Admin credentials сохраняются (БД + `app.ini`), токен lab-ctl — перевыпуск оператором (`lab/gitea/README.md`).
-Сборка заново с нуля = `gitea-create` → `setup.sh` → `restore.sh`; либо новая установка без данных.
+Backup — согласованный: `compose stop` → `quick_check` SQLite (путь из реального `app.ini` + mount compose) → архив
+`data config certs` (БД, repositories, сессии, `app.ini`, сертификат) → `compose up` (trap). Неудачный restart — rc 1,
+путь к архиву не публикуется. Restore отказывает на непустом каталоге/symlink, при ошибке `docker ps` (fail-closed),
+запущенных контейнерах, чужом архиве, symlink/hardlink/спецфайлах; архив не удаляется. **Plaintext admin-пароля в архиве
+нет** — он на lab-ctl (вне git) и хранится отдельно; PAT lab-ctl восстанавливается с БД. Временные admin-файлы bootstrap
+на ВМ удаляются после переноса (`admin-creds.sh forget --yes`).
+
+Сборка заново с нуля = `gitea-create` → `setup.sh` → `restore.sh` → (если нужен) `rehost.sh`; либо новая установка без данных.
 
 ## Проверки
 
-**Проверено (локально, блок 3, 2026-12-04, SHA `b646633`+):** 87 unittest `test_gitea_api.py` OK; 15 stdlib-тестов
-`lab/gitea/test_setup_backup_restore.py` (конфиги, безопасные отказы backup/restore на реальном bash с фейковым
-docker); 9 fake-тестов `e2e-stand-a2/test_gitea.py` + 6 `test_ctl.py` (регрессия `ctl-*` через общий helper);
-`bash -n` всех shell; `git diff --check` чистый.
+**Проверено (локально, блок 3 круг ревью 1):** 87 unittest `test_gitea_api.py` OK; 23 stdlib-теста
+`lab/gitea/test_setup_backup_restore.py` (реальный bash, фейковый docker/curl/sqlite3/openssl): маршрут Caddy catch-all,
+путь SQLite из реального `app.ini`+mount, bootstrap (intent/`--config`/STOP/секреты не в выводе), backup (restart failure
+= rc 1, tmp удаляется), restore (fail-closed `docker ps`, чужой/битый архив, hardlink/спецфайлы), `admin-creds.sh`,
+`rehost.sh`; 15 fake-тестов `e2e-stand-a2/test_gitea.py` + 6 `test_ctl.py` (регрессия `ctl-*`); `bash -n`; `git diff --check`.
 
-**Не проверено:** всё облачное — создание ВМ и группы через реальный API A2, `setup.sh` на ВМ (apt/docker/pull/
-entrypoint/healthz), реальный stdout `gitea admin user create`, TLS, backup/restore на контейнерах, цена по счёту.
-Закрывается следующим блоком #12 после ревью.
+**Не проверено:** всё облачное — создание ВМ и группы через реальный API A2, `setup.sh` на ВМ (apt/docker/pull/entrypoint/
+healthz), реальный stdout `gitea admin user create`, реальная маршрутизация Caddy, TLS, backup/restore/rehost на контейнерах,
+цена по счёту. Закрывается следующим блоком #12 после ревью.
 
 ## Источники
 
