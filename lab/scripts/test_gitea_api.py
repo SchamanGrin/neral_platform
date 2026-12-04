@@ -1137,6 +1137,22 @@ class SecureStateTest(StateDirCase):
         self.assertEqual(os.listdir(base), [])
         self.assertEqual(fake.requests, [])
 
+    def test_load_from_existing_0755_directory_is_refused(self):
+        wide = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, wide)
+        os.chmod(wide, 0o755)
+        client = make_client(FakeGitea())
+        with self.assertRaises(gitea_api.GiteaError):
+            client._load_state("hw-01", wide)
+        self.assertEqual(oct(os.lstat(wide).st_mode & 0o777), "0o755")
+
+    def test_load_from_missing_directory_is_no_state(self):
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base)
+        client = make_client(FakeGitea())
+        self.assertIsNone(client._load_state("hw-01", os.path.join(base, "absent")))
+        self.assertEqual(os.listdir(base), [])
+
     def test_relative_state_dir_is_refused(self):
         fake = FakeGitea()
         client = make_client(fake)
