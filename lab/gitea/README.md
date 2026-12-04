@@ -31,10 +31,12 @@ base `c6657b538ba68b2ae6e625dd935138911217ba28`; ведущий openai-codex/gpt
 отклонение небезопасных `assignment_id`/`sha`/`state` до запроса; отсутствие токена в stdout/stderr
 и в URL. Транспорт подменён, реального Gitea в тестах нет.
 
-**Проверено (fake evidence, блок 2):** `create-assignment` — org/кандидат/приватный repo/шаблон/collaborator
-по устойчивым именам, идемпотентный повтор (нет повторных POST содержимого), потерянный ответ
-создания reconciled по имени, отказ на чужом/публичном/заблокированном пользователе, чужом или
-неприватном repo, отсутствие admin у кандидата, запрет unsafe-путей шаблона; `revoke` — блокировка
+**Проверено (fake evidence, блок 2 + круг 1):** `create-assignment` — намерение записано до мутаций,
+пароль сохранён в state `0600` и не выводится, server IDs сверяются; повтор после `ready` не обращается
+к contents и не трогает кандидатские изменения; изменённый локальный шаблон и изменённый файл при частичной
+инициализации → `409` без записи; потерянный ответ create пользователя восстанавливается проверкой
+пароля, потерянный ответ create repo → `OwnershipError`; совпадающие имена без state → отказ до мутаций;
+`revoke` без state / с другим user_id / для admin → отказ до запроса; блокировка
 → удаление PAT через Basic → удаление SSH-ключей, повтор, пагинация, fail-closed при отсутствии/ошибке
 Basic, отказ трогать admin/чужого; secret-и не попадают в URL/stdout/stderr; cookie-сессия честно
 описана как «заблокирована», а не «удалена».
@@ -61,6 +63,7 @@ create-assignment (аккаунт, приватный repo из шаблона),
 | `GITEA_URL` | только `https://<host>[:<port>]` (порт 1–65535); path (кроме `/`), userinfo, query, fragment и malformed URL отклоняются до запроса |
 | `GITEA_ADMIN_TOKEN` | admin-токен; уходит только в header `Authorization: token …` |
 | `GITEA_CA_FILE` | необязательно: PEM-файл CA для самоподписанного TLS тестового этапа |
+| `GITEA_STATE_DIR` | каталог защищённого state назначений (создаётся `0700`, файлы `<assignment_id>.json` `0600`, атомарная замена), вне git. Хранит реквизиты кандидата и доказательство владения. Значения не печатаются |
 | `GITEA_ADMIN_USERNAME` / `GITEA_ADMIN_PASSWORD` | логин/пароль **существующего** администратора Gitea; нужны только `revoke` для удаления personal access tokens (`/users/{u}/tokens` принимает только Basic auth). Задаются вместе, только из защищённого окружения lab-ctl. Без них `revoke` блокирует аккаунт и завершается с ошибкой «revoke is incomplete» (rc 1), полный успех не сообщается |
 
 Тесты (без сети — socket.connect/create_connection замоканы на падение, артефактов и секретов):
@@ -84,6 +87,36 @@ python3 -B lab/scripts/gitea_api.py assignment-status <assignment_id>
 `--template-dir` — доверенный локальный каталог (в будущем — распакованный на точном ref шаблон B3,
 в тестах — синтетический fixture). Каталог только читается в память: `.git` и symlink пропускаются,
 ничего не исполняется и не импортируется; лимиты — 1 МиБ на файл, 20 МиБ и 2000 файлов на шаблон.
+
+### Защищённый state назначения и реквизиты кандидата
+
+Реквизиты кандидата (login `cand-<id>` и пароль) **сохраняются** в `GITEA_STATE_DIR/<assignment_id>.json`
+и выдаются кандидату штатной защищённой выдачей lab-ctl — CLI их не печатает, в argv и выводе их нет.
+Файл содержит: `phase` (`planned` → `ready` / `revoked`), `password`, `template` (sha256 каждого файла
+исходного шаблона), `user_id`, `repo_id`.
+
+Порядок `create-assignment`:
+1. **До любых мутаций** — запись `planned`: запланированный случайный пароль и sha256 исходного шаблона.
+2. Сверка существующих объектов ДО мутаций. Совпадение имени `cand-*`/`assignments/*` **не доказывает владение**:
+   - пользователь существует, а `user_id` в state нет (типично после потерянного ответа `POST /admin/users`) —
+     единственная проверка: аккаунт принимает запланированный нами пароль (Basic auth от имени кандидата).
+     Принял — сохраняем его `id` и продолжаем; нет — `OwnershipError`, ничего не мутируем;
+   - repo существует, а `repo_id` в state нет — `OwnershipError` (неоднозначный create после потерянного
+     ответа `POST /orgs/.../repos`): STOP для ручного разбора, без присвоения и удаления;
+   - admin-аккаунт или публичный/чужой пользователь — отказ.
+3. Создание (org → пользователь → приватный repo с `auto_init:false` — первый коммит contents API создаёт `main`).
+   Server `id` сохраняются в state сразу после ответа; повторно они сверяются с ответом.
+4. Доставка шаблона — только пока `phase != ready`. Уже существующий файл возобновляется только при точном
+   совпадении с исходным шаблоном (по sha256 из state); изменён кем-то — `409`, STOP без записи.
+5. Write-доступ, `phase = ready`.
+
+**Повтор завершённого (`ready`) create не доставляет шаблон заново** — ни GET, ни PUT/POST contents,
+кандидатская работа не затрагивается; меняется только collaborator (идемпотентно). Изменённый локальный
+шаблон после планирования — `409` без записи (намерение не переписывается). Пароль существующего
+кандидата повторным create **не меняется**. `create-assignment` для revoked — `409`.
+
+`revoke` требует доказательства владения: state есть, `user_id` совпадает с сервером, пользователь не admin.
+Иначе `OwnershipError` до единого запроса — чужой `cand-*` не блокируется и его PAT/ключи не удаляются.
 
 ## Контракт операций
 
@@ -115,7 +148,7 @@ Gitea хранит **историю** статусов коммита: кажд�
 | --- | --- | --- |
 | org | `GET/POST /api/v1/orgs[/{org}]`, visibility `private` | `routers/api/v1/api.go` (`/orgs`), `routers/api/v1/org/org.go` `Create` |
 | кандидат | `POST /api/v1/admin/users` (`username`, `email`, `password`, `admin:false`, `visibility:private`, `must_change_password:false`) | `routers/api/v1/admin/user.go` `CreateUser` |
-| приватный repo | `POST /api/v1/orgs/assignments/repos` (`private:true`, `auto_init:true`, `default_branch:main`) | `routers/api/v1/org/org.go`, `modules/structs/repo.go` `CreateRepoOption` |
+| приватный repo | `POST /api/v1/orgs/assignments/repos` (`private:true`, `auto_init:false`, `default_branch:main`; пустой repo — `services/repository/files/update.go` разрешает отсутствующую ветку при `repo.IsEmpty`) | `routers/api/v1/org/org.go`, `modules/structs/repo.go` `CreateRepoOption` |
 | шаблон → main | `GET/POST/PUT /api/v1/repos/assignments/<id>/contents/<path>` (base64, `sha` при update) | `routers/api/v1/repo/file.go` `CreateFile`/`UpdateFile` |
 | write только свой repo | `PUT /repos/assignments/<id>/collaborators/<user>` (`{"permission":"write"}`) + подтверждение `GET …/permission` | `routers/api/v1/repo/collaborators.go` `AddOrUpdateCollaborator` |
 | блокировка | `PATCH /api/v1/admin/users/<u>` `{"prohibit_login": true}` + подтверждение `GET /api/v1/users/<u>` | `admin/user.go` `EditUser`, `routers/common/auth.go` `CheckSignedInUser` |
@@ -155,7 +188,9 @@ repo `assignments/<assignment_id>`, поэтому повтор после по�
 - Токен читается только из окружения, уходит только в header, не попадает в URL, argv и вывод.
 - Basic-заголовок строится только для `/users/<u>/tokens` (и их DELETE); на остальных запросах — admin token.
   Заголовки `Authorization` не смешиваются; Basic-пары в URL, argv и выводе нет.
-- Пароль кандидата генерируется случайно (`secrets.token_urlsafe(32)`), не сохраняется и не печатается.
+- Пароль кандидата генерируется случайно (`secrets.token_urlsafe(32)`), сохраняется только в state-файле
+(`0600`) и не печатается. Basic-заголовок строится: для `/users/<u>/tokens` — администратора (revoke),
+для `/users/<u>` — один раз кандидата с запланированным паролем (только проверка владения).
   Сообщения об ошибках не включают тело ответа, URL с userinfo и текст transport-исключений;
   `__cause__` подавлен, traceback не печатается.
 - Один запрос — ограниченный timeout (по умолчанию 10 с, `--timeout`), без retry.
@@ -176,3 +211,10 @@ repo `assignments/<assignment_id>`, поэтому повтор после по�
   Если он выключен, `revoke` сообщает partial.
 - Совпадение fake с реальным Gitea проверено только по исходникам; живой приёмки не было.
 - Compose, provisioning и облако в этом блоке не затрагивались.
+
+## Круг ревью 1: дефект старого теста
+
+`test_repeat_is_idempotent` разрешал повторный create обновлять изменённый локальный шаблон (ожидал `PUT`).
+Это был дефект теста: он закреплял разрушительное поведение — повторный create перезаписывал бы и
+кандидатские изменения. Ожидаемое поведение изменено по ревью (повтор не доставляет шаблон), тест заменён на
+`test_repeat_after_ready_does_not_touch_template` и `test_repeat_with_changed_local_template_is_refused`.
