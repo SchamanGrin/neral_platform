@@ -1,44 +1,59 @@
-# Платформенный образ BI ВМ задания (B2, ADR-014): FastAPI API + собранный нейтральный фронтенд
-# (React + TypeScript, Vite). Это инфраструктура визуализации, не решение кейса: единственная страница —
-# технический пример «подключение к ClickHouse работает» (SELECT 1), без витрин и дашборда.
+# Платформенные образы BI ВМ задания (B2, ADR-014): FastAPI API + React/TypeScript frontend (Vite).
+# Это инфраструктура визуализации, не решение кейса: встроенный пример — техническая страница «подключение
+# к ClickHouse работает» (SELECT 1), без витрин и дашборда.
 #
-# СБОРКА — ТОЛЬКО на стенде/ВМ задания (рецепт e2e/stand/a2/recipes/lab.sh, шаг build), на машине
-# владельца — запрещено. Все npm/pip зависимости — фиксированные версии, ставятся здесь; при деплое и в
-# рантайме установок и сети нет (ADR-026). Контейнер работает от непривилегированного пользователя bi.
+# Два target (собираются рецептом e2e/stand/a2/recipes/lab.sh, шаг build, ИЗ lab/):
+#   builder — node + предустановленные фиксированные зависимости платформы (npm ci по lockfile). Им
+#             offline-собирается frontend решения (lab.sh bi-deploy: docker run --network none, исходники
+#             только по allowlist, без package.json/vite config/lifecycle-скриптов решения).
+#   runtime — python + FastAPI: исполняет API решения (фиксированный модуль api/main.py) и отдаёт собранный frontend.
+# Оба работают от непривилегированного пользователя bi (uid/gid 10001 — фиксирован, с ним согласованы
+# права томов в lab.sh bi-deploy и compose). СБОРКА ОБРАЗОВ — ТОЛЬКО на стенде/ВМ задания, на машине
+# владельца запрещена; при деплое и в рантайме установок и сети нет (ADR-026).
 #
-# КОНТЕКСТ СБОРКИ — каталог lab/ (так строятся и остальные платформенные образы: recipes/lab.sh build
-# выполняет `docker build -f runtime/bi/Dockerfile .` из lab/). Поэтому пути COPY начинаются с runtime/bi/;
-# тест test_runtime проверяет, что каждый COPY-источник реально существует относительно lab/.
+# КОНТЕКСТ СБОРКИ — каталог lab/ (`docker build -f runtime/bi/Dockerfile .` из lab/), пути COPY начинаются
+# с runtime/bi/; тест test_runtime проверяет существование каждого источника относительно lab/.
 #
 # Lockfile — копия demo/web/frontend/package-lock.json (v3, integrity у всех 147 пакетов; без сети сократить
 # его нельзя — integrity выдумывать нельзя), поэтому maplibre-gl/supercluster тоже установятся, но фронтенд
-# BI их не импортирует и в сборку они не попадут.
-#
-# Кандидатский фронтенд — ОТДЕЛЬНЫЙ НЕЗАВЕРШЁННЫЙ БЛОК: в финальном stage нет ни node, ни node_modules
-# (остаются только в stage frontend), т.е. offline-сборки «внутри этого образа» сейчас НЕ существует.
-# Когда блок будет делаться — потребуется отдельный builder-образ с предустановленными зависимостями;
-# запрет установок и network при деплое (ADR-026) и неисполнение кандидатского кода на Trusted сохраняются.
-FROM node:22-alpine AS frontend
-WORKDIR /build
+# BI их не импортирует и в сборку не попадут.
+FROM node:22-alpine AS builder
+ENV NODE_ENV=production
+WORKDIR /platform
+# платформенный конфиг сборки: tsc + vite (без конфига решения); node_modules — только здесь, при сборке образа
 COPY runtime/bi/frontend/package.json runtime/bi/frontend/package-lock.json ./
 # npm ci ставит ровно lockfile (integrity проверяется); это доверенный платформенный образ, lifecycle-скрипты
 # зависимостей (esbuild postinstall-проверка бинарника) нужны для корректной сборки
 RUN npm ci --no-audit --no-fund
-COPY runtime/bi/frontend/ ./
-RUN npm run build
+COPY runtime/bi/build/ /platform/build/
+COPY runtime/bi/build.sh /platform/build.sh
+RUN chmod 755 /platform/build.sh \
+    && addgroup -g 10001 -S bi && adduser -u 10001 -S -G bi -h /work -s /sbin/nologin bi \
+    && mkdir -p /work /out && chown bi:bi /work /out
+# нейтральный пример платформы собирается тем же build.sh, что и решение (здесь — от root, при сборке образа;
+# его статика переходит в runtime как default). /work очищается: решение монтируется сюда при bi-deploy.
+COPY runtime/bi/frontend/src/ /work/src/
+COPY runtime/bi/frontend/index.html /work/index.html
+RUN /platform/build.sh && rm -rf /work/src /work/index.html && chown bi:bi /work /out
+USER bi
+WORKDIR /work
+ENTRYPOINT ["/platform/build.sh"]
 
-FROM python:3.12-slim
+FROM python:3.12-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    BI_STATIC_DIR=/app/static \
+    BI_STATIC_DIR=/solution/static \
+    BI_FALLBACK_STATIC_DIR=/app/static \
+    BI_SOLUTION_DIR=/solution \
     BI_HOST=0.0.0.0 \
     BI_PORT=8090
 WORKDIR /app
 COPY runtime/bi/requirements.txt requirements.txt
 RUN python -m pip install --no-cache-dir -r requirements.txt \
-    && groupadd --system bi && useradd --system --gid bi --home-dir /app bi
+    && groupadd --gid 10001 bi && useradd --system --gid bi --uid 10001 --home-dir /app bi
 COPY --chown=bi:bi runtime/bi/api/ api/
-COPY --from=frontend --chown=bi:bi /build/dist/ static/
+# нейтральный пример — статика в образе; она же fallback, пока в томе решения нет static/ (до первого bi-deploy)
+COPY --from=builder --chown=bi:bi /out/ /app/static/
 USER bi
 EXPOSE 8090
 HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \

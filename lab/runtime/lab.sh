@@ -9,6 +9,10 @@
 #   lab.sh dbt -- <args>        запустить dbt в контейнере платформы (профиль /platform)
 #   lab.sh sql "<SQL>"          выполнить SQL через HTTP ClickHouse от пользователя candidate (технический пример;
 #                               одноразовый контейнер образа загрузчика, SQL по stdin, пароль только из env)
+#   lab.sh bi-deploy <dir>       платформенный деплой решения BI из подготовленного каталога: api/ и frontend/src
+#                               копируются по allowlist (без package.json/конфигов/symlink), frontend собирается
+#                               OFFLINE в контейнере neral-lab/bi-builder (--network none, uid 10001, лимиты),
+#                               успешный билд атомарно переключает API+frontend; ошибка — прежний результат работает
 #   lab.sh status               состояние сервисов без секретов
 #   lab.sh stop | restart       остановить / перезапустить стек (данные в томах сохраняются)
 #   lab.sh destroy --yes        удалить контейнеры, тома и state — необратимо, только с --yes
@@ -38,6 +42,9 @@ umask 077
 # образ загрузчика — тот же тег, что в .env.example (оттуда его читает рецепт стенда на шаге build);
 # LAB_LOADER_IMAGE позволяет переопределить без правки файлов
 LOADER_IMAGE=${LAB_LOADER_IMAGE:-$(sed -n 's/^LOADER_IMAGE=//p' "$HERE/.env.example")}
+# образ offline-builder'а frontend BI — тот же тег, что BI_IMAGE в .env.example (рецепт build собирает --target builder)
+BI_BUILDER_IMAGE=${LAB_BI_BUILDER_IMAGE:-$(sed -n 's/^BI_BUILDER_IMAGE=//p' "$HERE/.env.example")}
+BI_UID=10001  # фиксированный uid пользователя bi в образах bi/bi-builder (Dockerfile); с ним согласованы права томов
 
 # 7 raw-таблиц контракта (единый источник — lab/gen/schema.py; здесь только для предупреждения)
 RAW_TABLES="raw_customer raw_product raw_order raw_order_item raw_payment raw_refund raw_ad_spend"
@@ -231,6 +238,120 @@ cmd_sql() {
     2>&1 | mask | tee -a "$LOG"
 }
 
+# --- bi-deploy: платформенный деплой решения BI (offline builder, allowlist) ---
+# Подготовленный каталог решения (вне git, его собирает lab-ctl из репозитория задания — C1/C3, здесь только путь).
+# Из него в state/bi/releases/<ts> копируются ТОЛЬКО разрешённые обычные файлы:
+#   api/main.py, api/**/*.py (не считая __pycache__), frontend/src/**, frontend/index.html, frontend/public/**
+# Всё остальное (package.json, vite/tsconfig, Dockerfile, tests, .env, symlink, fifo/socket, dirs like node_modules)
+# — отказ: деплой не начинается, прежний результат не тронут. Хост ничего из решения не исполняет.
+BI_API_FILES=(main.py)
+bi_allowed_rel() {  # $1 — путь относительно корня решения (без ./), вычислен по realpath; выводит ok/причину отказа
+  local rel=$1
+  case $rel in
+    api/main.py | api/*.py | frontend/index.html | frontend/src/* | frontend/src/*/* | frontend/src/*/*/* \
+      | frontend/src/*/*/*/* | frontend/public/* | frontend/public/*/* | frontend/public/*/*/* | frontend/public/*/*/*/*)
+      ;;
+    *) printf 'не в allowlist: %s\n' "$rel"; return 1 ;;
+  esac
+  case $rel in *node_modules* | *__pycache__* | */.env | */.env.* | */.git/*) printf 'запрещённый путь: %s\n' "$rel"; return 1 ;; esac
+  return 0
+}
+cmd_bi_deploy() {
+  need_state
+  local src=${1:-}
+  [[ -n $src ]] || die "укажите каталог решения, например: lab.sh bi-deploy /srv/task/solution-bi"
+  [[ -d $src ]] || die "нет каталога решения: $src"
+  src=$(cd "$src" && pwd -P)
+  [[ -f $src/api/main.py ]] || die "в решении нет api/main.py — деплой не начинается"
+  # 1. проверка allowlist по ВСЕМУ дереву: любой посторонний файл — отказ ДО копирования (ничего не трогаем)
+  local rel files=() bad=0
+  while IFS= read -r -d '' f; do
+    rel=${f#"$src"/}
+    if [[ -L $f || ! -f $f ]]; then
+      if [[ -d $f ]]; then continue; fi
+      say "отказ: не обычный файл: $rel"; bad=1; continue
+    fi
+    if ! bi_allowed_rel "$rel" >/dev/null; then
+      if [[ $rel == api/* || $rel == frontend/* ]]; then say "отказ: $rel — вне allowlist"; bad=1
+      else say "отказ: лишний файл вне api/ и frontend/: $rel"; bad=1; fi
+    fi
+  done < <(find "$src" -mindepth 1 -print0)
+  ((bad == 0)) || die "решение не прошло allowlist — прежний результат не тронут"
+  files=(api/main.py)
+  while IFS= read -r -d '' f; do files+=("${f#"$src"/}"); done < <(find "$src/api" "$src/frontend" -type f -print0 | sort -z)
+  # 2. копирование по allowlist в новый release (0600/0700 — чтение только владельцем state)
+  local ts release
+  ts=$(date -u +%Y%m%dT%H%M%SZ)
+  release=$STATE/bi/releases/$ts
+  mkdir -p "$release" "$STATE/bi/keep" && chmod 700 "$STATE/bi" "$STATE/bi/releases" "$release"
+  for rel in "${files[@]}"; do
+    mkdir -p "$release/$(dirname "$rel")" && cp -- "$src/$rel" "$release/$rel" && chmod 600 "$release/$rel"
+  done
+  log "bi-deploy: allowlist ok, release $ts (${#files[@]} файлов)"
+  # 3. offline-сборка frontend: одноразовый контейнер builder'а, БЕЗ сети, от фиксированного uid, с лимитами;
+  #    исходники — read-only, результат — в staging-каталог тома bi-outputs (writable builder'у). Хост не исполняет
+  #    ничего из решения. Прямые платформенные команды (tsc, vite build) — внутри build.sh образа; npm не запускается.
+  local stage="deploy-$ts" rc=0
+  docker run --rm --network none --user "$BI_UID:$BI_UID" --cap-drop ALL --security-opt no-new-privileges \
+    --memory 1g --memory-swap 1g --pids-limit 128 --cpus 1 \
+    -v "$release/frontend:/work:ro" -v "neral-lab_bi-outputs:/outputs" \
+    -e OUT_DIR="/outputs/$stage/static" "$BI_BUILDER_IMAGE" 2>&1 | mask | tee -a "$LOG" || rc=${PIPESTATUS[0]}
+  ((rc == 0)) || { log "bi-deploy: builder failed rc=$rc ($ts)"; die "сборка frontend не удалась (код $rc) — прежний результат продолжает работать; вывод выше"; }
+  # 4. сборка снимка решения: api/ (read-only копия с хоста) + static/ (из staging) → next/ в томе bi-solution.
+  #    Копирует одноразовый контейнер образа builder'а (sh + cp + test, uid 10001): docker cp в именованный том
+  #    не умеет, хост в том не пишет и ничего из решения не исполняет. Результат builder'а проверяется здесь же:
+  #    нет index.html или assets/*.js (пустой/сломанный билд) — отказ, прежний результат продолжает работать.
+  docker run --rm --network none --user "$BI_UID:$BI_UID" --cap-drop ALL --security-opt no-new-privileges \
+    --memory 256m --pids-limit 32 --entrypoint sh \
+    -v "$release/api:/src-api:ro" -v "neral-lab_bi-outputs:/outputs:ro" -v "neral-lab_bi-solution:/solution" \
+    "$BI_BUILDER_IMAGE" -c "set -eu; test -s /outputs/$stage/static/index.html; ls /outputs/$stage/static/assets/*.js >/dev/null; \
+      rm -rf /solution/next; mkdir -p /solution/next; cp -R /src-api /solution/next/api; \
+      cp -R /outputs/$stage/static /solution/next/static; chmod -R u=rwX,go=rX /solution/next" \
+    2>&1 | mask | tee -a "$LOG" || rc=${PIPESTATUS[0]}
+  ((rc == 0)) || { log "bi-deploy: snapshot failed rc=$rc ($ts)"; die "не удалось собрать снимок решения (код $rc) — прежний результат продолжает работать"; }
+  # 5. переключение: previous ← current (если был), current ← next. Rename внутри одного тома атомарен;
+  #    если current нет (первый деплой) — просто переименовываем next.
+  docker run --rm --network none --user "$BI_UID:$BI_UID" --cap-drop ALL --security-opt no-new-privileges \
+    --memory 128m --pids-limit 16 --entrypoint sh \
+    -v "neral-lab_bi-solution:/solution" "$BI_BUILDER_IMAGE" -c "set -eu; cd /solution; \
+      if [ -d current ]; then rm -rf previous; mv current previous; fi; mv next current; ls current" \
+    2>&1 | mask | tee -a "$LOG" || rc=${PIPESTATUS[0]}
+  ((rc == 0)) || { log "bi-deploy: switch failed rc=$rc ($ts)"; die "переключение не удалось (код $rc) — прежний результат продолжает работать"; }
+  docker run --rm --network none --user "$BI_UID:$BI_UID" --cap-drop ALL --security-opt no-new-privileges \
+    --memory 128m --pids-limit 16 --entrypoint sh -v "neral-lab_bi-outputs:/outputs" "$BI_BUILDER_IMAGE" \
+    -c "rm -rf /outputs/$stage" >/dev/null 2>&1 || true
+  # 6. рестарт только bi и ожидание готовности; неготовность → откат на previous и повторный рестарт
+  compose up -d --no-deps --force-recreate bi 2>&1 | mask | tee -a "$LOG" || rc=$?
+  ((rc == 0)) || { bi_rollback "$ts"; die "bi не перезапущен (код $rc) — откат на прежний результат"; }
+  if ! bi_wait_healthy; then
+    bi_rollback "$ts"
+    die "новая версия BI не стала healthy за отведённое время — откат на прежний результат"
+  fi
+  log "bi-deploy: ok $ts"
+  say "BI: решение задеплоено ($ts): api + frontend переключены, сервис healthy"
+}
+bi_wait_healthy() {
+  local i
+  for i in $(seq 1 24); do
+    [[ $(health_of bi) == healthy ]] && return 0
+    sleep 5
+  done
+  return 1
+}
+bi_rollback() {  # $1 — метка неудачного release: previous → current, bi перезапускается, результат ждём
+  local rc=0
+  docker run --rm --network none --user "$BI_UID:$BI_UID" --cap-drop ALL --security-opt no-new-privileges \
+    --memory 128m --pids-limit 16 --entrypoint sh \
+    -v "neral-lab_bi-solution:/solution" "$BI_BUILDER_IMAGE" -c "set -eu; cd /solution; \
+      if [ -d previous ]; then rm -rf failed; mv current failed; mv previous current; fi; ls" \
+    2>&1 | mask | tee -a "$LOG" || rc=$?
+  ((rc == 0)) || { log "bi-deploy: ROLLBACK FAILED rc=$rc ($1)"; say "ОШИБКА: откат не выполнен (код $rc) — проверьте состояние bi"; return 1; }
+  compose up -d --no-deps --force-recreate bi >/dev/null 2>&1 || true
+  bi_wait_healthy || { log "bi-deploy: rollback bi unhealthy ($1)"; say "ВНИМАНИЕ: BI после отката не healthy"; return 1; }
+  log "bi-deploy: rollback ok ($1)"
+  say "BI: откат на прежний результат выполнен, сервис healthy"
+}
+
 # --- destroy ---
 cmd_destroy() {
   need_state
@@ -248,10 +369,11 @@ case "${1:-}" in
   reset-raw) cmd_reset_raw "${2:-}" ;;
   dbt) shift; cmd_dbt "$@" ;;
   sql) shift; cmd_sql "$@" ;;
+  bi-deploy) cmd_bi_deploy "${2:-}" ;;
   stop) cmd_stop ;;
   restart) cmd_restart ;;
   destroy) cmd_destroy "${2:-}" ;;
-  -h|--help) sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
+  -h|--help) sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
   "") die "не задана команда; справка: lab.sh --help" ;;
   *) die "неизвестная команда: $1; справка: lab.sh --help" ;;
 esac

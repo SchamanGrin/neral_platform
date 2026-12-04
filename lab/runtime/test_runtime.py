@@ -810,8 +810,112 @@ class BiImageTest(unittest.TestCase):
                 resolved.append(src)
         self.assertTrue(all(s.startswith("runtime/bi/") for s in resolved), resolved)
         self.assertIn("runtime/bi/api/", resolved, "исходники API не копируются в образ")
-        self.assertIn("runtime/bi/frontend/", resolved, "исходники frontend не копируются в образ")
+        self.assertIn("runtime/bi/frontend/src/", resolved, "исходники frontend (src) не копируются в образ")
+        self.assertIn("runtime/bi/frontend/index.html", resolved, "index.html frontend не копируется в образ")
+        self.assertIn("runtime/bi/build/", resolved, "платформенный конфиг сборки не копируется в builder")
+        self.assertIn("runtime/bi/build.sh", resolved, "платформенный build.sh не копируется в builder")
         self.assertIn("runtime/bi/requirements.txt", resolved)
+        self.assertNotIn("runtime/bi/frontend/", resolved, "каталог frontend целиком (vite.config, tsconfig) в образ не копируется")
+
+    def test_dockerfile_two_targets_builder_nonroot_fixed_uid(self):
+        """Два target: builder (node + node_modules, ENTRYPOINT — платформенный build.sh: tsc + vite build,
+        без npm) и runtime (python, uvicorn api.main:app). Оба заканчиваются на USER bi; uid фиксирован
+        (10001) — с ним согласован --user в lab.sh bi-deploy. Нейтральный пример собирается тем же build.sh."""
+        df = (self.BI / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("FROM node:22-alpine AS builder", df)
+        self.assertIn("FROM python:3.12-slim AS runtime", df)
+        builder, runtime = df.split("FROM python:3.12-slim AS runtime")
+        self.assertRegex(builder, r"(?m)^USER bi$", "builder не переключается на bi")
+        self.assertRegex(runtime, r"(?m)^USER bi$", "runtime не переключается на bi")
+        self.assertLess(builder.rindex("USER bi"), builder.rindex("ENTRYPOINT"), "ENTRYPOINT после USER bi")
+        self.assertNotRegex(builder.split("USER bi")[-1], r"(?m)^RUN ", "в builder есть RUN после USER bi (сборка уходит под bi)")
+        self.assertIn("adduser -u 10001", builder, "uid пользователя bi в builder не фиксирован")
+        self.assertIn("groupadd --gid 10001", runtime, "gid пользователя bi в runtime не фиксирован")
+        self.assertIn('ENTRYPOINT ["/platform/build.sh"]', builder)
+        self.assertLess(builder.rindex("USER bi"), builder.rindex("ENTRYPOINT"), "ENTRYPOINT после USER bi")
+        self.assertIn("COPY --from=builder --chown=bi:bi /out/ /app/static/", df, "нейтральный пример не берётся из builder")
+        self.assertIn("rm -rf /work/src /work/index.html", builder, "пример не очищается из /work (решение монтируется в /work)")
+        build_sh = (self.BI / "build.sh").read_text(encoding="utf-8")
+        self.assertNotIn("npm ", build_sh, "build.sh не должен запускать npm (lifecycle-скрипты решения)")
+        self.assertIn("tsc --noEmit -p /platform/tsconfig.json", build_sh)
+        self.assertIn("vite build --config /platform/vite.config.mjs", build_sh)
+        self.assertIn("/work/src", (self.BI / "build" / "tsconfig.json").read_text(encoding="utf-8"))
+        recipe = (HERE.parents[1] / "e2e" / "stand" / "a2" / "recipes" / "lab.sh").read_text(encoding="utf-8")
+        self.assertRegex(recipe, r"--target builder -f runtime/bi/Dockerfile \.", "рецепт не собирает target builder")
+        self.assertRegex(recipe, r"--target runtime -f runtime/bi/Dockerfile \.", "рецепт не собирает target runtime")
+        self.assertRegex((HERE / ".env.example").read_text(encoding="utf-8"), r"(?m)^BI_BUILDER_IMAGE=neral-lab/bi-builder:1$")
+
+    def test_solution_api_loader_contract(self):
+        """Платформенный загрузчик: нет /solution/api/main.py → нейтральный пример; есть — импортируется модуль
+        solution_main и обслуживается его app (+ /healthz, если роута нет); решение, упавшее на импорте, НЕ
+        подменяется нейтральной страницей — /healthz 503 с типом ошибки (без текста), контейнер unhealthy."""
+        self.tmp = Path(tempfile.mkdtemp(prefix="lab-bi-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        stubs = self.tmp / "stubs" / "fastapi"
+        stubs.mkdir(parents=True)
+        (stubs / "__init__.py").write_text(
+            "class FastAPI:\n"
+            "    def __init__(self, **kw): self.routes = {}; self.title = kw.get('title', '')\n"
+            "    def get(self, *a, **k):\n"
+            "        def deco(f): self.routes[a] = f; return f\n"
+            "        return deco\n"
+            "    def add_api_route(self, path, f, **k): self.routes[(path,)] = f\n"
+            "    def mount(self, *a, **k): pass\n")
+        (stubs / "responses.py").write_text(
+            "def JSONResponse(body, status_code=None): return (body, status_code)\n"
+            "class FileResponse:\n    def __init__(self, *a, **k): pass\n")
+        (stubs / "staticfiles.py").write_text("class StaticFiles:\n    def __init__(self, **k): pass\n")
+        runner = self.tmp / "run_loader.py"
+        runner.write_text(
+            "import json, runpy, sys\n"
+            "sys.path.insert(0, " + repr(str(stubs.parent)) + ")\n"
+            "ns = runpy.run_path(" + repr(str(HERE / "bi" / "api" / "main.py")) + ", run_name='bi_main')\n"
+            "app = ns['app']\n"
+            "out = {'title': app.title, 'routes': sorted(str(a) for a in app.routes),\n"
+            "       'solution_present': ns['SOLUTION'].joinpath('api', 'main.py').is_file()}\n"
+            "for key in ('/healthz', '/api/solution'):\n"
+            "    f = app.routes.get((key,))\n"
+            "    if f: out[key] = f()\n"
+            "out['routes'] = [r.strip(\"()',\") for r in out['routes']]\n"
+            "print(json.dumps(out, default=str))\n")
+        sol = self.tmp / "solution"
+
+        def run():
+            env = {"HOME": str(self.tmp), "BI_SOLUTION_DIR": str(sol), "BI_STATIC_DIR": str(sol / "static"),
+                   "BI_FALLBACK_STATIC_DIR": str(self.tmp / "none")}
+            r = subprocess.run([sys.executable, "-I", str(runner)], capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return json.loads(r.stdout)
+
+        # нет решения → нейтральный пример: /api/ping и /healthz
+        out = run()
+        self.assertIn("/api/ping", out["routes"])
+        self.assertIn("/healthz", out["routes"])
+        self.assertFalse(out["solution_present"])
+        self.assertEqual(out["/healthz"], {"ok": True})
+        # решение без /healthz → платформа добавляет свой; роуты решения на месте, нейтральный пример не просачивается
+        (sol / "api").mkdir(parents=True)
+        (sol / "api" / "main.py").write_text(
+            "from fastapi import FastAPI\n"
+            "from fastapi.responses import JSONResponse\n"
+            "import helper\n"
+            "app = FastAPI(title='solution')\n"
+            "@app.get('/api/solution')\n"
+            "def solution(): return JSONResponse({'v': helper.V})\n")
+        (sol / "api" / "helper.py").write_text("V = 7\n")
+        out = run()
+        self.assertEqual(out["title"], "solution")
+        self.assertEqual(out["/api/solution"][0], {"v": 7}, "роут решения не исполняется (импорт helper.py)")
+        self.assertEqual(out["/healthz"], {"ok": True}, "платформа не добавила /healthz решению")
+        self.assertNotIn("/api/ping", out["routes"], "нейтральный пример просачивается в решение")
+        # решение без app → 503 SolutionRuntimeError; решение, падающее на импорте → 503 с типом, без текста
+        for src, err in (("x = 1\n", "SolutionRuntimeError"),
+                         ("raise ValueError('s3cret-token')\n", "SolutionValueError")):
+            (sol / "api" / "main.py").write_text(src)
+            out = run()
+            self.assertEqual(out["/healthz"], ({"ok": False, "error": err}, 503))
+            self.assertNotIn("/api/ping", out["routes"], "сломанное решение молча подменено нейтральной страницей")
+            self.assertNotIn("s3cret-token", json.dumps(out))
 
 
 class BiApiTest(unittest.TestCase):

@@ -13,12 +13,15 @@ REG_DIR=tests/lab
 
 build() {
   # платформенные образы ВМ задания: загрузчик raw (B1 + clickhouse-driver), dbt (dbt-core + dbt-clickhouse)
-  # и BI (FastAPI + React/TS; npm ci/pip install — только здесь, при сборке образа на ВМ стенда).
+  # и BI (два target одного Dockerfile: runtime — FastAPI + собранный нейтральный пример, builder — node +
+  # предустановленные зависимости для offline-сборки frontend решения; npm ci/pip install — только здесь,
+  # при сборке образа на ВМ стенда).
   # Сторонние образы compose (clickhouse, postgres, airflow, caddy) тянет шаг `pull` стенда по images.py —
   # он пропускает neral-lab/* (локальные теги), поэтому локальные образы pull не пытается.
   docker build -q -t "$(sed -n 's/^DBT_IMAGE=//p' runtime/.env.example)" -f runtime/images/Dockerfile.dbt .
   docker build -q -t "$(sed -n 's/^LOADER_IMAGE=//p' runtime/.env.example)" -f runtime/images/Dockerfile.loader .
-  docker build -q -t "$(sed -n 's/^BI_IMAGE=//p' runtime/.env.example)" -f runtime/bi/Dockerfile .
+  docker build -q -t "$(sed -n 's/^BI_BUILDER_IMAGE=//p' runtime/.env.example)" --target builder -f runtime/bi/Dockerfile .
+  docker build -q -t "$(sed -n 's/^BI_IMAGE=//p' runtime/.env.example)" --target runtime -f runtime/bi/Dockerfile .
 }
 
 check() {

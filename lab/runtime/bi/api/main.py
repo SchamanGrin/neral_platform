@@ -1,23 +1,31 @@
-"""BI ВМ задания (B2, ADR-014): минимальный FastAPI-сервис визуализации — нейтральный технический пример.
+"""BI ВМ задания (B2, ADR-014): платформенный FastAPI-загрузчик сервиса визуализации.
 
-Это платформенный сервис, не решение кейса: единственный запрос к ClickHouse — технический
-`SELECT 1` от пользователя candidate (проверка подключения). Страница фронтенда показывает результат.
-Витрин, формул и дашборда здесь нет и быть не должно (ADR-040).
+Это НЕ решение кейса. Платформа здесь выбирает всё, кроме самого решения: фреймворк и версии (requirements.txt),
+точку входа (uvicorn → api.main:app), каталоги (решение — /solution/api/main.py read-only, собранный frontend —
+BI_STATIC_DIR read-only), secrets (только пароль ClickHouse candidate). Из репозитория решения в контейнер
+попадают только разрешённые исходники (lab.sh bi-deploy, allowlist) — никаких package.json, конфигов и
+lifecycle-скриптов.
 
-Контракт:
-  GET /healthz          — готовность процесса (без обращения к базе), для healthcheck контейнера
-  GET /api/ping         — технический запрос к ClickHouse; 200 {"ok": true, "value": 1} или
-                          503 {"ok": false, "value": null, "error": "<тип без секретов>"}; тайм-аут и
-                          недоступность базы не роняют сервис
-  GET /, /assets/*      — собранный фронтенд (React/TS, Vite)
+Два режима:
+  нет /solution/api/main.py — нейтральный технический пример платформы (SELECT 1 к ClickHouse, страница
+                            «подключение работает»); так стартует штатный стек без кандидатского решения;
+  есть main.py      — платформа импортирует его как модуль `solution_main` (один фиксированный путь, не exec
+                     произвольного кода хостом) и обслуживает его ASGI-приложение `app`. Решение получает те же
+                     окружение (CLICKHOUSE_CANDIDATE_PASSWORD, BI_CLICKHOUSE_*) и те же ограничения контейнера.
+
+Контракт решения (lab/runtime/README.md, «Решение bi/»):
+  app               — ASGI-приложение (FastAPI) с атрибутом `app` в /solution/api/main.py; импортирует платформа
+  GET /healthz      — 200 без обращения к базе (healthcheck); если роута нет — платформа добавляет свой
+  /, /assets/*      — собранный frontend из BI_STATIC_DIR (/solution/static, read-only): решение отдаёт его само
+                      (StaticFiles + index), платформа страницу решения не подменяет
+  Секреты в ответах и журнале — ответственность решения; платформа их не логирует.
 
 Префикс /bi/ — дело только Caddy (handle_path снимает его до сервиса) и vite base (браузер грузит
 /bi/assets/… и ходит в /bi/api/…): сам сервис про префикс не знает и слушает пути без него.
-API вызывается с того же origin.
 
 Секреты: пароль candidate приходит только из окружения (CLICKHOUSE_CANDIDATE_PASSWORD — то же имя, что
 compose отдаёт сервису bi через solution-env, никаких других секретов bi не получает), в ответах и журнале
-его нет; текст исключений наружу не отдаётся (в нём может быть адрес/реквизиты) — только имя класса.
+примера его нет; текст исключений наружу не отдаётся (в нём может быть адрес/реквизиты) — только имя класса.
 """
 
 from __future__ import annotations
@@ -32,7 +40,9 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-STATIC = Path(os.environ.get("BI_STATIC_DIR", "/app/static"))
+STATIC = Path(os.environ.get("BI_STATIC_DIR", "/solution/static"))
+FALLBACK_STATIC = Path(os.environ.get("BI_FALLBACK_STATIC_DIR", "/app/static"))
+SOLUTION = Path(os.environ.get("BI_SOLUTION_DIR", "/solution"))
 CH_HOST = os.environ.get("BI_CLICKHOUSE_HOST", "clickhouse")
 CH_PORT = os.environ.get("BI_CLICKHOUSE_PORT", "8123")
 CH_USER = os.environ.get("BI_CLICKHOUSE_USER", "candidate")
@@ -78,13 +88,62 @@ def ping():
     return JSONResponse({"ok": ok, "value": value, "error": err or None}, status_code=200 if ok else 503)
 
 
-# статика фронтенда: /assets/* и index.html для / (SPA без маршрутов; префикс /bi/ снимает Caddy).
-# Каталог может отсутствовать вне образа (dev только API); в образе он есть всегда.
-if STATIC.exists():
-    app.mount("/assets", StaticFiles(directory=STATIC / "assets"), name="assets")
-    index = STATIC / "index.html"
+# статика фронтенда нейтрального примера: /assets/* и index.html для / (SPA без маршрутов; префикс /bi/
+# снимает Caddy). Берётся из BI_STATIC_DIR (том решения), если она там есть, иначе — из образа.
+static_dir = STATIC if (STATIC / "index.html").is_file() else FALLBACK_STATIC
+if static_dir.exists():
+    app.mount("/assets", StaticFiles(directory=static_dir / "assets"), name="assets")
+    index = static_dir / "index.html"
 
     @app.get("/", include_in_schema=False)
     @app.get("/{path:path}", include_in_schema=False)
     def index_html(path: str = ""):
         return FileResponse(index)
+
+
+# --- решение bi/api (lab.sh bi-deploy) -----------------------------------------------------------------
+# Один фиксированный путь: /solution/api/main.py (read-only том). Он импортируется как модуль `solution_main`
+# с корнем /solution/api в sys.path (его собственные импорты — только соседние файлы решения и зависимости
+# платформы из requirements.txt). Платформа не исполняет на хосте ничего из решения.
+def load_solution() -> FastAPI | None:
+    main = SOLUTION / "api" / "main.py"
+    if not main.is_file():
+        return None
+    import importlib.util
+    import sys
+    api_dir = str(main.parent)
+    if api_dir not in sys.path:
+        sys.path.insert(0, api_dir)
+    spec = importlib.util.spec_from_file_location("solution_main", main)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["solution_main"] = module
+    spec.loader.exec_module(module)
+    solution_app = getattr(module, "app", None)
+    if solution_app is None:
+        raise RuntimeError("solution api/main.py has no `app`")
+    return solution_app
+
+
+def build_app() -> FastAPI:
+    """Приложение, которое обслуживает uvicorn: решение, если оно задеплоено, иначе нейтральный пример.
+    Решение обязано отвечать /healthz (без базы): если роута нет — платформа добавляет свой поверх.
+    Решение, упавшее на импорте, НЕ подменяется нейтральной страницей молча: сервис поднимается, но /healthz
+    отвечает 503 с типом ошибки (без текста) — контейнер unhealthy, lab.sh bi-deploy откатывает прежний снимок."""
+    try:
+        solution_app = load_solution()
+    except Exception as e:
+        broken = FastAPI(title="Neral BI Lab — BI (solution failed)", docs_url=None, redoc_url=None, openapi_url=None)
+
+        @broken.get("/healthz")
+        def healthz_broken():
+            return JSONResponse({"ok": False, "error": "Solution" + type(e).__name__}, status_code=503)
+
+        return broken
+    if solution_app is None:
+        return app
+    if not any(getattr(r, "path", None) == "/healthz" for r in solution_app.routes):
+        solution_app.add_api_route("/healthz", healthz, include_in_schema=False)
+    return solution_app
+
+
+app = build_app()

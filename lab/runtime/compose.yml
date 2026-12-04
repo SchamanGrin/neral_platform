@@ -229,12 +229,12 @@ services:
 
   bi:
     # платформенный сервис визуализации (ADR-014: FastAPI + React/TypeScript; Evidence отклонён).
-    # Нейтральный технический пример «SELECT 1» — не решение кейса: витрин/формул/дашборда здесь нет.
-    # Получает ТОЛЬКО пароль ClickHouse candidate (solution-env); образ — платформенный, non-root uid bi,
-    # зависимости фиксированы в образе (bi/Dockerfile), при деплое/рантайме установок нет (ADR-026).
+    # Пока решение не задеплоено — нейтральный технический пример «SELECT 1» из образа (не решение кейса).
+    # После `lab.sh bi-deploy <dir>`: API решения (fixed модуль /solution/api/main.py, импортирует платформа)
+    # и собранный offline frontend (/app/static) — оба READ-ONLY для runtime; получил ТОЛЬКО пароль ClickHouse
+    # candidate (solution-env), никаких loader/admin/Airflow секретов. Образ — платформенный, non-root uid bi
+    # (10001), зависимости фиксированы (bi/Dockerfile), при деплое/рантайме установок и сети нет (ADR-026).
     # Публикация — только через Caddy по префиксу /bi/ (внешний origin BI — отдельный контракт, C1).
-    # LAB_BI_OUTPUTS — опциональный bind/writable том /outputs; сейчас сервис на диск не пишет. Артефакты
-    # кандидатского frontend-сборки появятся только в отдельном незавершённом блоке (builder'а нет).
     image: ${BI_IMAGE:-neral-lab/bi:1}
     restart: unless-stopped
     environment:
@@ -242,8 +242,11 @@ services:
       BI_CLICKHOUSE_HOST: clickhouse
       BI_CLICKHOUSE_PORT: "8123"
       BI_CLICKHOUSE_USER: candidate
+      BI_SOLUTION_DIR: /solution
     volumes:
-      - ${LAB_BI_OUTPUTS:-bi-outputs}:/outputs
+      # снимок решения (api/ + static/), который переключает lab.sh bi-deploy; владелец uid 10001 — пишет builder
+      - ${LAB_BI_SOLUTION:-bi-solution}:/solution:ro
+      - ${LAB_BI_OUTPUTS:-bi-outputs}:/outputs:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=4)"]
       interval: 15s
@@ -261,5 +264,8 @@ volumes:
   solution-dags:
   solution-dbt:
   airflow-logs:
-  # outputs BI (writable /outputs, сейчас пуст; владелец — uid bi образа), через LAB_BI_OUTPUTS — bind
+  # снимок решения BI (api/ + static/), который атомарно переключает lab.sh bi-deploy; runtime читает :ro,
+  # builder (uid 10001) пишет staging в bi-outputs и затем перемещает в bi-solution/current. Через
+  # LAB_BI_SOLUTION / LAB_BI_OUTPUTS — bind-каталоги ВМ (владелец 10001:10001)
+  bi-solution:
   bi-outputs:
