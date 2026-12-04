@@ -16,17 +16,21 @@
 # из node_modules образа — npm script решения не используется, PATH не зависит от образа; конфиги — /platform/build/
 # (туда их кладёт Dockerfile). Vite root = /work: index.html платформенный по структуре (script src=/src/main.tsx),
 # других входов нет.
+# tsc: `include` в tsconfig разрешается относительно КАТАЛОГА tsconfig, а не cwd, поэтому конфиг копируется в
+# /work/tsconfig.json (include: ["src"] → /work/src), а не вызывается как -p /platform/build/tsconfig.json
+# (это дало бы /platform/build/src — пустой набор файлов и typecheck вхолостую; дефект круга 2).
 set -eu
 SRC=${1:-/work/src-ro}
 OUT=${2:-/out}
 NODE=/platform/node_modules/.bin
-rm -rf /work/src /work/public /work/index.html
+rm -rf /work/src /work/public /work/index.html /work/tsconfig.json
 cp -R "$SRC/." /work/
+cp /platform/build/tsconfig.json /work/tsconfig.json
 ln -sfn /platform/node_modules /work/node_modules
 cd /work
 test -s index.html
 test -d src
-"$NODE/tsc" --noEmit -p /platform/build/tsconfig.json
+"$NODE/tsc" --noEmit -p /work/tsconfig.json
 "$NODE/vite" build --config /platform/build/vite.config.mjs --outDir "$OUT" --emptyOutDir
 test -s "$OUT/index.html"
 ls "$OUT"/assets/*.js >/dev/null 2>&1

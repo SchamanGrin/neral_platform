@@ -278,6 +278,11 @@ def _scenario(rt: "Runtime"):
     assert p.returncode == 1 and "allowlist" in p.stderr and "package.json" in p.stderr, f"{p.stdout}{p.stderr}"
     code, body = _http("http://127.0.0.1:8080/bi/", {"Authorization": rt._basic()})
     assert code == 200 and b"deployed 7c" not in body, "BI изменился несмотря на отказ allowlist"
+    # бандл ДО деплоя — нейтральный пример образа (его маркер есть в JS)
+    assets0 = sorted(set(m.group(1).decode() for m in re.finditer(rb'<script[^>]+src="(/bi/assets/[^"]+\.js)"', body)))
+    assert assets0, f"до deploy в странице нет JS assets:\n{body[:400]!r}"
+    js0 = b"".join(_http(f"http://127.0.0.1:8080{a}", {"Authorization": rt._basic()})[1] for a in assets0)
+    assert "BI Lab — технический пример".encode() in js0, "до deploy отдан не нейтральный пример образа"
     (sol / "frontend" / "package.json").unlink()
     # успешный деплой: builder без сети, переключение, только bi пересоздан
     p = rt.run("bi-deploy", str(sol))
@@ -294,6 +299,10 @@ def _scenario(rt: "Runtime"):
     assert assets, f"после deploy в странице нет JS assets:\n{body[:400]!r}"
     js = b"".join(_http(f"http://127.0.0.1:8080{a}", {"Authorization": rt._basic()})[1] for a in assets)
     assert b"deployed 7c" in js, "собранный frontend не содержит маркер решения (статика образа, не сборка)"
+    # это НЕ fallback на нейтральный пример образа: layout снимка /solution/current согласован lab.sh ↔ compose ↔
+    # загрузчик (иначе runtime вечно отдаёт образ): маркер образа из бандла ушёл, маркер решения пришёл
+    assert "BI Lab — технический пример".encode() not in js, "после deploy отдан бандл образа (fallback), не сборка решения"
+    assert set(assets) != set(assets0), "после deploy имена JS-бандлов не изменились (staticа образа)"
     for s_ in rt.secrets:
         assert s_ not in js.decode("utf-8", "replace"), "секрет в JS после deploy"
     # 7d. restart сохраняет задеплоенное решение (том bi-solution), оно снова видно
@@ -305,15 +314,12 @@ def _scenario(rt: "Runtime"):
     assets = sorted(set(m.group(1).decode() for m in re.finditer(rb'<script[^>]+src="(/bi/assets/[^"]+\.js)"', body)))
     js = b"".join(_http(f"http://127.0.0.1:8080{a}", {"Authorization": rt._basic()})[1] for a in assets)
     assert b"deployed 7c" in js, "frontend решения после restart не виден"
-    # браузерная проверка — если на ВМ стенда есть закреплённый chrome-headless-shell (e2e/lib/chrome.py);
-    # иначе отдельный test_bi_browser_on_vm после `stand.sh up` (HTTP не подменяет браузерную приёмку)
-    try:
-        _browser_check(rt)
-        browser = "выполнена"
-    except RuntimeError as e:
-        assert "chrome-headless-shell" in str(e), f"браузерная проверка упала не из-за отсутствия браузера: {e}"
-        browser = f"НЕ выполнена ({e})"
-    print(f"\n[b2-runtime] браузерная проверка BI: {browser}")
+    # браузерная проверка — ОБЯЗАТЕЛЬНЫЙ шаг сценария до teardown (без try/except: HTTP не подменяет браузерную
+    # приёмку). Браузер — chrome-headless-shell закреплённой сборки (reports/scripts/chrome.sh, версия+sha256),
+    # его готовит на ВМ стенда рецепт e2e/stand/a2/recipes/lab.sh prepare → REPORTS_CHROME; нет браузера —
+    # ошибка сценария (владелец решает про скачивание ~110 МБ на A2), не skip.
+    _browser_check(rt)
+    print("\n[b2-runtime] браузерная проверка BI: выполнена")
 
     # 8. секреты не попадают в вывод команд
     text = rt.log.read_text(encoding="utf-8")
@@ -324,7 +330,7 @@ def _scenario(rt: "Runtime"):
 def _browser_check(rt: "Runtime"):
     """Реальная браузерная проверка (chrome-headless-shell через CDP, e2e/lib/chrome.py — без установки):
     страница BI исполняет JS, React рендерит результат /bi/api/ping (data-testid=ok), консоль без ошибок,
-    secrets в network-запросах нет. Вызывается из сценария после deploy (7d) и отдельно test_bi_browser_on_vm."""
+    secrets в network-запросах нет. Обязательный шаг сценария после deploy (7d), до teardown стека."""
     sys.path.insert(0, str(E2E / "lib"))
     import chrome  # e2e/lib/chrome.py
 
@@ -352,16 +358,3 @@ def _browser_check(rt: "Runtime"):
         assert any(r.endswith("/bi/api/ping") for r in reqs), f"браузер: страница не ходила в API {reqs}"
         for s_ in rt.secrets:
             assert s_ not in " ".join(reqs), "браузер: секрет в URL запросов"
-
-
-def test_bi_browser_on_vm():
-    """Отдельная браузерная проверка на работающем стеке (stand.sh up + сценарий с B2_KEEP_DIR): без браузера —
-    ошибка, не skip. Пересоздаёт state из B2_KEEP_DIR/state (секреты читаются только в память)."""
-    assert shutil.which("docker"), "нет docker: только на ВМ стенда"
-    keep = Path(os.environ.get("B2_KEEP_DIR", "")) / "state"
-    assert keep.is_dir(), "B2_KEEP_DIR/state не найден: сначала test_runtime_scenario_on_vm с сохранённым state"
-    rt = Runtime(keep, keep.parent / "browser.log")
-    rt.read_env()
-    code, body = _http("http://127.0.0.1:8080/bi/api/ping", {"Authorization": rt._basic()})
-    assert code == 200, f"стек не работает (BI {code}): выполните stand.sh up"
-    _browser_check(rt)

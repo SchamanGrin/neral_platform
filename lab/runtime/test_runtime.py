@@ -850,14 +850,19 @@ class BiImageTest(unittest.TestCase):
         self.assertIn("/platform/build.sh /work/src-ro /out", builder)
         self.assertLess(builder.rindex("USER bi"), builder.rindex("ENTRYPOINT"), "ENTRYPOINT после USER bi")
         self.assertIn("COPY --from=builder --chown=bi:bi /out/ /app/static/", df, "нейтральный пример не берётся из builder")
-        self.assertIn("rm -rf /work/src-ro /work/src /work/public /work/index.html /work/node_modules", builder,
+        self.assertIn("rm -rf /work/src-ro /work/src /work/public /work/index.html /work/tsconfig.json /work/node_modules", builder,
                       "рабочий каталог /work не очищается после сборки примера (там работает build.sh решения)")
         build_sh = (self.BI / "build.sh").read_text(encoding="utf-8")
         self.assertFalse([l for l in build_sh.splitlines() if l.strip() and not l.strip().startswith("#") and re.search(r'(^|[\s;"\'])npm\b', l)],
                          "build.sh запускает npm (lifecycle-скрипты решения)")
-        self.assertIn('"$NODE/tsc" --noEmit -p /platform/build/tsconfig.json', build_sh)
+        self.assertIn('"$NODE/tsc" --noEmit -p /work/tsconfig.json', build_sh)
+        self.assertIn("cp /platform/build/tsconfig.json /work/tsconfig.json", build_sh)
         self.assertIn('"$NODE/vite" build --config /platform/build/vite.config.mjs', build_sh)
-        self.assertIn("/work/src", (self.BI / "build" / "tsconfig.json").read_text(encoding="utf-8"))
+        # include: ["src"] — относительно каталога tsconfig; build.sh кладёт копию конфига в /work → /work/src
+        # (cwd=/work роли не играет: -p /platform/build/tsconfig.json смотрел бы в /platform/build/src — пусто)
+        ts = json.loads((self.BI / "build" / "tsconfig.json").read_text(encoding="utf-8"))
+        self.assertEqual(ts["include"], ["src"], "include должен быть относительным (каталог tsconfig = /work при деплое)")
+        self.assertNotIn("/work/src", json.dumps(ts), "абсолютные пути в tsconfig привязали бы его к одному каталогу")
         recipe = (HERE.parents[1] / "e2e" / "stand" / "a2" / "recipes" / "lab.sh").read_text(encoding="utf-8")
         self.assertRegex(recipe, r"--target builder -f runtime/bi/Dockerfile \.", "рецепт не собирает target builder")
         self.assertRegex(recipe, r"--target runtime -f runtime/bi/Dockerfile \.", "рецепт не собирает target runtime")
@@ -1164,11 +1169,17 @@ class BiBuildShTest(unittest.TestCase):
         (out / "assets").mkdir(exist_ok=True)
         script = self.tmp / "build.sh"
         script.write_text(sh)
-        # PATH — только каталоги с системными утилитами (sh/cp/ln/ls), без tsc/vite/npm/npx: если build.sh ищет
-        # инструменты в PATH — упадёт (прямые пути из node_modules образа — единственный способ)
-        path = ":".join(d for d in os.environ["PATH"].split(":")
-                       if d and not any((Path(d) / t).exists() for t in ("tsc", "vite", "npm", "npx")) and (Path(d) / "sh").exists())
-        self.assertTrue(path, "в PATH нет системного каталога с sh")
+        # PATH — отдельный каталог только с системными утилитами (symlink на sh/cp/ln/ls/rm/mkdir/dirname), без
+        # tsc/vite/npm/npx: если build.sh ищет инструменты в PATH — упадёт (прямые пути из node_modules образа —
+        # единственный способ). Фильтровать системные каталоги нельзя: в /usr/bin лежат и npx, и sh (дефект круга 2).
+        cleanbin = self.tmp / "cleanbin"
+        cleanbin.mkdir(exist_ok=True)
+        for u in ("sh", "cp", "ln", "ls", "rm", "mkdir", "test", "dirname", "printf"):
+            p = shutil.which(u)
+            self.assertTrue(p, f"в системе нет {u}")
+            if not (cleanbin / u).exists():
+                (cleanbin / u).symlink_to(p)
+        path = str(cleanbin)
         for tool in ("tsc", "vite", "npm", "npx"):
             self.assertIsNone(shutil.which(tool, path=path), f"в PATH уже есть {tool}")
         env = {**os.environ, "OUT_INDEX": str(out / "index.html"), "PATH": path}
@@ -1176,6 +1187,7 @@ class BiBuildShTest(unittest.TestCase):
 
     def _sources(self):
         src = self.tmp / "src-ro"
+        shutil.rmtree(src, ignore_errors=True)
         (src / "src").mkdir(parents=True)
         (src / "src" / "main.tsx").write_text("export default 1\n")
         (src / "index.html").write_text("<html><div id=\"root\"></div></html>\n")
@@ -1195,7 +1207,10 @@ class BiBuildShTest(unittest.TestCase):
         self.assertEqual(len(calls), 2, calls)
         self.assertTrue(calls[0].startswith("tsc "), calls)
         self.assertIn(f"cwd={self.work}", calls[0], "build.sh не переходит в /work")
-        self.assertIn("--noEmit -p " + str(self.platform / "build" / "tsconfig.json"), calls[0], "tsconfig не из /platform/build/")
+        # tsconfig — копия платформенного в /work (include: ["src"] разрешается относительно каталога tsconfig:
+        # /work/src), а не /platform/build/tsconfig.json (его include смотрел бы в /platform/build/src)
+        self.assertIn("--noEmit -p " + str(self.work / "tsconfig.json"), calls[0], "tsconfig не из /work — include уйдёт в /platform/build/src")
+        self.assertEqual((self.work / "tsconfig.json").read_text(), (self.platform / "build" / "tsconfig.json").read_text(), "tsconfig в /work не равен платформенному")
         self.assertIn(f"cwd={self.work}", calls[1])
         self.assertIn("--config " + str(self.platform / "build" / "vite.config.mjs"), calls[1], "vite config не из /platform/build/")
         self.assertIn(f"--outDir {out}", calls[1], "OUT_DIR (второй аргумент) не передан vite")
@@ -1231,7 +1246,10 @@ class BiBuildShTest(unittest.TestCase):
         self.assertNotRegex(sh, r"(?m)^\s*(npm|npx|yarn|pnpm)\b", "build.sh запускает npm (lifecycle-скрипты решения)")
         self.assertRegex(sh, r'"\$NODE/tsc"', "tsc вызывается не прямым путём")
         self.assertRegex(sh, r'"\$NODE/vite" build', "vite вызывается не прямым путём")
-        self.assertIn("/platform/build/tsconfig.json", sh)
+        # tsconfig: копия платформенного в /work + -p /work/tsconfig.json; -p /platform/build/tsconfig.json запрещён
+        self.assertIn("cp /platform/build/tsconfig.json /work/tsconfig.json", sh)
+        self.assertIn("-p /work/tsconfig.json", sh)
+        self.assertNotIn("tsc\" --noEmit -p /platform/build/tsconfig.json", sh, "tsconfig вызывается из /platform/build: include уйдёт в /platform/build/src")
         self.assertIn("/platform/build/vite.config.mjs", sh)
         self.assertIn('OUT=${2:-/out}', sh)
         self.assertIn('--outDir "$OUT"', sh)
@@ -1271,8 +1289,9 @@ class BiPathsTest(unittest.TestCase):
         api = (BI / "api" / "main.py").read_text(encoding="utf-8")
         self.assertIn('SOLUTION / "api" / "main.py"', api)
         self.assertIn('STATIC / "index.html"', api)
-        self.assertIn('Path(os.environ.get("BI_STATIC_DIR", "/solution/current/static"))', api)
-        self.assertIn('Path(os.environ.get("BI_SOLUTION_DIR", "/solution/current"))', api)
+        # значения по умолчанию в загрузчике = layout, который переключает lab.sh (/solution/current)
+        self.assertRegex(api, r'BI_STATIC_DIR", "' + re.escape(root + "/static") + r'"', "BI_STATIC_DIR default ≠ layout")
+        self.assertRegex(api, r'BI_SOLUTION_DIR", "' + re.escape(root) + r'"', "BI_SOLUTION_DIR default ≠ layout")
         self.assertIn("BI_FALLBACK_STATIC_DIR", api)
         # compose volume names: lab.sh монтирует neral-lab_bi-solution / neral-lab_bi-outputs — те же имена,
         # что объявлены в compose (project neral-lab)
@@ -1317,16 +1336,18 @@ class BiDeployTest(LabShTest):
         return [c for c in self.argv_calls() if c[0] == "run"]
 
     def _mode_docker(self, mode: str):
-        """fake docker: ps bi — healthy/unhealthy по FAKE_BI_HEALTH; контейнер builder'а (argv содержит build.sh)
-        — FAKE_BUILDER_RC; compose up — FAKE_UP_RC (по умолчанию 0). Хвост вставляется ПОСЛЕ базового FAKE_DOCKER
-        (заменять «exit 0» внутри нельзя: в базовом fake есть exit 0 в ветке compose config — круг 1 ревью:
-        сломанный fake не возвращал rc builder'а, и тест «builder failed» проходил на чужом отказе)."""
+        """fake docker: ps bi — healthy/unhealthy по FAKE_BI_HEALTH; контейнер builder'а (argv содержит
+        /platform/build.sh — с путём: шаблон « build.sh » не совпадал с `exec /platform/build.sh /work`, слэш перед
+        именем, и rc builder'а не доходил — дефект круга 2) — FAKE_BUILDER_RC; compose up — FAKE_UP_RC (по
+        умолчанию 0). Хвост вставляется ПОСЛЕ базового FAKE_DOCKER (заменять «exit 0» внутри нельзя: в базовом fake
+        есть exit 0 в ветке compose config — круг 1 ревью: сломанный fake не возвращал rc builder'а, и тест
+        «builder failed» проходил на чужом отказе)."""
         fake = self.bindir / "docker"
         head = FAKE_DOCKER.rsplit("\nexit 0", 1)[0]  # без последнего exit 0
         fake.write_text(head + f'''
 [[ "$1" == compose && " ${{*}} " == *" ps "* && " ${{*}} " == *" bi "* ]] && {{ printf "%s" "${{FAKE_BI_HEALTH:-healthy}}"; exit 0; }}
 [[ "$1" == compose && " ${{*}} " == *" up "* ]] && exit "${{FAKE_UP_RC:-0}}"
-[[ "$1" == run && " ${{*}} " == *" build.sh "* ]] && exit "${{FAKE_BUILDER_RC:-0}}"
+[[ "$1" == run && " ${{*}} " == *"/platform/build.sh "* ]] && exit "${{FAKE_BUILDER_RC:-0}}"
 exit 0''')
 
     def test_refuses_symlink_extra_files_and_package_json_before_docker(self):

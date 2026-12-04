@@ -37,7 +37,7 @@ RUN chmod 755 /platform/build.sh \
 # в предустановленные зависимости образа: у решения нет и не может быть своего node_modules.
 COPY runtime/bi/frontend/src/ /work/src-ro/src/
 COPY runtime/bi/frontend/index.html /work/src-ro/index.html
-RUN /platform/build.sh /work/src-ro /out && rm -rf /work/src-ro /work/src /work/public /work/index.html /work/node_modules && chown bi:bi /work /out
+RUN /platform/build.sh /work/src-ro /out && rm -rf /work/src-ro /work/src /work/public /work/index.html /work/tsconfig.json /work/node_modules && chown bi:bi /work /out
 USER bi
 WORKDIR /work
 ENTRYPOINT ["/platform/build.sh", "/work/src-ro", "/out"]

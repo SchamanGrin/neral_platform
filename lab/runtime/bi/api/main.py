@@ -18,8 +18,8 @@ lifecycle-скриптов.
 Контракт решения (lab/runtime/README.md, «Решение bi/»):
   app               — ASGI-приложение (FastAPI) с атрибутом `app` в /solution/api/main.py; импортирует платформа
   GET /healthz      — 200 без обращения к базе (healthcheck); если роута нет — платформа добавляет свой
-  /, /assets/*      — собранный frontend из BI_STATIC_DIR (/solution/static, read-only): решение отдаёт его само
-                      (StaticFiles + index), платформа страницу решения не подменяет
+  /, /assets/*      — собранный frontend из BI_STATIC_DIR (/solution/current/static, read-only): решение отдаёт
+                      его само (StaticFiles + index), платформа страницу решения не подменяет
   Секреты в ответах и журнале — ответственность решения; платформа их не логирует.
 
 Префикс /bi/ — дело только Caddy (handle_path снимает его до сервиса) и vite base (браузер грузит
@@ -42,9 +42,9 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-STATIC = Path(os.environ.get("BI_STATIC_DIR", "/solution/static"))
+STATIC = Path(os.environ.get("BI_STATIC_DIR", "/solution/current/static"))
 FALLBACK_STATIC = Path(os.environ.get("BI_FALLBACK_STATIC_DIR", "/app/static"))
-SOLUTION = Path(os.environ.get("BI_SOLUTION_DIR", "/solution"))
+SOLUTION = Path(os.environ.get("BI_SOLUTION_DIR", "/solution/current"))
 CH_HOST = os.environ.get("BI_CLICKHOUSE_HOST", "clickhouse")
 CH_PORT = os.environ.get("BI_CLICKHOUSE_PORT", "8123")
 CH_USER = os.environ.get("BI_CLICKHOUSE_USER", "candidate")
