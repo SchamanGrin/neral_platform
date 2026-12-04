@@ -245,15 +245,23 @@ cmd_sql() {
 # Всё остальное (package.json, vite/tsconfig, Dockerfile, tests, .env, symlink, fifo/socket, dirs like node_modules)
 # — отказ: деплой не начинается, прежний результат не тронут. Хост ничего из решения не исполняет.
 BI_API_FILES=(main.py)
-bi_allowed_rel() {  # $1 — путь относительно корня решения (без ./), вычислен по realpath; выводит ok/причину отказа
+bi_allowed_rel() {  # $1 — путь относительно корня решения (без ./); stdout — причина отказа, код 1 — отказ
   local rel=$1
   case $rel in
-    api/main.py | api/*.py | frontend/index.html | frontend/src/* | frontend/src/*/* | frontend/src/*/*/* \
-      | frontend/src/*/*/*/* | frontend/public/* | frontend/public/*/* | frontend/public/*/*/* | frontend/public/*/*/*/*)
-      ;;
-    *) printf 'не в allowlist: %s\n' "$rel"; return 1 ;;
+    api/*.py | frontend/index.html) ;;
+    frontend/src/* | frontend/src/*/* | frontend/src/*/*/* | frontend/src/*/*/*/* | frontend/src/*/*/*/*/*)
+      # в src — только исходники и ассеты, которые понимают tsc/vite; никаких package.json/конфигов/скриптов
+      case $rel in
+        *.ts | *.tsx | *.css | *.json | *.svg | *.png | *.jpg | *.webp | *.woff | *.woff2 | *.txt | *.md) ;;
+        *) printf "не allowlist-расширение: %s\n" "$rel"; return 1 ;;
+      esac ;;
+    frontend/public/* | frontend/public/*/* | frontend/public/*/*/* | frontend/public/*/*/*/* | frontend/public/*/*/*/*/*) ;;
+    *) printf "не в allowlist: %s\n" "$rel"; return 1 ;;
   esac
-  case $rel in *node_modules* | *__pycache__* | */.env | */.env.* | */.git/*) printf 'запрещённый путь: %s\n' "$rel"; return 1 ;; esac
+  case $rel in *node_modules* | *__pycache__* | */.env | */.env.* | */.git/* | */package.json | */Dockerfile* \
+    | */vite.config.* | */tsconfig* | */.npmrc | */.gitignore)
+    printf "запрещённый путь: %s\n" "$rel"; return 1 ;;
+  esac
   return 0
 }
 cmd_bi_deploy() {
@@ -322,10 +330,10 @@ cmd_bi_deploy() {
     -c "rm -rf /outputs/$stage" >/dev/null 2>&1 || true
   # 6. рестарт только bi и ожидание готовности; неготовность → откат на previous и повторный рестарт
   compose up -d --no-deps --force-recreate bi 2>&1 | mask | tee -a "$LOG" || rc=$?
-  ((rc == 0)) || { bi_rollback "$ts"; die "bi не перезапущен (код $rc) — откат на прежний результат"; }
+  ((rc == 0)) || { bi_rollback "$ts" || true; die "bi не перезапущен (код $rc) — прежний результат восстановлен"; }
   if ! bi_wait_healthy; then
-    bi_rollback "$ts"
-    die "новая версия BI не стала healthy за отведённое время — откат на прежний результат"
+    bi_rollback "$ts" || true  # rc отката не должен глушить диагностическое сообщение ниже (set -e)
+    die "новая версия BI не стала healthy за отведённое время — прежний результат восстановлен (см. выше, healthy после отката может не успеть)"
   fi
   log "bi-deploy: ok $ts"
   say "BI: решение задеплоено ($ts): api + frontend переключены, сервис healthy"

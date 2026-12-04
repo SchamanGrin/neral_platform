@@ -1109,3 +1109,151 @@ class BiApiTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BiDeployTest(LabShTest):
+    """lab.sh bi-deploy с fake docker: allowlist (symlink/лишние файлы/package.json — отказ ДО docker),
+    offline builder (--network none, --user 10001, cap-drop ALL, no-new-privileges, лимиты, исходники :ro),
+    ошибка builder'а не трогает прежний результат, успех переключает next→current и перезапускает только bi,
+    неготовность после переключения — откат previous→current. Хост ничего из решения не исполняет."""
+
+    def _solution(self, **extra) -> Path:
+        sol = Path(tempfile.mkdtemp(prefix="lab-bi-sol-", dir=self.tmp))
+        (sol / "api").mkdir(parents=True)
+        (sol / "api" / "main.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n")
+        (sol / "frontend" / "src").mkdir(parents=True)
+        (sol / "frontend" / "src" / "main.tsx").write_text("export default 1\n")
+        (sol / "frontend" / "index.html").write_text("<html></html>\n")
+        for rel, content in extra.items():
+            p = sol / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content)
+        return sol
+
+    def _runs(self):
+        """Вызовы docker run (список argv) без compose-вызовов."""
+        return [c for c in self.argv_calls() if c[0] == "run"]
+
+    def _mode_docker(self, mode: str):
+        """fake docker: builder (argv содержит /platform/build.sh или образ builder'а последним) — по FAKE_MODE;
+        ps bi — healthy/unhealthy по FAKE_BI_HEALTH (по умолчанию healthy)."""
+        fake = self.bindir / "docker"
+        fake.write_text(FAKE_DOCKER.replace("exit 0", f'''
+[[ "$1" == compose && " ${{*}} " == *" ps "* && " ${{*}} " == *" bi "* ]] && {{ printf "%s" "${{FAKE_BI_HEALTH:-healthy}}"; exit 0; }}
+[[ "$1" == run ]] && exit "${{FAKE_BUILDER_RC:-0}}"
+exit 0'''))
+
+    def test_refuses_symlink_extra_files_and_package_json_before_docker(self):
+        self._make_state()
+        self._mode_docker("ok")
+        bad_cases = {
+            "symlink": lambda s: (s / "api" / "evil.py").symlink_to("/etc/passwd"),
+            "package.json": lambda s: (s / "frontend" / "package.json").write_text('{"scripts":{"build":"x"}}'),
+            "vite.config": lambda s: (s / "frontend" / "vite.config.ts").write_text("export default {}"),
+            "extra top-level": lambda s: (s / "Dockerfile").write_text("FROM x"),
+            "src/package.json": lambda s: (s / "frontend" / "src" / "package.json").write_text("{}"),
+            "node_modules": lambda s: (s / "frontend" / "src" / "node_modules" / "x.js").parent.mkdir(parents=True) or (s / "frontend" / "src" / "node_modules" / "x.js").write_text("x"),
+            "api/.env": lambda s: (s / "api" / ".env").write_text("SECRET=1"),
+        }
+        for name, mutate in bad_cases.items():
+            with self.subTest(name):
+                self.log.write_text("")
+                sol = self._solution()
+                mutate(sol)
+                r = self.run_lab("bi-deploy", str(sol))
+                self.assertEqual(r.returncode, 1, f"{name}: {r.stdout}{r.stderr}")
+                self.assertIn("allowlist", r.stderr, name)
+                self.assertEqual(self._runs(), [], f"{name}: docker run вызван несмотря на отказ")
+                self.assertFalse((self.state / "bi" / "releases").exists() and any((self.state / "bi" / "releases").iterdir()),
+                                 f"{name}: release создан несмотря на отказ")
+        # нет main.py — отказ без docker
+        self.log.write_text("")
+        sol = self.tmp / "nomain"
+        sol.mkdir()
+        r = self.run_lab("bi-deploy", str(sol))
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self._runs(), [])
+
+    def test_builder_runs_offline_nonroot_limited_and_switches(self):
+        self._make_state()
+        self._mode_docker("ok")
+        sol = self._solution(**{"api/helper.py": "V = 1\n", "frontend/public/logo.svg": "<svg/>"})
+        r = self.run_lab("bi-deploy", str(sol))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("задеплоено", r.stdout)
+        runs = self._runs()
+        self.assertEqual(len(runs), 4, runs)  # builder, snapshot, switch, cleanup outputs; rollback — нет
+        builder = runs[0]
+        for flag, val in (("--network", "none"), ("--user", "10001:10001"), ("--cap-drop", "ALL"),
+                          ("--security-opt", "no-new-privileges"), ("--memory", "1g"), ("--pids-limit", "128"), ("--cpus", "1")):
+            self.assertIn(flag, builder, f"{flag} нет в docker run builder'а")
+            if val:
+                self.assertEqual(builder[builder.index(flag) + 1], val, flag)
+        self.assertNotIn("--privileged", builder)
+        self.assertNotIn("-e", builder[:1])
+        # исходники решения — read-only, из state (копия по allowlist), не из каталога решения
+        mounts = [a for a in builder if a.startswith("-v") or "=" in a and ":" in a]
+        self.assertTrue(any(a.endswith(":/work:ro") and a.startswith(str(self.state / "bi" / "releases")) for a in builder[1:]), builder)
+        self.assertFalse(any(str(sol) in a for a in builder[1:]), "каталог решения смонтирован в builder напрямую")
+        self.assertTrue(any(a == "neral-lab_bi-outputs:/outputs" for a in builder), "builder не пишет в bi-outputs")
+        self.assertEqual(builder[-1], "neral-lab/bi-builder:1", "образ builder'а не из .env.example")
+        self.assertTrue(all("--network" in c and "none" in c for c in runs), "какой-то контейнер деплоя с сетью")
+        # в argv хоста нет секретов и путей решения
+        for s_ in ("s3cret-candidate", "s3cret-loader", "pw-postgres"):
+            self.assertNotIn(s_, " ".join(" ".join(c) for c in self.argv_calls()))
+        # копия release содержит только allowlist-файлы
+        release = next((self.state / "bi" / "releases").iterdir())
+        copied = sorted(str(p.relative_to(release)) for p in release.rglob("*") if p.is_file())
+        self.assertEqual(copied, ["api/helper.py", "api/main.py", "frontend/index.html", "frontend/public/logo.svg", "frontend/src/main.tsx"])
+        for p in release.rglob("*"):
+            if p.is_file():
+                self.assertEqual(p.stat().st_mode & 0o777, 0o600, p)
+        # переключение: snapshot копирует api + static в next, switch делает previous←current, current←next
+        snapshot, switch = " ".join(runs[1]), " ".join(runs[2])
+        self.assertIn("/src-api:ro", snapshot)
+        self.assertIn("cp -R /src-api /solution/next/api", snapshot)
+        self.assertIn("cp -R /outputs/deploy-", snapshot)
+        self.assertIn("/solution/next/static", snapshot)
+        self.assertIn("ls /outputs/deploy-", snapshot)  # результат builder'а проверяется до переключения
+        self.assertIn("neral-lab_bi-solution:/solution", snapshot)
+        self.assertIn("mv current previous", switch)
+        self.assertIn("mv next current", switch)
+        self.assertIn("rm -rf /outputs/deploy-", " ".join(runs[3]))
+        # после переключения перезапускается только bi и ждётся healthy
+        ups = [c for c in self.argv_calls() if c[0] == "compose" and "up" in c]
+        self.assertEqual(len(ups), 1, ups)
+        self.assertTrue("bi" in ups[0] and "--no-deps" in ups[0] and "--force-recreate" in ups[0], ups[0])
+        self.assertEqual(len([c for c in self.argv_calls() if c[0] == "compose" and "ps" in c and "bi" in c]), 1)
+
+    def test_builder_failure_keeps_previous_result(self):
+        self._make_state()
+        self._mode_docker("fail")
+        self.env["FAKE_BUILDER_RC"] = "2"
+        r = self.run_lab("bi-deploy", str(self._solution()))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("прежний результат продолжает работать", r.stderr)
+        runs = self._runs()
+        self.assertEqual(len(runs), 1, runs)  # только builder; snapshot/switch не было
+        self.assertFalse(any("mv next current" in " ".join(c) for c in runs))
+        self.assertEqual([c for c in self.argv_calls() if c[0] == "compose" and "up" in c], [], "bi перезапущен после ошибки builder'а")
+
+    def test_unhealthy_after_switch_rolls_back_to_previous(self):
+        self._make_state()
+        self._mode_docker("fail")
+        self.env["FAKE_BI_HEALTH"] = "unhealthy"
+        sleepdir = self.tmp / "sleepbin"
+        sleepdir.mkdir()
+        (sleepdir / "sleep").write_text("#!/bin/sh\nexit 0\n")
+        (sleepdir / "sleep").chmod(0o755)
+        self.env["PATH"] = f"{sleepdir}:{self.env['PATH']}"
+        r = self.run_lab("bi-deploy", str(self._solution()))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("не стала healthy", r.stderr)
+        self.assertIn("BI после отката не healthy", r.stdout, "предупреждение о неготовности после отката проглочено")
+        runs = self._runs()
+        rollback = " ".join(runs[-1])
+        self.assertIn("mv current failed", rollback)
+        self.assertIn("mv previous current", rollback)
+        ups = [c for c in self.argv_calls() if c[0] == "compose" and "up" in c]
+        self.assertEqual(len(ups), 2, "после отката bi не перезапущен")  # новый + после отката
+        self.assertNotIn("задеплоено", r.stdout)
