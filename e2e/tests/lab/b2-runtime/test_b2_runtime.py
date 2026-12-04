@@ -4,7 +4,8 @@
 читается, произвольный безопасный SQL выполняется, результат работы сохраняется в рабочей таблице,
 перезапуск и повторный `up` его сохраняют, явный `reset-raw --yes` восстанавливает raw и не трогает
 рабочую таблицу, без `--yes` — только предупреждение, предлагаемые инструменты (dbt, Airflow за
-basic-auth Caddy) доступны, секреты не попадают в вывод команд. Один последовательный сценарий
+basic-auth Caddy) доступны, BI (FastAPI + React/TS) за префиксом /bi/ отвечает нейтральным техническим
+примером и переживает restart, секреты не попадают в вывод команд. Один последовательный сценарий
 (состояние — стек), поэтому один тест со шагами. Запуск — только на ВМ стенда через
 `stand.sh run/test --task b2-runtime --repo lab=<ветка>` (маркер cloud): локально Docker запрещён.
 Пути: `LAB_REPO` (рецепт `lab.sh` стенда, `test_env_vars`; по умолчанию `<e2e>/../lab`). Состояние — во
@@ -139,7 +140,7 @@ def _scenario(rt: "Runtime"):
     rt.run("start")
     rt.run("health")
     status = rt.run("status").stdout
-    for svc in ("clickhouse", "postgres", "airflow-webserver", "airflow-scheduler", "caddy"):
+    for svc in ("clickhouse", "postgres", "airflow-webserver", "airflow-scheduler", "bi", "caddy"):
         assert re.search(rf"\b{svc}\b", status), f"{svc} нет в status:\n{status}"
     # 2. фиксированный raw: до загрузки raw-таблиц нет (system.tables, не SELECT из несуществующей
     #    таблицы), после reset-raw --yes — счётчики по manifest, читается кандидатом
@@ -197,6 +198,42 @@ def _scenario(rt: "Runtime"):
     assert "CLICKHOUSE_CANDIDATE_PASSWORD=" in inspect.stdout, "scheduler env без пароля candidate"
     for key in ("POSTGRES_PASSWORD", "LAB_BASIC_AUTH_HASH", "CLICKHOUSE_LOADER_PASSWORD"):
         assert rt.env[key] not in inspect.stdout, f"scheduler env содержит значение {key}"
+    # BI — платформенный сервис (не код решения), но та же граница: только пароль candidate
+    inspect_bi = subprocess.run(["docker", "compose", "--project-directory", str(RUNTIME), "--env-file", str(rt.state / "base.env"),
+                                 "--env-file", str(rt.state / "secret.env"), "-f", str(RUNTIME / "compose.yml"),
+                                 "exec", "-T", "bi", "env"], capture_output=True, text=True, timeout=60)
+    assert inspect_bi.returncode == 0, inspect_bi.stderr
+    for key in ("CLICKHOUSE_LOADER_PASSWORD", "LAB_BASIC_AUTH_HASH", "AIRFLOW_PASSWORD", "POSTGRES_PASSWORD",
+                "AIRFLOW_FERNET_KEY", "AIRFLOW_WEBSERVER_SECRET_KEY"):
+        assert f"{key}=" not in inspect_bi.stdout, f"bi env содержит {key}"
+    assert "CLICKHOUSE_CANDIDATE_PASSWORD=" in inspect_bi.stdout, "bi env без пароля candidate"
+    for key in ("POSTGRES_PASSWORD", "LAB_BASIC_AUTH_HASH", "CLICKHOUSE_LOADER_PASSWORD", "AIRFLOW_PASSWORD"):
+        assert rt.env[key] not in inspect_bi.stdout, f"bi env содержит значение {key}"
+
+    # 7a. BI (ADR-014: FastAPI + React/TS): нейтральный технический пример за префиксом /bi/ через Caddy —
+    #     API отвечает 200 и value=1 (SELECT 1 от candidate), страница и assets отдаются, BI живёт после
+    #     restart, на :8081 его нет. Это HTTP-проверка, НЕ подмена браузерного сценария (браузер —
+    #     последующий живой блок); снятие Authorization до BI проверяет test_runtime (Caddyfile).
+    code, body = _http("http://127.0.0.1:8080/bi/api/ping")
+    assert code == 401, f"BI без basic-auth страницы: HTTP {code}"
+    code, body = _http("http://127.0.0.1:8080/bi/api/ping", {"Authorization": rt._basic()})
+    assert code == 200, f"BI API: HTTP {code}\n{body!r}"
+    ping = json.loads(body)
+    assert ping == {"ok": True, "value": 1, "error": None}, ping
+    code, body = _http("http://127.0.0.1:8080/bi/", {"Authorization": rt._basic()})
+    assert code == 200 and b'<div id="root"></div>' in body, f"BI страница: HTTP {code}"
+    for m in re.finditer(rb'src="(/bi/assets/[^"]+)"', body):
+        code, asset = _http(f"http://127.0.0.1:8080{m.group(1).decode()}", {"Authorization": rt._basic()})
+        assert code == 200 and len(asset) > 0, f"asset {m.group(1)!r}: HTTP {code}"
+    for s_ in rt.secrets:
+        assert s_ not in body.decode("utf-8", "replace"), "секрет в ответе BI"
+    code, body = _http("http://127.0.0.1:8081/bi/", {"Authorization": rt._basic()})
+    assert b'<div id="root"></div>' not in body, f"BI опубликован на :8081: HTTP {code}"
+    # 7b. повторный запуск: restart сохраняет стек, BI снова healthy и отвечает
+    rt.run("restart")
+    rt.run("health")
+    code, body = _http("http://127.0.0.1:8080/bi/api/ping", {"Authorization": rt._basic()})
+    assert code == 200 and json.loads(body)["value"] == 1, f"BI после restart: HTTP {code}"
 
     # 8. секреты не попадают в вывод команд
     text = rt.log.read_text(encoding="utf-8")
