@@ -15,7 +15,7 @@ Caddy по реквизитам со страницы задания. Слова
 | clickhouse | `clickhouse/clickhouse-server:24.8` | данные raw + рабочие базы кандидата; HTTP 8123 внутри сети |
 | postgres | `postgres:16` | метаданные Airflow |
 | airflow-webserver, airflow-scheduler, airflow-init | `apache/airflow:2.9.3-python3.11` | LocalExecutor; предлагается, обязательного DAG нет |
-| dbt (`--profile tools`) | `neral-lab/dbt:1.8.4` (собирается из `images/Dockerfile.dbt`: dbt-core 1.8.4 + dbt-clickhouse 1.8.4, пользователь `dbt`) | технический пример подключения `dbt/profiles.yml`; минимальный проект без моделей `dbt/dbt_project.yml` |
+| dbt (`--profile tools`) | `neral-lab/dbt:1.8.4` (собирается из `images/Dockerfile.dbt`: python 3.12-slim + dbt-core 1.8.4 + dbt-clickhouse 1.8.4, обе версии ставятся при сборке образа, пользователь `dbt`) | технический пример подключения `dbt/profiles.yml`; минимальный проект без моделей `dbt/dbt_project.yml` |
 | caddy | `caddy:2.8` | basic-auth: `:8080` — ClickHouse HTTP (`/clickhouse/`), Airflow UI (`/airflow/`), BI (`/bi/`), страница задания; `:8081` — тот же Airflow UI |
 | загрузчик raw / sql-клиент | `neral-lab/loader:1` (`images/Dockerfile.loader`: python 3.12 + clickhouse-driver 0.2.9 + `lab/gen` + `images/loader_entry.py`) | `lab.sh reset-raw` (режим загрузки); `lab.sh sql` (режим `sql`, stdlib) |
 | bi | `neral-lab/bi:1` (target `runtime` образа `bi/Dockerfile`: FastAPI 0.118 + uvicorn 0.37; пользователь `bi` uid 10001) | платформенный BI (ADR-014): нейтральный технический пример `SELECT 1` к ClickHouse, без витрин/дашборда; после `bi-deploy` — API+frontend решения из тома `bi-solution:ro`; Caddy → `/bi/` |
@@ -214,10 +214,19 @@ BI реализован как **FastAPI + React + TypeScript** в платфо�
 
 ## Статус проверок (честно)
 
-- Проверено локально: 78 тестов `test_runtime` (конфиги, команды, секреты, sql-клиент с fake HTTP; `bi-deploy`
-  с fake docker — allowlist/offline/лимиты/откат; загрузчик решения с fastapi-заглушкой),
-  `lab/gen` — 23 теста без регрессии; `images.py` стенда находит все сторонние образы.
-- **Не проверено**: живой запуск compose на ВМ (версии Airflow/dbt/Caddy, `users.xml` ClickHouse с
+- Проверено локально: 81 тест `test_runtime` (конфиги, команды, секреты, sql-клиент с fake HTTP; `bi-deploy`
+  с fake docker — allowlist/offline/лимиты/откат; загрузчик решения с fastapi-заглушкой; контракт
+  `Dockerfile.dbt` — база python:3.12-slim, закреплённые dbt-core/dbt-clickhouse, пользователь без
+  двусмысленных `||`/`&&`),
+  `lab/gen` — 23 теста без регрессии; `images.py` стенда находит все сторонние образа.
+- **Первый живой прогон A2 (neral_platform#9, 04.12)**: стенд создал ВМ, доставил код, поставил Docker — и
+  остановился на первом же образе: `FROM ghcr.io/dbt-labs/dbt-core:1.8.4` не существует upstream
+  (`not found` в `build.log`). Остальные образы (loader, BI builder/runtime, chrome), pull и все тесты не
+  запускались; ВМ удалена самим стендом. Исправление — база `python:3.12-slim` + явные версии — проверено
+  только локально (контракт Dockerfile), **вживую не пересобиралось**.
+- **Не проверено**: сборка `Dockerfile.dbt` реальным Docker (`pip install dbt-core==1.8.4
+  dbt-clickhouse==1.8.4`, `groupadd`/`useradd` в python:3.12-slim, `dbt debug` через compose run), живой
+  запуск compose на ВМ (версии Airflow/dbt/Caddy, `users.xml` ClickHouse с
   `from_env`, Caddyfile, healthcheck Airflow и Caddy на оба порта, `loader_entry.py sql` против
   реального HTTP ClickHouse), интеграционный сценарий целиком, замеры ресурсов. BI: сборка обоих target
   (`npm ci` по lockfile-копии, `tsc`/`vite build`, `pip install`), реальный роутинг FastAPI, `bi-deploy`

@@ -226,6 +226,43 @@ class ComposeTest(unittest.TestCase):
         self.assertRegex(df, r"(?m)^CMD \[\"dbt\", \"--help\"\]$", msg="Dockerfile.dbt: CMD по умолчанию")
         self.assertIn("WORKDIR /platform", df, "dbt ищет dbt_project.yml в рабочем каталоге — это /platform")
 
+    def test_dbt_image_base_exists_and_pins_core_and_adapter(self):
+        """Живой прогон A2 (круг 4): `FROM ghcr.io/dbt-labs/dbt-core:1.8.4` не существует upstream — build.log
+        `not found`, build рецепта упал на первом образе, остальное не собиралось. Контракт: база — существующий
+        python:3.12-slim, который платформа уже использует (Dockerfile.loader, runtime-stage bi/Dockerfile);
+        ядро и адаптер закреплены ЯВНО обеими версиями и ставятся при сборке образа (не в рантайме)."""
+        df = (HERE / "images" / "Dockerfile.dbt").read_text(encoding="utf-8")
+        code = "\n".join(l for l in df.splitlines() if not l.lstrip().startswith("#"))
+        froms = re.findall(r"(?m)^FROM\s+(\S+)", code)
+        self.assertEqual(froms, ["python:3.12-slim"], "единственная база dbt — существующий python:3.12-slim")
+        self.assertNotRegex(code, r"ghcr\.io|dbt-labs", "несуществующий upstream-образ dbt-labs — доказано build.log A2")
+        # обе зависимости — в одном RUN установки при сборке, версии закреплены, без диапазонов и без latest
+        installs = re.findall(r'(?m)^RUN python -m pip install --no-cache-dir (.+?) \\$', code)
+        self.assertEqual(len(installs), 1, "ровно одна установка pip при сборке образа")
+        pkgs = re.findall(r'"([a-z-]+)==([0-9.]+)"', installs[0])
+        self.assertEqual(pkgs, [("dbt-core", "1.8.4"), ("dbt-clickhouse", "1.8.4")], "ядро и адаптер закреплены")
+        self.assertNotRegex(code, r"pip install[^\n]*(?:>=|~=|latest|[^=]==[^0-9])", "без диапазонов/latest")
+        # установка — только от root до USER dbt; ENTRYPOINT/WORKDIR/пользователь и профиль — после
+        self.assertLess(code.index("pip install"), code.index("USER dbt"), "pip install только на этапе сборки от root")
+        self.assertEqual(code.count("pip install"), 1, "в рантайме/после USER dbt установок нет")
+        # тег локального образа в compose/.env соответствует закреплённой версии ядра
+        env = (HERE / ".env.example").read_text(encoding="utf-8")
+        tag = re.search(r"(?m)^DBT_IMAGE=neral-lab/dbt:([0-9.]+)$", env)
+        self.assertIsNotNone(tag, "DBT_IMAGE в .env.example — локальный тег neral-lab/dbt:<версия>")
+        self.assertEqual(tag.group(1), "1.8.4", "тег образа соответствует dbt-core==1.8.4")
+        self.assertIn("${DBT_IMAGE:-neral-lab/dbt:1.8.4}", COMPOSE["services"]["dbt"]["image"])
+
+    def test_dbt_image_user_creation_without_ambiguous_operators(self):
+        """Задание круга 4: groupadd/useradd без двусмысленного `|| … &&` (приоритет && выше || — ветка читалась
+        неоднозначно). Пользователь dbt создаётся явно: группа, затем пользователь в ней, домашний каталог."""
+        df = (HERE / "images" / "Dockerfile.dbt").read_text(encoding="utf-8")
+        code = "\n".join(l for l in df.splitlines() if not l.lstrip().startswith("#"))
+        self.assertNotRegex(code, r"getent|\|\|", "нет ветвления по существованию пользователя через `||`")
+        m = re.search(r"groupadd --system dbt \\\n\s*&& useradd --system --gid dbt --home-dir /home/dbt --shell /bin/bash dbt", code)
+        self.assertIsNotNone(m, "groupadd, затем useradd --gid dbt (как в Dockerfile.loader), без ||")
+        self.assertLess(code.index("groupadd --system dbt"), code.index("useradd"), "группа создаётся до пользователя")
+        self.assertIn("chown -R dbt:dbt /home/dbt /solution", code, "домашний каталог и том решения принадлежат dbt")
+
     def test_dbt_has_minimal_project_and_platform_user(self):
         """dbt debug без dbt_project.yml падает: технический проект (без моделей) должен быть."""
         proj = yaml.safe_load((HERE / "dbt" / "dbt_project.yml").read_text(encoding="utf-8"))
