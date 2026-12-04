@@ -15,12 +15,17 @@
 #   GITEA_HOST       — SAN сертификата и ROOT_URL: стабильный публичный адрес ВМ (IPv4/DNS) из inventory;
 #                      самоподписанный сертификат тестового этапа выпускается именно на него.
 #   GITEA_ADMIN_USER — логин первого администратора (создаётся один раз). Не секрет, но задаётся окружением.
-# Выход: каталог /etc/gitea-secrets (root:root 700): admin-password, admin-token (0600). Токен переносится
-# на lab-ctl защищённым способом (README, «Перенос токена на lab-ctl») — скрипт его не печатает и не копирует.
+# Администратор — отдельный шаг bootstrap (ниже): пароль/токен генерирует Gitea, попадают ВО ВРЕМЕННЫЕ файлы
+# /etc/gitea-secrets/{admin-password,admin-token} (root 600), скрипт их не печатает. Они не остаются на ВМ
+# навсегда: после переноса на lab-ctl владелец удаляет временную копию `admin-creds.sh forget --yes`.
+# При неудаче/потерянном результате bootstrap повтор запрещён до сверки (intent-файл, см. README).
 set -euo pipefail
 exec </dev/null
 export DEBIAN_FRONTEND=noninteractive
 umask 027
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib.sh
+source "$HERE/lib.sh" || { echo "нет lib.sh рядом с setup.sh — скопируйте весь lab/gitea/*.sh (README)" >&2; exit 1; }
 
 # --- закреплённые версии
 GITEA_IMAGE="gitea/gitea:28.4.0-rootless"
@@ -192,27 +197,42 @@ for i in $(seq 1 60); do
 done
 curl -fsS -o /dev/null http://127.0.0.1:3000/api/healthz || { echo "Gitea не готова за 120 с" >&2; exit 1; }
 
-# --- администратор и токен — один раз. Пароль и токен генерирует сам Gitea (--random-password, --access-token --raw),
-# в argv их нет; stdout команды перехватывается в переменные и пишется в файлы 0600, наружу не печатается.
-if [[ ! -s $SECRETS/admin-token ]]; then
+# --- bootstrap администратора — один раз, с намерением до вызова (lost result = STOP, не повтор).
+# CLI: глобальный флаг --config (cmd/main.go v28.4.0, PrepareSubcommandWithConfig → prepareWorkPathAndCustomConf)
+# явно задаёт /etc/gitea/app.ini — entrypoint/ENV не предполагаются. Пароль генерирует Gitea (--random-password),
+# stdout команды перехватывается в переменные и пишется в файлы 0600; наружу ничего не печатается.
+INTENT=$SECRETS/.admin-create.intent
+if [[ -s $SECRETS/admin-token && -s $SECRETS/admin-password ]]; then
+  echo "bootstrap: временные файлы admin-password/admin-token ещё на ВМ — перенесите на lab-ctl и удалите: admin-creds.sh forget --yes"
+elif [[ -e $INTENT ]]; then
+  echo "STOP: найден $INTENT — предыдущий bootstrap не подтвердил результат (сбой/потерянный вывод)." >&2
+  echo "      Повторное создание администратора запрещено: сверьте пользователя/токен вручную (README, «Bootstrap»), удалите intent только после сверки." >&2
+  exit 1
+else
   umask 077
-  out=$(docker exec gitea gitea admin user create --username "$GITEA_ADMIN_USER" --email "gitea-admin@localhost" \
+  : >"$INTENT"; chmod 600 "$INTENT"
+  out=$(docker exec gitea gitea --config /etc/gitea/app.ini admin user create \
+          --username "$GITEA_ADMIN_USER" --email "gitea-admin@localhost" \
           --admin --random-password --random-password-length 32 --must-change-password=false \
           --access-token --access-token-name lab-ctl --access-token-scopes all 2>/dev/null) \
-    || { echo "создание администратора не удалось (пользователь уже есть? — см. README, «Восстановление admin»)" >&2; exit 1; }
-  # Gitea v28.4.0 пишет в stdout (cmd/admin_user_create.go, cprintf): "generated random password is '…'" и
-  # "Access token was successfully created... <token>"; в argv были только имена флагов, без значений секретов
+    || { echo "bootstrap: создание администратора не удалось; intent сохранён ($INTENT) — повтор запрещён до сверки" >&2; exit 1; }
+  # Gitea v28.4.0 пишет в stdout (cmd/admin_user_create.go, cprintf -> c.Writer):
+  #   "generated random password is '…'" и "Access token was successfully created... <token>"
   password=$(sed -n "s/^generated random password is '\(.*\)'$/\1/p" <<<"$out")
   token=$(sed -n 's/^Access token was successfully created\.\.\. //p' <<<"$out")
   unset out
-  [[ -n $password && -n $token ]] || { unset password token; echo "Gitea не вернула пароль/токен в ожидаемом виде — STOP, файлы не записаны" >&2; exit 1; }
+  if [[ -z $password || -z $token ]]; then
+    unset password token
+    echo "STOP: Gitea не вернула пароль/токен в ожидаемом виде; intent сохранён ($INTENT), файлы не записаны, повтор запрещён до сверки" >&2
+    exit 1
+  fi
   printf '%s\n' "$password" >"$SECRETS/admin-password"
   printf '%s\n' "$token" >"$SECRETS/admin-token"
   unset password token
   chmod 600 "$SECRETS/admin-password" "$SECRETS/admin-token"
-  echo "администратор $GITEA_ADMIN_USER: создан; пароль и токен — в $SECRETS (не печатаются)"
-else
-  echo "администратор: уже есть (файл admin-token существует), повторное создание пропущено"
+  rm -f "$INTENT"
+  echo "bootstrap: администратор $GITEA_ADMIN_USER создан; пароль и токен — ВО ВРЕМЕННЫХ файлах $SECRETS (не печатаются)."
+  echo "          Перенесите на lab-ctl (README), затем удалите временную копию: admin-creds.sh forget --yes"
 fi
 
-echo "готово: gitea $(docker exec gitea gitea --version 2>/dev/null | head -1 | cut -d' ' -f3), https://$GITEA_HOST/ (самоподписанный сертификат — проверка клиента через GITEA_CA_FILE)"
+echo "готово: https://$GITEA_HOST/ (самоподписанный SAN $GITEA_HOST; проверка клиента — GITEA_CA_FILE)"

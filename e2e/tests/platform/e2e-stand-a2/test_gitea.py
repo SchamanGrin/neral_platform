@@ -37,7 +37,8 @@ def load_a2(monkeypatch, servers=None):
             return cloud["groups"][int(parts[1])]
         if method == "POST" and len(parts) == 1 and parts[0] == "security-groups":
             cloud["seq"] += 1
-            cloud["groups"][cloud["seq"]] = {"id": cloud["seq"], "name": body["name"], "project_id": 1, "rules": []}
+            cloud["groups"][cloud["seq"]] = {"id": cloud["seq"], "name": body["name"], "project_id": 1,
+                                             "description": body.get("description", ""), "rules": []}
             return dict(cloud["groups"][cloud["seq"]])
         if method == "POST" and len(parts) == 3 and parts[2] == "rules":
             cloud["seq"] += 1
@@ -236,3 +237,82 @@ def test_gitea_vm_name_has_no_e2e_prefix_and_reaper_ignores(monkeypatch):
                              "created_at": "2000-01-01T00:00:00Z", "comment": mod.GITEA_VM_COMMENT})
     monkeypatch.setattr(mod, "delete_server", lambda *x: pytest.fail("reap не должен трогать gitea"))
     mod.cmd_reap(a)
+
+
+# --- круг ревью 1: чужая/неоднозначная группа и потерянный ответ create
+def test_gitea_group_foreign_same_name_group_is_not_touched(monkeypatch):
+    """Группа `gitea` без маркера в description — чужая: STOP до мутаций, её правила не правятся."""
+    mod, a, cloud = load_a2(monkeypatch)
+    monkeypatch.setenv("GITEA_SSH_FROM", "203.0.113.7/32")
+    cloud["groups"][9] = {"id": 9, "name": "gitea", "project_id": 1, "description": "someone else",
+                          "rules": [{"id": 90, "direction": "ingress", "protocol": "tcp", "port_range_min": "22",
+                                     "port_range_max": "22", "remote_ip_prefix": "0.0.0.0/0"}]}
+    with pytest.raises(mod.StandError, match="чужая"):
+        mod.cmd_gitea_infra(a)
+    mut = [c for c in cloud["calls"] if c[0] != "GET"]
+    assert mut == []
+    assert ingress(cloud, 9) == [("tcp", "22", "22", "0.0.0.0/0")]
+
+
+def test_gitea_group_duplicate_names_stop_before_mutation(monkeypatch):
+    mod, a, cloud = load_a2(monkeypatch)
+    monkeypatch.setenv("GITEA_SSH_FROM", "203.0.113.7/32")
+    for i in (10, 11):
+        cloud["groups"][i] = {"id": i, "name": "gitea", "project_id": 1, "description": mod.GITEA_GROUP_DESC, "rules": []}
+    with pytest.raises(mod.StandError, match="неоднозначно"):
+        mod.cmd_gitea_infra(a)
+    assert [c for c in cloud["calls"] if c[0] != "GET"] == []
+
+
+def test_gitea_group_ours_is_converged_and_marker_preserved(monkeypatch):
+    mod, a, cloud = load_a2(monkeypatch)
+    monkeypatch.setenv("GITEA_SSH_FROM", "203.0.113.7/32")
+    cloud["groups"][12] = {"id": 12, "name": "gitea", "project_id": 1, "description": mod.GITEA_GROUP_DESC,
+                           "rules": [{"id": 120, "direction": "ingress", "protocol": "tcp", "port_range_min": "3000",
+                                      "port_range_max": "3000", "remote_ip_prefix": "0.0.0.0/0"}]}
+    mod.cmd_gitea_infra(a)
+    assert sorted(ingress(cloud, 12)) == [("tcp", "22", "22", "203.0.113.7/32"), ("tcp", "443", "443", "0.0.0.0/0")]
+    assert ("DELETE", "/security-groups/12/rules/120") in [(c[0], c[1]) for c in cloud["calls"]]
+
+
+def test_gitea_create_lost_response_blocks_second_call_without_post(monkeypatch, tmp_path):
+    mod, a, cloud = load_a2(monkeypatch)
+    monkeypatch.setenv("GITEA_SSH_FROM", "203.0.113.7/32")
+    with pytest.raises(mod.StandError):
+        mod.cmd_gitea_create(a, tmp_path)
+    assert len(cloud["posts"]) == 1
+    assert (tmp_path / mod.GITEA_CREATE_INTENT).exists() and not (tmp_path / "id").exists()
+    n = len(cloud["calls"])
+    with pytest.raises(mod.StandError, match="повтор запрещён"):
+        mod.cmd_gitea_create(a, tmp_path)
+    assert len(cloud["posts"]) == 1, "второй вызов — без POST"
+    assert cloud["calls"][n:] == [], "второй вызов — вообще без обращений к API"
+
+
+def test_gitea_create_success_removes_intent_and_refuses_second_create(monkeypatch, tmp_path):
+    mod, a, cloud = load_a2(monkeypatch)
+    monkeypatch.setenv("GITEA_SSH_FROM", "203.0.113.7/32")
+    mod.cmd_gitea_infra(a)
+    real_call = a.call
+
+    def call(method, path, body=None, ok=(200, 201, 202, 204)):
+        if method == "POST" and path == "/servers":
+            assert (tmp_path / mod.GITEA_CREATE_INTENT).exists(), "intent записан до запроса"
+            return {"id": 4242}
+        if method == "PATCH" and path == "/servers/4242":
+            return {}
+        return real_call(method, path, body, ok)
+    monkeypatch.setattr(a, "call", call)
+    mod.cmd_gitea_create(a, tmp_path)
+    assert not (tmp_path / mod.GITEA_CREATE_INTENT).exists() and (tmp_path / "id").read_text() == "4242"
+    with pytest.raises(mod.StandError, match="уже есть id"):
+        mod.cmd_gitea_create(a, tmp_path)
+
+
+def test_ctl_group_behaviour_for_foreign_same_name_unchanged(monkeypatch):
+    """ctl-* не меняется: lab-ctl и дальше берёт первую одноимённую группу (вне рамок этого круга)."""
+    mod, a, cloud = load_a2(monkeypatch)
+    monkeypatch.setenv("LAB_CTL_SSH_FROM", "203.0.113.7/32")
+    cloud["groups"][8] = {"id": 8, "name": "lab-ctl", "project_id": 1, "description": "whatever", "rules": []}
+    mod.cmd_ctl_infra(a)
+    assert sorted(ingress(cloud, 8)) == [("tcp", "22", "22", "203.0.113.7/32"), ("tcp", "8443", "8452", "0.0.0.0/0")]

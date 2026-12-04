@@ -55,6 +55,8 @@ CTL_PORTS = (8443, 8452)                 # вход кандидатов: https-
 CTL_SSH_KEY_NAME = "neral-e2e-test-vm"    # имя ключа lab-ctl в кабинете (вносит владелец; переопределяется LAB_CTL_SSH_KEY)
 # постоянная ВМ Gitea (паспорт devops/servers/gitea): имя без префикса e2e-, своя группа, публично только 443
 GITEA_VM_NAME, GITEA_GROUP, GITEA_VM_COMMENT = "gitea", "gitea", "neral-gitea: постоянная ВМ Gitea, без срока"
+GITEA_GROUP_DESC = "neral-gitea: ssh только с адреса владельца, https 443 от всех"   # маркер принадлежности группы
+GITEA_CREATE_INTENT = "gitea-create.intent"                                        # <state>/…: create начат, результат не подтверждён
 GITEA_VM_FLAVOR, GITEA_VM_DISK_GB, GITEA_HTTPS_PORT = "m1.2small", 40, 443
 DEFAULT_TTL_MIN = 180                    # ВМ `e2e-…` без срока в комментарии
 ORPHAN_S = 600                           # безымянная ВМ старше — сирота с потерянным ответом создания
@@ -587,9 +589,37 @@ def gitea_ssh_from() -> str:
 
 
 def gitea_group(a: A2) -> dict:
-    """Группа безопасности gitea: ingress tcp 22 только с адреса владельца (/32) и tcp 443 от всех; больше ничего."""
-    return ensure_group(a, GITEA_GROUP, "gitea: ssh только с адреса владельца, https 443 от всех",
-                        [("tcp", 22, 22, gitea_ssh_from()), ("tcp", GITEA_HTTPS_PORT, GITEA_HTTPS_PORT, "0.0.0.0/0")])
+    """Группа безопасности gitea: ingress tcp 22 только с адреса владельца (/32) и tcp 443 от всех; больше ничего.
+    Принадлежность — только по описанию (маркер GITEA_GROUP_DESC): группа с тем же именем без маркера или несколько
+    таких групп — STOP до мутаций, чужую группу не правим (в отличие от ctl/e2e-групп, здесь имя мог занять кто-то другой)."""
+    ssh_from = gitea_ssh_from()
+    found = [g for g in a.groups() if g.get("name") == GITEA_GROUP]
+    if len(found) > 1:
+        raise StandError(f"групп {GITEA_GROUP} в проекте: {len(found)} — неоднозначно, STOP (сверьтесь с владельцем)")
+    if found:
+        g = a.call("GET", f"/security-groups/{found[0]['id']}")
+        if str(g.get("description") or "") != GITEA_GROUP_DESC:
+            raise StandError(f"группа {GITEA_GROUP} существует без маркера neral-gitea — чужая, не трогаю; STOP")
+        print(f"группа {GITEA_GROUP}: есть")
+    else:
+        g = a.call("POST", "/security-groups", {"project_id": a.project, "name": GITEA_GROUP,
+                                                "description": GITEA_GROUP_DESC})
+        print(f"группа {GITEA_GROUP}: создана")
+    wanted = [("tcp", 22, 22, ssh_from), ("tcp", GITEA_HTTPS_PORT, GITEA_HTTPS_PORT, "0.0.0.0/0")]
+    ingress = [r for r in g.get("rules", []) if r.get("direction") == "ingress"]
+    for w in wanted:
+        proto, pmin, pmax, remote = w
+        if any(ctl_rule_is(r, w) for r in ingress):
+            continue
+        a.call("POST", f"/security-groups/{g['id']}/rules", {"direction": "ingress", "protocol": proto,
+                                                              "port_min": pmin, "port_max": pmax,
+                                                              "remote_ip": remote, "ethertype": "IPv4"})
+        print(f"группа {GITEA_GROUP}: правило ingress {proto} {pmin}–{pmax} {'от владельца' if remote != '0.0.0.0/0' else 'от всех'}")
+    for r in ingress:
+        if not any(ctl_rule_is(r, w) for w in wanted):
+            a.call("DELETE", f"/security-groups/{g['id']}/rules/{r['id']}")
+            print(f"группа {GITEA_GROUP}: снято лишнее входящее правило")
+    return g
 
 
 def cmd_gitea_infra(a: A2):
@@ -597,6 +627,15 @@ def cmd_gitea_infra(a: A2):
 
 
 def cmd_gitea_create(a: A2, state: Path):
+    """Заказать ВМ gitea. Намерение (<state>/gitea-create.intent) пишется ДО запроса; после ответа — id сразу.
+    Повторный вызов с тем же state при отсутствии id (потерянный ответ/неизвестный результат) запрещён:
+    сверка с владельцем по `status`, intent снимает только оператор вручную — автоповтора нет."""
+    intent = state / GITEA_CREATE_INTENT
+    if intent.exists() and not (state / "id").exists():
+        raise StandError("create уже был начат с этим state, результат неизвестен (нет id) — повтор запрещён: "
+                         "сверьте ВМ через `status` с владельцем; intent снимает оператор")
+    if (state / "id").exists():
+        raise StandError("в state уже есть id ВМ gitea — повторное создание запрещено")
     key_name = os.environ.get("GITEA_SSH_KEY", SSH_KEY_NAME)
     net, _ = find_infra(a)                       # сеть e2e-net общая с тестовыми ВМ; группа — своя
     if any(s.get("name") == GITEA_VM_NAME for s in a.servers()):
@@ -611,10 +650,13 @@ def cmd_gitea_create(a: A2, state: Path):
             "network_ids": [net["openstack_network_id"]], "security_group_ids": [g["id"]],
             "assign_public_ip": True, "password_auth": False, "public_key_auth": True,
             "ssh_key_ids": [find_ssh_key(a, key_name)]}
+    state.mkdir(parents=True, exist_ok=True)
+    intent.write_text("create requested; result unknown until id file appears\n")
     srv = a.call("POST", "/servers", body)
     (state / "id").write_text(str(srv["id"]))          # id — сразу: потерянный ответ создания не повторять
     a.call("PATCH", f"/servers/{srv['id']}", {"name": GITEA_VM_NAME, "comment": GITEA_VM_COMMENT})
     (state / "name").write_text(GITEA_VM_NAME)
+    intent.unlink()
     print(f"ВМ {GITEA_VM_NAME}: заказана ({GITEA_VM_FLAVOR}, без срока; ключ — {key_name})")
 
 
