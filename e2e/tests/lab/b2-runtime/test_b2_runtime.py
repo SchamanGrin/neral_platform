@@ -102,11 +102,18 @@ class Runtime:
 
 
 def _http(url: str, headers: dict | None = None):
+    code, _, body = _http_full(url, headers)
+    return code, body
+
+
+def _http_full(url: str, headers: dict | None = None):
+    """GET → (status, заголовки в нижнем регистре, тело). Content-Type нужен для проверки JS assets:
+    StaticFiles отдаёт его по расширению в том же ответе, отдельный HEAD не требуется."""
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers=headers or {}), timeout=60) as r:
-            return r.status, r.read()
+            return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
 
 
 def test_runtime_scenario_on_vm():
@@ -222,11 +229,23 @@ def _scenario(rt: "Runtime"):
     assert ping == {"ok": True, "value": 1, "error": None}, ping
     code, body = _http("http://127.0.0.1:8080/bi/", {"Authorization": rt._basic()})
     assert code == 200 and b'<div id="root"></div>' in body, f"BI страница: HTTP {code}"
-    for m in re.finditer(rb'src="(/bi/assets/[^"]+)"', body):
-        code, asset = _http(f"http://127.0.0.1:8080{m.group(1).decode()}", {"Authorization": rt._basic()})
-        assert code == 200 and len(asset) > 0, f"asset {m.group(1)!r}: HTTP {code}"
+    # JS assets: непустой набор, каждый — реальный JavaScript с Content-Type javascript (а не index.html,
+    # отданный SPA-fallback с HTTP 200: Vite кладёт entry как <script type="module" src="/bi/assets/*.js">)
+    assets = sorted(set(m.group(1).decode() for m in re.finditer(rb'<script[^>]+src="(/bi/assets/[^"]+\.js)"', body)))
+    assert assets, f"в странице BI нет ни одного JS asset (/bi/assets/*.js):\n{body[:600]!r}"
+    asset_bodies = {}
+    for asset in assets:
+        assert asset.startswith("/bi/assets/") and ".." not in asset, asset
+        code, hdrs, js = _http_full(f"http://127.0.0.1:8080{asset}", {"Authorization": rt._basic()})
+        assert code == 200, f"asset {asset!r}: HTTP {code}"
+        ctype = hdrs.get("content-type", "")
+        assert "javascript" in ctype.lower(), f"asset {asset!r}: Content-Type {ctype!r} не JavaScript (index fallback?)"
+        assert b'<div id="root"></div>' not in js and len(js) > 200, f"asset {asset!r}: пусто или HTML вместо JS"
+        asset_bodies[asset] = js
     for s_ in rt.secrets:
         assert s_ not in body.decode("utf-8", "replace"), "секрет в ответе BI"
+        for asset, js in asset_bodies.items():
+            assert s_ not in js.decode("utf-8", "replace"), "секрет в asset BI"
     code, body = _http("http://127.0.0.1:8081/bi/", {"Authorization": rt._basic()})
     assert b'<div id="root"></div>' not in body, f"BI опубликован на :8081: HTTP {code}"
     # 7b. повторный запуск: restart сохраняет стек, BI снова healthy и отвечает
