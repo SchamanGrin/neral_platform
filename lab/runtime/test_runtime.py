@@ -423,6 +423,21 @@ class ClickhouseUsersTest(unittest.TestCase):
         self.assertEqual(self.config.find("listen_host").text, "0.0.0.0")
         self.assertIsNotNone(self.config.find("max_server_memory_usage_to_ram_ratio"))
 
+    def test_background_schedule_pool_fits_container_pids_limit(self):
+        """Пул фоновых задач ClickHouse должен укладываться в pids_limit контейнера.
+
+        Живой прогон A2 (clickhouse 24.8.14.39, pids_limit 256 из compose.yml x-limits): с дефолтным
+        background_schedule_pool_size=512 сервер падал при каждом старте (`BackgroundSchedulePool:
+        Couldn't get 512 threads from global thread pool: Not enough threads` → сигнал 6, `restarting`),
+        на простое занимал ~670 потоков; с пулом 64 — стартовал, pids.current=222. Контракт: пул задан явно
+        и заметно меньше pids_limit, иначе конфиг и лимит контейнера расходятся (дефект живого прогона B2)."""
+        pool = self.config.find("background_schedule_pool_size")
+        self.assertIsNotNone(pool, "config.xml: нет background_schedule_pool_size")
+        limit = int(COMPOSE["services"]["clickhouse"]["pids_limit"])
+        self.assertGreater(int(pool.text), 0)
+        self.assertLessEqual(int(pool.text), 64, f"пул {pool.text} потоков не влезает в pids_limit {limit}")
+        self.assertLess(int(pool.text), limit, f"пул {pool.text} потоков не меньше pids_limit {limit}")
+
 
 class LabShTest(unittest.TestCase):
     """lab.sh с fake docker в PATH: argv процессов хоста пишутся в журнал."""
