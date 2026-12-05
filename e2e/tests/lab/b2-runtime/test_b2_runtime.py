@@ -11,7 +11,8 @@ basic-auth Caddy) доступны, BI (FastAPI + React/TS) за префикс�
 Пути: `LAB_REPO` (рецепт `lab.sh` стенда, `test_env_vars`; по умолчанию `<e2e>/../lab`). Состояние — во
 временном каталоге теста; после теста стек уничтожается (`destroy --yes`). Отказ cleanup виден как
 отдельная ошибка и НЕ маскирует исходную ошибку теста; при любом исходе ДО destroy в журнал собирается
-диагностика сервисов (`compose ps -a` с exit-кодами, хвост логов — секреты замаскированы), затем state и
+диагностика сервисов (`compose ps -a` с exit-кодами, хвост логов, для clickhouse — нужные поля состояния
+контейнера и файловый `clickhouse-server.err.log`; секреты замаскированы), затем state и
 журнал сохраняются в `B2_KEEP_DIR` (по умолчанию `/tmp/b2-runtime-keep-<ts>`) для разбора — в журнале
 секретов нет.
 Нет Docker на машине — ошибка (не skip): проверка не считается пройденной.
@@ -40,6 +41,11 @@ RUNTIME = LAB / "runtime"
 RAW_TABLES = ("raw_customer", "raw_product", "raw_order", "raw_order_item", "raw_payment", "raw_refund", "raw_ad_spend")
 # технический пример: рабочая таблица — в отдельной базе, без бизнес-расчёта
 WORK_DB, WORK_TABLE = "work", "tech_check"
+# причина падения ClickHouse пишется только в файловый error log контейнера (`compose logs` его не отдаёт)
+CH_ERR_LOG = "/var/log/clickhouse-server/clickhouse-server.err.log"
+# состояние контейнера ClickHouse: только нужные поля State, без env и полного inspect
+CH_INSPECT_FORMAT = ("status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} "
+                     "restarts={{.State.RestartCount}} error={{.State.Error}}")
 
 
 class Runtime:
@@ -153,11 +159,88 @@ def _cleanup(rt: "Runtime", tmp: Path):
             print(f"\n[b2-runtime] state и журнал сохранены: {keep}", flush=True)
 
 
+def _compose_diag_base(rt: "Runtime") -> list[str]:
+    """Тот же compose project/env, что и у `lab.sh`: ID контейнера берётся только из него, чужое не ищем."""
+    return ["docker", "compose", "--project-directory", str(RUNTIME), "--env-file", str(rt.state / "base.env"),
+            "--env-file", str(rt.state / "secret.env"), "-f", str(RUNTIME / "compose.yml")]
+
+
+def _diag_emit(rt: "Runtime", text: str):
+    """Замаскированный по фактическим значениям секретов state текст → журнал теста И stdout теста."""
+    for s_ in rt.secrets:
+        text = text.replace(s_, "***")
+    with rt.log.open("a", encoding="utf-8") as f:
+        f.write(text)
+    print(text, end="" if text.endswith("\n") else "\n", flush=True)
+
+
+def _tail_text(path: Path, limit: int) -> str:
+    """Хвост файла как текст: содержимое лога — недоверенные данные (только чтение и вывод, без исполнения
+    и распаковки), объём ограничен `limit` байт."""
+    with path.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        f.seek(max(0, f.tell() - limit))
+        data = f.read(limit)
+    return data.decode("utf-8", "replace")
+
+
+def _diagnose_clickhouse(rt: "Runtime"):
+    """Состояние контейнера ClickHouse и его файловый error log ДО destroy.
+
+    run4 на A2: `compose ps -a` показал clickhouse `restarting`, а `compose logs` — только цикл entrypoint
+    (`Skipping initialization` → `Merging configuration file` → `Logging errors to /var/log/clickhouse-server/
+    clickhouse-server.err.log`): причина падения пишется в файл внутри контейнера, который `compose logs`
+    не отдаёт. Поэтому дополнительно запрашиваются только нужные поля `.State` (`docker inspect --format`:
+    Status/ExitCode/OOMKilled/RestartCount/Error — без env и полного inspect) и сам файл через `docker cp`
+    (работает и для остановленного/restarting контейнера, без exec и без живого сервера). Файл читается как
+    недоверенный текст в ограниченном хвосте, маскируется и удаляется вместе с временным каталогом 0700;
+    в собираемые артефакты (журнал/stdout) попадает только замаскированный текст. Каждый шаг отказан
+    отдельно и явно, ни один отказ не прерывает адресную очистку."""
+    cid = ""
+    try:
+        p = subprocess.run([*_compose_diag_base(rt), "ps", "-q", "clickhouse"], capture_output=True, text=True,
+                           timeout=60)
+        cid = next((l.strip() for l in p.stdout.splitlines() if l.strip()), "")
+        _diag_emit(rt, f"$ diagnose compose ps -q clickhouse: код {p.returncode}\n"
+                   + (f"контейнер {cid[:12]}\n" if cid else ""))
+    except Exception as e:  # noqa: BLE001 — диагностика не должна прервать cleanup
+        _diag_emit(rt, f"$ diagnose compose ps -q clickhouse: исключение {type(e).__name__}\n")
+    if not cid:
+        _diag_emit(rt, "$ diagnose clickhouse: контейнер не найден — файловый error log и состояние недоступны\n")
+        return
+    try:
+        p = subprocess.run(["docker", "inspect", "--format", CH_INSPECT_FORMAT, cid], capture_output=True,
+                           text=True, timeout=60)
+        _diag_emit(rt, f"$ diagnose docker inspect clickhouse: код {p.returncode}\n{p.stdout}{p.stderr}")
+    except Exception as e:  # noqa: BLE001
+        _diag_emit(rt, f"$ diagnose docker inspect clickhouse: исключение {type(e).__name__}\n")
+    tmp = Path(tempfile.mkdtemp(prefix="b2-ch-errlog-"))  # 0700; удаляется после чтения
+    try:
+        dest = tmp / "clickhouse-server.err.log"
+        try:
+            p = subprocess.run(["docker", "cp", f"{cid}:{CH_ERR_LOG}", str(dest)], capture_output=True, text=True,
+                               timeout=120)
+            _diag_emit(rt, f"$ diagnose docker cp clickhouse-server.err.log: код {p.returncode}\n{p.stdout}{p.stderr}")
+        except Exception as e:  # noqa: BLE001
+            p = None
+            _diag_emit(rt, f"$ diagnose docker cp clickhouse-server.err.log: исключение {type(e).__name__}\n")
+        if p is not None and p.returncode == 0 and dest.is_file():
+            dest.chmod(0o600)
+            body = _tail_text(dest, 20000)
+            _diag_emit(rt, f"$ diagnose clickhouse-server.err.log (хвост, {len(body)} символов):\n{body}\n")
+        else:
+            _diag_emit(rt, f"$ diagnose clickhouse-server.err.log: не получен ({CH_ERR_LOG})\n")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _diagnose_services(rt: "Runtime"):
     """Диагностика ДО destroy по state, который ещё на месте: `compose ps -a` (с exit-кодами одноразовых
-    контейнеров) и хвост логов сервисов — тем же compose-вызовом, что и шаг 7 (exec env); каждое значение
-    секретов из state заменяется на *** (в журнале секретов нет — проверяет шаг 8).
-    Без этого run2 на A2 показал только `airflow-init exit 1` от `up` без причины.
+    контейнеров), хвост логов сервисов — тем же compose-вызовом, что и шаг 7 (exec env) — и файловый error
+    log ClickHouse с нужными полями его состояния (`_diagnose_clickhouse`); каждое значение секретов из state
+    заменяется на *** (в журнале секретов нет — проверяет шаг 8).
+    Без этого run2 на A2 показал только `airflow-init exit 1` от `up` без причины, а run4 — только
+    ClickHouse `restarting` в цикле перезапуска без причины (она в файловом логе контейнера).
 
     Текст пишется в журнал теста И печатается в stdout теста: журнал лежит во временном каталоге на
     удаляемой ВМ (B2_KEEP_DIR stand не собирает), а stdout набора pytest попадает в штатно собираемый
@@ -166,8 +249,7 @@ def _diagnose_services(rt: "Runtime"):
     (в текст с кодом/исключением) и не прерывает cleanup."""
     if not rt.secrets:  # сценарий упал до read_env — маскировать всё равно нужно, файлы state ещё на месте
         rt.read_env()
-    base = ["docker", "compose", "--project-directory", str(RUNTIME), "--env-file", str(rt.state / "base.env"),
-            "--env-file", str(rt.state / "secret.env"), "-f", str(RUNTIME / "compose.yml")]
+    base = _compose_diag_base(rt)
     for args in (("ps", "-a", "--format", "table {{.Service}}\t{{.State}}\t{{.Health}}\t{{.ExitCode}}"),
                  ("logs", "--no-color", "--tail", "60", "airflow-init", "airflow-webserver", "airflow-scheduler",
                   "clickhouse", "postgres", "bi", "caddy")):
@@ -176,11 +258,11 @@ def _diagnose_services(rt: "Runtime"):
             text = f"$ diagnose compose {args[0]}: код {p.returncode}\n{p.stdout}{p.stderr}"
         except Exception as e:  # noqa: BLE001 — диагностика не должна прервать cleanup
             text = f"$ diagnose compose {args[0]}: исключение {type(e).__name__}\n"
-        for s_ in rt.secrets:
-            text = text.replace(s_, "***")
-        with rt.log.open("a", encoding="utf-8") as f:
-            f.write(text)
-        print(text, end="", flush=True)  # только замаскированный текст — уходит в собираемый out/<набор>.log
+        _diag_emit(rt, text)  # только замаскированный текст — уходит в собираемый out/<набор>.log
+    try:
+        _diagnose_clickhouse(rt)
+    except Exception as e:  # noqa: BLE001 — даже неожиданный сбой диагностики не прерывает destroy
+        _diag_emit(rt, f"$ diagnose clickhouse: исключение {type(e).__name__}\n")
 
 
 def _scenario(rt: "Runtime"):

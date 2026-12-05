@@ -203,11 +203,19 @@ BI реализован как **FastAPI + React + TypeScript** в платфо�
   без `--yes` (предупреждение) и с `--yes` (raw восстановлен, рабочая таблица сохранена) → dbt debug,
   Airflow за basic-auth (`:8080/airflow/` и `:8081`) → разделение секретов (env контейнера scheduler) →
   секреты вне вывода → destroy. Нет Docker — ошибка, не skip. При любом исходе ДО destroy собирается
-  диагностика сервисов (`compose ps -a` с exit-кодами, хвост логов, секреты замаскированы) — в журнал
-  теста и в stdout теста: stdout набора pytest стенд пишет в собираемый `out/<набор>.log` (журнал и
-  `B2_KEEP_DIR` остаются на удаляемой ВМ), raw state не собирается никогда. Затем state и журнал
-  сохраняются в `B2_KEEP_DIR`; отказ cleanup не маскирует ошибку теста.
-  Порядок cleanup (`e2e/tests/lab/b2-runtime/test_cleanup_local.py`, без Docker) проверен локально. BI: `/bi/api/ping` и `/bi/` за
+  диагностика сервисов (`compose ps -a` с exit-кодами, хвост логов) и дополнительно для ClickHouse —
+  состояние контейнера и его файловый error log: `compose ps -q clickhouse` в том же project/env → `docker
+  inspect --format` только по нужным полям `.State` (Status/ExitCode/OOMKilled/RestartCount/Error, без env и
+  полного inspect) → `docker cp <id>:/var/log/clickhouse-server/clickhouse-server.err.log` во временный
+  каталог 0700 (работает и для остановленного/restarting контейнера, без exec). Файл читается только как
+  недоверенный текст ограниченным хвостом (20 000 байт), не исполняется и не распаковывается, маскируется по
+  фактическим секретам state и удаляется после чтения; отказ inspect/cp или отсутствие контейнера видны явно
+  и не мешают destroy. Замаскированный текст идёт в журнал теста и в stdout теста: stdout набора pytest стенд
+  пишет в собираемый `out/<набор>.log` (журнал и `B2_KEEP_DIR` остаются на удаляемой ВМ), raw state и сырой
+  файловый лог не собираются никогда. Затем state и журнал сохраняются в `B2_KEEP_DIR`; отказ cleanup не маскирует
+  ошибку теста.
+  Порядок cleanup и сбор error log (`e2e/tests/lab/b2-runtime/test_cleanup_local.py`, без Docker, 7 OK)
+  проверены локально. BI: `/bi/api/ping` и `/bi/` за
   Caddy, env контейнера `bi` без платформенных секретов, BI после restart; `bi-deploy` изменённого
   собственного примера платформы (не кандидатский код): отказ package.json без повреждения, offline-сборка,
   API+JS решения видны после deploy и restart (маркер образа из бандла ушёл, имена бандлов изменились — не
@@ -254,9 +262,20 @@ BI реализован как **FastAPI + React + TypeScript** в платфо�
   был причиной exit 1 в run2. Исправление — `airflow sync-perm` между migrate и users create (роль `User`
   сохранена, до Admin не повышается) — **проверено только локально** (порядок и отказ sync-perm на fake CLI,
   по первоисточникам тега 2.9.3); вживую не запускалось.
-- **Не проверено** (всё, что идёт в сценарии после `start`): запуск `airflow-init`/Airflow с `sync-perm` на
-  реальном образе 2.9.3 (создаёт ли роль `User` в реальной БД, проходит ли `users create -r User`, стартуют
-  ли webserver/scheduler), `dbt debug` через compose run, `users.xml`
+- **Четвёртый живой прогон A2 (04.12, `86096ef`)**: build/pull/check (23 gen + 84 runtime на ВМ) зелёные;
+  `airflow-init` → `exited 0`, роль `User` создана (`sync-perm` работает вживую), webserver/scheduler/caddy/
+  bi/postgres healthy, `start` завершён. Сценарий остановился на `health`: **`clickhouse` — `restarting` все
+  5 минут**, остальные сервисы в норме. `compose logs` дали только цикл entrypoint (`Skipping initialization`
+  → `Merging configuration file` → `Logging errors to /var/log/clickhouse-server/clickhouse-server.err.log`)
+  — сервер стартует и падает, а причина пишется в файловый error log **внутри контейнера**, которого прежняя
+  диагностика (`ps -a` + `logs`) не читала. **Причина падения ClickHouse не установлена**; гипотезы
+  (конфликт `listen_host`/`users.d`/`query_masking_rules`, `from_env`, `mem_limit` 1g) не подтверждены и не
+  отброшены. Конфигурация и лимиты памяти ClickHouse по гипотезе **не менялись**. Расширенный сбор
+  диагностики (файловый error log + `.State`: ExitCode/OOMKilled/RestartCount) проверен только локально
+  (fake docker в `test_cleanup_local.py`); вживую он ещё не запускался.
+- **Не проверено** (всё, что идёт в сценарии после `health` и причина ClickHouse): запуск ClickHouse
+  до `running/healthy` и его error log на реальном образе 24.8,
+  `dbt debug` через compose run, `users.xml`
   ClickHouse с `from_env` и загрузка raw, Caddyfile/basic-auth на оба порта, `loader_entry.py sql` против
   реального HTTP ClickHouse, `reset-raw`, restart, разделение секретов по реальным env контейнеров,
   `bi-deploy` на реальном Docker (права uid 10001 в именованных томах, `--network none` builder'а,

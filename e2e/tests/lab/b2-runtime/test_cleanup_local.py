@@ -60,15 +60,34 @@ esac
 """
 
 FAKE_DOCKER = r"""#!/usr/bin/env bash
-# фейковый docker: compose ps -a / logs — ответы с секретами (как в реальных логах airflow-init: DSN с паролем)
+# фейковый docker: compose ps/logs с секретами (как в реальных логах airflow-init: DSN с паролем),
+# ps -q clickhouse → ID контейнера, inspect — только нужные поля State, cp — файловый error log ClickHouse;
+# отказы включаются FAKE_CP_RC/FAKE_INSPECT_RC, отсутствие контейнера — пустым FAKE_CH_CID
 echo "docker $*" >>"$FAKE_DIR/calls"
-[[ $1 == compose ]] || exit 1
-case "$*" in
-  *" ps -a "*) printf 'table\nairflow-init\texited\tunhealthy\t1\npostgres\trunning\thealthy\t0\n' ;;
-  *" logs "*) printf 'airflow-init  | psycopg2.OperationalError: connection to server at "postgres" failed: password authentication failed for user "airflow"\nairflow-init  | conn: postgresql+psycopg2://airflow:pg-secret-7f3a@postgres/airflow\npostgres       | 2026-12-04 FATAL: password authentication failed for user "airflow"\n' ;;
+case "$1" in
+  compose)
+    case "$*" in
+      *" ps -a "*) printf 'table\nairflow-init\texited\tunhealthy\t1\npostgres\trunning\thealthy\t0\nclickhouse\trunning\thealthy\t0\n' ;;
+      *" ps -q clickhouse"*) printf '%s\n' "${FAKE_CH_CID:-}" ;;
+      *" logs "*) printf 'airflow-init  | psycopg2.OperationalError: connection to server at "postgres" failed: password authentication failed for user "airflow"\nairflow-init  | conn: postgresql+psycopg2://airflow:pg-secret-7f3a@postgres/airflow\npostgres       | 2026-12-04 FATAL: password authentication failed for user "airflow"\n' ;;
+      *) exit 1 ;;
+    esac ;;
+  inspect) [[ ${FAKE_INSPECT_RC:-0} == 0 ]] || exit "$FAKE_INSPECT_RC"
+           printf 'status=%s exit=%s oom=%s restarts=7 error=\n' "${FAKE_CH_STATE:-restarting}" "${FAKE_CH_EXIT:-1}" "${FAKE_CH_OOM:-false}" ;;
+  cp) [[ ${FAKE_CP_RC:-0} == 0 ]] || { echo "cp: не удалось прочитать файл" >&2; exit "$FAKE_CP_RC"; }
+      cp "$FAKE_DIR/clickhouse-server.err.log" "${@: -1}" ;;
   *) exit 1 ;;
 esac
 """
+
+# run4: причина падения ClickHouse пишется только в файловый error log контейнера (`compose logs` её не отдаёт),
+# в одной из строк — значение секрета state (маскировка обязательна и здесь)
+CH_ERR_LOG = ("2026.12.04 20:59:41.123456 [ 1 ] {} <Error> Application: DB::Exception: Cannot parse config.xml: "
+              "Invalid value for query_masking_rules\n"
+              "2026.12.04 20:59:41.223456 [ 1 ] {} <Error> Application: DB::Exception: Listen [::]:9000 failed: "
+              "Address already in use\n"
+              "2026.12.04 20:59:41.323456 [ 3 ] {} <Information> Application: Host 172.19.0.5, password pg-secret-7f3a\n")
+CH_CID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 
 def _load_scenario(fake_dir: Path):
@@ -90,6 +109,10 @@ def _load_scenario(fake_dir: Path):
 
 class CleanupLocalTest(unittest.TestCase):
     def setUp(self):
+        # исходное окружение снимается ДО подстановки своих значений — тесты не текут друг в друга
+        self._env0 = {k: os.environ.get(k) for k in ("PATH", "LAB_REPO", "B2_KEEP_DIR", "FAKE_DIR", "FAKE_CH_CID",
+                                                    "FAKE_CH_STATE", "FAKE_CH_EXIT", "FAKE_CH_OOM", "FAKE_CP_RC",
+                                                    "FAKE_INSPECT_RC", "DESTROY_RC")}
         self.tmp = Path(tempfile.mkdtemp(prefix="b2-cleanup-local-"))
         self.fake = self.tmp / "fake"
         (self.fake / "bin").mkdir(parents=True)
@@ -97,9 +120,10 @@ class CleanupLocalTest(unittest.TestCase):
         docker.write_text(FAKE_DOCKER)
         docker.chmod(0o755)
         self.fake_dir = self.fake
+        (self.fake / "clickhouse-server.err.log").write_text(CH_ERR_LOG)
         os.environ["FAKE_DIR"] = str(self.fake)
+        os.environ["FAKE_CH_CID"] = CH_CID
         os.environ["B2_KEEP_DIR"] = str(self.tmp / "keep")
-        self._env0 = {k: os.environ.get(k) for k in ("PATH", "LAB_REPO", "B2_KEEP_DIR", "FAKE_DIR")}
 
     def tearDown(self):
         for k, v in self._env0.items():
@@ -123,9 +147,10 @@ class CleanupLocalTest(unittest.TestCase):
         self.assertIn("lab.sh ('start',): код 1", out)
         self.assertNotIn("FileNotFoundError", out)
         calls = (self.fake / "calls").read_text().splitlines()
-        # порядок: диагностика (ps, logs) → destroy — все по старому state, затем каталог перенесён в keep
+        # порядок: диагностика (ps, logs, ID/состояние/error log clickhouse) → destroy — все по старому state,
+        # затем каталог перенесён в keep
         self.assertEqual([c.split(" ")[1] if c.startswith("docker") else c for c in calls],
-                         ["compose", "compose", "destroy: 0"])
+                         ["compose", "compose", "compose", "inspect", "cp", "destroy: 0"])
         keep = Path(os.environ["B2_KEEP_DIR"])
         self.assertTrue((keep / "state" / "secret.env").exists(), "state не сохранён в keep")
         log = (keep / "lab.log").read_text()
@@ -133,6 +158,10 @@ class CleanupLocalTest(unittest.TestCase):
         self.assertIn("$ diagnose compose logs: код 0", log)
         self.assertIn("airflow-init\texited\tunhealthy\t1", log)
         self.assertIn("password authentication failed", log, "диагностика логов не собрана")
+        self.assertIn("$ diagnose compose ps -q clickhouse: код 0", log)
+        self.assertIn("$ diagnose docker inspect clickhouse: код 0", log)
+        self.assertIn("$ diagnose docker cp clickhouse-server.err.log: код 0", log)
+        self.assertIn("clickhouse-server.err.log (хвост", log)
         # секреты из state (postgresql DSN в логе airflow-init, FATAL postgres) замаскированы, текст причины — нет
         self.assertNotIn("pg-secret-7f3a", log)
         self.assertNotIn("cand-secret-9b1c", log)
@@ -151,6 +180,58 @@ class CleanupLocalTest(unittest.TestCase):
             self.assertNotIn(secret, stdout)
         self.assertNotIn("POSTGRES_PASSWORD=", stdout)
         self.assertIn("[b2-runtime] state и журнал сохранены:", stdout)
+
+    def test_clickhouse_file_error_log_and_state_collected_before_destroy(self):
+        # run4: clickhouse в цикле restarting — `compose ps -a`/`logs` причину не содержат, она только в
+        # файловом error log контейнера; нужны также ExitCode/OOMKilled
+        out, stdout = self._run_failing_scenario()
+        steps = [c.split(" ")[1] if c.startswith("docker") else c
+                 for c in (self.fake / "calls").read_text().splitlines()]
+        self.assertLess(steps.index("inspect"), steps.index("destroy: 0"))
+        self.assertLess(steps.index("cp"), steps.index("destroy: 0"))
+        log = (Path(os.environ["B2_KEEP_DIR"]) / "lab.log").read_text()
+        for text in (log, stdout):
+            self.assertIn("$ diagnose compose ps -q clickhouse: код 0", text)
+            self.assertIn("контейнер 0123456789ab", text)
+            # ExitCode/OOMKilled/RestartCount из нужных полей State (не полный inspect)
+            self.assertIn("status=restarting exit=1 oom=false restarts=7", text)
+            # содержательная причина (её нет в ps/logs) и только она обязана дойти до собираемого out/<набор>.log
+            self.assertIn("Cannot parse config.xml", text)
+            self.assertIn("Address already in use", text)
+            # секрет из файлового лога замаскирован и в журнале, и в stdout
+            self.assertNotIn("pg-secret-7f3a", text)
+            self.assertIn("password ***", text)
+        # сырой файловый лог не остаётся в собираемых артефактах: временный каталог удалён
+        self.assertFalse(list(Path(os.environ["B2_KEEP_DIR"]).rglob("clickhouse-server.err.log")),
+                         "сырой error log контейнера оставлен в keep")
+
+    def test_clickhouse_exit_code_and_oom_are_reported(self):
+        os.environ.update(FAKE_CH_STATE="exited", FAKE_CH_EXIT="137", FAKE_CH_OOM="true")
+        out, stdout = self._run_failing_scenario()
+        self.assertIn("status=exited exit=137 oom=true", stdout)
+        self.assertEqual((self.fake / "calls").read_text().splitlines()[-1], "destroy: 0")
+
+    def test_clickhouse_inspect_and_cp_failure_do_not_block_destroy(self):
+        os.environ.update(FAKE_INSPECT_RC="1", FAKE_CP_RC="1")
+        out, stdout = self._run_failing_scenario()
+        # отказ каждого шага виден явно (код) и не глушится
+        self.assertIn("$ diagnose docker inspect clickhouse: код 1", stdout)
+        self.assertIn("$ diagnose docker cp clickhouse-server.err.log: код 1", stdout)
+        self.assertIn("cp: не удалось прочитать файл", stdout)
+        self.assertIn("clickhouse-server.err.log: не получен", stdout)
+        # адресная очистка всё равно выполнена, state сохранён для разбора
+        self.assertEqual((self.fake / "calls").read_text().splitlines()[-1], "destroy: 0")
+        self.assertTrue(Path(os.environ["B2_KEEP_DIR"], "state", "secret.env").exists())
+        self.assertNotIn("pg-secret-7f3a", stdout)
+
+    def test_missing_clickhouse_container_does_not_block_destroy(self):
+        os.environ["FAKE_CH_CID"] = ""
+        out, stdout = self._run_failing_scenario()
+        self.assertIn("$ diagnose compose ps -q clickhouse: код 0", stdout)
+        self.assertIn("контейнер не найден", stdout)
+        steps = [c.split(" ")[1] if c.startswith("docker") else c
+                 for c in (self.fake / "calls").read_text().splitlines()]
+        self.assertEqual(steps, ["compose", "compose", "compose", "destroy: 0"])
 
     def test_destroy_failure_is_reported_not_swallowed(self):
         os.environ["DESTROY_RC"] = "3"
