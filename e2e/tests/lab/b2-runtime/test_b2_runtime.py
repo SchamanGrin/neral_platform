@@ -85,21 +85,30 @@ class Runtime:
         return env
 
     def table_exists(self, db: str, table: str) -> bool:
-        """Наличие таблицы через system.tables (не SELECT из несуществующей таблицы)."""
-        rc, body = self.ch_http(f"SELECT count() FROM system.tables WHERE database = '{db}' AND name = '{table}'")
+        """Наличие таблицы через system.tables (не SELECT из несуществующей таблицы).
+
+        Запрос метаданных идёт БЕЗ заголовка X-ClickHouse-Database: до `reset-raw` базы retail ещё нет, и
+        запрос с этим заголовком получал 404 UNKNOWN_DATABASE вместо ответа на вопрос «таблицы нет»
+        (живой прогон B2 на A2, круг 3)."""
+        rc, body = self.ch_http(f"SELECT count() FROM system.tables WHERE database = '{db}' AND name = '{table}'",
+                                database=None)
         assert rc == 200, f"system.tables: HTTP {rc}\n{body}"
         return json.loads(body)["data"][0][0] == 1
 
     def _basic(self):
         return "Basic " + base64.b64encode(f"{self.env['LAB_BASIC_AUTH_USER']}:{self.page_password}".encode()).decode()
 
-    def ch_http(self, sql: str, fmt: str = "JSONCompact"):
+    def ch_http(self, sql: str, fmt: str = "JSONCompact", database: str | None = "retail"):
         """ClickHouse HTTP так, как его видит кандидат: через Caddy (:8080) с basic-auth и реквизитами
-        из secret.env. Ошибка HTTP возвращается (код, тело), не бросается — тело нужно в(assert)."""
+        из secret.env. Ошибка HTTP возвращается (код, тело), не бросается — тело нужно в(assert).
+        `database=None` — запрос без X-ClickHouse-Database (до `reset-raw` базы retail ещё нет)."""
+        headers = {"Authorization": self._basic(), "X-ClickHouse-User": "candidate",
+                   "X-ClickHouse-Key": self.env["CLICKHOUSE_CANDIDATE_PASSWORD"]}
+        if database:
+            headers["X-ClickHouse-Database"] = database
         req = urllib.request.Request(
             f"http://127.0.0.1:8080/clickhouse/?default_format={fmt}", data=sql.encode(), method="POST",
-            headers={"Authorization": self._basic(), "X-ClickHouse-User": "candidate",
-                     "X-ClickHouse-Key": self.env["CLICKHOUSE_CANDIDATE_PASSWORD"], "X-ClickHouse-Database": "retail"})
+            headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=120) as r:
                 return r.status, r.read().decode()
