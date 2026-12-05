@@ -1,0 +1,284 @@
+# Платформенный compose ВМ задания BI Lab (B2, neral_platform#9).
+#
+# Это инфраструктура платформы, не решение кейса: здесь нет витрин, DAG решения и дашборда.
+# Кандидат не видит этот файл, Docker и compose; сервисы доступны ему только через Caddy
+# (/airflow и ClickHouse HTTP) по реквизитам со страницы задания.
+#
+# Правила: образы закреплены по тегу — defaults в `image:` совпадают с .env.example (проверяет тест),
+# digest можно закрепить в .env, который создаёт `lab.sh init` в state вне git; ни у одного контейнера нет
+# privileged, docker socket, host network и повышенных capabilities; всё состояние — в именованных
+# томах, поэтому повторный `up` и рестарт ВМ данные сохраняют. Код решения (DAG, dbt) исполняется
+# от пользователя платформенных образов (non-root), в контейнерах без доступа к хосту.
+#
+# СЕКРЕТЫ разделены по ролям. `lab.sh` передаёт compose два --env-file (интерполяция): base — образы,
+# secret — реквизиты; compose раскладывает их по сервисам через `environment: VAR: ${VAR}` — общего
+# env_file у сервисов нет. Значений секретов в файле нет.
+#   платформа (clickhouse, postgres, airflow-init): пароли lab_loader/candidate, Postgres, ключи Airflow
+#   код решения (airflow-scheduler, airflow-webserver, dbt): ТОЛЬКО пароль ClickHouse candidate
+#   caddy: только basic-auth (пользователь и bcrypt-хеш)
+#   bi (платформенный сервис визуализации, ADR-014 — FastAPI + React/TS): ТОЛЬКО пароль ClickHouse candidate.
+#     Это НЕ код решения: он не исполняет кандидатский код (позже — только отдаёт собранный frontend из тома).
+#     Никаких loader/admin/Airflow секретов; наружу опубликован только через Caddy по префиксу /bi/.
+# Ограничение: Airflow — единый процесс с собственными DB credentials (Postgres), LocalExecutor исполняет
+# DAG-задачи как дочерние процессы контейнера scheduler — изоляция между Airflow и DAG внутри процесса
+# невозможна; граница изоляции — контейнер и учётные записи ClickHouse (DAG не получает lab_loader).
+#
+# Где секреты раскрываются (точные обещания): на хосте — только в --env-file (dotenv) и env контейнеров,
+# в argv процессов хоста их нет. Внутри контейнеров кода решения (scheduler/webserver/dbt) и загрузчика
+# пароли приходят из env и в argv не появляются. Пример `lab.sh sql` — отдельный одноразовый контейнер
+# образа загрузчика (stdlib urllib): SQL по stdin, пароль candidate только из env, ничего не пишет на диск.
+# Исключение (локальная граница, не обещание «нигде в argv»): платформенный одноразовый airflow-init —
+# `airflow users create -p` раскрывает пароль ui-пользователя в argv этого контейнера (CLI Airflow не
+# принимает пароль иначе; init не исполняет кандидатский код). На хосте паролей в argv нет — это
+# проверяется тестами.
+
+name: neral-lab
+
+x-limits: &limits
+  mem_limit: 1g
+  mem_reservation: 256m
+  pids_limit: 256
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+# Общее для всех контейнеров Airflow: собственные DB credentials Airflow (Postgres) и ключи шифрования.
+# X-SOLUTION-ENV — что дополнительно получает контейнер, исполняющий код решения (scheduler:
+# LocalExecutor запускает задачи DAG в своём контейнере; webserver показывает DAG): только пароль
+# ClickHouse candidate. Таким образом DAG видит и собственные реквизиты Airflow (Postgres, Fernet) —
+# это именованное ограничение выше, не только пароль candidate.
+x-airflow-env: &airflow-env
+  AIRFLOW__CORE__EXECUTOR: LocalExecutor
+  AIRFLOW__CORE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${POSTGRES_PASSWORD}@postgres/airflow
+  AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+  AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+  AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY}
+  AIRFLOW__CORE__PARALLELISM: "4"
+  AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "2"
+  AIRFLOW__WEBSERVER__WORKERS: "2"
+  AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+  AIRFLOW__CORE__BASE_URL: http://127.0.0.1:8080
+  AIRFLOW__WEBSERVER__WEB_SERVER_PORT: "8080"
+  AIRFLOW__WEBSERVER__BASE_URL: ${AIRFLOW_BASE_URL:-http://127.0.0.1:8080}
+
+x-solution-env: &solution-env
+  CLICKHOUSE_CANDIDATE_PASSWORD: ${CLICKHOUSE_CANDIDATE_PASSWORD}
+
+services:
+  clickhouse:
+    image: ${CLICKHOUSE_IMAGE:-clickhouse/clickhouse-server:24.8}
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_CANDIDATE_PASSWORD: ${CLICKHOUSE_CANDIDATE_PASSWORD}
+      CLICKHOUSE_LOADER_PASSWORD: ${CLICKHOUSE_LOADER_PASSWORD}
+    volumes:
+      - ch-data:/var/lib/clickhouse
+      - ./clickhouse/config.xml:/etc/clickhouse-server/config.d/lab.xml:ro
+      - ./clickhouse/users.xml:/etc/clickhouse-server/users.d/lab.xml:ro
+    ulimits:
+      nofile: 262144
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8123/ping | grep -q Ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    <<: *limits
+
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:16}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: airflow
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    <<: *limits
+
+  airflow-init:
+    # разовая миграция БД, синхронизация ролей и создание пользователя Airflow. Идемпотентно: если пользователь
+    # уже есть, `users create` не вызывается; прочие ошибки миграции/синхронизации/создания НЕ подавляются
+    # (контейнер падает).
+    #
+    # `airflow db migrate` создаёт таблицы FAB, но НЕ роли: `create_db` создаёт только Admin/Public, поэтому
+    # `users create -r User` падает с `User is not a valid role. Valid roles are: [Admin, Public]`
+    # (подтверждено живым прогоном A2 run3). Стандартные роли Viewer/User/Op создаёт `airflow sync-perm`
+    # (Airflow 2.9.3: `appbuilder.sm.sync_roles()` → `bulk_sync_roles(ROLE_CONFIGS)`, недостающие роли
+    # добавляются, существующие — дополняются разрешениями; источник — исходники тега 2.9.3).
+    # Роль кандидата остаётся непривилегированной `User`, default НЕ повышается до Admin.
+    # Этот контейнер — платформенный: единственный, кто видит пароль ui-пользователя Airflow и лоадера.
+    image: ${AIRFLOW_IMAGE:-apache/airflow:2.9.3-python3.11}
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *airflow-env
+      AIRFLOW_USERNAME: ${AIRFLOW_USERNAME}
+      AIRFLOW_PASSWORD: ${AIRFLOW_PASSWORD}
+      AIRFLOW_ROLE: ${AIRFLOW_ROLE:-User}
+    command:
+      - bash
+      - -c
+      - |
+        set -euo pipefail
+        airflow db migrate
+        airflow sync-perm
+        if airflow users list -o plain 2>/dev/null | grep -qw "$$AIRFLOW_USERNAME"; then
+          echo "airflow user '$$AIRFLOW_USERNAME' already exists"
+        else
+          airflow users create -u "$$AIRFLOW_USERNAME" -p "$$AIRFLOW_PASSWORD" -r "$$AIRFLOW_ROLE" \
+            -f Lab -l Candidate -e lab@example.invalid
+        fi
+    <<: *limits
+
+  airflow-webserver:
+    image: ${AIRFLOW_IMAGE:-apache/airflow:2.9.3-python3.11}
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    environment:
+      <<: [*airflow-env, *solution-env]
+    command: webserver
+    volumes:
+      - ${LAB_SOLUTION_DAGS:-solution-dags}:/opt/airflow/dags:ro
+      - airflow-logs:/opt/airflow/logs
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health | grep -q healthy"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+    <<: *limits
+
+  airflow-scheduler:
+    # исполняет DAG решения (LocalExecutor) — окружение airflow-env (свои реквизиты Airflow) + solution-env
+    image: ${AIRFLOW_IMAGE:-apache/airflow:2.9.3-python3.11}
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    environment:
+      <<: [*airflow-env, *solution-env]
+    command: scheduler
+    volumes:
+      - ${LAB_SOLUTION_DAGS:-solution-dags}:/opt/airflow/dags
+      - airflow-logs:/opt/airflow/logs
+    # готовность scheduler — свежий heartbeat SchedulerJob (airflow jobs check; порог 30 с —
+    # scheduler_health_check_threshold), иначе `docker ps`/lab.sh health не отличат зависший scheduler
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+      start_period: 90s
+    <<: *limits
+
+  dbt:
+    # инструмент-предложение: dbt Core + dbt-clickhouse. Запускается только `lab.sh dbt -- <args>`
+    # (или `docker compose run dbt …`); DAG кандидата НЕ может его запустить: контейнеры DAG не имеют
+    # Docker socket, а dbt живёт в отдельном контейнере. Рабочий каталог — /platform (технический
+    # проект без моделей, чтобы `dbt debug` работал); проект кандидата — опциональный bind
+    # LAB_SOLUTION_DBT (по умолчанию именованный том solution-dbt) в /solution.
+    image: ${DBT_IMAGE:-neral-lab/dbt:1.8.4}
+    restart: "no"
+    profiles: [tools]
+    environment:
+      <<: *solution-env
+      DBT_PROFILES_DIR: /platform
+      # target/ — в том решения (сохраняется), logs/ — в домашний каталог пользователя dbt образа (всегда
+      # writable); в dbt 1.8 пути target/log задаются env, а не dbt_project.yml
+      DBT_TARGET_PATH: /solution/target
+      DBT_LOG_PATH: /home/dbt/logs
+    volumes:
+      # именованный том при первом монтировании наследует владельца каталога образа (dbt, uid 10001);
+      # bind-каталог ВМ (LAB_SOLUTION_DBT) должен принадлежать 10001:10001 — иначе dbt не запишет target/
+      - ${LAB_SOLUTION_DBT:-solution-dbt}:/solution
+      - ./dbt/profiles.yml:/platform/profiles.yml:ro
+      - ./dbt/dbt_project.yml:/platform/dbt_project.yml:ro
+    working_dir: /platform
+    <<: *limits
+
+  caddy:
+    image: ${CADDY_IMAGE:-caddy:2.8}
+    restart: unless-stopped
+    environment:
+      LAB_BASIC_AUTH_USER: ${LAB_BASIC_AUTH_USER}
+      LAB_BASIC_AUTH_HASH: ${LAB_BASIC_AUTH_HASH}
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      bi:
+        condition: service_healthy
+    # готовность Caddy — ОБА слушающих порта проксируют Airflow (/airflow/health на 8080 за префиксом,
+    # /health на 8081 без префикса): техническая готовность Airflow-прокси, 401 от basic-auth — норма.
+    # caddy:2.8 основан на alpine без curl — busybox wget (один вызов на порт: `-S` пишется в stderr)
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          wget -q -S -O /dev/null http://127.0.0.1:8080/airflow/health 2>&1 | grep -qE ' +HTTP/[0-9.]+ +(200|401|302)'
+          && wget -q -S -O /dev/null http://127.0.0.1:8081/health 2>&1 | grep -qE ' +HTTP/[0-9.]+ +(200|401|302)'
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    <<: *limits
+
+  bi:
+    # платформенный сервис визуализации (ADR-014: FastAPI + React/TypeScript; Evidence отклонён).
+    # Пока решение не задеплоено — нейтральный технический пример «SELECT 1» из образа (не решение кейса).
+    # После `lab.sh bi-deploy <dir>`: API решения (fixed модуль /solution/api/main.py, импортирует платформа)
+    # и собранный offline frontend (/app/static) — оба READ-ONLY для runtime; получил ТОЛЬКО пароль ClickHouse
+    # candidate (solution-env), никаких loader/admin/Airflow секретов. Образ — платформенный, non-root uid bi
+    # (10001), зависимости фиксированы (bi/Dockerfile), при деплое/рантайме установок и сети нет (ADR-026).
+    # Публикация — только через Caddy по префиксу /bi/ (внешний origin BI — отдельный контракт, C1).
+    image: ${BI_IMAGE:-neral-lab/bi:1}
+    restart: unless-stopped
+    environment:
+      <<: *solution-env
+      BI_CLICKHOUSE_HOST: clickhouse
+      BI_CLICKHOUSE_PORT: "8123"
+      BI_CLICKHOUSE_USER: candidate
+      # layout тома bi-solution согласован с lab.sh bi-deploy (current/{api,static} — снимок, previous/failed —
+      # откат/диагностика). current нет (до первого деплоя / после отказа первого) — runtime отвечает нейтральным
+      # примером платформы из образа. Проверка связи путей — test_runtime (BiPathsTest), e2e отвергает fallback.
+      BI_SOLUTION_DIR: /solution/current
+      BI_STATIC_DIR: /solution/current/static
+    volumes:
+      # снимок решения (current/{api,static}), который переключает lab.sh bi-deploy; владелец uid 10001, runtime читает :ro
+      - ${LAB_BI_SOLUTION:-bi-solution}:/solution:ro
+      - ${LAB_BI_OUTPUTS:-bi-outputs}:/outputs:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    <<: *limits
+
+volumes:
+  ch-data:
+  pg-data:
+  # код решения: DAG и проект dbt — разные тома; через LAB_SOLUTION_DAGS / LAB_SOLUTION_DBT в base.env
+  # можно подключить bind-каталоги ВМ вместо именованных томов (владелец: airflow uid 50000 для DAG,
+  # dbt uid 10001 для проекта dbt)
+  solution-dags:
+  solution-dbt:
+  airflow-logs:
+  # снимок решения BI (api/ + static/), который атомарно переключает lab.sh bi-deploy; runtime читает :ro,
+  # builder (uid 10001) пишет staging в bi-outputs и затем перемещает в bi-solution/current. Через
+  # LAB_BI_SOLUTION / LAB_BI_OUTPUTS — bind-каталоги ВМ (владелец 10001:10001)
+  bi-solution:
+  bi-outputs:

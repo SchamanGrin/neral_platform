@@ -27,7 +27,7 @@ Sandbox (Untrusted Runtime) — профиль общего инфраструк
 - dbt Core + dbt-clickhouse — трансформации и тесты данных.
 - Python — загрузка и генерация данных, управляющие скрипты.
 - Docker Compose платформы и закреплённые образы на ВМ задания, Caddy со страницей задания.
-- BI (существующий FastAPI/React или Evidence) и минимальный CLI `lab` — решения MVP, проверяются в работе.
+- BI — FastAPI + React + TypeScript (платформенный образ `runtime/bi`, ADR-014; Evidence отклонён) и минимальный CLI `lab` — решения MVP, проверяются в работе.
 
 GitHub — хостинг исходного кода самой платформы; Gitea — сервис для репозиториев кандидатов.
 
@@ -35,13 +35,16 @@ GitHub — хостинг исходного кода самой платфор�
 (без docker и сети). Живой ClickHouse проверялся ранее отдельным прогоном на временной ВМ стенда
 (загрузчик, замена seed1→seed2 без остатков, типизация native-INSERT); новой облачной приёмки у
 задачи нет, при необходимости живая проверка — отдельным согласованным запуском на стенде
-`e2e/stand/a2` (общий рецепт lab — лёгкий unit-check).
+`e2e/stand/a2` (общий рецепт lab — unittest `lab/gen` и `lab/runtime`). Платформенный runtime задания (compose,
+закреплённые версии, `lab.sh init/start/health/reset-raw/stop`) — [`lab/runtime/`](runtime/README.md), B2 (#9):
+код и локальные проверки без Docker готовы, живой прогон на A2 — отдельный блок.
 
 ## Документация
 
 - [Требования](docs/requirements.md)
 - [Кейс B1: открытый кейс ROMI — бизнес-запрос, данные, заменяемый raw](docs/case.md)
 - [Набор данных retail_small: платформенная инструкция](docs/dataset.md)
+- [Платформенный runtime ВМ задания (B2): compose, версии, команды](runtime/README.md)
 - [Sandbox: границы доверия и контракт](docs/sandbox.md)
 - [Архитектура и стек](docs/architecture.md)
 - [Реестр решений](docs/decisions.md)

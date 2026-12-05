@@ -1,0 +1,407 @@
+"""Интеграционная проверка платформенного runtime BI Lab на временной ВМ стенда A2 (B2, neral_platform#9).
+
+Проверяется техническая работоспособность среды — без эталона и предметных чисел: фиксированный raw
+читается, произвольный безопасный SQL выполняется, результат работы сохраняется в рабочей таблице,
+перезапуск и повторный `up` его сохраняют, явный `reset-raw --yes` восстанавливает raw и не трогает
+рабочую таблицу, без `--yes` — только предупреждение, предлагаемые инструменты (dbt, Airflow за
+basic-auth Caddy) доступны, BI (FastAPI + React/TS) за префиксом /bi/ отвечает нейтральным техническим
+примером и переживает restart, секреты не попадают в вывод команд. Один последовательный сценарий
+(состояние — стек), поэтому один тест со шагами. Запуск — только на ВМ стенда через
+`stand.sh run/test --task b2-runtime --repo lab=<ветка>` (маркер cloud): локально Docker запрещён.
+Пути: `LAB_REPO` (рецепт `lab.sh` стенда, `test_env_vars`; по умолчанию `<e2e>/../lab`). Состояние — во
+временном каталоге теста; после теста стек уничтожается (`destroy --yes`). Отказ cleanup виден как
+отдельная ошибка и НЕ маскирует исходную ошибку теста; при любом исходе ДО destroy в журнал собирается
+диагностика сервисов (`compose ps -a` с exit-кодами, хвост логов — секреты замаскированы), затем state и
+журнал сохраняются в `B2_KEEP_DIR` (по умолчанию `/tmp/b2-runtime-keep-<ts>`) для разбора — в журнале
+секретов нет.
+Нет Docker на машине — ошибка (не skip): проверка не считается пройденной.
+"""
+
+import base64
+import json
+import os
+import re
+import shutil
+import sys
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.cloud
+
+E2E = Path(os.environ.get("E2E_REPO", Path(__file__).resolve().parents[3]))
+LAB = Path(os.environ.get("LAB_REPO", E2E.parent / "lab"))
+RUNTIME = LAB / "runtime"
+RAW_TABLES = ("raw_customer", "raw_product", "raw_order", "raw_order_item", "raw_payment", "raw_refund", "raw_ad_spend")
+# технический пример: рабочая таблица — в отдельной базе, без бизнес-расчёта
+WORK_DB, WORK_TABLE = "work", "tech_check"
+
+
+class Runtime:
+    """Обёртка lab.sh: команды с временным state; вывод команд пишется в журнал (без секретов)."""
+
+    def __init__(self, state: Path, log: Path):
+        self.state, self.log = state, log
+        self.env: dict = {}
+        self.page_password = ""
+        self.secrets: list[str] = []
+
+    def run(self, *args, check=True, timeout=900):
+        p = subprocess.run(["bash", str(RUNTIME / "lab.sh"), *args], env={**os.environ, "LAB_STATE": str(self.state)},
+                           capture_output=True, text=True, timeout=timeout)
+        with self.log.open("a", encoding="utf-8") as f:
+            f.write(f"$ lab.sh {' '.join(args)}\n{p.stdout}{p.stderr}\n")
+        if check:
+            assert p.returncode == 0, f"lab.sh {args}: код {p.returncode}\n{p.stdout}\n{p.stderr}"
+        return p
+
+    def read_env(self):
+        env = {}
+        for name in ("base.env", "secret.env"):
+            for l in (self.state / name).read_text().splitlines():
+                if not l or l.startswith("#") or "=" not in l:
+                    continue
+                k, v = l.split("=", 1)
+                # lab.sh init хранит секреты в single quotes (dotenv literal) — кавычки снимаем
+                env[k] = v[1:-1] if len(v) >= 2 and v[0] == v[-1] == "'" else v
+        self.page_password = (self.state / "page-password").read_text().strip()
+        # все значения секретов, включая bcrypt-хеш (с '$') — ни одно не должно появиться в выводе команд
+        self.secrets = [v for k, v in env.items() if v and not k.endswith(("_IMAGE", "USERNAME", "AUTH_USER", "ROLE"))]
+        self.secrets.append(self.page_password)
+        self.env = env
+        return env
+
+    def table_exists(self, db: str, table: str) -> bool:
+        """Наличие таблицы через system.tables (не SELECT из несуществующей таблицы)."""
+        rc, body = self.ch_http(f"SELECT count() FROM system.tables WHERE database = '{db}' AND name = '{table}'")
+        assert rc == 200, f"system.tables: HTTP {rc}\n{body}"
+        return json.loads(body)["data"][0][0] == 1
+
+    def _basic(self):
+        return "Basic " + base64.b64encode(f"{self.env['LAB_BASIC_AUTH_USER']}:{self.page_password}".encode()).decode()
+
+    def ch_http(self, sql: str, fmt: str = "JSONCompact"):
+        """ClickHouse HTTP так, как его видит кандидат: через Caddy (:8080) с basic-auth и реквизитами
+        из secret.env. Ошибка HTTP возвращается (код, тело), не бросается — тело нужно в(assert)."""
+        req = urllib.request.Request(
+            f"http://127.0.0.1:8080/clickhouse/?default_format={fmt}", data=sql.encode(), method="POST",
+            headers={"Authorization": self._basic(), "X-ClickHouse-User": "candidate",
+                     "X-ClickHouse-Key": self.env["CLICKHOUSE_CANDIDATE_PASSWORD"], "X-ClickHouse-Database": "retail"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return r.status, r.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    def scalar(self, sql: str):
+        rc, body = self.ch_http(sql)
+        assert rc == 200, f"{sql}: HTTP {rc}\n{body}"
+        return json.loads(body)["data"][0][0]
+
+
+def _http(url: str, headers: dict | None = None):
+    code, _, body = _http_full(url, headers)
+    return code, body
+
+
+def _http_full(url: str, headers: dict | None = None):
+    """GET → (status, заголовки в нижнем регистре, тело). Content-Type нужен для проверки JS assets:
+    StaticFiles отдаёт его по расширению в том же ответе, отдельный HEAD не требуется."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers or {}), timeout=60) as r:
+            return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+
+
+def test_runtime_scenario_on_vm():
+    # нет Docker — ошибка, а не skip: пропуск нельзя принять за пройденную проверку
+    assert shutil.which("docker"), "нет docker: интеграционная проверка выполняется только на ВМ стенда (stand.sh)"
+    assert (RUNTIME / "lab.sh").exists(), f"нет {RUNTIME / 'lab.sh'}: LAB_REPO={LAB}"
+    tmp = Path(tempfile.mkdtemp(prefix="b2-runtime-"))
+    rt = Runtime(tmp / "state", tmp / "lab.log")
+    try:
+        _scenario(rt)
+    finally:
+        # cleanup НЕ маскирует исходную ошибку: отказ destroy добавляется отдельной ошибкой (pytest
+        # покажет обе), state и журнал сохраняются для разбора — в журнале секретов нет.
+        # Порядок обязателен (дефект run2 на A2: move → FileNotFoundError, destroy не выполнен): сначала
+        # диагностика упавших контейнеров и destroy ПО СТАРЫМ путям state, затем перенос каталога в keep.
+        _cleanup(rt, tmp)
+
+
+def _cleanup(rt: "Runtime", tmp: Path):
+    keep = Path(os.environ.get("B2_KEEP_DIR", f"/tmp/b2-runtime-keep-{int(time.time())}"))
+    if not (rt.state / "secret.env").exists():  # init не дошёл — стек не поднимался, destroy не нужен
+        shutil.move(str(tmp), str(keep))
+        print(f"\n[b2-runtime] state и журнал сохранены: {keep}", flush=True)
+        return
+    try:
+        _diagnose_services(rt)
+    finally:
+        try:
+            p = rt.run("destroy", "--yes", check=False)
+            if p.returncode != 0:
+                raise AssertionError(f"cleanup: destroy вернул {p.returncode}\n{p.stdout}\n{p.stderr}")
+        finally:
+            shutil.move(str(tmp), str(keep))
+            print(f"\n[b2-runtime] state и журнал сохранены: {keep}", flush=True)
+
+
+def _diagnose_services(rt: "Runtime"):
+    """Диагностика ДО destroy по state, который ещё на месте: `compose ps -a` (с exit-кодами одноразовых
+    контейнеров) и хвост логов сервисов — тем же compose-вызовом, что и шаг 7 (exec env); каждое значение
+    секретов из state заменяется на *** (в журнале секретов нет — проверяет шаг 8).
+    Без этого run2 на A2 показал только `airflow-init exit 1` от `up` без причины.
+
+    Текст пишется в журнал теста И печатается в stdout теста: журнал лежит во временном каталоге на
+    удаляемой ВМ (B2_KEEP_DIR stand не собирает), а stdout набора pytest попадает в штатно собираемый
+    `out/<набор>.log` (remote.sh `tee`), для упавшего теста — и в junit/отчёт pytest. Печатается только
+    замаскированный текст: raw state/secret.env никогда не собираются. Ошибка диагностики не глушится
+    (в текст с кодом/исключением) и не прерывает cleanup."""
+    if not rt.secrets:  # сценарий упал до read_env — маскировать всё равно нужно, файлы state ещё на месте
+        rt.read_env()
+    base = ["docker", "compose", "--project-directory", str(RUNTIME), "--env-file", str(rt.state / "base.env"),
+            "--env-file", str(rt.state / "secret.env"), "-f", str(RUNTIME / "compose.yml")]
+    for args in (("ps", "-a", "--format", "table {{.Service}}\t{{.State}}\t{{.Health}}\t{{.ExitCode}}"),
+                 ("logs", "--no-color", "--tail", "60", "airflow-init", "airflow-webserver", "airflow-scheduler",
+                  "clickhouse", "postgres", "bi", "caddy")):
+        try:
+            p = subprocess.run([*base, *args], capture_output=True, text=True, timeout=120)
+            text = f"$ diagnose compose {args[0]}: код {p.returncode}\n{p.stdout}{p.stderr}"
+        except Exception as e:  # noqa: BLE001 — диагностика не должна прервать cleanup
+            text = f"$ diagnose compose {args[0]}: исключение {type(e).__name__}\n"
+        for s_ in rt.secrets:
+            text = text.replace(s_, "***")
+        with rt.log.open("a", encoding="utf-8") as f:
+            f.write(text)
+        print(text, end="", flush=True)  # только замаскированный текст — уходит в собираемый out/<набор>.log
+
+
+def _scenario(rt: "Runtime"):
+    # 1. init → start → health: state вне git (0600), датасет seed 42, сервисы работают
+    rt.run("init")
+    rt.read_env()
+    for f in ("base.env", "secret.env", "page-password", "lab.log"):
+        assert (rt.state / f).stat().st_mode & 0o777 == 0o600, f"{f}: права {(rt.state / f).stat().st_mode & 0o777:o}"
+    assert (rt.state.stat().st_mode & 0o777) == 0o700
+    manifest = json.loads((rt.state / "dataset" / "manifest.json").read_text())
+    assert manifest["seed"] == 42
+    rt.run("start")
+    rt.run("health")
+    status = rt.run("status").stdout
+    for svc in ("clickhouse", "postgres", "airflow-webserver", "airflow-scheduler", "bi", "caddy"):
+        assert re.search(rf"\b{svc}\b", status), f"{svc} нет в status:\n{status}"
+    # 2. фиксированный raw: до загрузки raw-таблиц нет (system.tables, не SELECT из несуществующей
+    #    таблицы), после reset-raw --yes — счётчики по manifest, читается кандидатом
+    for t in RAW_TABLES:
+        assert not rt.table_exists("retail", t), f"до загрузки {t} уже существует"
+    rt.run("reset-raw", "--yes")
+    for t in RAW_TABLES:
+        assert rt.scalar(f"SELECT count() FROM retail.{t}") == manifest["tables"][t]["rows"], t
+    # 3. произвольный безопасный SQL и сохранение результата в рабочей таблице (отдельная база)
+    assert rt.scalar("SELECT 1 + 1") == 2
+    for stmt in (f"CREATE DATABASE IF NOT EXISTS {WORK_DB}",
+                 f"CREATE TABLE IF NOT EXISTS {WORK_DB}.{WORK_TABLE} (n UInt8) ENGINE = MergeTree ORDER BY n",
+                 f"INSERT INTO {WORK_DB}.{WORK_TABLE} SELECT number FROM numbers(5)"):
+        rc, body = rt.ch_http(stmt)
+        assert rc == 200, f"{stmt}: HTTP {rc}\n{body}"
+    assert rt.scalar(f"SELECT count() FROM {WORK_DB}.{WORK_TABLE}") == 5
+    # 4. restart и повторный up сохраняют данные
+    rt.run("restart")
+    rt.run("health")
+    rt.run("start")
+    assert rt.scalar(f"SELECT count() FROM {WORK_DB}.{WORK_TABLE}") == 5
+    assert rt.scalar("SELECT count() FROM retail.raw_order") == manifest["tables"]["raw_order"]["rows"]
+    # 5. порча raw кандидатом; reset-raw без --yes — только предупреждение, raw не тронут
+    rc, body = rt.ch_http("INSERT INTO retail.raw_order SELECT * FROM retail.raw_order LIMIT 1")
+    assert rc == 200, body
+    broken = rt.scalar("SELECT count() FROM retail.raw_order")
+    assert broken == manifest["tables"]["raw_order"]["rows"] + 1
+    p = rt.run("reset-raw", check=False)
+    assert p.returncode == 2 and "ВНИМАНИЕ" in p.stdout and "--yes" in p.stdout, p.stdout
+    assert rt.scalar("SELECT count() FROM retail.raw_order") == broken, "без --yes raw изменён"
+    # с --yes: raw восстановлен, рабочая таблица сохранена
+    rt.run("reset-raw", "--yes")
+    assert rt.scalar("SELECT count() FROM retail.raw_order") == manifest["tables"]["raw_order"]["rows"]
+    assert rt.scalar(f"SELECT count() FROM {WORK_DB}.{WORK_TABLE}") == 5, "рабочая таблица потеряна"
+    # 6. предлагаемые инструменты: dbt подключается по профилю платформы; Airflow за basic-auth
+    p = rt.run("dbt", "debug")
+    assert re.search(r"Connection test:\s*\[OK\]", p.stdout, re.I), p.stdout
+    for base in ("http://127.0.0.1:8080", "http://127.0.0.1:8081"):
+        code, _ = _http(f"{base}/airflow/login")
+        assert code == 401, f"{base}: Airflow без basic-auth: HTTP {code}"
+        code, body = _http(f"{base}/airflow/login", {"Authorization": rt._basic()})
+        assert code == 200 and b"Airflow" in body, f"{base}: Airflow с basic-auth: HTTP {code}"
+    code, _ = _http("http://127.0.0.1:8080/")
+    assert code == 401, f"корень Caddy без basic-auth: HTTP {code}"
+    code, _ = _http("http://127.0.0.1:8080/", {"Authorization": rt._basic()})
+    assert code == 404, f"страница задания (C1) ещё нет — ожидался 404, got {code}"
+    # 7. разделение секретов: контейнер, исполняющий код решения (scheduler), не видит платформенных
+    #    реквизитов — только пароль candidate; Airflow — свои DB credentials (named limitation)
+    inspect = subprocess.run(["docker", "compose", "--project-directory", str(RUNTIME), "--env-file", str(rt.state / "base.env"),
+                              "--env-file", str(rt.state / "secret.env"), "-f", str(RUNTIME / "compose.yml"),
+                              "exec", "-T", "airflow-scheduler", "env"], capture_output=True, text=True, timeout=60)
+    assert inspect.returncode == 0, inspect.stderr
+    for key in ("CLICKHOUSE_LOADER_PASSWORD", "LAB_BASIC_AUTH_HASH", "AIRFLOW_PASSWORD"):
+        assert f"{key}=" not in inspect.stdout, f"scheduler env содержит {key}"
+    assert "CLICKHOUSE_CANDIDATE_PASSWORD=" in inspect.stdout, "scheduler env без пароля candidate"
+    for key in ("POSTGRES_PASSWORD", "LAB_BASIC_AUTH_HASH", "CLICKHOUSE_LOADER_PASSWORD"):
+        assert rt.env[key] not in inspect.stdout, f"scheduler env содержит значение {key}"
+    # BI — платформенный сервис (не код решения), но та же граница: только пароль candidate
+    inspect_bi = subprocess.run(["docker", "compose", "--project-directory", str(RUNTIME), "--env-file", str(rt.state / "base.env"),
+                                 "--env-file", str(rt.state / "secret.env"), "-f", str(RUNTIME / "compose.yml"),
+                                 "exec", "-T", "bi", "env"], capture_output=True, text=True, timeout=60)
+    assert inspect_bi.returncode == 0, inspect_bi.stderr
+    for key in ("CLICKHOUSE_LOADER_PASSWORD", "LAB_BASIC_AUTH_HASH", "AIRFLOW_PASSWORD", "POSTGRES_PASSWORD",
+                "AIRFLOW_FERNET_KEY", "AIRFLOW_WEBSERVER_SECRET_KEY"):
+        assert f"{key}=" not in inspect_bi.stdout, f"bi env содержит {key}"
+    assert "CLICKHOUSE_CANDIDATE_PASSWORD=" in inspect_bi.stdout, "bi env без пароля candidate"
+    for key in ("POSTGRES_PASSWORD", "LAB_BASIC_AUTH_HASH", "CLICKHOUSE_LOADER_PASSWORD", "AIRFLOW_PASSWORD"):
+        assert rt.env[key] not in inspect_bi.stdout, f"bi env содержит значение {key}"
+
+    # 7a. BI (ADR-014: FastAPI + React/TS): нейтральный технический пример за префиксом /bi/ через Caddy —
+    #     API отвечает 200 и value=1 (SELECT 1 от candidate), страница и assets отдаются, BI живёт после
+    #     restart, на :8081 его нет. Это HTTP-проверка, НЕ подмена браузерного сценария (браузер —
+    #     последующий живой блок); снятие Authorization до BI проверяет test_runtime (Caddyfile).
+    code, body = _http("http://127.0.0.1:8080/bi/api/ping")
+    assert code == 401, f"BI без basic-auth страницы: HTTP {code}"
+    code, body = _http("http://127.0.0.1:8080/bi/api/ping", {"Authorization": rt._basic()})
+    assert code == 200, f"BI API: HTTP {code}\n{body!r}"
+    ping = json.loads(body)
+    assert ping == {"ok": True, "value": 1, "error": None}, ping
+    code, body = _http("http://127.0.0.1:8080/bi/", {"Authorization": rt._basic()})
+    assert code == 200 and b'<div id="root"></div>' in body, f"BI страница: HTTP {code}"
+    # JS assets: непустой набор, каждый — реальный JavaScript с Content-Type javascript (а не index.html,
+    # отданный SPA-fallback с HTTP 200: Vite кладёт entry как <script type="module" src="/bi/assets/*.js">)
+    assets = sorted(set(m.group(1).decode() for m in re.finditer(rb'<script[^>]+src="(/bi/assets/[^"]+\.js)"', body)))
+    assert assets, f"в странице BI нет ни одного JS asset (/bi/assets/*.js):\n{body[:600]!r}"
+    asset_bodies = {}
+    for asset in assets:
+        assert asset.startswith("/bi/assets/") and ".." not in asset, asset
+        code, hdrs, js = _http_full(f"http://127.0.0.1:8080{asset}", {"Authorization": rt._basic()})
+        assert code == 200, f"asset {asset!r}: HTTP {code}"
+        ctype = hdrs.get("content-type", "")
+        assert "javascript" in ctype.lower(), f"asset {asset!r}: Content-Type {ctype!r} не JavaScript (index fallback?)"
+        assert b'<div id="root"></div>' not in js and len(js) > 200, f"asset {asset!r}: пусто или HTML вместо JS"
+        asset_bodies[asset] = js
+    for s_ in rt.secrets:
+        assert s_ not in body.decode("utf-8", "replace"), "секрет в ответе BI"
+        for asset, js in asset_bodies.items():
+            assert s_ not in js.decode("utf-8", "replace"), "секрет в asset BI"
+    code, body = _http("http://127.0.0.1:8081/bi/", {"Authorization": rt._basic()})
+    assert b'<div id="root"></div>' not in body, f"BI опубликован на :8081: HTTP {code}"
+    # 7b. повторный запуск: restart сохраняет стек, BI снова healthy и отвечает
+    rt.run("restart")
+    rt.run("health")
+    code, body = _http("http://127.0.0.1:8080/bi/api/ping", {"Authorization": rt._basic()})
+    assert code == 200 and json.loads(body)["value"] == 1, f"BI после restart: HTTP {code}"
+
+    # 7c. поддержка решения bi/ (lab.sh bi-deploy): деплой ИЗМЕНЁННОГО СОБСТВЕННОГО нейтрального примера платформы
+    #     (копия lab/runtime/bi с маркером в src/App.tsx и доп. роутом в api/main.py; НЕ кандидатский код — он
+    #     готовится здесь же, на ВМ стенда, из файлов репозитория). Проверяется механизм, а не решение: allowlist,
+    #     offline-сборка в builder (--network none), согласованное переключение API+frontend, переживание restart,
+    #     отказ от package.json без повреждения работающего результата. Браузерная проверка — test_bi_browser.
+    sol = tmp / "solution-bi"
+    shutil.copytree(RUNTIME / "bi" / "frontend", sol / "frontend", ignore=shutil.ignore_patterns("node_modules", "dist"))
+    for junk in ("package.json", "package-lock.json", "vite.config.ts", "tsconfig.json", ".gitignore"):
+        (sol / "frontend" / junk).unlink()
+    shutil.copytree(RUNTIME / "bi" / "api", sol / "api", ignore=shutil.ignore_patterns("__pycache__"))
+    app_tsx = sol / "frontend" / "src" / "App.tsx"
+    app_tsx.write_text(app_tsx.read_text().replace('<h1>BI Lab — технический пример</h1>',
+                                                     '<h1 data-testid="deployed">BI Lab — deployed 7c</h1>'))
+    api_main = sol / "api" / "main.py"
+    api_main.write_text(api_main.read_text().replace('app = build_app()',
+        'app = build_app()\n\n\n@app.get("/api/deployed", include_in_schema=False)\n'
+        'def deployed():\n    return {"deployed": "7c"}\n'))
+    # лишний файл (package.json) — отказ ДО docker, работающий BI не тронут
+    (sol / "frontend" / "package.json").write_text('{"scripts": {"build": "touch /tmp/pwned"}}')
+    p = rt.run("bi-deploy", str(sol), check=False)
+    assert p.returncode == 1 and "allowlist" in p.stderr and "package.json" in p.stderr, f"{p.stdout}{p.stderr}"
+    code, body = _http("http://127.0.0.1:8080/bi/", {"Authorization": rt._basic()})
+    assert code == 200 and b"deployed 7c" not in body, "BI изменился несмотря на отказ allowlist"
+    # бандл ДО деплоя — нейтральный пример образа (его маркер есть в JS)
+    assets0 = sorted(set(m.group(1).decode() for m in re.finditer(rb'<script[^>]+src="(/bi/assets/[^"]+\.js)"', body)))
+    assert assets0, f"до deploy в странице нет JS assets:\n{body[:400]!r}"
+    js0 = b"".join(_http(f"http://127.0.0.1:8080{a}", {"Authorization": rt._basic()})[1] for a in assets0)
+    assert "BI Lab — технический пример".encode() in js0, "до deploy отдан не нейтральный пример образа"
+    (sol / "frontend" / "package.json").unlink()
+    # успешный деплой: builder без сети, переключение, только bi пересоздан
+    p = rt.run("bi-deploy", str(sol))
+    assert "задеплоено" in p.stdout, p.stdout
+    assert not Path("/tmp/pwned").exists(), "lifecycle-скрипт решения исполнен"
+    code, body = _http("http://127.0.0.1:8080/bi/", {"Authorization": rt._basic()})
+    assert code == 200 and b'<div id="root"></div>' in body, f"BI страница после deploy: HTTP {code}"
+    code, body = _http("http://127.0.0.1:8080/bi/api/deployed", {"Authorization": rt._basic()})
+    assert code == 200 and json.loads(body) == {"deployed": "7c"}, f"API решения после deploy: HTTP {code} {body!r}"
+    code, body = _http("http://127.0.0.1:8080/bi/api/ping", {"Authorization": rt._basic()})
+    assert code == 200 and json.loads(body)["value"] == 1, f"ping после deploy: HTTP {code}"
+    # JS после деплоя — новая сборка (маркер в исходнике попал в bundle), не старая статика образа
+    assets = sorted(set(m.group(1).decode() for m in re.finditer(rb'<script[^>]+src="(/bi/assets/[^"]+\.js)"', body)))
+    assert assets, f"после deploy в странице нет JS assets:\n{body[:400]!r}"
+    js = b"".join(_http(f"http://127.0.0.1:8080{a}", {"Authorization": rt._basic()})[1] for a in assets)
+    assert b"deployed 7c" in js, "собранный frontend не содержит маркер решения (статика образа, не сборка)"
+    # это НЕ fallback на нейтральный пример образа: layout снимка /solution/current согласован lab.sh ↔ compose ↔
+    # загрузчик (иначе runtime вечно отдаёт образ): маркер образа из бандла ушёл, маркер решения пришёл
+    assert "BI Lab — технический пример".encode() not in js, "после deploy отдан бандл образа (fallback), не сборка решения"
+    assert set(assets) != set(assets0), "после deploy имена JS-бандлов не изменились (staticа образа)"
+    for s_ in rt.secrets:
+        assert s_ not in js.decode("utf-8", "replace"), "секрет в JS после deploy"
+    # 7d. restart сохраняет задеплоенное решение (том bi-solution), оно снова видно
+    rt.run("restart")
+    rt.run("health")
+    code, body = _http("http://127.0.0.1:8080/bi/api/deployed", {"Authorization": rt._basic()})
+    assert code == 200 and json.loads(body) == {"deployed": "7c"}, f"API решения после restart: HTTP {code}"
+    code, body = _http("http://127.0.0.1:8080/bi/", {"Authorization": rt._basic()})
+    assets = sorted(set(m.group(1).decode() for m in re.finditer(rb'<script[^>]+src="(/bi/assets/[^"]+\.js)"', body)))
+    js = b"".join(_http(f"http://127.0.0.1:8080{a}", {"Authorization": rt._basic()})[1] for a in assets)
+    assert b"deployed 7c" in js, "frontend решения после restart не виден"
+    # браузерная проверка — ОБЯЗАТЕЛЬНЫЙ шаг сценария до teardown (без try/except: HTTP не подменяет браузерную
+    # приёмку). Браузер — chrome-headless-shell закреплённой сборки (reports/scripts/chrome.sh, версия+sha256),
+    # его готовит на ВМ стенда рецепт e2e/stand/a2/recipes/lab.sh prepare → REPORTS_CHROME; нет браузера —
+    # ошибка сценария (владелец решает про скачивание ~110 МБ на A2), не skip.
+    _browser_check(rt)
+    print("\n[b2-runtime] браузерная проверка BI: выполнена")
+
+    # 8. секреты не попадают в вывод команд
+    text = rt.log.read_text(encoding="utf-8")
+    leaked = [i for i, s in enumerate(rt.secrets) if s in text]
+    assert not leaked, f"в выводе команд {len(leaked)} секрет(ов) (индексы {leaked}; значения не печатаются)"
+
+
+def _browser_check(rt: "Runtime"):
+    """Реальная браузерная проверка (chrome-headless-shell через CDP, e2e/lib/chrome.py — без установки):
+    страница BI исполняет JS, React рендерит результат /bi/api/ping (data-testid=ok), консоль без ошибок,
+    secrets в network-запросах нет. Обязательный шаг сценария после deploy (7d), до teardown стека."""
+    sys.path.insert(0, str(E2E / "lib"))
+    import chrome  # e2e/lib/chrome.py
+
+    with chrome.Chrome() as c:
+        # basic-auth страницы — в URL не передаём (пароль не должен попадать в историю/журнал браузера): CDP Fetch
+        # проще заменить одноразовым cookie невозможным для basic-auth, поэтому авторизация через заголовок
+        # через Network.setExtraHTTPHeaders
+        c.open("about:blank")
+        c.call("Network.setExtraHTTPHeaders", {"headers": {"Authorization": rt._basic()}})
+        c.call("Page.navigate", {"url": "http://127.0.0.1:8080/bi/"})
+        end = time.time() + 60
+        rendered = ""
+        while time.time() < end:
+            rendered = c.eval("document.body ? document.body.innerText : ''") or ""
+            if "Подключение работает" in rendered or "База недоступна" in rendered:
+                break
+            time.sleep(0.3)
+        assert "BI Lab" in rendered, f"браузер: страница BI не отрендерена:\n{rendered[:400]!r}"
+        assert "Подключение работает, результат: 1" in rendered, f"браузер: ping не отрендерен:\n{rendered[:400]!r}"
+        assert c.eval("!!document.querySelector('[data-testid=\"ok\"]')"), "браузер: нет data-testid=ok"
+        assert "deployed 7c" in rendered, "браузер: задеплоенное решение не отрендерено (старая статика)"
+        errs = c.console_errors()
+        assert not errs, f"браузер: ошибки консоли {errs}"
+        reqs = c.requests()
+        assert any(r.endswith("/bi/api/ping") for r in reqs), f"браузер: страница не ходила в API {reqs}"
+        for s_ in rt.secrets:
+            assert s_ not in " ".join(reqs), "браузер: секрет в URL запросов"

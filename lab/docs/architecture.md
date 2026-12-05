@@ -52,7 +52,7 @@ Runtime: отдельная ВМ Intel Ice Lake 2 vCPU / 8 ГБ на задан�
 | Вход кандидата | Caddy на ВМ задания, страница задания под паролем | принят; на тесте — самоподписанный сертификат |
 | CLI | Python, `lab` поверх `a2.py` и скриптов `lab/scripts` | предложение |
 | State | SQLite на `lab-ctl` | предложение |
-| BI | существующий FastAPI/React из `demo/web` или Evidence | гипотеза, выбор в B2 |
+| BI | FastAPI + React + TypeScript, платформенный образ `lab/runtime/bi` (ADR-014); публикуется Caddy по префиксу `/bi/`, отдельный внешний origin — контракт C1 | принято в B2 (код), живая проверка на A2 — следующий блок |
 | Данные | генератор `lab/gen` → CSV + `manifest.json` → ClickHouse raw (детерминированный seed, полная замена загрузчиком) | принято в B1 (retail_small, ADR-040) |
 | Источники | FastAPI (после raw-пилота) | позже |
 | Проверка | pytest/SQL на `lab-ctl`, dbt tests, Playwright в одноразовом контейнере | предложение |

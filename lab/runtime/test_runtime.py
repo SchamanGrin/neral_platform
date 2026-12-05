@@ -1,0 +1,1768 @@
+"""Тесты команд платформенного runtime (без Docker, сети и скачиваний) — B2, neral_platform#9.
+
+Проверяется конфигурация и поведение lab.sh, которые можно проверить без Docker:
+изоляция контейнеров (нет privileged / docker socket / host network), закреплённые образы,
+РАЗДЕЛЕНИЕ секретов по сервисам (код решения не получает платформенных реквизитов), пароли
+только из env, отказ без state, предупреждение перед разрушением raw, отсутствие секретов
+в argv процессов хоста, реальное маскирование значений в выводе (отрицательные проверки на
+выводе/ошибках, а не по именам переменных). Docker подменяется fake-скриптом в PATH, который
+пишет свои аргументы в журнал. Запуск: cd lab/runtime && python3 -m unittest -v test_runtime
+"""
+
+import os
+import json
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import yaml
+
+HERE = Path(__file__).resolve().parent
+LAB_SH = HERE / "lab.sh"
+RUNTIME = HERE
+BI = HERE / "bi"
+COMPOSE = yaml.safe_load((HERE / "compose.yml").read_text(encoding="utf-8"))
+
+# Структура: общая часть (журнал) → # FAKE-TAIL (сюда _mode_docker вставляет свои правила) → config-ветка.
+# ВАЖНО: внутри общей части и config-ветки ровно ОДИН `exit 0` — в самом конце: _mode_docker отрезает fake по
+# последнему `\nexit 0`, и лишний exit в config-ветке (круг 3) выключал ps/up/build.sh правила, а без `ps bi`
+# health_of пуст → lab.sh честно ждёт 2 мин → зависание всего прогона.
+FAKE_DOCKER = r"""#!/usr/bin/env bash
+# fake docker: пишет argv построчно (NUL-разделённые) в $FAKE_LOG, код 0. `compose config --format json` для
+# bi-deploy отдаёт тома bi В СХЕМЕ compose (long syntax): named volume → services.bi.volumes[].type=volume,
+# source=ЛОГИЧЕСКОЕ имя (bi-solution), фактическое имя (<project>_<name>) — в top-level volumes[<source>].name
+# (дефект круга 3: lab.sh монтировал логическое имя → другой том, runtime видел пустоту). FAKE_BI_VOL_SOLUTION/
+# FAKE_BI_VOL_OUTPUTS — путь хоста → bind (type=bind, source=путь, без записи в top-level volumes).
+printf '%s\0' "$@" >>"$FAKE_LOG"
+printf '\0\0' >>"$FAKE_LOG"
+# FAKE-TAIL
+if [[ "$1" == compose && " $* " == *" config --format json "* ]]; then
+  if [[ -z "${FAKE_LOG:-}" ]]; then exit 0; fi
+  # FAKE_COMPOSE_CONFIG (файл с готовым ответом в схеме compose) приоритетнее встроенных шаблонов
+  if [[ -n "${FAKE_COMPOSE_CONFIG:-}" ]]; then cat "$FAKE_COMPOSE_CONFIG"
+  elif [[ -n "${FAKE_BI_VOL_SOLUTION:-}${FAKE_BI_VOL_OUTPUTS:-}" ]]; then
+    printf '{"name":"neral-lab","services":{"bi":{"volumes":[{"type":"bind","source":"%s","target":"/solution"},{"type":"bind","source":"%s","target":"/outputs"}]}},"volumes":{"clickhouse-data":{},"airflow-logs":{}}}\n' \
+      "${FAKE_BI_VOL_SOLUTION:-/srv/bi/solution}" "${FAKE_BI_VOL_OUTPUTS:-/srv/bi/outputs}"
+  else
+    printf '{"name":"neral-lab","services":{"bi":{"volumes":[{"type":"volume","source":"bi-solution","target":"/solution","read_only":true},{"type":"volume","source":"bi-outputs","target":"/outputs","read_only":true}]}},"volumes":{"bi-solution":{"name":"neral-lab_bi-solution"},"bi-outputs":{"name":"neral-lab_bi-outputs"},"clickhouse-data":{"name":"neral-lab_clickhouse-data"}}}\n'
+  fi
+fi
+exit 0
+"""
+FAKE_TAIL_MARK = "# FAKE-TAIL"
+
+
+class ComposeTest(unittest.TestCase):
+    def test_no_privileged_socket_hostnet(self):
+        for name, svc in COMPOSE["services"].items():
+            self.assertNotIn("privileged", svc, name)
+            self.assertNotIn("network_mode", svc, name)
+            self.assertFalse(svc.get("cap_add"), name)
+            for v in svc.get("volumes", []):
+                self.assertNotIn("docker.sock", str(v), name)
+            self.assertEqual(svc.get("security_opt"), ["no-new-privileges:true"], name)
+            self.assertIn("mem_limit", svc, f"{name}: без лимита памяти")
+            self.assertIn("pids_limit", svc, f"{name}: без pids_limit")
+
+    def test_only_caddy_publishes_ports_and_only_loopback(self):
+        for name, svc in COMPOSE["services"].items():
+            ports = svc.get("ports", [])
+            if name == "caddy":
+                for p in ports:
+                    self.assertTrue(str(p).startswith("127.0.0.1:"), f"caddy публикует не на loopback: {p}")
+            else:
+                self.assertEqual(ports, [], f"{name} публикует порты наружу")
+
+    def test_state_in_named_volumes_restart_policy(self):
+        vols = {v for svc in COMPOSE["services"].values() for v in svc.get("volumes", [])}
+        self.assertIn("ch-data:/var/lib/clickhouse", vols)
+        self.assertIn("pg-data:/var/lib/postgresql/data", vols)
+        for name in ("clickhouse", "postgres", "airflow-webserver", "airflow-scheduler", "bi", "caddy"):
+            self.assertEqual(COMPOSE["services"][name]["restart"], "unless-stopped", name)
+        # BI: writable outputs — отдельный том, исходники образа не монтируются (read-only в образе)
+        self.assertIn("bi-outputs", COMPOSE["volumes"])
+
+    def test_images_pinned_by_tag_without_latest(self):
+        """`image: ${VAR:-имя:тег}`: default в compose совпадает с .env.example — версия закреплена в одном
+        значении, а default нужен стенду (images.py тянет образы только с разрешённой подстановкой)."""
+        env = dict(
+            line.split("=", 1)
+            for line in (HERE / ".env.example").read_text(encoding="utf-8").splitlines()
+            if line and not line.startswith("#") and "=" in line
+        )
+        for name, svc in COMPOSE["services"].items():
+            m = re.fullmatch(r"\$\{([A-Z_]+):-([^}]+)\}", svc["image"])
+            self.assertTrue(m, f"{name}: образ не вида ${{VAR:-имя:тег}}: {svc['image']}")
+            var, default = m.groups()
+            self.assertEqual(env.get(var), default, f"{name}: default compose и .env.example расходятся")
+            tag = default.rsplit(":", 1)[-1]
+            self.assertNotIn(tag, ("latest", ""), f"{name}: тег не закреплён ({default})")
+        # сторонние образы находит images.py стенда (шаг pull) — иначе их скачал бы compose при старте
+        images_py = HERE.parents[1] / "e2e" / "stand" / "a2" / "remote" / "images.py"
+        if images_py.exists():
+            scanned = subprocess.run([sys.executable, "-I", str(images_py), str(HERE)],
+                                     capture_output=True, text=True, check=True).stdout.split()
+            external = {env[v] for v in env if v.endswith("_IMAGE") and not env[v].startswith("neral-lab/")}
+            self.assertTrue(external <= set(scanned), f"стенд не найдёт образы: {external - set(scanned)}")
+
+    PLATFORM_SECRETS = {"CLICKHOUSE_LOADER_PASSWORD", "POSTGRES_PASSWORD", "AIRFLOW_FERNET_KEY",
+                       "AIRFLOW_WEBSERVER_SECRET_KEY", "AIRFLOW_PASSWORD", "LAB_BASIC_AUTH_HASH"}
+    # Airflow — единый процесс со своими DB credentials (Postgres) и ключами шифрования: это его
+    # собственные реквизиты, а не платформенные; код решения (DAG в scheduler) их видит — названное
+    # ограничение. Но Airflow НЕ должен видеть пароль загрузчика, basic-auth Caddy и пароль ui-пользователя.
+    AIRFLOW_OWN = {"POSTGRES_PASSWORD", "AIRFLOW_FERNET_KEY", "AIRFLOW_WEBSERVER_SECRET_KEY"}
+    SOLUTION_SERVICES = {"airflow-scheduler", "airflow-webserver", "dbt"}
+    # BI — платформенный сервис визуализации (не код решения): получает ту же границу, что dbt — ТОЛЬКО
+    # пароль candidate; никаких loader/admin/Airflow/basic-auth секретов
+    BI_SERVICE = "bi"
+
+    def _env_vars(self, svc):
+        """Имена переменных окружения, которые сервис получает подстановкой ${VAR}."""
+        out = set()
+        for v in (svc.get("environment") or {}).values():
+            out |= set(re.findall(r"\$\{([A-Z_]+)", str(v)))
+        return out
+
+    def test_no_service_env_file_and_no_secret_literal_in_compose(self):
+        text = (HERE / "compose.yml").read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"(?i)password\s*[:=]\s*['\"]?[A-Za-z0-9]{8,}")
+        for name, svc in COMPOSE["services"].items():
+            # общий env_file отдаёт ВСЕ секреты всем контейнерам — запрещено; только environment с ${VAR}
+            self.assertNotIn("env_file", svc, f"{name}: env_file отдаёт все секреты контейнеру")
+
+    def test_solution_code_gets_no_platform_credentials(self):
+        for name in self.SOLUTION_SERVICES:
+            vars_ = self._env_vars(COMPOSE["services"][name])
+            leaked = vars_ & (self.PLATFORM_SECRETS - self.AIRFLOW_OWN)
+            self.assertEqual(leaked, set(), f"{name}: код решения получает платформенные секреты {leaked}")
+            self.assertIn("CLICKHOUSE_CANDIDATE_PASSWORD", vars_, f"{name}: нет пароля candidate")
+        # dbt — не Airflow: никаких реквизитов Airflow
+        self.assertEqual(self._env_vars(COMPOSE["services"]["dbt"]), {"CLICKHOUSE_CANDIDATE_PASSWORD"})
+        # BI — платформенный, не код решения: та же граница, что dbt (только пароль candidate), без подстановок
+        # секретов в literals; пароль передаётся только через ${CLICKHOUSE_CANDIDATE_PASSWORD}
+        bi_env = COMPOSE["services"][self.BI_SERVICE]["environment"]
+        self.assertEqual(self._env_vars(COMPOSE["services"][self.BI_SERVICE]), {"CLICKHOUSE_CANDIDATE_PASSWORD"})
+        self.assertEqual(bi_env["CLICKHOUSE_CANDIDATE_PASSWORD"], "${CLICKHOUSE_CANDIDATE_PASSWORD}")
+        for k, v in bi_env.items():
+            if k != "CLICKHOUSE_CANDIDATE_PASSWORD":
+                self.assertNotRegex(str(v), r"(?i)password|secret|hash|key", f"{k}:подозрение на секрет в literal")
+        self.assertFalse(COMPOSE["services"][self.BI_SERVICE].get("ports"), "BI не публикует порты — только через Caddy")
+        # ClickHouse нуждается в обоих паролях (users.xml from_env) — это сервер, не код решения
+        self.assertEqual(self._env_vars(COMPOSE["services"]["clickhouse"]),
+                         {"CLICKHOUSE_CANDIDATE_PASSWORD", "CLICKHOUSE_LOADER_PASSWORD"})
+        self.assertEqual(self._env_vars(COMPOSE["services"]["caddy"]), {"LAB_BASIC_AUTH_USER", "LAB_BASIC_AUTH_HASH"})
+        self.assertEqual(self._env_vars(COMPOSE["services"]["postgres"]), {"POSTGRES_PASSWORD"})
+        # airflow-init — единственный, кто видит пароль ui-пользователя Airflow и роль
+        for name in ("airflow-webserver", "airflow-scheduler"):
+            self.assertNotIn("AIRFLOW_PASSWORD", self._env_vars(COMPOSE["services"][name]), name)
+        self.assertIn("AIRFLOW_PASSWORD", self._env_vars(COMPOSE["services"]["airflow-init"]))
+
+    def test_airflow_init_idempotent_and_no_role_admin(self):
+        cmd = " ".join(COMPOSE["services"]["airflow-init"]["command"])
+        self.assertIn("airflow db migrate", cmd)
+        self.assertIn("users list", cmd, "init не проверяет существование пользователя — повторный up падает")
+        self.assertNotRegex(cmd, r"-r Admin\b", "ui-пользователь Airflow не должен быть Admin")
+        self.assertIn("$AIRFLOW_ROLE", cmd.replace("$$AIRFLOW_ROLE", "$AIRFLOW_ROLE"))
+        self.assertEqual(COMPOSE["services"]["airflow-init"]["restart"], "no")
+
+    def test_airflow_init_migrate_then_sync_perm_then_users_create(self):
+        """run3 A2: `airflow db migrate` создаёт таблицы FAB, но не роли (create_db — только Admin/Public),
+        поэтому `users create -r User` падал: `User is not a valid role. Valid roles are: [Admin, Public]`.
+        Роли Viewer/User/Op создаёт `airflow sync-perm` — он идёт после migrate и до users create.
+        Отказ sync-perm НЕ глушится: set -e без `|| true`, без условного запуска — контейнер падает,
+        пользователь с непроверенной ролью не создаётся."""
+        script = COMPOSE["services"]["airflow-init"]["command"][-1]
+        lines = [l.strip() for l in script.splitlines() if l.strip() and not l.strip().startswith("#")]
+        self.assertEqual(lines[0], "set -euo pipefail")
+        self.assertEqual(lines[1], "airflow db migrate")
+        self.assertEqual(lines[2], "airflow sync-perm")
+        i_list = lines.index('if airflow users list -o plain 2>/dev/null | grep -qw "$$AIRFLOW_USERNAME"; then')
+        self.assertEqual(lines[i_list + 1], "echo \"airflow user '$$AIRFLOW_USERNAME' already exists\"")
+        self.assertEqual(lines[i_list + 2], "else")
+        self.assertEqual(lines[i_list + 3].replace("\\", "").strip(),
+                         "airflow users create -u \"$$AIRFLOW_USERNAME\" -p \"$$AIRFLOW_PASSWORD\" -r \"$$AIRFLOW_ROLE\"")
+        self.assertEqual(lines[i_list + 4].strip(), "-f Lab -l Candidate -e lab@example.invalid")
+        self.assertEqual(lines[i_list + 5:], ["fi"])
+        self.assertNotRegex(script, r"\|\|\s*(true|:)", "отказ команды init подавляется")
+        self.assertNotRegex(script, r"(?m)^\s*(if\s+)?airflow sync-perm\b.*;\s*then", "sync-perm запускается условно")
+        # $$ в compose — экранирование интерполяции; после раскрытия — обычные переменные контейнера
+        self.assertIn("$$AIRFLOW_USERNAME", script, "compose не должен интерполировать секреты в команду init")
+        self.assertNotIn("${AIRFLOW_", script, "compose не должен интерполовать значения ${VAR} в команду init")
+
+    def _run_airflow_init(self, fake_airflow, env):
+        """Исполняет команду airflow-init из compose реальным bash с fake `airflow` в PATH (без Docker
+        и реального Airflow). Возвращает (rc, вызовы CLI). $$VAR → $VAR, как делает compose."""
+        cmd = COMPOSE["services"]["airflow-init"]["command"]
+        self.assertEqual(cmd[:2], ["bash", "-c"])
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = Path(tmp) / "bin"
+            bindir.mkdir()
+            fake = bindir / "airflow"
+            fake.write_text(fake_airflow, encoding="utf-8")
+            fake.chmod(0o755)
+            log = Path(tmp) / "calls.log"
+            r = subprocess.run(["bash", "-c", cmd[2].replace("$$", "$")], capture_output=True, text=True,
+                               env={**env, "PATH": f"{bindir}:/usr/bin:/bin", "FAKE_CALLS": str(log)},
+                               timeout=60)
+            calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+        return r, calls
+
+    FAKE_AIRFLOW_OK = r"""#!/usr/bin/env bash
+# fake airflow CLI: пишет argv в $FAKE_CALLS. Роли появляются только после sync-perm (как в 2.9.3:
+# migrate → таблицы FAB без ролей; sync-perm → Admin/Viewer/User/Op/Public). users create без роли падает.
+printf '%s\n' "$*" >>"$FAKE_CALLS"
+case "$1 $2" in
+  "db migrate") exit 0;;
+  "sync-perm ") printf '%s\n' Admin Viewer User Op Public >"$FAKE_ROLES"; exit 0;;
+  "users list") [[ -s "$FAKE_ROLES" ]] || exit 1; cat "$FAKE_ROLES.user" 2>/dev/null; exit 0;;
+  "users create")
+    role="$(printf '%s\n' "$@" | sed -n '/^-r$/{n;p}')"
+    grep -qx -- "$role" "$FAKE_ROLES" 2>/dev/null || { echo "$role is not a valid role. Valid roles are: [Admin, Public]" >&2; exit 1; }
+    printf '%s\n' "$FAKE_USER" >"$FAKE_ROLES.user"; echo "user created with role $role"; exit 0;;
+  *) echo "fake airflow: unknown command $*" >&2; exit 2;;
+esac
+"""
+
+    def test_airflow_init_bootstraps_roles_before_user_with_fake_cli(self):
+        """Первый запуск: migrate → sync-perm → users list (пусто) → users create -r User (роль уже есть).
+        Повторный запуск: тот же порядок, users create НЕ вызывается (идемпотентность).
+        Отказ sync-perm (rc 3): users create не вызывается, init падает с кодом 3 — отказ не глушится,
+        непривилегированный пользователь не создаётся с непроверенной ролью."""
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp)
+            env = {"AIRFLOW_USERNAME": "candidate", "AIRFLOW_PASSWORD": "pazz-word", "AIRFLOW_ROLE": "User",
+                   "FAKE_ROLES": str(st / "roles"), "FAKE_USER": "candidate"}
+            r, calls = self._run_airflow_init(self.FAKE_AIRFLOW_OK, env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(calls, ["db migrate", "sync-perm", "users list -o plain",
+                                     "users create -u candidate -p pazz-word -r User -f Lab -l Candidate -e lab@example.invalid"])
+            self.assertEqual((st / "roles").read_text().split(), ["Admin", "Viewer", "User", "Op", "Public"])
+            # повторный up: пользователь есть — sync-perm и migrate выполняются, users create не вызывается
+            r2, calls2 = self._run_airflow_init(self.FAKE_AIRFLOW_OK, env)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual(calls2, ["db migrate", "sync-perm", "users list -o plain"])
+            self.assertIn("already exists", r2.stdout)
+            # отказ sync-perm: падает ДО users create, rc синхронизации проходит наружу
+            broken = self.FAKE_AIRFLOW_OK.replace('printf \'%s\\n\' Admin Viewer User Op Public >"$FAKE_ROLES"; exit 0;;',
+                                                  'echo "sync-perm failed" >&2; exit 3;;')
+            self.assertNotEqual(broken, self.FAKE_AIRFLOW_OK, "fake не изменён")
+            (st / "roles").unlink()
+            r3, calls3 = self._run_airflow_init(broken, env)
+            self.assertEqual(r3.returncode, 3, (r3.stdout, r3.stderr))
+            self.assertEqual(calls3, ["db migrate", "sync-perm"], "после отказа sync-perm users create не вызывается")
+            self.assertIn("sync-perm failed", r3.stderr)
+
+    def test_airflow_role_default_stays_user(self):
+        """Ведущий: default роли НЕ повышается до Admin — это было бы повышением привилегий вместо
+        исправления инициализации. compose/lab.sh/.env.example — везде User."""
+        self.assertEqual(COMPOSE["services"]["airflow-init"]["environment"]["AIRFLOW_ROLE"], "${AIRFLOW_ROLE:-User}")
+        self.assertRegex(LAB_SH.read_text(encoding="utf-8"), r'(?m)^\s+secrets\+="AIRFLOW_ROLE=\$\{AIRFLOW_ROLE:-User\}"\$\'\\n\'$')
+        self.assertRegex((HERE / ".env.example").read_text(encoding="utf-8"), r"(?m)^AIRFLOW_ROLE=User$")
+
+    def test_airflow_shares_dags_and_logs_volumes(self):
+        ws, sch = COMPOSE["services"]["airflow-webserver"], COMPOSE["services"]["airflow-scheduler"]
+        for svc in (ws, sch):
+            vols = svc["volumes"]
+            self.assertTrue(any(v.endswith(":/opt/airflow/dags") or v.endswith(":/opt/airflow/dags:ro") for v in vols), vols)
+            self.assertIn("airflow-logs:/opt/airflow/logs", vols, "общие logs scheduler/webserver отсутствуют")
+        self.assertIn("airflow-logs", COMPOSE["volumes"])
+
+    def test_solution_paths_dag_and_dbt_are_separate_volumes(self):
+        vols = COMPOSE["volumes"]
+        self.assertIn("solution-dags", vols)
+        self.assertIn("solution-dbt", vols)
+        dbt_v = [v for v in COMPOSE["services"]["dbt"]["volumes"] if v.endswith(":/solution")][0]
+        self.assertTrue(dbt_v.startswith("${LAB_SOLUTION_DBT:-solution-dbt}"), dbt_v)
+        # ревью круга 2, п.3: LAB_SOLUTION_DAGS обещан в README — compose должен его использовать у обоих
+        # сервисов Airflow, а не только именованный том
+        for name in ("airflow-webserver", "airflow-scheduler"):
+            dag_v = [v for v in COMPOSE["services"][name]["volumes"] if ":/opt/airflow/dags" in v][0]
+            self.assertTrue(dag_v.startswith("${LAB_SOLUTION_DAGS:-solution-dags}:/opt/airflow/dags"), (name, dag_v))
+
+    def test_yaml_merge_keys_single_per_mapping(self):
+        """Ревью круга 2, п.1: в environment webserver/scheduler было два одинаковых ключа `<<`.
+        PyYAML (YAML 1.1) при safe_load оставляет последний и МОЛЧА теряет первый — реальным парсером
+        проверяем, что окружение scheduler/webserver содержит и переменные Airflow, и пароль candidate."""
+        raw = (HERE / "compose.yml").read_text(encoding="utf-8")
+        self.assertNotRegex(raw, r"<<: \*airflow-env\n\s+<<: \*solution-env", "два ключа << в одном mapping")
+        for name in ("airflow-webserver", "airflow-scheduler"):
+            env = COMPOSE["services"][name]["environment"]
+            self.assertIn("CLICKHOUSE_CANDIDATE_PASSWORD", env, f"{name}: потерян solution-env")
+            self.assertIn("AIRFLOW__CORE__SQL_ALCHEMY_CONN", env, f"{name}: потерян airflow-env")
+            self.assertEqual(env["CLICKHOUSE_CANDIDATE_PASSWORD"], "${CLICKHOUSE_CANDIDATE_PASSWORD}")
+
+    def test_healthchecks_for_every_long_running_service(self):
+        """Ревью круга 2, п.4: health не проверял scheduler и caddy — частично сломанный runtime выдавался
+        за готовый. У каждого долгоживущего сервиса — healthcheck; lab.sh health ждёт их все."""
+        for name in ("clickhouse", "postgres", "airflow-webserver", "airflow-scheduler", "bi", "caddy"):
+            self.assertIn("healthcheck", COMPOSE["services"][name], f"{name}: нет healthcheck")
+        bi_hc = " ".join(COMPOSE["services"]["bi"]["healthcheck"]["test"])
+        self.assertIn("/healthz", bi_hc, "BI healthcheck не по /healthz")
+        sched = COMPOSE["services"]["airflow-scheduler"]["healthcheck"]["test"]
+        self.assertIn("SchedulerJob", " ".join(sched), "scheduler: healthcheck не по heartbeat SchedulerJob")
+        lab_sh = LAB_SH.read_text(encoding="utf-8")
+        m = re.search(r"^HEALTH_SERVICES=\(([^)]*)\)", lab_sh, re.M)
+        self.assertTrue(m, "lab.sh: нет списка HEALTH_SERVICES")
+        self.assertEqual(sorted(m.group(1).split()),
+                         ["airflow-scheduler", "airflow-webserver", "bi", "caddy", "clickhouse", "postgres"])
+
+    def test_dbt_image_has_explicit_entrypoint(self):
+        """Ревью круга 2, п.3: если базовый образ имеет ENTRYPOINT dbt, `compose run dbt dbt debug` даст
+        `dbt dbt debug`. Платформа задаёт однозначный entrypoint (пустой) и CMD по умолчанию."""
+        df = (HERE / "images" / "Dockerfile.dbt").read_text(encoding="utf-8")
+        self.assertRegex(df, r"(?m)^ENTRYPOINT \[\]$", msg="Dockerfile.dbt: ENTRYPOINT должен быть пустым (однозначно)")
+        self.assertRegex(df, r"(?m)^CMD \[\"dbt\", \"--help\"\]$", msg="Dockerfile.dbt: CMD по умолчанию")
+        self.assertIn("WORKDIR /platform", df, "dbt ищет dbt_project.yml в рабочем каталоге — это /platform")
+
+    def test_dbt_image_base_exists_and_pins_core_and_adapter(self):
+        """Живой прогон A2 (круг 4): `FROM ghcr.io/dbt-labs/dbt-core:1.8.4` не существует upstream — build.log
+        `not found`, build рецепта упал на первом образе, остальное не собиралось. Контракт: база — существующий
+        python:3.12-slim, который платформа уже использует (Dockerfile.loader, runtime-stage bi/Dockerfile);
+        ядро и адаптер закреплены ЯВНО обеими версиями и ставятся при сборке образа (не в рантайме)."""
+        df = (HERE / "images" / "Dockerfile.dbt").read_text(encoding="utf-8")
+        code = "\n".join(l for l in df.splitlines() if not l.lstrip().startswith("#"))
+        froms = re.findall(r"(?m)^FROM\s+(\S+)", code)
+        self.assertEqual(froms, ["python:3.12-slim"], "единственная база dbt — существующий python:3.12-slim")
+        self.assertNotRegex(code, r"ghcr\.io|dbt-labs", "несуществующий upstream-образ dbt-labs — доказано build.log A2")
+        # обе зависимости — в одном RUN установки при сборке, версии закреплены, без диапазонов и без latest
+        installs = re.findall(r'(?m)^RUN python -m pip install --no-cache-dir (.+?) \\$', code)
+        self.assertEqual(len(installs), 1, "ровно одна установка pip при сборке образа")
+        pkgs = re.findall(r'"([a-z-]+)==([0-9.]+)"', installs[0])
+        self.assertEqual(pkgs, [("dbt-core", "1.8.4"), ("dbt-clickhouse", "1.8.4")], "ядро и адаптер закреплены")
+        self.assertNotRegex(code, r"pip install[^\n]*(?:>=|~=|latest|[^=]==[^0-9])", "без диапазонов/latest")
+        # установка — только от root до USER dbt; ENTRYPOINT/WORKDIR/пользователь и профиль — после
+        self.assertLess(code.index("pip install"), code.index("USER dbt"), "pip install только на этапе сборки от root")
+        self.assertEqual(code.count("pip install"), 1, "в рантайме/после USER dbt установок нет")
+        # тег локального образа в compose/.env соответствует закреплённой версии ядра
+        env = (HERE / ".env.example").read_text(encoding="utf-8")
+        tag = re.search(r"(?m)^DBT_IMAGE=neral-lab/dbt:([0-9.]+)$", env)
+        self.assertIsNotNone(tag, "DBT_IMAGE в .env.example — локальный тег neral-lab/dbt:<версия>")
+        self.assertEqual(tag.group(1), "1.8.4", "тег образа соответствует dbt-core==1.8.4")
+        self.assertIn("${DBT_IMAGE:-neral-lab/dbt:1.8.4}", COMPOSE["services"]["dbt"]["image"])
+
+    def test_dbt_image_user_creation_without_ambiguous_operators(self):
+        """Задание круга 4: groupadd/useradd без двусмысленного `|| … &&` (приоритет && выше || — ветка читалась
+        неоднозначно). Пользователь dbt создаётся явно: группа, затем пользователь в ней, домашний каталог."""
+        df = (HERE / "images" / "Dockerfile.dbt").read_text(encoding="utf-8")
+        code = "\n".join(l for l in df.splitlines() if not l.lstrip().startswith("#"))
+        self.assertNotRegex(code, r"getent|\|\|", "нет ветвления по существованию пользователя через `||`")
+        m = re.search(r"groupadd --system dbt \\\n\s*&& useradd --system --gid dbt --home-dir /home/dbt --shell /bin/bash dbt", code)
+        self.assertIsNotNone(m, "groupadd, затем useradd --gid dbt (как в Dockerfile.loader), без ||")
+        self.assertLess(code.index("groupadd --system dbt"), code.index("useradd"), "группа создаётся до пользователя")
+        self.assertIn("chown -R dbt:dbt /home/dbt /solution", code, "домашний каталог и том решения принадлежат dbt")
+
+    def test_dbt_has_minimal_project_and_platform_user(self):
+        """dbt debug без dbt_project.yml падает: технический проект (без моделей) должен быть."""
+        proj = yaml.safe_load((HERE / "dbt" / "dbt_project.yml").read_text(encoding="utf-8"))
+        self.assertEqual(proj["profile"], "lab")
+        self.assertFalse((HERE / "dbt" / "models").exists(), "модели решения в платформе быть не должно")
+        df = (HERE / "images" / "Dockerfile.dbt").read_text(encoding="utf-8")
+        self.assertIn("USER dbt", df, "образ dbt не переключается на непривилегированного пользователя")
+        self.assertIn("useradd", df, "пользователь dbt не создаётся в образе")
+        self.assertNotIn("dbt deps", df, "dbt deps в рантайме запрещён")
+
+    def test_caddy_publishes_8080_and_8081_on_loopback_only(self):
+        ports = COMPOSE["services"]["caddy"]["ports"]
+        self.assertEqual(sorted(ports), ["127.0.0.1:8080:8080", "127.0.0.1:8081:8081"])
+        caddyfile = (HERE / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+        self.assertIn(":8081", caddyfile)
+        self.assertIn("/airflow/*", caddyfile, "Airflow UI должен быть доступен по префиксу /airflow")
+        # BI публикуется только по префиксу /bi (handle_path снимает префикс — сервис знает пути без него),
+        # Authorization страницы задания в BI не передаётся
+        m_bi = re.search(r"handle_path /bi/\* \{\n\s*reverse_proxy bi:8090 \{\n\s*header_up -Authorization\n\s*\}\n\s*\}", caddyfile)
+        self.assertTrue(m_bi, "Caddyfile: нет маршрута /bi/* → bi:8090 без Authorization")
+        self.assertEqual(caddyfile.count("reverse_proxy bi:"), 1, "BI published more than once")
+        # :8081 — только Airflow, без BI
+        self.assertNotIn("bi:8090", caddyfile.split(":8081")[1], "BI не должен публиковаться на 8081")
+
+    def test_env_example_has_no_secret_values(self):
+        for line in (HERE / ".env.example").read_text(encoding="utf-8").splitlines():
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                if k.endswith("_IMAGE") or k == "AIRFLOW_ROLE":  # роль по умолчанию — не секрет
+                    continue
+                self.assertEqual(v, "", f".env.example: у {k} есть значение")
+
+
+class ClickhouseUsersTest(unittest.TestCase):
+    def setUp(self):
+        self.users = ET.parse(HERE / "clickhouse" / "users.xml").getroot().find("users")
+        self.config = ET.parse(HERE / "clickhouse" / "config.xml").getroot()
+
+    def test_passwords_from_env_only(self):
+        for u in self.users:
+            if u.tag == "default":  # пустой пароль + сети нигде — проверяется отдельно
+                continue
+            pw = u.find("password")
+            self.assertIsNotNone(pw, f"{u.tag}: нет элемента password")
+            self.assertTrue(pw.get("from_env"), f"{u.tag}: пароль не из env")
+            self.assertFalse((pw.text or "").strip(), f"{u.tag}: пароль в открытом виде")
+
+    def test_candidate_cannot_manage_users(self):
+        for tag in ("candidate", "lab_loader"):
+            self.assertEqual(self.users.find(f"{tag}/access_management").text, "0", tag)
+        self.assertIsNone(self.users.find("candidate/grants"), "grants в users.xml не существуют")
+
+    def test_default_user_closed(self):
+        nets = [n.text for n in self.users.findall("default/networks/ip")]
+        self.assertEqual(nets, ["::/128"])
+
+    def test_profiles_limit_resources(self):
+        for p in ("candidate_profile", "lab_loader_profile"):
+            prof = ET.parse(HERE / "clickhouse" / "users.xml").getroot().find(f"profiles/{p}")
+            for k in ("max_memory_usage", "max_execution_time", "max_threads"):
+                self.assertIsNotNone(prof.find(k), f"{p}: нет {k}")
+
+    def test_clickhouse_listens_internally_only(self):
+        self.assertEqual(self.config.find("listen_host").text, "0.0.0.0")
+        self.assertIsNotNone(self.config.find("max_server_memory_usage_to_ram_ratio"))
+
+
+class LabShTest(unittest.TestCase):
+    """lab.sh с fake docker в PATH: argv процессов хоста пишутся в журнал."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="lab-rt-"))
+        self.bindir = self.tmp / "bin"
+        self.bindir.mkdir()
+        fake = self.bindir / "docker"
+        fake.write_text(FAKE_DOCKER)
+        fake.chmod(0o755)
+        self.log = self.tmp / "argv.log"
+        self.state = self.tmp / "state"
+        self.env = {**os.environ, "PATH": f"{self.bindir}:{os.environ['PATH']}",
+                    "FAKE_LOG": str(self.log), "LAB_STATE": str(self.state)}
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_lab(self, *args, stdin=None):
+        return subprocess.run(["bash", str(LAB_SH), *args], env=self.env, input=stdin,
+                              capture_output=True, text=True, timeout=60)
+
+    def argv_calls(self):
+        """Список вызовов docker: каждый — список аргументов."""
+        if not self.log.exists():
+            return []
+        items = self.log.read_text().split("\0")
+        calls, cur = [], []
+        for it in items:
+            if it == "" and cur and cur[-1] == "":
+                calls.append(cur[:-1])
+                cur = []
+            else:
+                cur.append(it)
+        return [c for c in calls if c]
+
+    def test_refuses_without_state(self):
+        for cmd in (["start"], ["health"], ["reset-raw", "--yes"], ["stop"], ["dbt", "debug"],
+                    ["sql", "SELECT 1"], ["destroy"], ["status"]):
+            with self.subTest(cmd=cmd):
+                r = self.run_lab(*cmd)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("lab.sh init", r.stderr)
+                self.assertEqual(self.argv_calls(), [], "без state docker не вызывается")
+
+    def test_reset_raw_warns_without_yes_and_does_not_touch_docker(self):
+        self._make_state()
+        r = self.run_lab("reset-raw")
+        self.assertEqual(r.returncode, 2)
+        for t in ("raw_customer", "raw_ad_spend", "retail", "не затрагиваются", "--yes"):
+            self.assertIn(t, r.stdout)
+        self.assertEqual(self.argv_calls(), [])
+
+    def test_unknown_command_and_help(self):
+        self.assertEqual(self.run_lab("bogus").returncode, 1)
+        self.assertEqual(self.run_lab().returncode, 1)
+        r = self.run_lab("--help")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("reset-raw --yes", r.stdout)
+
+    def test_destroy_requires_yes(self):
+        self._make_state()
+        r = self.run_lab("destroy")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.argv_calls(), [])
+        self.assertTrue(self.state.exists())
+
+    def _fake_ps_healthy(self):
+        fake = self.bindir / "docker"
+        fake.write_text(FAKE_DOCKER.replace("exit 0", '[[ "$1" == compose && " ${*} " == *" ps "* ]] && printf healthy; exit 0'))
+
+    def test_sql_runs_loader_image_sql_mode_via_stdin_not_argv(self):
+        """Ревью круга 3, п.1: sql писал фиксированные /tmp/lab-sql.{conf,body} внутри контейнера ClickHouse
+        (wget их не удалял, параллельные вызовы смешивались; BusyBox wget может не знать --config).
+        Теперь: одноразовый контейнер образа загрузчика, режим `sql`, SQL — по stdin; в argv хоста нет ни
+        SQL, ни пароля; контейнеру — ТОЛЬКО пароль candidate (не lab_loader, не admin)."""
+        self._make_state()
+        r = self.run_lab("sql", "SELECT 'literal-secret' FROM t")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.argv_calls()
+        self.assertFalse([c for c in calls if "exec" in c], calls)
+        run = [c for c in calls if c and c[0] == "run"]
+        self.assertEqual(len(run), 1, calls)
+        run = run[0]
+        self.assertEqual(run[-2:], ["neral-lab/loader:1", "sql"], "после образа — только режим sql")
+        flat = "\0".join(run)
+        for secret in ("s3cret-candidate", "s3cret-loader", "pw-postgres-s3cret", "ap-s3cret", "JDJh"):
+            self.assertNotIn(secret, flat, "секрет в argv хоста")
+        self.assertNotIn("literal-secret", flat, "SQL не должен идти аргументом")
+        self.assertNotIn("bash -c", flat, "скрипт с подстановкой пароля в argv")
+        self.assertNotIn("sh", run, "sh -c внутри контейнера ClickHouse больше не используется")
+        self.assertIn("-i", run, "stdin контейнеру")
+        self.assertIn("--rm", run, "одноразовый контейнер удаляется")
+        # --env-file → /dev/fd (process substitution): только одна строка CLICKHOUSE_CANDIDATE_PASSWORD
+        i = run.index("--env-file") + 1
+        self.assertTrue(run[i].startswith("/dev/fd/"), run[i])
+        self.assertNotIn("CLICKHOUSE_LOADER_PASSWORD", flat, "sql не должен получать пароль загрузчика")
+        self.assertIn("CLICKHOUSE_HOST=clickhouse", run)
+
+    def test_sql_client_executes_with_fake_http_no_leftover_secret_not_in_argv(self):
+        """Ревью круга 3, п.1: сам клиент (images/loader_entry.py, режим sql) исполняется с fake HTTP:
+        SQL доходит до сервера телом POST от candidate, пароль — только в header (не в URL), argv
+        процесса не содержит ни SQL, ни пароля; на диск клиент ничего не пишет (файлы в cwd/temp нет).
+        Отказ HTTP — код 1 и тело ошибки, без traceback."""
+        entry = HERE / "images" / "loader_entry.py"
+        fake_srv = self.tmp / "fake_urlopen.py"
+        # fake urlopen: запрос (URL, метод, заголовки, тело) пишет в JSON-файл (FAKE_CAPTURE), отвечает кодом FAKE_STATUS.
+        # Request.headers хранит имена capitalized (X-ClickHouse-Key → X-clickhouse-key) — ищем без учёта регистра.
+        fake_srv.write_text(
+            "import io, json, os, pathlib, urllib.error\n"
+            "def urlopen(req, timeout=None):\n"
+            "    h = {k.lower(): v for k, v in req.headers.items()}\n"
+            "    pathlib.Path(os.environ['FAKE_CAPTURE']).write_text(json.dumps({'url': req.full_url, 'method': req.method,\n"
+            "        'user': h.get('x-clickhouse-user'), 'key': h.get('x-clickhouse-key'),\n"
+            "        'body': req.data.decode()}))\n"
+            "    status = int(os.environ['FAKE_STATUS'])\n"
+            "    if status != 200:\n"
+            "        raise urllib.error.HTTPError(req.full_url, status, 'err', {}, io.BytesIO(b'DB::Exception: table t missing'))\n"
+            "    class R:\n"
+            "        def __init__(s): s.status = 200\n"
+            "        def read(s): return b'1\\n'\n"
+            "        def __enter__(s): return s\n"
+            "        def __exit__(s, *a): return False\n"
+            "    return R()\n")
+        for status, rc in ((200, 0), (404, 1)):
+            with self.subTest(status=status):
+                captured = self.tmp / f"req-{status}.json"
+                workdir = self.tmp / f"work-{status}"
+                workdir.mkdir()
+                argv_file = self.tmp / f"argv-{status}.txt"
+                runner = self.tmp / f"run-{status}.py"
+                # запускчик: подменяет urllib.request.urlopen fake-модулем, сохраняет argv ПРОЦЕССА (клиент видит
+                # [loader_entry.py, 'sql']), запускает loader_entry.py как __main__ с stdin теста
+                runner.write_text(
+                    "import pathlib, runpy, sys\n"
+                    "pathlib.Path(" + repr(str(argv_file)) + ").write_bytes(b'\\0'.join(a.encode() for a in sys.argv[1:]))\n"
+                    # в образе lab/gen лежит в /app/gen (его туда кладёт Dockerfile.loader); в тесте — реальный каталог
+                    "sys.path.append(" + repr(str(HERE.parent / 'gen')) + ")\n"
+                    "sys.path.insert(0, " + repr(str(fake_srv.parent)) + ")\n"
+                    "import fake_urlopen\n"
+                    "import urllib.request\n"
+                    "urllib.request.urlopen = fake_urlopen.urlopen\n"
+                    "sys.argv = [" + repr(str(entry)) + ", 'sql']\n"
+                    "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+                sql = "SELECT 'literal-secret' FROM t"
+                env = {"CLICKHOUSE_CANDIDATE_PASSWORD": "s3cret-candidate", "CLICKHOUSE_HOST": "clickhouse",
+                       "HOME": str(workdir), "TMPDIR": str(workdir), "FAKE_CAPTURE": str(captured), "FAKE_STATUS": str(status)}
+                r = subprocess.run([sys.executable, "-I", str(runner), str(entry), "sql"], input=sql.encode(),
+                                   capture_output=True, env=env, cwd=workdir, timeout=60)
+                self.assertEqual(r.returncode, rc, r.stderr)
+                captured_req = json.loads(captured.read_text())
+                self.assertEqual(captured_req["body"], sql, "SQL не дошёл до сервера телом запроса")
+                self.assertEqual(captured_req["method"], "POST")
+                self.assertEqual(captured_req["user"], "candidate")
+                self.assertEqual(captured_req["key"], "s3cret-candidate", "пароль не в header — клиент не работает")
+                self.assertNotIn("s3cret-candidate", captured_req["url"], "пароль в URL")
+                self.assertIn(":8123/", captured_req["url"])
+                # argv клиента — только путь и режим; stdout/stderr и диск — без пароля
+                self.assertEqual(argv_file.read_bytes().split(b"\0"), [str(entry).encode(), b"sql"])
+                # вывод процесса — bytes (capture_output без text=True): декодируем один раз, проверки те же
+                out, err = r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+                self.assertNotIn("s3cret-candidate", out + err)
+                self.assertNotIn("s3cret-candidate", "".join(p.read_text(errors='replace') for p in workdir.iterdir() if p.is_file()))
+                self.assertEqual([p.name for p in workdir.iterdir()], [], "клиент оставил файлы (leftover)")
+                if rc == 0:
+                    self.assertEqual(out, "1\n")
+                else:
+                    self.assertIn("DB::Exception", out, "тело ошибки ClickHouse — в вывод")
+                    self.assertIn("sql: HTTP 404", err)
+                    self.assertNotIn("Traceback", err, "traceback при отказе HTTP")
+
+    def test_dotenv_q_refuses_apostrophe_without_random_substitution(self):
+        """Ревью круга 3, п.3: dotenv_q при апострофе в значении подставляла случайную замену (для bcrypt —
+        неверный хеш). Теперь — явный отказ кодом 1 без печати значения."""
+        fake = self.bindir / "docker"
+        fake.write_text(FAKE_DOCKER.replace("exit 0", '[[ " ${*} " == *" hash-password "* ]] && cat >/dev/null && printf %s "$FAKE_BCRYPT"; exit 0'))
+        self.env["FAKE_BCRYPT"] = "$2y$05$abc'defghijklmnopqrstuv"
+        r = self.run_lab("init")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("апостроф", r.stderr)
+        self.assertNotIn("abc'defghij", r.stdout + r.stderr, "значение с апострофом напечатано")
+        self.assertFalse((self.state / "secret.env").exists(), "отказ должен быть до записи secret.env (атомарность)")
+
+    def test_caddy_healthcheck_probes_both_published_ports(self):
+        """Ревью круга 3, п.2: комментарий обещал готовность двух портов, проверялся один."""
+        test = COMPOSE["services"]["caddy"]["healthcheck"]["test"]
+        self.assertEqual(test[0], "CMD-SHELL")
+        cmd = test[1]
+        for port, path in (("8080", "/airflow/health"), ("8081", "/health")):
+            self.assertIn(f"http://127.0.0.1:{port}{path}", cmd, f"порт {port} не проверяется")
+        self.assertIn("&&", cmd, "оба порта обязаны пройти (И), иначе частично сломанный прокси — healthy")
+
+    def test_reset_raw_passes_loader_password_via_env_file_only_not_host_argv(self):
+        """Ревью п.3: раньше в argv уходил DSN с literal ${CLICKHOUSE_LOADER_PASSWORD} (shell не раскрывает
+        рекурсивно), а пароль попадал в argv python внутри контейнера. Теперь: контейнеру — только пароль
+        lab_loader через --env-file с одной строкой, DSN собирает entrypoint образа внутри; в argv нет
+        ни DSN, ни пароля, ни bash -c с переменными."""
+        self._make_state()
+        self._fake_ps_healthy()
+        r = self.run_lab("reset-raw", "--yes")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        calls = self.argv_calls()
+        run = [c for c in calls if c and c[0] == "run"]
+        self.assertEqual(len(run), 1, calls)
+        self.assertEqual(run[0][-1], "neral-lab/loader:1", "после образа не должно быть аргументов/bash -c")
+        flat = "\0".join(run[0])
+        for secret in ("s3cret-loader", "s3cret-candidate", "pw-postgres-s3cret", "ap-s3cret", "JDJh"):
+            self.assertNotIn(secret, flat, "секрет в argv хоста")
+        self.assertNotIn("${CLICKHOUSE_LOADER_PASSWORD}", flat, "нераскрывшийся DSN в argv")
+        self.assertNotIn("DSN=", flat, "DSN в argv контейнера")
+        # --env-file указывает на /dev/fd (process substitution) — файл с одной строкой, только пароль загрузчика
+        self.assertTrue(any(a.startswith("/dev/fd/") for a in run[0][run[0].index("--env-file") + 1:run[0].index("--env-file") + 2]), run[0])
+        self.assertIn("CLICKHOUSE_USER=lab_loader", run[0])
+        self.assertIn("CLICKHOUSE_HOST=clickhouse", run[0])
+        self.assertNotIn("pip install", flat, "установка пакетов в рантайме запрещена")
+        self.assertIn("/dataset:ro", flat)
+
+    def test_reset_raw_failure_prints_no_traceback_and_masks_password(self):
+        """Отказ загрузчика: вывод без traceback (в нём может быть DSN), пароль замаскирован, код 1."""
+        self._make_state()
+        fake = self.bindir / "docker"
+        traceback = ("Traceback (most recent call last):\n  File \"/app/loader_entry.py\", line 30, in <module>\n"
+                     "clickhouse_driver.errors.NetworkError: Code: 81.\nHost: clickhouse:9000\n"
+                     "DSN: clickhouse://lab_loader:s3cret-loader@clickhouse:9000/retail\n")
+        fake.write_text(FAKE_DOCKER.replace("exit 0", '[[ "$1" == run ]] && { printf %s "$FAKE_OUT"; exit 1; }; '
+                                             '[[ "$1" == compose && " ${*} " == *" ps "* ]] && printf healthy; exit 0'))
+        self.env["FAKE_OUT"] = traceback
+        r = self.run_lab("reset-raw", "--yes")
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("s3cret-loader", r.stdout + r.stderr, "пароль в выводе при отказе")
+        self.assertNotIn("s3cret-loader", (self.state / "lab.log").read_text(), "пароль в журнале")
+        self.assertIn("DSN: clickhouse://lab_loader:***@clickhouse", r.stdout)
+        self.assertIn("не удалась", r.stderr)
+        out = self.state / "reset-raw.out"  # сырой вывод — 0600 по umask, вне git
+        self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
+
+    def test_dbt_runs_under_compose_run(self):
+        self._make_state()
+        for argv, expect in ((["dbt", "--", "debug"], ["dbt", "debug"]), (["dbt", "debug"], ["dbt", "debug"])):
+            with self.subTest(argv=argv):
+                self.log.unlink(missing_ok=True)
+                r = self.run_lab(*argv)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                calls = self.argv_calls()
+                self.assertTrue(any(c[0] == "compose" and "run" in c and c[-2:] == expect for c in calls), calls)
+        r = self.run_lab("dbt")
+        self.assertEqual(r.returncode, 1, "dbt без аргументов должен отказать, а не запускать dbt без команды")
+
+    def test_compose_gets_both_env_files_as_interpolation(self):
+        """Ревью п.2: --env-file задаёт интерполяцию, а не путь service env_file; lab.sh передаёт оба файла
+        из LAB_STATE (compose их не найдёт сам — они вне project directory)."""
+        self._make_state()
+        self.run_lab("dbt", "debug")
+        c = [c for c in self.argv_calls() if c and c[0] == "compose"][0]
+        env_files = [c[i + 1] for i, a in enumerate(c) if a == "--env-file"]
+        self.assertEqual(env_files, [str(self.state / "base.env"), str(self.state / "secret.env")])
+        self.assertIn("--project-directory", c)
+        self.assertNotIn("env_file", " ".join(c))
+
+    def test_init_state_files_and_secrets_not_printed(self):
+        # fake docker отвечает на hash-password bcrypt-хешем с '$' (реальный формат caddy); читает stdin
+        fake = self.bindir / "docker"
+        bcrypt = "$2y$05$aBcDeFgHiJkLmNoPqRsTuKeXvWz1Yz2X3Y4Z5W6a7b8c9d0e1f"
+        fake.write_text(FAKE_DOCKER.replace("exit 0", '[[ " ${*} " == *" hash-password "* ]] && cat >/dev/null && printf %s "$FAKE_BCRYPT"; exit 0'))
+        self.env["FAKE_BCRYPT"] = bcrypt
+        r = self.run_lab("init")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        secret = (self.state / "secret.env").read_text()
+        base = (self.state / "base.env").read_text()
+        # umask 077 до создания любых файлов state
+        for f in ("base.env", "secret.env", "page-password", "lab.log"):
+            self.assertEqual(stat.S_IMODE((self.state / f).stat().st_mode), 0o600, f)
+        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
+        self.assertEqual([p.name for p in self.state.iterdir() if p.name.endswith(".tmp")], [], "временные файлы не переименованы")
+        # base.env — только образы; секретов в нём нет
+        self.assertNotIn("PASSWORD", base)
+        self.assertIn("CLICKHOUSE_IMAGE=", base)
+        # bcrypt-хеш хранится в single quotes, literal: compose --env-file интерполирует '$' только в
+        # unquoted/double-quoted значениях (ревью круга 2, п.2)
+        self.assertIn(f"LAB_BASIC_AUTH_HASH='{bcrypt}'\n", secret)
+        for l in secret.splitlines():
+            if l and not l.startswith("#"):
+                k, v = l.split("=", 1)
+                self.assertRegex(k, r"^[A-Z_]+$", l)
+                if k in ("AIRFLOW_USERNAME", "LAB_BASIC_AUTH_USER", "AIRFLOW_ROLE"):
+                    self.assertNotIn("'", v, f"{k}: не секрет, без кавычек")
+                    continue
+                self.assertRegex(v, r"^'[^']*'$", f"{k}: значение не в single quotes")
+                self.assertNotIn("${", v[1:-1], f"{k}: значение похоже на подстановку")
+        self.assertIn("AIRFLOW_ROLE=User", secret)
+        secrets = [l.split("=", 1)[1][1:-1] for l in secret.splitlines()
+                   if l and not l.startswith("#") and "=" in l
+                   and l.split("=")[0] not in ("AIRFLOW_USERNAME", "LAB_BASIC_AUTH_USER", "AIRFLOW_ROLE", "LAB_BASIC_AUTH_HASH")]
+        self.assertTrue(all(len(x) >= 16 for x in secrets), "короткие секреты")
+        for s in secrets:
+            self.assertNotIn(s, r.stdout + r.stderr, "секрет напечатан")
+            self.assertNotIn(s, self.log.read_text(), "секрет в argv docker")
+        self.assertNotIn(bcrypt, r.stdout + r.stderr, "bcrypt-хеш напечатан")
+        self.assertNotIn(bcrypt, self.log.read_text(), "bcrypt-хеш в argv docker")
+        self.assertTrue((self.state / "dataset" / "manifest.json").exists())
+        import json
+        self.assertEqual(json.loads((self.state / "dataset" / "manifest.json").read_text())["seed"], 42)
+        # повторный init не перегенерирует секреты
+        r2 = self.run_lab("init")
+        self.assertEqual(r2.returncode, 0)
+        self.assertEqual((self.state / "secret.env").read_text(), secret)
+
+    def test_init_recovers_from_partial_state(self):
+        """Частичный сбой прошлого init (остался только base.env или только secret.env): повторный init
+        пересоздаёт оба файла, а не считает state готовым с одним файлом."""
+        for leftover in ("base.env", "secret.env"):
+            with self.subTest(leftover=leftover):
+                shutil.rmtree(self.state, ignore_errors=True)
+                self.state.mkdir()
+                (self.state / leftover).write_text("STALE=1\n")
+                fake = self.bindir / "docker"
+                fake.write_text(FAKE_DOCKER.replace("exit 0", '[[ " ${*} " == *" hash-password "* ]] && cat >/dev/null && printf %s "$FAKE_BCRYPT"; exit 0'))
+                self.env["FAKE_BCRYPT"] = "$2y$05$abcdefghijklmnopqrstuv"
+                r = self.run_lab("init")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertNotIn("STALE", (self.state / leftover).read_text(), "старый файл не пересоздан")
+
+    def test_refuses_when_state_partial(self):
+        self.state.mkdir()
+        (self.state / "base.env").write_text("CLICKHOUSE_IMAGE=x:1\n")
+        r = self.run_lab("start")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("lab.sh init", r.stderr)
+        self.assertEqual(self.argv_calls(), [])
+
+    def test_mask_replaces_real_secret_values_in_output(self):
+        """Отрицательная проверка на фактическом выводе: mask() подставляет реальные значения из secret.env
+        (включая '$' в bcrypt и спецсимволы), а не ищет строки по именам переменных."""
+        self._make_state()
+        fake = self.bindir / "docker"
+        line = ("Container neral-lab-x-1 started: dsn=clickhouse://lab_loader:s3cret-loader@clickhouse "
+                "hash=JDJh$12$h8xYz pg=pw-postgres-s3cret\n")
+        fake.write_text(FAKE_DOCKER.replace("exit 0", '[[ " ${*} " == *" up "* ]] && printf %s "$FAKE_OUT"; exit 0'))
+        self.env["FAKE_OUT"] = line
+        r = self.run_lab("start")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for secret in ("s3cret-loader", "JDJh$12$h8xYz", "pw-postgres-s3cret"):
+            self.assertNotIn(secret, r.stdout, "секрет в stdout")
+            self.assertNotIn(secret, (self.state / "lab.log").read_text(), "секрет в журнале")
+        self.assertIn("dsn=clickhouse://lab_loader:***@clickhouse hash=*** pg=***", r.stdout)
+        self.assertEqual(stat.S_IMODE((self.state / "lab.log").stat().st_mode), 0o600)
+
+    def test_dotenv_single_quotes_keep_bcrypt_dollar_name_literal(self):
+        """Ревью круга 2, п.2: dotenv Compose интерполирует $VAR в unquoted/double-quoted значениях — bcrypt
+        с '$2a$12$POSTGRES_PASSWORD...' был бы искажён. secret.env парсим по правилам dotenv (unquoted и
+        double-quoted раскрывают $имя/${имя}, single-quoted — literal) и сверяем с исходным хешем; хеш
+        содержит имя реальной переменной того же файла — самый опасный случай. Значение секрета в выводе
+        теста не печатается (сравнение через assertEqual без подстановки в сообщение)."""
+        bcrypt = "$2a$12$POSTGRES_PASSWORD$abcdefghijklmnopqrstuv"
+        fake = self.bindir / "docker"
+        fake.write_text(FAKE_DOCKER.replace("exit 0", '[[ " ${*} " == *" hash-password "* ]] && cat >/dev/null && printf %s "$FAKE_BCRYPT"; exit 0'))
+        self.env["FAKE_BCRYPT"] = bcrypt
+        r = self.run_lab("init")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = (self.state / "secret.env").read_text()
+        self.assertIn(f"LAB_BASIC_AUTH_HASH='{bcrypt}'\n", text)
+        values = {}
+        for l in text.splitlines():
+            if not l or l.startswith("#") or "=" not in l:
+                continue
+            k, v = l.split("=", 1)
+            if len(v) >= 2 and v[0] == v[-1] == "'":
+                values[k] = v[1:-1]  # literal
+            else:
+                values[k] = re.sub(r"\$\{?([A-Z_]+)\}?", lambda m: values.get(m.group(1), ""), v.strip('"'))
+        self.assertTrue(values["LAB_BASIC_AUTH_HASH"] == bcrypt, "dotenv исказил bcrypt с $именем")
+        self.assertNotIn(bcrypt, r.stdout + r.stderr)
+        # reset-raw: `docker run --env-file` (не compose) не понимает кавычек — в его env-файл должно
+        # уйти значение без кавычек; argv хоста — без пароля
+        self._fake_ps_healthy()
+        self.log.unlink(missing_ok=True)
+        r = self.run_lab("reset-raw", "--yes")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        run = [c for c in self.argv_calls() if c and c[0] == "run"][0]
+        self.assertTrue(run[run.index("--env-file") + 1].startswith("/dev/fd/"))
+        flat = "\0".join(run)
+        self.assertNotIn(values["CLICKHOUSE_LOADER_PASSWORD"], flat)
+
+    def test_health_waits_for_bi(self):
+        """BI входит в HEALTH_SERVICES: сломанный BI — runtime не готов (код 1)."""
+        self._make_state()
+        sleepdir = self.tmp / "sleepbin"
+        sleepdir.mkdir()
+        (sleepdir / "sleep").write_text("#!/usr/bin/env bash\nexit 0\n")
+        (sleepdir / "sleep").chmod(0o755)
+        self.env["PATH"] = f"{sleepdir}:{self.env['PATH']}"
+        fake = self.bindir / "docker"
+        fake.write_text(FAKE_DOCKER.replace(
+            "exit 0", '[[ "$1" == compose && " ${*} " == *" ps "* ]] && { case " ${*} " in *" bi "*) printf unhealthy;; *) printf healthy;; esac; }; exit 0'))
+        r = self.run_lab("health")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("не готово", r.stdout)
+        fake.write_text(FAKE_DOCKER.replace(
+            "exit 0", '[[ "$1" == compose && " ${*} " == *" ps "* ]] && printf healthy; exit 0'))
+        r = self.run_lab("health")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("bi", r.stdout.split("healthy: ")[1].split())
+
+    def test_health_waits_for_scheduler_and_caddy(self):
+        """Ревью круга 2, п.4: health должен ждать scheduler и caddy, а не объявлять готовность при
+        сломанном scheduler. Пауза между проверками подменяется через PATH, чтобы не ждать 5 минут."""
+        self._make_state()
+        sleepdir = self.tmp / "sleepbin"
+        sleepdir.mkdir()
+        (sleepdir / "sleep").write_text("#!/usr/bin/env bash\nexit 0\n")
+        (sleepdir / "sleep").chmod(0o755)
+        self.env["PATH"] = f"{sleepdir}:{self.env['PATH']}"
+        fake = self.bindir / "docker"
+        # healthy всё, кроме scheduler — health обязан выйти с кодом 1 и назвать сервисы
+        fake.write_text(FAKE_DOCKER.replace(
+            "exit 0", '[[ "$1" == compose && " ${*} " == *" ps "* ]] && { case " ${*} " in *airflow-scheduler*) printf starting;; *) printf healthy;; esac; }; exit 0'))
+        r = self.run_lab("health")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("не готово", r.stdout)
+        self.assertNotIn("healthy: ", r.stdout)
+        # теперь все healthy
+        fake.write_text(FAKE_DOCKER.replace(
+            "exit 0", '[[ "$1" == compose && " ${*} " == *" ps "* ]] && printf healthy; exit 0'))
+        r = self.run_lab("health")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        for s in ("airflow-scheduler", "caddy"):
+            self.assertIn(s, r.stdout)
+
+    def _make_state(self):
+        self.state.mkdir()
+        (self.state / "base.env").write_text("CLICKHOUSE_IMAGE=x:1\n")
+
+        def q(v):  # значения secret.env — в single quotes (dotenv literal), как пишет lab.sh init
+            return f"'{v}'"
+
+        (self.state / "secret.env").write_text(
+            f"POSTGRES_PASSWORD={q('pw-postgres-s3cret')}\nAIRFLOW_FERNET_KEY={q('fk-s3cret')}\n"
+            f"AIRFLOW_WEBSERVER_SECRET_KEY={q('sk-s3cret')}\nAIRFLOW_USERNAME=u\nAIRFLOW_PASSWORD={q('ap-s3cret')}\n"
+            f"AIRFLOW_ROLE=User\nCLICKHOUSE_CANDIDATE_PASSWORD={q('s3cret-candidate')}\n"
+            f"CLICKHOUSE_LOADER_PASSWORD={q('s3cret-loader')}\nLAB_BASIC_AUTH_USER=candidate\n"
+            f"LAB_BASIC_AUTH_HASH={q('JDJh$12$h8xYz')}\n")
+        (self.state / "secret.env").chmod(0o600)
+        (self.state / "dataset").mkdir()
+        (self.state / "dataset" / "manifest.json").write_text("{}")
+
+
+class BiImageTest(unittest.TestCase):
+    """Платформенный образ BI (bi/Dockerfile): непривилегированный пользователь, фиксированные зависимости,
+    установки только при сборке образа; frontend собран с base /bi/ (префикс Caddy), без карт/PostgreSQL/demo."""
+
+    BI = HERE / "bi"
+
+    def test_dockerfile_non_root_pinned_no_runtime_installs(self):
+        df = (self.BI / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("USER bi", df, "образ BI не переключается на непривилегированного пользователя")
+        self.assertIn("useradd", df)
+        self.assertLess(df.index("USER bi"), df.rindex("CMD"), "CMD после USER bi — процесс не от root")
+        self.assertIn("npm ci", df, "frontend ставится ровно по lockfile (npm ci), не npm install")
+        self.assertNotIn("npm install", df)
+        self.assertIn("pip install --no-cache-dir -r requirements.txt", df)
+        self.assertRegex(df, r"(?m)^FROM node:22-alpine", "frontend stage не закреплён")
+        self.assertRegex(df, r"(?m)^FROM python:3\.12-slim", "runtime stage не закреплён")
+        self.assertIn("/healthz", df, "HEALTHCHECK образа не по /healthz")
+        self.assertNotIn("dbt deps", df)
+        # требований — только FastAPI/uvicorn фиксированных версий; никаких драйверов БД (stdlib urllib)
+        req = (self.BI / "requirements.txt").read_text(encoding="utf-8").split()
+        self.assertEqual(req, ["fastapi==0.118.0", "uvicorn==0.37.0"])
+
+    def test_lockfile_is_copy_of_demo_with_integrity(self):
+        """Lockfile — копия demo/web/frontend/package-lock.json (v3): выдумывать integrity нельзя. Все
+        пакеты имеют integrity; зависимости package.json совпадают с lock (иначе npm ci падает)."""
+        lock = json.loads((self.BI / "frontend" / "package-lock.json").read_text(encoding="utf-8"))
+        self.assertEqual(lock["lockfileVersion"], 3)
+        self.assertTrue(all(v.get("integrity") for k, v in lock["packages"].items() if k), "пакет без integrity")
+        pkg = json.loads((self.BI / "frontend" / "package.json").read_text(encoding="utf-8"))
+        root = lock["packages"][""]
+        for section in ("dependencies", "devDependencies"):
+            self.assertEqual(pkg[section], root.get(section), f"{section}: package.json и lock расходятся")
+            for name, ver in pkg[section].items():
+                self.assertEqual(lock["packages"][f"node_modules/{name}"]["version"], ver, name)
+        demo = HERE.parents[1] / "demo" / "web" / "frontend" / "package-lock.json"
+        if demo.exists():
+            demo_lock = json.loads(demo.read_text(encoding="utf-8"))
+            self.assertEqual({k: v.get("integrity") for k, v in lock["packages"].items() if k},
+                             {k: v.get("integrity") for k, v in demo_lock["packages"].items() if k},
+                             "integrity в lock BI отличается от demo (не скопирован, а изменён)")
+
+    def test_frontend_neutral_example_only(self):
+        src = "".join(p.read_text(encoding="utf-8") for p in (self.BI / "frontend" / "src").glob("*.tsx"))
+        for banned in ("maplibre", "supercluster", "romi", "aurevia", "Ауревия", "postgres", "revenue"):
+            self.assertIsNone(re.search(rf"(?i)\b{banned}\b", src), f"frontend BI содержит {banned!r}")
+        self.assertIn("/bi/api/ping", src, "frontend должен ходить в API тем же префиксом /bi")
+        self.assertIn('base: "/bi/"', (self.BI / "frontend" / "vite.config.ts").read_text(encoding="utf-8"))
+        self.assertFalse((self.BI / "frontend" / "node_modules").exists(), "node_modules вне git")
+        self.assertFalse((self.BI / "frontend" / "dist").exists(), "dist вне git")
+        api = (self.BI / "api" / "main.py").read_text(encoding="utf-8")
+        self.assertNotIn("psycopg", api, "BI подключается к ClickHouse, не к PostgreSQL")
+        self.assertIn("SELECT 1", api)
+        self.assertNotRegex(api, r"(?i)romi|revenue|orders\b.*sum", "API содержит предметный расчёт")
+
+    def test_dockerfile_copy_sources_resolve_against_lab_build_context(self):
+        """Контекст сборки — lab/ (recipes/lab.sh build: `docker build -f runtime/bi/Dockerfile .` из lab/,
+        как и у остальных платформенных образов). Каждый COPY-источник Dockerfile должен существовать
+        относительно lab/ — иначе сборка падает до любого RUN (дефект круга 1: пути были `bi/...`).
+        Разбираем инструкции реально (продолжение строк через \\), а не ищем одну строку."""
+        lab = HERE.parent
+        # HERE = lab/runtime → корень репозитория parents[1]; рецепт может отсутствовать в другом дереве (e2e-ветка)
+        recipe_path = HERE.parents[1] / "e2e" / "stand" / "a2" / "recipes" / "lab.sh"
+        self.assertTrue(recipe_path.exists(), f"нет {recipe_path}: рецепт стенда обязателен для согласования контекста")
+        recipe = recipe_path.read_text(encoding="utf-8")
+        # рецепт и Dockerfile согласованы: контекст в рецепте — тот же каталог, относительно которого
+        # записаны COPY-источники (lab/, «.» после -f runtime/bi/Dockerfile)
+        m = re.search(r'docker build[^\n]*-f runtime/bi/Dockerfile (?P<ctx>\S+)', recipe)
+        self.assertIsNotNone(m, "в рецепте стенда нет docker build для runtime/bi/Dockerfile")
+        self.assertEqual(m.group("ctx"), ".", "контекст сборки BI в рецепте должен быть lab/ ('.')")
+        df = (self.BI / "Dockerfile").read_text(encoding="utf-8")
+        logical = []
+        for line in df.splitlines():
+            s = line.strip()
+            if s.startswith("#"):
+                continue
+            if logical and logical[-1].endswith("\\"):
+                logical[-1] = logical[-1][:-1] + " " + s
+            else:
+                logical.append(s)
+        copies = [l for l in logical if l and l.split()[0].upper() == "COPY"]
+        self.assertGreaterEqual(len(copies), 4, "в Dockerfile ожидается ≥4 COPY")
+        resolved = []
+        for c in copies:
+            parts = [p for p in c.split()[1:] if not p.startswith("--")]
+            srcs, dest = parts[:-1], parts[-1]
+            if "--from=" in c:
+                self.assertTrue(srcs[0].startswith("/"), f"COPY --from: {srcs[0]} должен быть абсолютным в stage")
+                continue
+            for src in srcs:
+                p = lab / src.rstrip("/")
+                self.assertTrue(p.exists(), f"COPY-источник {src!r} не существует относительно контекста lab/")
+                resolved.append(src)
+        self.assertTrue(all(s.startswith("runtime/bi/") for s in resolved), resolved)
+        self.assertIn("runtime/bi/api/", resolved, "исходники API не копируются в образ")
+        self.assertIn("runtime/bi/frontend/src/", resolved, "исходники frontend (src) не копируются в образ")
+        self.assertIn("runtime/bi/frontend/index.html", resolved, "index.html frontend не копируется в образ")
+        self.assertIn("runtime/bi/build/", resolved, "платформенный конфиг сборки не копируется в builder")
+        self.assertIn("runtime/bi/build.sh", resolved, "платформенный build.sh не копируется в builder")
+        self.assertIn("runtime/bi/requirements.txt", resolved)
+        self.assertNotIn("runtime/bi/frontend/", resolved, "каталог frontend целиком (vite.config, tsconfig) в образ не копируется")
+
+    def test_dockerfile_two_targets_builder_nonroot_fixed_uid(self):
+        """Два target: builder (node + node_modules, ENTRYPOINT — платформенный build.sh: tsc + vite build,
+        без npm) и runtime (python, uvicorn api.main:app). Оба заканчиваются на USER bi; uid фиксирован
+        (10001) — с ним согласован --user в lab.sh bi-deploy. Нейтральный пример собирается тем же build.sh."""
+        df = (self.BI / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("FROM node:22-alpine AS builder", df)
+        self.assertIn("FROM python:3.12-slim AS runtime", df)
+        builder, runtime = df.split("FROM python:3.12-slim AS runtime")
+        self.assertRegex(builder, r"(?m)^USER bi$", "builder не переключается на bi")
+        self.assertRegex(runtime, r"(?m)^USER bi$", "runtime не переключается на bi")
+        self.assertLess(builder.rindex("USER bi"), builder.rindex("ENTRYPOINT"), "ENTRYPOINT после USER bi")
+        self.assertNotRegex(builder.split("USER bi")[-1], r"(?m)^RUN ", "в builder есть RUN после USER bi (сборка уходит под bi)")
+        self.assertIn("adduser -u 10001", builder, "uid пользователя bi в builder не фиксирован")
+        self.assertIn("groupadd --gid 10001", runtime, "gid пользователя bi в runtime не фиксирован")
+        self.assertIn('ENTRYPOINT ["/platform/build.sh", "/work/src-ro", "/out"]', builder)
+        # devDeps (tsc, vite, @vitejs/plugin-react) — devDependencies: NODE_ENV=production до npm ci их бы исключил
+        self.assertNotRegex(builder, r"(?m)^ENV NODE_ENV=production", "NODE_ENV=production до npm ci исключает devDeps")
+        self.assertLess(builder.index("npm ci"), builder.index("USER bi"), "npm ci должен идти до USER bi")
+        # нейтральный пример собирается тем же build.sh от root до USER bi; конфиги лежат в /platform/build/ —
+        # те же пути, что использует build.sh (дефект круга 1: tsconfig искали в /platform/)
+        self.assertIn("COPY runtime/bi/build/ /platform/build/", builder)
+        self.assertIn("/platform/build.sh /work/src-ro /out", builder)
+        self.assertLess(builder.rindex("USER bi"), builder.rindex("ENTRYPOINT"), "ENTRYPOINT после USER bi")
+        self.assertIn("COPY --from=builder --chown=bi:bi /out/ /app/static/", df, "нейтральный пример не берётся из builder")
+        self.assertIn("rm -rf /work/src-ro /work/src /work/public /work/index.html /work/tsconfig.json /work/node_modules", builder,
+                      "рабочий каталог /work не очищается после сборки примера (там работает build.sh решения)")
+        build_sh = (self.BI / "build.sh").read_text(encoding="utf-8")
+        self.assertFalse([l for l in build_sh.splitlines() if l.strip() and not l.strip().startswith("#") and re.search(r'(^|[\s;"\'])npm\b', l)],
+                         "build.sh запускает npm (lifecycle-скрипты решения)")
+        self.assertIn('"$NODE/tsc" --noEmit -p /work/tsconfig.json', build_sh)
+        self.assertIn("cp /platform/build/tsconfig.json /work/tsconfig.json", build_sh)
+        self.assertIn('"$NODE/vite" build --config /platform/build/vite.config.mjs', build_sh)
+        # include: ["src"] — относительно каталога tsconfig; build.sh кладёт копию конфига в /work → /work/src
+        # (cwd=/work роли не играет: -p /platform/build/tsconfig.json смотрел бы в /platform/build/src — пусто)
+        ts = json.loads((self.BI / "build" / "tsconfig.json").read_text(encoding="utf-8"))
+        self.assertEqual(ts["include"], ["src"], "include должен быть относительным (каталог tsconfig = /work при деплое)")
+        self.assertNotIn("/work/src", json.dumps(ts), "абсолютные пути в tsconfig привязали бы его к одному каталогу")
+        recipe = (HERE.parents[1] / "e2e" / "stand" / "a2" / "recipes" / "lab.sh").read_text(encoding="utf-8")
+        self.assertRegex(recipe, r"--target builder -f runtime/bi/Dockerfile \.", "рецепт не собирает target builder")
+        self.assertRegex(recipe, r"--target runtime -f runtime/bi/Dockerfile \.", "рецепт не собирает target runtime")
+        self.assertRegex((HERE / ".env.example").read_text(encoding="utf-8"), r"(?m)^BI_BUILDER_IMAGE=neral-lab/bi-builder:1$")
+
+    def test_solution_api_loader_contract(self):
+        """Платформенный загрузчик: нет /solution/api/main.py → нейтральный пример; есть — импортируется модуль
+        solution_main и обслуживается его app (+ /healthz, если роута нет); решение, упавшее на импорте, НЕ
+        подменяется нейтральной страницей — /healthz 503 с типом ошибки (без текста), контейнер unhealthy."""
+        self.tmp = Path(tempfile.mkdtemp(prefix="lab-bi-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        stubs = self.tmp / "stubs" / "fastapi"
+        stubs.mkdir(parents=True)
+        (stubs / "__init__.py").write_text(
+            "class FastAPI:\n"
+            "    def __init__(self, **kw): self.routes = {}; self.title = kw.get('title', '')\n"
+            "    def get(self, *a, **k):\n"
+            "        def deco(f): self.routes[a] = f; return f\n"
+            "        return deco\n"
+            "    def add_api_route(self, path, f, **k): self.routes[(path,)] = f\n"
+            "    def mount(self, *a, **k): pass\n")
+        (stubs / "responses.py").write_text(
+            "def JSONResponse(body, status_code=None): return (body, status_code)\n"
+            "class FileResponse:\n    def __init__(self, *a, **k): pass\n")
+        (stubs / "staticfiles.py").write_text("class StaticFiles:\n    def __init__(self, **k): pass\n")
+        runner = self.tmp / "run_loader.py"
+        runner.write_text(
+            "import json, runpy, sys\n"
+            "sys.path.insert(0, " + repr(str(stubs.parent)) + ")\n"
+            "ns = runpy.run_path(" + repr(str(HERE / "bi" / "api" / "main.py")) + ", run_name='bi_main')\n"
+            "app = ns['app']\n"
+            "out = {'title': app.title, 'routes': sorted(str(a) for a in app.routes),\n"
+            "       'solution_present': ns['SOLUTION'].joinpath('api', 'main.py').is_file()}\n"
+            "for key in ('/healthz', '/api/solution'):\n"
+            "    f = app.routes.get((key,))\n"
+            "    if f: out[key] = f()\n"
+            "out['routes'] = [r.strip(\"()',\") for r in out['routes']]\n"
+            "print(json.dumps(out, default=str))\n")
+        sol = self.tmp / "solution"
+
+        def run():
+            env = {"HOME": str(self.tmp), "BI_SOLUTION_DIR": str(sol), "BI_STATIC_DIR": str(sol / "static"),
+                   "BI_FALLBACK_STATIC_DIR": str(self.tmp / "none")}
+            r = subprocess.run([sys.executable, "-I", str(runner)], capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return json.loads(r.stdout)
+
+        # нет решения → нейтральный пример: /api/ping и /healthz
+        out = run()
+        self.assertIn("/api/ping", out["routes"])
+        self.assertIn("/healthz", out["routes"])
+        self.assertFalse(out["solution_present"])
+        self.assertEqual(out["/healthz"], {"ok": True})
+        # решение без /healthz → платформа добавляет свой; роуты решения на месте, нейтральный пример не просачивается
+        (sol / "api").mkdir(parents=True)
+        (sol / "api" / "main.py").write_text(
+            "from fastapi import FastAPI\n"
+            "from fastapi.responses import JSONResponse\n"
+            "import helper\n"
+            "app = FastAPI(title='solution')\n"
+            "@app.get('/api/solution')\n"
+            "def solution(): return JSONResponse({'v': helper.V})\n")
+        (sol / "api" / "helper.py").write_text("V = 7\n")
+        out = run()
+        self.assertEqual(out["title"], "solution")
+        self.assertEqual(out["/api/solution"][0], {"v": 7}, "роут решения не исполняется (импорт helper.py)")
+        self.assertEqual(out["/healthz"], {"ok": True}, "платформа не добавила /healthz решению")
+        self.assertNotIn("/api/ping", out["routes"], "нейтральный пример просачивается в решение")
+        # решение без app → 503 SolutionRuntimeError; решение, падающее на импорте → 503 с типом, без текста
+        for src, err in (("x = 1\n", "SolutionRuntimeError"),
+                         ("raise ValueError('s3cret-token')\n", "SolutionValueError")):
+            (sol / "api" / "main.py").write_text(src)
+            out = run()
+            self.assertEqual(out["/healthz"], [{"ok": False, "error": err}, 503])
+            self.assertNotIn("/api/ping", out["routes"], "сломанное решение молча подменено нейтральной страницей")
+            self.assertNotIn("s3cret-token", json.dumps(out))
+
+
+class BiApiTest(unittest.TestCase):
+    """API BI без установки FastAPI: модуль загружается со stub-модулем fastapi в sys.modules (роутинг
+    FastAPI не проверяется — packages отсутствуют локально), а HTTP-клиент clickhouse_ping исполняется
+    реально с fake urlopen: пароль — только в header, не в URL; недоступность базы → (False, None, тип
+    исключения) без текста исключения (в нём может быть адрес/реквизиты), без traceback."""
+
+    def _load(self, fake_srv: Path, env_extra: dict):
+        stub = self.tmp / "stubs" / "fastapi"
+        stub.mkdir(parents=True, exist_ok=True)
+        (stub / "__init__.py").write_text(
+            "class FastAPI:\n"
+            "    def __init__(self, **kw): self.routes = {}\n"
+            "    def get(self, *a, **k):\n"
+            "        def deco(f): self.routes[a] = f; return f\n"
+            "        return deco\n"
+            "    def mount(self, *a, **k): pass\n")
+        (stub / "responses.py").write_text(
+            "def JSONResponse(body, status_code=None): return (body, status_code)\n"
+            "class FileResponse:\n    def __init__(self, *a, **k): pass\n")
+        (stub / "staticfiles.py").write_text("class StaticFiles:\n    def __init__(self, **k): pass\n")
+        runner = self.tmp / "run_bi.py"
+        runner.write_text(
+            "import json, os, pathlib, runpy, sys\n"
+            "sys.path.insert(0, " + repr(str(stub.parent)) + ")\n"
+            "sys.path.insert(0, " + repr(str(fake_srv.parent)) + ")\n"
+            "import fake_urlopen, urllib.request\n"
+            "urllib.request.urlopen = fake_urlopen.urlopen\n"
+            "ns = runpy.run_path(" + repr(str(HERE / "bi" / "api" / "main.py")) + ", run_name='bi_main')\n"
+            "fn = ns['clickhouse_ping']\n"
+            "out = {}\n"
+            "for name, kw in (('ok', {}), ('http', {}), ('net', {}), ('bad', {}), ('nopass', {'password': 'x'})):\n"
+            "    os.environ['FAKE_MODE'] = name\n"
+            "    try: out[name] = list(fn(**kw))\n"
+            "    except Exception as e: out[name] = ['EXC', type(e).__name__]\n"
+            "pathlib.Path(os.environ['FAKE_OUT']).write_text(json.dumps(out, default=str))\n")
+        return runner
+
+    def test_clickhouse_ping_fake_http(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="lab-bi-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        fake_srv = self.tmp / "fake_urlopen.py"
+        # fake: фиксирует запрос (URL, заголовки, тело) в FAKE_CAPTURE; режим FAKE_MODE: ok / http (401) /
+        # net (URLError с паролем в тексте!) / bad (не число); nopass — через аргумент password='x'
+        fake_srv.write_text(
+            "import io, json, os, pathlib, urllib.error\n"
+            "def urlopen(req, timeout=None):\n"
+            "    h = {k.lower(): v for k, v in req.headers.items()}\n"
+            "    m = os.environ['FAKE_MODE']\n"
+            "    pathlib.Path(os.environ['FAKE_CAPTURE'] + '.' + m).write_text(json.dumps({'url': req.full_url, 'method': req.method,\n"
+            "        'user': h.get('x-clickhouse-user'), 'key': h.get('x-clickhouse-key'), 'body': req.data.decode()}))\n"
+            "    if m == 'http':\n"
+            "        raise urllib.error.HTTPError(req.full_url, 401, 'err', {}, io.BytesIO(b'password rejected'))\n"
+            "    if m == 'net':\n"
+            "        raise urllib.error.URLError('refused http://candidate:' + h.get('x-clickhouse-key', '') + '@clickhouse:8123')\n"
+            "    class R:\n"
+            "        def __init__(s, b): s.status = 200; s.b = b\n"
+            "        def read(s, n=-1): return s.b\n"
+            "        def __enter__(s): return s\n"
+            "        def __exit__(s, *a): return False\n"
+            "    return R(b'1\\n' if m in ('ok', 'nopass') else b'not-a-number')\n")
+        runner = self._load(fake_srv, {})
+        captured = self.tmp / "cap.json"
+        out = self.tmp / "out.json"
+        # env — как у сервиса bi в compose (пароль candidate под тем же именем; тест с env из самого compose —
+        # test_app_loads_with_env_derived_from_compose_and_pings)
+        env = {"CLICKHOUSE_CANDIDATE_PASSWORD": "s3cret-candidate", "BI_CLICKHOUSE_HOST": "clickhouse", "HOME": str(self.tmp),
+               "TMPDIR": str(self.tmp), "FAKE_CAPTURE": str(captured), "FAKE_OUT": str(out)}
+        r = subprocess.run([sys.executable, "-I", str(runner)], capture_output=True, env=env, cwd=self.tmp, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
+        res = json.loads(out.read_text())
+        self.assertEqual(res["ok"], [True, 1, ""])
+        self.assertEqual(res["http"], [False, None, "HTTP401"], "HTTP-ошибка: код без текста тела")
+        self.assertEqual(res["net"], [False, None, "URLError"], "сетевой отказ: только тип исключения, без текста")
+        self.assertEqual(res["bad"], [False, None, "BadResponse"])
+        self.assertEqual(res["nopass"], [True, 1, ""])
+        req = json.loads(Path(str(captured) + ".ok").read_text())
+        self.assertEqual(req["key"], "s3cret-candidate", "пароль не в header")
+        self.assertEqual(json.loads(Path(str(captured) + ".nopass").read_text())["key"], "x", "явный аргумент password имеет приоритет")
+        self.assertEqual(req["user"], "candidate")
+        self.assertEqual(req["body"], "SELECT 1")
+        self.assertNotIn("s3cret-candidate", req["url"], "пароль в URL")
+        self.assertEqual(req["method"], "POST")
+        for text in (r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace"), out.read_text()):
+            self.assertNotIn("s3cret-candidate", text, "пароль в выводе")
+
+    def test_app_loads_with_env_derived_from_compose_and_pings(self):
+        """Окружение сервиса bi берётся ИЗ compose (services.bi.environment + solution-env), а не задаётся
+        вручную — дефект круга 1: API читал BI_CLICKHOUSE_PASSWORD, которого compose не отдаёт, и на ВМ
+        всегда был бы ConfigError/503, а unit с самописным env этого не видел. Значение пароля подставляем
+        синтетическое (как делает `docker compose --env-file` для ${CLICKHOUSE_CANDIDATE_PASSWORD}).
+        Приложение загружается ровно с этим env и fake HTTP должен увидеть пароль из него."""
+        self.tmp = Path(tempfile.mkdtemp(prefix="lab-bi-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        synthetic = "synthetic-candidate-pwd-7f3a"
+        env = {}
+        for k, v in COMPOSE["services"]["bi"]["environment"].items():
+            # интерполяция ${...} как в compose с --env-file secret.env
+            env[k] = re.sub(r"\$\{(\w+)\}", lambda m: synthetic if m.group(1) == "CLICKHOUSE_CANDIDATE_PASSWORD" else "", str(v))
+        self.assertEqual(env["CLICKHOUSE_CANDIDATE_PASSWORD"], synthetic)
+        self.assertFalse([k for k in env if k.startswith("BI_CLICKHOUSE_PASSWORD")], "compose не должен отдавать BI_* секрет")
+        fake_srv = self.tmp / "fake_urlopen.py"
+        fake_srv.write_text(
+            "import io, json, os, pathlib, urllib.error\n"
+            "def urlopen(req, timeout=None):\n"
+            "    h = {k.lower(): v for k, v in req.headers.items()}\n"
+            "    pathlib.Path(os.environ['FAKE_CAPTURE']).write_text(json.dumps({'url': req.full_url, 'method': req.method,\n"
+            "        'user': h.get('x-clickhouse-user'), 'key': h.get('x-clickhouse-key'), 'body': req.data.decode()}))\n"
+            "    class R:\n"
+            "        def __init__(s, b): s.status = 200; s.b = b\n"
+            "        def read(s, n=-1): return s.b\n"
+            "        def __enter__(s): return s\n"
+            "        def __exit__(s, *a): return False\n"
+            "    return R(b'1\\n')\n")
+        stub = self.tmp / "stubs" / "fastapi"
+        stub.mkdir(parents=True)
+        (stub / "__init__.py").write_text(
+            "class FastAPI:\n"
+            "    def __init__(self, **kw): self.routes = {}\n"
+            "    def get(self, *a, **k):\n"
+            "        def deco(f): self.routes[a] = f; return f\n"
+            "        return deco\n"
+            "    def mount(self, *a, **k): pass\n")
+        (stub / "responses.py").write_text(
+            "def JSONResponse(body, status_code=None): return (body, status_code)\n"
+            "class FileResponse:\n    def __init__(self, *a, **k): pass\n")
+        (stub / "staticfiles.py").write_text("class StaticFiles:\n    def __init__(self, **k): pass\n")
+        captured = self.tmp / "cap.json"
+        runner = self.tmp / "run_from_compose.py"
+        # приложение загружается с env ТОЛЬКО из compose (+ HOME/TMPDIR процесса, + пути fake) — ничего своего
+        runner.write_text(
+            "import json, os, pathlib, runpy, sys\n"
+            "sys.path.insert(0, " + repr(str(stub.parent)) + ")\n"
+            "sys.path.insert(0, " + repr(str(fake_srv.parent)) + ")\n"
+            "import fake_urlopen, urllib.request\n"
+            "urllib.request.urlopen = fake_urlopen.urlopen\n"
+            "ns = runpy.run_path(" + repr(str(HERE / "bi" / "api" / "main.py")) + ", run_name='bi_main')\n"
+            "body, status = ns['ping']()\n"
+            "pathlib.Path(os.environ['FAKE_OUT']).write_text(json.dumps({'body': body, 'status': status}))\n")
+        r = subprocess.run([sys.executable, "-I", str(runner)], capture_output=True, timeout=60,
+                           env=dict(env, HOME=str(self.tmp), TMPDIR=str(self.tmp), FAKE_CAPTURE=str(captured),
+                                    FAKE_OUT=str(self.tmp / "out.json")), cwd=self.tmp)
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
+        out = json.loads((self.tmp / "out.json").read_text())
+        self.assertEqual(out, {"body": {"ok": True, "value": 1, "error": None}, "status": 200},
+                            "приложение с env из compose не смогло выполнить ping")
+        req = json.loads(captured.read_text())
+        self.assertEqual(req["key"], synthetic, "к ClickHouse ушёл не тот пароль, что передал compose")
+        self.assertNotIn(synthetic, req["url"])
+        for text in (r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")):
+            self.assertNotIn(synthetic, text, "пароль в выводе")
+
+    def test_ping_route_maps_ok_and_503(self):
+        """Роут /api/ping: при ok → 200, при отказе → 503 (fastapi-заглушка возвращает кортеж (args, kwargs))."""
+        """Роут /api/ping: при ok → 200, при отказе → 503 (fastapi-заглушка возвращает кортеж (args, kwargs))."""
+        self.tmp = Path(tempfile.mkdtemp(prefix="lab-bi-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        stub = self.tmp / "stubs" / "fastapi"
+        stub.mkdir(parents=True)
+        (stub / "__init__.py").write_text(
+            "class FastAPI:\n"
+            "    def __init__(self, **kw): self.routes = {}\n"
+            "    def get(self, *a, **k):\n"
+            "        def deco(f): self.routes[a] = f; return f\n"
+            "        return deco\n"
+            "    def mount(self, *a, **k): pass\n")
+        (stub / "responses.py").write_text(
+            "def JSONResponse(body, status_code=None): return (body, status_code)\n"
+            "class FileResponse:\n    def __init__(self, *a, **k): pass\n")
+        (stub / "staticfiles.py").write_text("class StaticFiles:\n    def __init__(self, **k): pass\n")
+        runner = self.tmp / "run_route.py"
+        runner.write_text(
+            "import json, runpy, sys\n"
+            "sys.path.insert(0, " + repr(str(stub.parent)) + ")\n"
+            "ns = runpy.run_path(" + repr(str(HERE / "bi" / "api" / "main.py")) + ", run_name='bi_main')\n"
+            "app = ns['app']\n"
+            "route = [f for a, f in app.routes.items() if a == ('/api/ping',)][0]\n"
+            "out = []\n"
+            "for ret in ((True, 1, ''), (False, None, 'URLError')):\n"
+            # ping() смотрит clickhouse_ping в globals модуля — подменяем там, а не в копии namespace runpy
+            "    route.__globals__['clickhouse_ping'] = lambda password='', _r=ret: _r\n"
+            "    out.append(route())\n"
+            "print(json.dumps(out))\n")
+        r = subprocess.run([sys.executable, "-I", str(runner)], capture_output=True, env={"HOME": str(self.tmp)}, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
+        body_ok, body_fail = json.loads(r.stdout)  # JSON: кортежи → списки
+        self.assertEqual(body_ok, [{"ok": True, "value": 1, "error": None}, 200])
+        self.assertEqual(body_fail, [{"ok": False, "value": None, "error": "URLError"}, 503])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class BiBuildShTest(unittest.TestCase):
+    """build.sh образа builder'а с fake tsc/vite (PATH): инструменты вызываются прямыми путями из
+    /platform/node_modules/.bin (не из PATH и не через npm), конфиги — из /platform/build/, результат пишется
+    в OUT_DIR — второй аргумент (дефект круга 1: всегда /out, а helper искал /outputs/deploy-*/static),
+    cwd = /work, где лежат копия исходников и symlink node_modules → /platform/node_modules."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="lab-bi-build-"))
+        # макет образа: /platform → tmp/platform, /work → tmp/work; build.sh параметризуем через те же пути
+        self.platform = self.tmp / "platform"
+        (self.platform / "node_modules" / ".bin").mkdir(parents=True)
+        (self.platform / "build").mkdir()
+        for f in ("tsconfig.json", "vite.config.mjs"):
+            shutil.copy(BI / "build" / f, self.platform / "build" / f)
+        self.work = self.tmp / "work"
+        self.work.mkdir()
+        self.calls = self.tmp / "calls.log"
+        for tool in ("tsc", "vite"):
+            exe = self.platform / "node_modules" / ".bin" / tool
+            exe.write_text(f'#!/bin/sh\nprintf "%s cwd=%s args=%s\\n" "{tool}" "$PWD" "$*" >>"{self.calls}"\n'
+                           + ('[ -s "$OUT_INDEX" ] && printf x > "$(dirname "$OUT_INDEX")/assets/a.js"\n' if tool == "vite" else ""))
+            exe.chmod(0o755)
+        self.fake_paths = ["tsc", "vite"]  # в PATH их нет — build.sh обязан использовать прямые пути
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run(self, src: Path, out: Path, ok=True):
+        sh = (BI / "build.sh").read_text(encoding="utf-8")
+        # абсолютные пути образа заменяем на макет — сам скрипт не меняем (только корни)
+        sh = sh.replace("/platform", str(self.platform)).replace("/work", str(self.work))
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "assets").mkdir(exist_ok=True)
+        script = self.tmp / "build.sh"
+        script.write_text(sh)
+        # PATH — отдельный каталог только с системными утилитами (symlink на sh/cp/ln/ls/rm/mkdir/dirname), без
+        # tsc/vite/npm/npx: если build.sh ищет инструменты в PATH — упадёт (прямые пути из node_modules образа —
+        # единственный способ). Фильтровать системные каталоги нельзя: в /usr/bin лежат и npx, и sh (дефект круга 2).
+        cleanbin = self.tmp / "cleanbin"
+        cleanbin.mkdir(exist_ok=True)
+        for u in ("sh", "cp", "ln", "ls", "rm", "mkdir", "test", "dirname", "printf"):
+            p = shutil.which(u)
+            self.assertTrue(p, f"в системе нет {u}")
+            if not (cleanbin / u).exists():
+                (cleanbin / u).symlink_to(p)
+        path = str(cleanbin)
+        for tool in ("tsc", "vite", "npm", "npx"):
+            self.assertIsNone(shutil.which(tool, path=path), f"в PATH уже есть {tool}")
+        env = {**os.environ, "OUT_INDEX": str(out / "index.html"), "PATH": path}
+        return subprocess.run(["sh", str(script), str(src), str(out)], env=env, capture_output=True, text=True, timeout=60)
+
+    def _sources(self):
+        src = self.tmp / "src-ro"
+        shutil.rmtree(src, ignore_errors=True)
+        (src / "src").mkdir(parents=True)
+        (src / "src" / "main.tsx").write_text("export default 1\n")
+        (src / "index.html").write_text("<html><div id=\"root\"></div></html>\n")
+        (src / "public").mkdir()
+        (src / "public" / "robots.txt").write_text("x")
+        return src
+
+    def test_build_uses_direct_tool_paths_platform_config_out_dir_and_node_modules_link(self):
+        src = self._sources()
+        out = self.tmp / "outputs" / "deploy-abc" / "static"  # OUT_DIR bi-deploy, не /out
+        # vite fake пишет результат туда; index.html появляется после «сборки»
+        vite = self.platform / "node_modules" / ".bin" / "vite"
+        vite.write_text(vite.read_text().replace('[ -s "$OUT_INDEX" ] && printf x', f'cp "{src}/index.html" "$OUT_INDEX" && printf x'))
+        r = self._run(src, out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls.read_text().splitlines()
+        self.assertEqual(len(calls), 2, calls)
+        self.assertTrue(calls[0].startswith("tsc "), calls)
+        self.assertIn(f"cwd={self.work}", calls[0], "build.sh не переходит в /work")
+        # tsconfig — копия платформенного в /work (include: ["src"] разрешается относительно каталога tsconfig:
+        # /work/src), а не /platform/build/tsconfig.json (его include смотрел бы в /platform/build/src)
+        self.assertIn("--noEmit -p " + str(self.work / "tsconfig.json"), calls[0], "tsconfig не из /work — include уйдёт в /platform/build/src")
+        self.assertEqual((self.work / "tsconfig.json").read_text(), (self.platform / "build" / "tsconfig.json").read_text(), "tsconfig в /work не равен платформенному")
+        self.assertIn(f"cwd={self.work}", calls[1])
+        self.assertIn("--config " + str(self.platform / "build" / "vite.config.mjs"), calls[1], "vite config не из /platform/build/")
+        self.assertIn(f"--outDir {out}", calls[1], "OUT_DIR (второй аргумент) не передан vite")
+        self.assertIn("--emptyOutDir", calls[1])
+        self.assertTrue((out / "index.html").is_file() and (out / "assets" / "a.js").is_file(), "результат не в OUT_DIR")
+        self.assertFalse((self.tmp / "out").exists(), "build.sh писал в /out вместо OUT_DIR")
+        # исходники скопированы в /work (включая public/), symlink node_modules → platform
+        self.assertTrue((self.work / "src" / "main.tsx").is_file())
+        self.assertTrue((self.work / "public" / "robots.txt").is_file())
+        self.assertEqual((self.work / "node_modules").is_symlink() and (self.work / "node_modules").resolve(),
+                         (self.platform / "node_modules").resolve())
+        # исходники (ro bind) не изменены
+        self.assertFalse((src / "node_modules").exists())
+
+    def test_build_fails_when_tools_missing_or_sources_incomplete(self):
+        # tsc «падает» (как при ошибках типов) → build.sh nonzero, vite не вызывается, «результат» не принимается
+        tsc = self.platform / "node_modules" / ".bin" / "tsc"
+        tsc.write_text("#!/bin/sh\nexit 2\n")
+        out = self.tmp / "outputs" / "deploy-x" / "static"
+        r = self._run(self._sources(), out)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(self.calls.exists() and any(l.startswith("vite") for l in self.calls.read_text().splitlines()))
+        # нет index.html → отказ до инструментов
+        tsc.write_text('#!/bin/sh\nprintf "tsc\\n" >>"' + str(self.calls) + '"\n')
+        src = self._sources()
+        (src / "index.html").unlink()
+        r = self._run(src, out)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(self.calls.exists() and self.calls.read_text().strip())
+
+    def test_build_sh_never_uses_npm_or_path_tools(self):
+        sh = (BI / "build.sh").read_text(encoding="utf-8")
+        self.assertNotRegex(sh, r"(?m)^\s*(npm|npx|yarn|pnpm)\b", "build.sh запускает npm (lifecycle-скрипты решения)")
+        self.assertRegex(sh, r'"\$NODE/tsc"', "tsc вызывается не прямым путём")
+        self.assertRegex(sh, r'"\$NODE/vite" build', "vite вызывается не прямым путём")
+        # tsconfig: копия платформенного в /work + -p /work/tsconfig.json; -p /platform/build/tsconfig.json запрещён
+        self.assertIn("cp /platform/build/tsconfig.json /work/tsconfig.json", sh)
+        self.assertIn("-p /work/tsconfig.json", sh)
+        self.assertNotIn("tsc\" --noEmit -p /platform/build/tsconfig.json", sh, "tsconfig вызывается из /platform/build: include уйдёт в /platform/build/src")
+        self.assertIn("/platform/build/vite.config.mjs", sh)
+        self.assertIn('OUT=${2:-/out}', sh)
+        self.assertIn('--outDir "$OUT"', sh)
+        self.assertIn("ln -sfn /platform/node_modules /work/node_modules", sh)
+
+
+class BiPathsTest(unittest.TestCase):
+    """Связь путей: lab.sh bi-deploy (helper-контейнеры пишут /solution/next → current/{api,static}) ↔ compose
+    (bi: bi-solution:/solution:ro, BI_SOLUTION_DIR, BI_STATIC_DIR) ↔ загрузчик (main.py: SOLUTION/api/main.py,
+    STATIC/index.html) ↔ Dockerfile ENV (те же значения по умолчанию). Рассогласование = вечный fallback
+    к нейтральному примеру (дефект круга 1: runtime искал /solution/api, снимок лежал в /solution/current/api)."""
+
+    def test_solution_layout_consistent_helper_compose_runtime_dockerfile(self):
+        compose = yaml.safe_load((RUNTIME / "compose.yml").read_text(encoding="utf-8"))
+        bi = compose["services"]["bi"]
+        env = bi["environment"]
+        # "${LAB_BI_SOLUTION:-bi-solution}:/solution:ro" → target/ro; источник — rsplit справа
+        vols = {v.rsplit(":", 2)[1]: v.rsplit(":", 2) for v in bi["volumes"]}
+        sol_mount = vols["/solution"]
+        self.assertEqual(sol_mount[2], "ro", "том решения для runtime должен быть :ro")
+        self.assertIn("bi-solution}", sol_mount[0], "источник тома решения не bi-solution")
+        self.assertEqual(vols["/outputs"][2], "ro")
+        root = env["BI_SOLUTION_DIR"]
+        self.assertEqual(root, "/solution/current", "layout снимка: lab.sh bi-deploy переключает current/")
+        self.assertEqual(env["BI_STATIC_DIR"], root + "/static")
+        # Dockerfile: те же ENV по умолчанию
+        df = (BI / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn(f"BI_STATIC_DIR={root}/static", df)
+        self.assertIn(f"BI_SOLUTION_DIR={root}", df)
+        # lab.sh: snapshot пишет /solution/next/{api,static}, switch → mv next current, rollback → previous→current
+        lab = LAB_SH.read_text(encoding="utf-8")
+        self.assertIn("tar -xf - -C /solution/next/api", lab)
+        self.assertIn("/solution/next/static", lab)
+        self.assertIn("mv next current", lab)
+        self.assertIn("mv previous current", lab)
+        # загрузчик читает ровно эти пути: SOLUTION/api/main.py и STATIC/index.html, fallback — /app/static
+        api = (BI / "api" / "main.py").read_text(encoding="utf-8")
+        self.assertIn('SOLUTION / "api" / "main.py"', api)
+        self.assertIn('STATIC / "index.html"', api)
+        # значения по умолчанию в загрузчике = layout, который переключает lab.sh (/solution/current)
+        self.assertRegex(api, r'BI_STATIC_DIR", "' + re.escape(root + "/static") + r'"', "BI_STATIC_DIR default ≠ layout")
+        self.assertRegex(api, r'BI_SOLUTION_DIR", "' + re.escape(root) + r'"', "BI_SOLUTION_DIR default ≠ layout")
+        self.assertIn("BI_FALLBACK_STATIC_DIR", api)
+        # compose volume names: lab.sh монтирует neral-lab_bi-solution / neral-lab_bi-outputs — те же имена,
+        # что объявлены в compose (project neral-lab)
+        self.assertIn("bi-solution", compose["volumes"])
+        self.assertIn("bi-outputs", compose["volumes"])
+        self.assertEqual(compose["name"], "neral-lab")
+
+    def test_compose_binds_can_be_overridden_but_lab_uses_compose_names(self):
+        """LAB_BI_SOLUTION/OUTPUTS в base.env могут задать bind-каталоги (рецепт стенда/владелец 10001): lab.sh
+        bi-deploy должен монтировать те же имена, что compose, иначе снимок уйдёт в другой том."""
+        compose = yaml.safe_load((RUNTIME / "compose.yml").read_text(encoding="utf-8"))
+        bi = compose["services"]["bi"]
+        names = {v.rsplit(":", 2)[0] for v in bi["volumes"]}
+        self.assertEqual(names, {"${LAB_BI_SOLUTION:-bi-solution}", "${LAB_BI_OUTPUTS:-bi-outputs}"}, names)
+        self.assertEqual(names, {"${LAB_BI_SOLUTION:-bi-solution}", "${LAB_BI_OUTPUTS:-bi-outputs}"}, names)
+        lab = LAB_SH.read_text(encoding="utf-8")
+        self.assertNotIn("neral-lab_bi-", lab, "lab.sh хардкодит имена томов вместо источников из compose config")
+        self.assertIn("bi_vol() {", lab)
+        self.assertIn("config --format json", lab)
+
+class BiDeployTest(LabShTest):
+    """lab.sh bi-deploy с fake docker: allowlist (symlink/лишние файлы/package.json — отказ ДО docker),
+    offline builder (--network none, --user 10001, cap-drop ALL, no-new-privileges, лимиты, исходники :ro),
+    ошибка builder'а не трогает прежний результат, успех переключает next→current и перезапускает только bi,
+    неготовность после переключения — откат previous→current. Хост ничего из решения не исполняет."""
+
+    def _solution(self, **extra) -> Path:
+        sol = Path(tempfile.mkdtemp(prefix="lab-bi-sol-", dir=self.tmp))
+        (sol / "api").mkdir(parents=True)
+        (sol / "api" / "main.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n")
+        (sol / "frontend" / "src").mkdir(parents=True)
+        (sol / "frontend" / "src" / "main.tsx").write_text("export default 1\n")
+        (sol / "frontend" / "index.html").write_text("<html></html>\n")
+        for rel, content in extra.items():
+            p = sol / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content)
+        return sol
+
+    def _runs(self):
+        """Вызовы docker run (список argv) без compose-вызовов."""
+        return [c for c in self.argv_calls() if c[0] == "run"]
+
+    def _releases(self):
+        """Имена release в state/bi/releases (пусто, если каталога нет) — для проверки «отказ ничего не создал»."""
+        rel = self.state / "bi" / "releases"
+        return sorted(p.name for p in rel.iterdir()) if rel.exists() else []
+
+    def _mode_docker(self, mode: str):
+        """fake docker: ps bi — healthy/unhealthy по FAKE_BI_HEALTH; контейнер builder'а (argv содержит
+        /platform/build.sh — с путём: шаблон « build.sh » не совпадал с `exec /platform/build.sh /work`, слэш перед
+        именем, и rc builder'а не доходил — дефект круга 2) — FAKE_BUILDER_RC; compose up — FAKE_UP_RC (по
+        умолчанию 0). Хвост вставляется ПОСЛЕ базового FAKE_DOCKER (заменять «exit 0» внутри нельзя: в базовом fake
+        есть exit 0 в ветке compose config — круг 1 ревью: сломанный fake не возвращал rc builder'а, и тест
+        «builder failed» проходил на чужом отказе)."""
+        fake = self.bindir / "docker"
+        head = FAKE_DOCKER.rsplit("\nexit 0", 1)[0]  # без последнего exit 0
+        fake.write_text(head + f'''
+[[ "$1" == compose && " ${{*}} " == *" ps "* && " ${{*}} " == *" bi "* ]] && {{ printf "%s" "${{FAKE_BI_HEALTH:-healthy}}"; exit 0; }}
+[[ "$1" == compose && " ${{*}} " == *" up "* ]] && exit "${{FAKE_UP_RC:-0}}"
+[[ "$1" == run && " ${{*}} " == *"/platform/build.sh "* ]] && exit "${{FAKE_BUILDER_RC:-0}}"
+exit 0''')  # config-ветка остаётся из базового FAKE_DOCKER (в т.ч. FAKE_COMPOSE_CONFIG), ps/up/build.sh — здесь
+
+    def test_refuses_symlink_extra_files_and_package_json_before_docker(self):
+        self._make_state()
+        self._mode_docker("ok")
+        bad_cases = {
+            "symlink": lambda s: (s / "api" / "evil.py").symlink_to("/etc/passwd"),
+            "symlink-dir": lambda s: (s / "frontend" / "src" / "lib").symlink_to("/etc"),  # каталог-ссылка не каталог
+            "symlink-dir-empty": lambda s: (s / "frontend" / "public").symlink_to("/usr/share"),
+            "root symlink": lambda s: (shutil.move(str(s), str(s) + "-real"), s.symlink_to(s.name + "-real")),
+            "package.json": lambda s: (s / "frontend" / "package.json").write_text('{"scripts":{"build":"x"}}'),
+            "vite.config": lambda s: (s / "frontend" / "vite.config.ts").write_text("export default {}"),
+            "extra top-level": lambda s: (s / "Dockerfile").write_text("FROM x"),
+            "src/package.json": lambda s: (s / "frontend" / "src" / "package.json").write_text("{}"),
+            "node_modules": lambda s: (s / "frontend" / "src" / "node_modules" / "x.js").parent.mkdir(parents=True) or (s / "frontend" / "src" / "node_modules" / "x.js").write_text("x"),
+            "api/.env": lambda s: (s / "api" / ".env").write_text("SECRET=1"),
+        }
+        for name, mutate in bad_cases.items():
+            with self.subTest(name):
+                self.log.write_text("")
+                sol = self._solution()
+                mutate(sol)
+                r = self.run_lab("bi-deploy", str(sol))
+                self.assertEqual(r.returncode, 1, f"{name}: {r.stdout}{r.stderr}")
+                self.assertIn("allowlist" if name != "root symlink" else "symlink", r.stderr, name)
+                self.assertEqual(self._runs(), [], f"{name}: docker run вызван несмотря на отказ")
+                self.assertFalse((self.state / "bi" / "releases").exists() and any((self.state / "bi" / "releases").iterdir()),
+                                 f"{name}: release создан несмотря на отказ")
+        # нет main.py — отказ без docker
+        self.log.write_text("")
+        sol = self.tmp / "nomain"
+        sol.mkdir()
+        r = self.run_lab("bi-deploy", str(sol))
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self._runs(), [])
+
+    def test_builder_runs_offline_nonroot_limited_and_switches(self):
+        self._make_state()
+        self._mode_docker("ok")
+        sol = self._solution(**{"api/helper.py": "V = 1\n", "frontend/public/logo.svg": "<svg/>"})
+        r = self.run_lab("bi-deploy", str(sol))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("задеплоено", r.stdout)
+        runs = self._runs()
+        self.assertEqual(len(runs), 5, runs)  # storage-prepare, builder, snapshot, switch, cleanup outputs
+        prep, builder, snapshot, switch, cleanup = runs
+        # 3. подготовка storage — единственный root-контейнер деплоя: ТОЛЬКО sh с mkdir/chmod/chown корней томов,
+        #    решение не смонтировано, без сети. uid 0 с --cap-drop ALL НЕ может chown (нет CAP_CHOWN) — preparer
+        #    получает ровно одну добавленную capability CHOWN; все остальные контейнеры деплоя — без добавленных caps
+        self.assertEqual(prep[prep.index("--user") + 1], "0:0", "подготовка томов должна быть явно от root")
+        self.assertIn("--network", prep); self.assertEqual(prep[prep.index("--network") + 1], "none")
+        self.assertEqual(prep[prep.index("--cap-drop") + 1], "ALL")
+        self.assertEqual(prep[prep.index("--cap-add") + 1], "CHOWN", "preparer без CAP_CHOWN: chown от uid 0 запрещён, fresh volume остаётся root:root")
+        self.assertNotIn("--privileged", prep)
+        self.assertIn("no-new-privileges", prep)
+        self.assertEqual(prep[-1].count("--cap-add"), 0, "cap-add не в argv")
+        for c, name in ((builder, "builder"), (snapshot, "snapshot"), (switch, "switch"), (cleanup, "cleanup")):
+            self.assertNotIn("--cap-add", c, f"{name}: добавленные caps нужны только preparer'у")
+            self.assertEqual(c[c.index("--cap-drop") + 1], "ALL", name)
+        # chmod 755 ДО chown и только для root-владельца: после chown uid 0 не владелец, chmod потребовал бы
+        # CAP_FOWNER (в т.ч. на повторном деплое, когда том уже uid 10001 — тогда только chown)
+        script = prep[-1]
+        self.assertLess(script.index("chmod 755"), script.index("chown 10001:10001"), "chmod после chown требует CAP_FOWNER")
+        self.assertIn('if [ "$(stat -c %u "$d")" = 0 ]; then chmod 755 "$d"; fi; chown 10001:10001 "$d"', script)
+        self.assertNotIn("chmod -R", script, "рекурсивный chmod корня тома трогает снимок решения (не только корень)")
+        self.assertFalse(any(str(sol) in a or "releases" in a for a in prep), "подготовка storage видит решение")
+        self.assertNotIn("node", script); self.assertNotIn("python", script); self.assertNotIn("build.sh", script)
+        # источник томов — фактические имена из volumes.<source>.name compose config, не логические bi-solution/bi-outputs
+        self.assertIn("neral-lab_bi-outputs:/outputs", prep)
+        self.assertIn("neral-lab_bi-solution:/solution", prep)
+        self.assertFalse(any(a in ("bi-solution:/solution", "bi-outputs:/outputs") for a in prep), "монтируется логическое имя = ДРУГОЙ том, runtime видит пустоту")
+        # 4. builder: без сети, uid 10001, cap-drop ALL, no-new-privileges, лимиты; исходники — НЕ bind'ом из
+        #    state (там 0700 хоста) и не каталогом решения, а tar-потоком stdin; вывод — staging в bi-outputs
+        self.assertEqual(builder[builder.index("--user") + 1], "10001:10001")
+        for flag, val in (("--network", "none"), ("--cap-drop", "ALL"), ("--security-opt", "no-new-privileges"),
+                          ("--memory", "1g"), ("--memory-swap", "1g"), ("--pids-limit", "128"), ("--cpus", "1")):
+            self.assertIn(flag, builder, f"{flag} нет в docker run builder'а")
+            self.assertEqual(builder[builder.index(flag) + 1], val, flag)
+        self.assertNotIn("--privileged", builder)
+        self.assertIn("-i", builder, "builder не получает tar-поток stdin")
+        self.assertFalse(any(a.endswith(":/work:ro") for a in builder), "исходники bind'ятся в /work (0700 хоста недоступен uid 10001)")
+        self.assertFalse(any(str(sol) in a for a in builder), "каталог решения смонтирован в builder напрямую")
+        self.assertFalse(any("releases" in a for a in builder), "release из state смонтирован в builder (0700 хоста)")
+        self.assertEqual(builder[builder.index("-c") - 1], "neral-lab/bi-builder:1", "образ builder'а не из .env.example")
+        # источники томов = volumes.<source>.name из compose config (fake: source=bi-solution, name=neral-lab_bi-solution),
+        # не хардкод и не логическое имя
+        self.assertIn("neral-lab_bi-outputs:/outputs", builder)
+        script = builder[-1]
+        self.assertIn("tar -xf - -C /work/src-ro", script)
+        self.assertIn("exec /platform/build.sh /work/src-ro /outputs/deploy-", script)  # OUT_DIR — staging тома
+        self.assertNotIn("/out", script.replace("/outputs", ""), "build.sh пишет мимо staging (/out)")
+        self.assertNotIn("npm ", script)
+        self.assertNotIn("python", script)
+        self.assertTrue(all("--network" in c and "none" in c for c in runs), "какой-то контейнер деплоя с сетью")
+        self.assertTrue(all("--user" in c for c in runs), "контейнер деплоя без явного --user")
+        # в argv хоста нет секретов и путей решения
+        for s_ in ("s3cret-candidate", "s3cret-loader", "pw-postgres"):
+            self.assertNotIn(s_, " ".join(" ".join(c) for c in self.argv_calls()))
+        # копия release (0700 владельца хоста — в контейнеры уходит tar'ом) содержит только allowlist-файлы
+        releases = self.state / "bi" / "releases"
+        release = next(releases.iterdir())
+        self.assertEqual(releases.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(release.stat().st_mode & 0o777, 0o700)
+        copied = sorted(str(p.relative_to(release)) for p in release.rglob("*") if p.is_file())
+        self.assertEqual(copied, ["api/helper.py", "api/main.py", "frontend/index.html", "frontend/public/logo.svg", "frontend/src/main.tsx"])
+        self.assertRegex(release.name, r"^\d{8}T\d{6}Z\.\d+$", "release id: секунды + pid — уникален и без collide")
+        # 5. снимок: api — tar stdin в next/api, static — из staging; проверка результата builder'а до переключения
+        self.assertEqual(snapshot[snapshot.index("--user") + 1], "10001:10001")
+        self.assertIn("neral-lab_bi-outputs:/outputs:ro", snapshot)  # источник из compose config (fake), не хардкод
+        self.assertIn("neral-lab_bi-solution:/solution", snapshot)
+        self.assertIn("neral-lab_bi-solution:/solution", switch)
+        self.assertIn("neral-lab_bi-outputs:/outputs", cleanup)
+        self.assertIn("test -s /outputs/deploy-", snapshot[-1])
+        self.assertIn("tar -xf - -C /solution/next/api", snapshot[-1])
+        self.assertIn("cp -R /outputs/deploy-", snapshot[-1])
+        self.assertIn("/solution/next/static", snapshot[-1])
+        self.assertFalse(any("releases" in a for a in snapshot), "release из state смонтирован в snapshot-контейнер")
+        # 6. переключение: previous←current, current←next (layout /solution/current — как ищет runtime)
+        self.assertEqual(switch[switch.index("--user") + 1], "10001:10001")
+        self.assertIn("neral-lab_bi-solution:/solution", switch)
+        self.assertIn("mv current previous", switch[-1])
+        self.assertIn("mv next current", switch[-1])
+        self.assertIn("rm -rf /outputs/deploy-", cleanup[-1])
+        # после переключения перезапускается только bi и ждётся healthy
+        ups = [c for c in self.argv_calls() if c[0] == "compose" and "up" in c]
+        self.assertEqual(len(ups), 1, ups)
+        self.assertTrue("bi" in ups[0] and "--no-deps" in ups[0] and "--force-recreate" in ups[0], ups[0])
+        self.assertEqual(len([c for c in self.argv_calls() if c[0] == "compose" and "ps" in c and "bi" in c]), 1)
+
+    def test_first_deploy_unhealthy_removes_failed_current_for_neutral_fallback(self):
+        """Первый деплой (previous нет): неготовность → неудачный current убирается в failed/, том без current
+        → runtime отвечает нейтральным примером платформы (не сломанным снимком); bi перезапущен, healthy;
+        в выводе точный результат отката, код 1."""
+        self._make_state()
+        sleepdir = self.tmp / "sleepbin"
+        sleepdir.mkdir()
+        (sleepdir / "sleep").write_text("#!/bin/sh\nexit 0\n")
+        (sleepdir / "sleep").chmod(0o755)
+        self.env["PATH"] = f"{sleepdir}:{self.env['PATH']}"
+        # unhealthy на первый up после переключения (ups == 0 в журнале до него), healthy — после отката
+        fake = self.bindir / "docker"
+        # fake docker считает `compose up` по журналу argv (ps bi отвечает unhealthy после 1-го up, healthy после 2-го)
+        fake.write_text(FAKE_DOCKER.rsplit("\nexit 0", 1)[0] + r'''
+ups=$(tr "\0" "\n" <"$FAKE_LOG" | grep -c "^up$"); ups=$((ups - 1))  # текущий вызов ps уже в журнале? нет: ps ≠ up
+[[ "$1" == compose && " $* " == *" ps "* && " $* " == *" bi "* ]] && { if ((ups >= 1)); then printf healthy; else printf unhealthy; fi; exit 0; }
+exit 0''')
+        r = self.run_lab("bi-deploy", str(self._solution()))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("не стала healthy", r.stderr)
+        self.assertIn("откат:", r.stderr)
+        self.assertNotIn("восстановлен", r.stderr, "первый деплой: нечего восстанавливать — нейтральный пример, не «восстановлено»")
+        rollback = " ".join(self._runs()[-1])
+        self.assertIn("if [ -d previous ]; then mv current failed; mv previous current; else mv current failed; fi", rollback)
+        self.assertIn("rm -rf failed", rollback)
+        self.assertIn("ls", rollback)
+        ups = [c for c in self.argv_calls() if c[0] == "compose" and "up" in c]
+        self.assertEqual(len(ups), 2, "после отката bi не перезапущен")
+        self.assertNotIn("задеплоено", r.stdout)
+
+    def test_volumes_taken_from_compose_config_not_hardcoded(self):
+        """LAB_BI_SOLUTION/OUTPUTS в base.env (bind-каталоги ВМ): compose config отдаёт type=bind, source=путь хоста
+        (без top-level volumes.<name>) — lab.sh монтирует путь, те же, что смонтирует runtime; иначе снимок уйдёт
+        в именованный том, которого у bi нет."""
+        self._make_state()
+        self._mode_docker("ok")
+        self.env["FAKE_BI_VOL_SOLUTION"] = "/srv/bi/solution"
+        self.env["FAKE_BI_VOL_OUTPUTS"] = "/srv/bi/outputs"
+        r = self.run_lab("bi-deploy", str(self._solution()))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        mounts = sorted({a for c in self._runs() for a in c if a.endswith(":/solution") or a.endswith(":/outputs") or a.endswith(":/outputs:ro")})
+        self.assertEqual(mounts, ["/srv/bi/outputs:/outputs", "/srv/bi/outputs:/outputs:ro", "/srv/bi/solution:/solution"], mounts)
+        self.assertFalse(any("neral-lab_bi-" in a or "bi-solution:/" in a for c in self._runs() for a in c), "хардкод neral-lab_bi-* или логическое имя использован")
+
+    def test_bi_vol_resolves_named_volume_actual_name_and_bind(self):
+        """Поведенчески, через сам bi-deploy (bi_vol — внутренняя функция lab.sh): fake docker отдаёт `compose config
+        --format json` из файла FAKE_COMPOSE_CONFIG в реалистичной схеме (long syntax). Named volume задаётся
+        логическим source (bi-solution), фактическое имя — volumes.<source>.name: монтировать логическое имя =
+        создать ДРУГОЙ том (дефект круга 3: runtime видел пустоту). Bind — type=bind, source=путь. Отсутствие
+        имени/типа/монтирования — отказ ДО docker run, без release, прежний результат не тронут."""
+        self._make_state()
+        self._mode_docker("ok")  # config-ветка базового fake читает FAKE_COMPOSE_CONFIG, ps bi/up — из _mode_docker
+        sol = self._solution()
+        named = {"name": "neral-lab", "services": {"bi": {"volumes": [
+            {"type": "volume", "source": "bi-solution", "target": "/solution", "read_only": True},
+            {"type": "volume", "source": "bi-outputs", "target": "/outputs", "read_only": True}]}},
+            "volumes": {"bi-solution": {"name": "neral-lab_bi-solution"}, "bi-outputs": {"name": "neral-lab_bi-outputs"},
+                        "clickhouse-data": {"name": "neral-lab_clickhouse-data"}}}
+        bind = {"name": "neral-lab", "services": {"bi": {"volumes": [
+            {"type": "bind", "source": "/srv/bi/solution", "target": "/solution", "read_only": True},
+            {"type": "volume", "source": "bi-outputs", "target": "/outputs"}]}},
+            "volumes": {"bi-outputs": {"name": "neral-lab_bi-outputs"}}}
+        # логическое имя без volumes.<name>.name — не хардкодить <project>_<name>, а отказать
+        no_name = {"name": "neral-lab", "services": {"bi": {"volumes": [
+            {"type": "volume", "source": "bi-solution", "target": "/solution"},
+            {"type": "volume", "source": "bi-outputs", "target": "/outputs"}]}}, "volumes": {}}
+        # логический source совпадает с фактическим (без project-префикса) — тоже корректно
+        same = {"name": "bi", "services": {"bi": {"volumes": [
+            {"type": "volume", "source": "bi-solution", "target": "/solution"},
+            {"type": "volume", "source": "bi-outputs", "target": "/outputs"}]}},
+            "volumes": {"bi-solution": {"name": "bi-solution"}, "bi-outputs": {"name": "bi-outputs"}}}
+        broken = {
+            "no name": {"name": "neral-lab", "services": {"bi": {"volumes": [{"type": "volume", "source": "bi-solution", "target": "/solution"}]}}, "volumes": {}},
+            "unknown type": {"name": "neral-lab", "services": {"bi": {"volumes": [{"type": "tmpfs", "target": "/solution"}]}}},
+            "no mount": {"name": "neral-lab", "services": {"bi": {"volumes": []}}},
+            "no type": {"name": "neral-lab", "services": {"bi": {"volumes": [{"source": "x", "target": "/solution"}]}}},
+            "no source": {"name": "neral-lab", "services": {"bi": {"volumes": [{"type": "volume", "target": "/solution"}]}}},
+        }
+        cfg = self.tmp / "compose-config.json"
+        self.env["FAKE_COMPOSE_CONFIG"] = str(cfg)
+        for name, conf, mounts_expect in (
+                ("named", named, {"neral-lab_bi-solution:/solution", "neral-lab_bi-outputs:/outputs"}),
+                ("bind", bind, {"/srv/bi/solution:/solution", "neral-lab_bi-outputs:/outputs"}),
+                ("same", same, {"bi-solution:/solution", "bi-outputs:/outputs"})):
+            with self.subTest(name):
+                self.log.write_text("")
+                cfg.write_text(json.dumps(conf))
+                r = self.run_lab("bi-deploy", str(sol))
+                self.assertEqual(r.returncode, 0, f"{name}: {r.stdout}{r.stderr}")
+                # источник тома без суффикса :ro (snapshot монтирует outputs:ro) — это то, что ушло в `docker run -v`
+                mounts = {a[:-3] if a.endswith(":ro") else a
+                          for c in self._runs() for a in c
+                          if a.endswith(":/solution") or a.endswith(":/outputs") or a.endswith(":/outputs:ro")}
+                self.assertEqual(mounts, mounts_expect)
+        for name, conf in broken.items():
+            with self.subTest(name):
+                self.log.write_text("")
+                cfg.write_text(json.dumps(conf))
+                releases_before = self._releases()
+                r = self.run_lab("bi-deploy", str(sol))
+                self.assertEqual(r.returncode, 1, f"{name}: {r.stdout}{r.stderr}")
+                self.assertIn("не удалось определить тома bi", r.stderr, name)
+                self.assertEqual(self._runs(), [], f"{name}: docker run вызван с неопределённым томом")
+                self.assertEqual(self._releases(), releases_before, f"{name}: release создан при отказе bi_vol (до копирования)")
+
+    def test_builder_failure_keeps_previous_result(self):
+        self._make_state()
+        self._mode_docker("fail")
+        self.env["FAKE_BUILDER_RC"] = "2"
+        r = self.run_lab("bi-deploy", str(self._solution()))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("прежний результат продолжает работать", r.stderr)
+        runs = self._runs()
+        self.assertEqual(len(runs), 2, runs)  # storage-prepare + builder; snapshot/switch не было
+        self.assertFalse(any("mv next current" in " ".join(c) for c in runs))
+        self.assertEqual([c for c in self.argv_calls() if c[0] == "compose" and "up" in c], [], "bi перезапущен после ошибки builder'а")
+
+    def test_unhealthy_after_switch_rolls_back_to_previous(self):
+        self._make_state()
+        self._mode_docker("fail")
+        self.env["FAKE_BI_HEALTH"] = "unhealthy"
+        sleepdir = self.tmp / "sleepbin"
+        sleepdir.mkdir()
+        (sleepdir / "sleep").write_text("#!/bin/sh\nexit 0\n")
+        (sleepdir / "sleep").chmod(0o755)
+        self.env["PATH"] = f"{sleepdir}:{self.env['PATH']}"
+        r = self.run_lab("bi-deploy", str(self._solution()))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("не стала healthy", r.stderr)
+        self.assertIn("откат: НЕ выполнен: после отката BI не healthy", r.stderr, "нет точного статуса отката")
+        self.assertIn("BI после отката не healthy", r.stdout, "предупреждение о неготовности после отката проглочено")
+        self.assertNotIn("восстановлен", r.stderr, "откат не выполнен, а обещано «восстановлен»")
+        runs = self._runs()
+        rollback = " ".join(runs[-1])
+        self.assertIn("mv current failed", rollback)
+        self.assertIn("mv previous current", rollback)
+        ups = [c for c in self.argv_calls() if c[0] == "compose" and "up" in c]
+        self.assertEqual(len(ups), 2, "после отката bi не перезапущен")  # новый + после отката
+        self.assertNotIn("задеплоено", r.stdout)
