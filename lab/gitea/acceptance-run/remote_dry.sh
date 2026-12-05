@@ -41,6 +41,7 @@ grep -q 'dry: venv/pip/pytest_a2' "$T/remote_dry.sh" || { echo "dry: подме�
 bash -n "$T/remote_dry.sh" || exit 2
 
 # ---------- фейки (только то, что вызывают remote.sh/setup.sh/admin-creds.sh; остальное — rc 97)
+# fake `admin user list` — реальные пробельные столбцы v28.4.0 (не TSV; формат снят на живой ВМ, блок 9)
 cat >"$T/fake/docker" <<EOF
 #!/usr/bin/env bash
 . "\$FAKE_CFG"; echo "docker \$*" >>"\$FAKE_LOG"; cmd=\$1; shift
@@ -49,8 +50,8 @@ case "\$cmd" in
   exec) [[ \$1 == gitea ]] && shift; [[ \$1 == gitea ]] && shift
     case "\$*" in
       "--config /etc/gitea/app.ini admin user list --admin")
-        if [[ \$FAKE_FAIL == admin_two && -e "\$FAKE_STATE/bootstrap.done" ]]; then printf 'ID\tUsername\tEmail\tIsAdmin\n1\t$ADMIN\tx\ttrue\n2\tother\ty\ttrue\n'; exit 0; fi
-        if [[ -e "\$FAKE_STATE/bootstrap.done" ]]; then printf 'ID\tUsername\tEmail\tIsAdmin\n1\t$ADMIN\tgitea-admin@localhost\ttrue\n'; else printf 'ID\tUsername\tEmail\tIsAdmin\n'; fi; exit 0 ;;
+        if [[ \$FAKE_FAIL == admin_two && -e "\$FAKE_STATE/bootstrap.done" ]]; then printf 'ID   Username    Email    IsAdmin\n1    $ADMIN    x    true\n2    other    y    true\n'; exit 0; fi
+        if [[ -e "\$FAKE_STATE/bootstrap.done" ]]; then printf 'ID   Username    Email    IsAdmin\n1    $ADMIN    gitea-admin@localhost    true\n'; else printf 'ID   Username    Email    IsAdmin\n'; fi; exit 0 ;;
       "--config /etc/gitea/app.ini admin user create --username $ADMIN --email gitea-admin@localhost --admin --random-password --random-password-length 32 --must-change-password=false --access-token --access-token-name lab-ctl --access-token-scopes all")
         [[ \$FAKE_FAIL == bootstrap ]] && exit 1
         printf "generated random password is 'SYNTHETIC-PASSWORD-DRY-RUN'\nAccess token was successfully created... SYNTHETIC-TOKEN-DRY-RUN\n"; exit 0 ;;

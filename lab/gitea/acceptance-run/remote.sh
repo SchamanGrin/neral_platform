@@ -100,7 +100,8 @@ remote_main() {
 
   stage "fake pytest A2 (test_gitea.py, test_ctl.py)"
   run venv_create 120 12 python3 -m venv /home/e2e/venv
-  run pip_pytest 300 12 /home/e2e/venv/bin/pip install -q pytest
+  # pytest + httpx: conftest/st_kit тянут lib/a2api.py -> httpx (зависимости e2e/pyproject.toml); без httpx — rc 4 (блок 9)
+  run pip_pytest 300 12 /home/e2e/venv/bin/pip install -q pytest httpx
   run pytest_a2 600 13 /home/e2e/venv/bin/python -m pytest -q -p no:cacheprovider \
     "$TREE/e2e/tests/platform/e2e-stand-a2/test_gitea.py" "$TREE/e2e/tests/platform/e2e-stand-a2/test_ctl.py"
 
@@ -132,8 +133,8 @@ remote_main() {
   run creds_status2 60 22 bash /opt/gitea/admin-creds.sh status
   run setup2 600 22 env GITEA_HOST="$GITEA_HOST" GITEA_ADMIN_USER="$GITEA_ADMIN_USER" bash /opt/gitea/setup.sh
   run admin_list 60 22 docker exec gitea gitea --config /etc/gitea/app.ini admin user list --admin
-  # admin-лист маскировать не нужно (логин не секрет), но он прошёл через mask — считаем по немаскированному RAW_OUT
-  n=$(awk -F'\t' 'NR>1 && NF>1' <<<"$RAW_OUT" | grep -c . || true)
+  # реальный формат вывода — таблица, выровненная ПРОБЕЛАМИ (блок 9), не TSV; считаем строки с именем во 2-м столбце
+  n=$(awk 'NR > 1 && NF >= 2' <<<"$RAW_OUT" | grep -c . || true)
   [[ $n -eq 1 ]] || { echo "FAIL admin_list: администраторов $n, ожидался 1"; exit 22; }
   raw_has "$GITEA_ADMIN_USER" || { echo "FAIL admin_list: в списке нет администратора $GITEA_ADMIN_USER"; exit 22; }
   run creds_status3 60 22 bash /opt/gitea/admin-creds.sh status

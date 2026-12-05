@@ -275,7 +275,7 @@ class Bootstrap(unittest.TestCase):
         self.secrets = self.env.root / "secrets"
         self.secrets.mkdir()
         self.home = self.env.install()
-        self.env.admin_list = "ID\tUsername\tEmail\tIsActive\tType\n"
+        self.env.admin_list = "ID   Username    Email    IsActive    Type\n"
         self.env.write_fakes()
         setup = (HERE / "setup.sh").read_text()
         start = setup.index(self.SECTION[0])
@@ -286,9 +286,10 @@ class Bootstrap(unittest.TestCase):
             f"SECRETS={self.secrets}\nGITEA_ADMIN_USER=${{GITEA_ADMIN_USER:?}}\nPATH={self.env.binp}:$PATH\n" + self.section)
 
     def admins(self, *names):
-        """Что отвечает `admin user list --admin` (tab-separated, как в исходнике v28.4.0)."""
-        rows = "".join(f"{i + 1}\t{n}\t{n}@localhost\ttrue\tUser\n" for i, n in enumerate(names))
-        self.env.admin_list = "ID\tUsername\tEmail\tIsActive\tType\n" + rows
+        """Что отвечает `admin user list --admin` — таблица, выровненная ПРОБЕЛАМИ (реальный формат v28.4.0,
+        снят на живой ВМ, блок 9: `ID   Username   Email   IsActive   Type`), не TSV."""
+        rows = "".join(f"{i + 1}    {n}    {n}@localhost    true    User\n" for i, n in enumerate(names))
+        self.env.admin_list = "ID   Username    Email    IsActive    Type\n" + rows
         self.env.write_fakes()
         self.env.binp.joinpath("docker").write_text(self.env.binp.joinpath("docker").read_text())
 
@@ -406,7 +407,7 @@ class Bootstrap(unittest.TestCase):
 
     def test_intent_present_before_docker_exec(self):
         self.env.admin_stdout = "generated random password is 'p'\nAccess token was successfully created... t\n"
-        self.env.admin_list = "ID\tUsername\tEmail\tIsActive\tType\n"
+        self.env.admin_list = "ID   Username    Email    IsActive    Type\n"
         self.env.write_fakes()
         hook = self.env.binp / "docker"
         hook.write_text(hook.read_text().replace(

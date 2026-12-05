@@ -113,7 +113,8 @@ docker exec gitea gitea --config /etc/gitea/app.ini admin user create --username
   `admin-token` (root 600), **постоянный несекретный маркер `bootstrap.done` (`user=<login>`)** и intent снят; CLI-ошибка
   или неожиданный stdout → intent сохранён, файлов нет.
 - **Состояния при повторном `setup.sh`** (все — без второго `admin user create`):
-  - маркер есть → **только read-only сверка** `gitea admin user list --admin` (tab-separated, `cmd/admin_user_list.go` v28.4.0):
+  - маркер есть → **только read-only сверка** `gitea admin user list --admin` (таблица, выровненная пробелами, — реальный
+    формат v28.4.0, снят на живой ВМ в блоке 9; прежнее «tab-separated» по исходнику было ошибкой):
     admin есть — OK (напоминает, если временные секреты ещё на ВМ); маркер другого пользователя / админа нет в БД
     (восстановлена чужая БД) / list не удался → STOP, операторский adopt — не create;
   - intent есть → STOP (сверка вручную, intent снимает оператор);
@@ -206,16 +207,17 @@ cert/key/app.ini сохранены, gitea не тронута**; правитс
 не трогает `gitea`.
 
 **Смоделировано по официальным исходникам (read-only, без запуска):** `gitea admin user create` — флаги и stdout
-(`cmd/admin_user_create.go`, `cmd/helper.go` `cprintf` → `c.Writer`, v28.4.0); `admin user list --admin` — tab-separated
-(`cmd/admin_user_list.go` v28.4.0); глобальный `--config` (`cmd/main.go`);
+(`cmd/admin_user_create.go`, `cmd/helper.go` `cprintf` → `c.Writer`, v28.4.0; stdout и пароль/токен подтверждены на живой ВМ — блок 9);
+`admin user list --admin` — **по исходнику предполагался tab-separated, живая ВМ (блок 9) дала таблицу с пробелами** — парсер
+исправлен; глобальный `--config` (`cmd/main.go`);
 ключи `app.ini` (`app.example.ini`, `modules/setting/*.go`); rootless `Dockerfile.rootless` (`USER 1000`,
 `GITEA_APP_INI=/etc/gitea/app.ini`); Caddy 2.10.2 — `:443`/`https://:443` catch-all (`caddyconfig/httpcaddyfile/addresses.go`,
 `modules/caddyhttp/autohttps.go`); наличие тегов `gitea/gitea:28.4.0-rootless`, `caddy:2.10.2-alpine` на Docker Hub.
 
-**Не проверено:** реальный запуск `setup.sh` на ВМ (apt/docker, `compose pull`, entrypoint rootless, права bind-mount,
-healthz), **реальный stdout `gitea admin user create`/`admin user list` и работа `docker exec gitea gitea --config …`** (формат — только по
-исходнику; при расхождении bootstrap даёт STOP, но это не доказательство), **реальная маршрутизация Caddy `https://:443`**,
-TLS + `GITEA_CA_FILE`; реальные backup/restore/rehost на контейнерах; группа `gitea` и create в реальном API A2. pytest
+**Проверено на живой ВМ (блок 9, `acceptance.md`):** `setup.sh` с нуля (apt/docker 27.x, `compose pull`, rootless, healthz),
+stdout `admin user create`/`admin user list`, `docker exec gitea gitea --config …`, повторный `setup.sh` без второго admin,
+маршрутизация Caddy `https://:443`, TLS `--cacert` + SAN.
+**Не проверено:** реальные backup/restore/rehost на контейнерах; группа `gitea` и create в реальном API A2. pytest
 локально не установлен — `test_gitea.py`/`test_ctl.py` прогнаны одноразовым mini-раннером (monkeypatch/tmp_path/raises).
 
 Всё это закрывается облачной приёмкой в A2 (следующий блок #12). До этой приёмки C2 и ISO-05 не считаются принятыми.

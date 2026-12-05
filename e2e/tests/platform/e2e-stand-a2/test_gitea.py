@@ -78,6 +78,9 @@ def load_a2(monkeypatch, servers=None):
         def servers(self):
             return list(cloud["servers"])
 
+        def server(self, sid):    # как A2.server: ВМ по id или None (нужно monkeypatch в test_gitea_delete…)
+            return next((s for s in cloud["servers"] if str(s.get("id")) == str(sid)), None)
+
         def networks(self):
             return [{"name": "e2e-net", "openstack_network_id": "net-1", "project_id": 1}]
 

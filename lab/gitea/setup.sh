@@ -54,7 +54,10 @@ write_if_changed() {   # write_if_changed <файл> <права> <владел�
 # --- пакеты ВМ (docker ставится как на lab-ctl — закреплённая major-версия из официального репозитория)
 apt-get update -q
 apt-get install -y -q --no-install-recommends ca-certificates curl openssl sqlite3 jq
-if ! apt-cache policy docker-ce 2>/dev/null | grep -q download.docker.com; then
+# grep -c, не -q: -q закрывает пайп после первого совпадения, apt-cache получает SIGPIPE (141) на большом выводе,
+# pipefail даёт 141 и `if !` ложно выполняет ветку повторно (доказано локально и на живой ВМ, блок 9).
+if ! apt-cache policy docker-ce 2>/dev/null | grep -c download.docker.com >/dev/null; then
+  # Права явные: umask скрипта 027 дал бы 600 — тогда _apt не читает sources и кандидатов docker-ce нет (блок 9).
   install -m 0755 -d /etc/apt/keyrings
   curl -fsSL --retry 3 https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
   chmod a+r /etc/apt/keyrings/docker.asc
@@ -65,10 +68,13 @@ Suites: $(. /etc/os-release; echo "$VERSION_CODENAME")
 Components: stable
 Signed-By: /etc/apt/keyrings/docker.asc
 SRC
+  chmod 644 /etc/apt/sources.list.d/docker.sources
   apt-get update -q
 fi
 if ! dpkg -s docker-ce >/dev/null 2>&1; then
-  DOCKER_PKG=$(apt-cache madison docker-ce | awk -v m="$DOCKER_MAJOR" -F'|' '{gsub(/ /, "", $2)} $2 ~ "^5:" m "\\." {print $2; exit}')
+  # awk читает весь вывод (без `exit`): ранний exit закрывал пайп, apt-cache получал SIGPIPE (141), pipefail ронял скрипт
+  # под set -e (доказано на живой ВМ, блок 9).
+  DOCKER_PKG=$(apt-cache madison docker-ce | awk -v m="$DOCKER_MAJOR" -F'|' '{gsub(/ /, "", $2)} !found && $2 ~ "^5:" m "\\." {print $2; found = 1}')
   [[ -n $DOCKER_PKG ]] || { echo "docker-ce ${DOCKER_MAJOR}.x нет в репозитории" >&2; exit 1; }
   apt-get install -y -q "docker-ce=$DOCKER_PKG" "docker-ce-cli=$DOCKER_PKG" containerd.io docker-compose-plugin
 fi
@@ -208,10 +214,12 @@ curl -fsS -o /dev/null http://127.0.0.1:3000/api/healthz || { echo "Gitea не �
 INTENT=$SECRETS/.admin-create.intent
 DONE=$SECRETS/bootstrap.done
 gitea_cli() { docker exec gitea gitea --config /etc/gitea/app.ini "$@"; }
-admin_exists() {   # read-only: есть ли ровно пользователь $GITEA_ADMIN_USER среди admin (tab-separated)
+admin_exists() {   # read-only: есть ли пользователь $GITEA_ADMIN_USER среди admin.
+  # Реальный вывод `gitea admin user list --admin` (v28.4.0) — таблица, выровненная ПРОБЕЛАМИ, не TSV (блок 9,
+  # доказано на живой ВМ): `ID   Username   Email   IsActive   Type`; разделяем по пробелам, как и dry-fake.
   local listing
   listing=$(gitea_cli admin user list --admin 2>/dev/null) || return 2
-  awk -F'\t' -v u="$GITEA_ADMIN_USER" 'NR > 1 && $2 == u { found = 1 } END { exit !found }' <<<"$listing"
+  awk -v u="$GITEA_ADMIN_USER" 'NR > 1 && $2 == u { found = 1 } END { exit !found }' <<<"$listing"
 }
 if [[ -e $DONE ]]; then
   # завершённый bootstrap (возможно, секреты уже перенесены и удалены): только read-only сверка, без create
