@@ -378,6 +378,12 @@ esac
         m_bi = re.search(r"handle_path /bi/\* \{\n\s*reverse_proxy bi:8090 \{\n\s*header_up -Authorization\n\s*\}\n\s*\}", caddyfile)
         self.assertTrue(m_bi, "Caddyfile: нет маршрута /bi/* → bi:8090 без Authorization")
         self.assertEqual(caddyfile.count("reverse_proxy bi:"), 1, "BI published more than once")
+        # ClickHouse: Authorization basic-auth страницы задания не доходит до сервера вместе с
+        # X-ClickHouse-* — ClickHouse 24.8 отвечает 516 AUTHENTICATION_FAILED на оба вида авторизации
+        # сразу (дефект живого прогона B2)
+        m_ch = re.search(r"handle_path /clickhouse/\* \{\n\s*reverse_proxy clickhouse:8123 \{\n\s*header_up -Authorization\n\s*\}\n\s*\}",
+                         caddyfile)
+        self.assertTrue(m_ch, "Caddyfile: /clickhouse/* → clickhouse:8123 без header_up -Authorization")
         # :8081 — только Airflow, без BI
         self.assertNotIn("bi:8090", caddyfile.split(":8081")[1], "BI не должен публиковаться на 8081")
 

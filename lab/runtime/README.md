@@ -103,6 +103,12 @@ cd lab/runtime
 - Ни у одного контейнера нет `privileged`, docker socket, `host network`, `cap_add`; `no-new-privileges`,
   `mem_limit` 1g / `pids_limit` 256 на сервис; наружу опубликован только Caddy и только на `127.0.0.1`
   (прокси `lab-ctl` — C1). Проверяется `test_runtime.py`.
+- `pids_limit` 256 — это и граница, и ограничение потоков сервера: ClickHouse нужно ~670 потоков при
+  дефолтном пуле фоновых задач 512, и на живом прогоне A2 старт падал (`BackgroundSchedulePool:
+  Couldn't get 512 threads from global thread pool: Not enough threads` → сигнал 6, контейнер `restarting`).
+  Поэтому `clickhouse/config.xml` задаёт `background_schedule_pool_size` 64 (на той же ВМ при том же
+  `pids_limit` 256 сервер поднимается и отвечает, потоков 222); контракт стережёт
+  `test_runtime.py::…pool_fits_container_pids_limit`.
 - Код решения исполняется в контейнерах платформы от их непривилегированных пользователей; пакетов при
   деплое нет — все зависимости внутри образов (`Dockerfile.dbt`, `Dockerfile.loader`, `bi/Dockerfile`),
   `dbt deps`/`npm install` в рантайме не выполняются.

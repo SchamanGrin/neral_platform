@@ -31,9 +31,14 @@
 	handle {
 		respond 404
 	}
-	# ClickHouse HTTP (в т. ч. /play — встроенный интерфейс запросов: технический пример без решения)
+	# ClickHouse HTTP (в т. ч. /play — встроенный интерфейс запросов: технический пример без решения).
+	# Authorization basic-auth (пароль страницы задания) в ClickHouse НЕ передаётся: реквизиты кандидата
+	# к ClickHouse — только X-ClickHouse-User/Key. Иначе ClickHouse 24.8 видит оба вида авторизации
+	# одновременно и отвечает 516 AUTHENTICATION_FAILED (живой прогон B2 на A2).
 	handle_path /clickhouse/* {
-		reverse_proxy clickhouse:8123
+		reverse_proxy clickhouse:8123 {
+			header_up -Authorization
+		}
 	}
 	# Airflow UI за префиксом /airflow (совпадает с AIRFLOW__WEBSERVER__BASE_URL)
 	handle_path /airflow/* {
