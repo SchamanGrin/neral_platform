@@ -178,56 +178,73 @@ Gitea, lab-ctl, общего `reap`, записи в консоль — 0. Вт�
 
 ### Точные команды следующего живого блока (по отдельному допуску ведущего/владельца)
 
-Все значения — только переменные окружения из inventory (`A2_TEST_INVENTORY` → `KEYS_DIR`, `VM_KEY_FILE`; `devops/servers/gitea/inventory.env` →
-`GITEA_ADMIN_USER`); в тексте и логах — символические имена. Run dir — новый каталог **вне git** с правами 0700; один create, без retry.
+Значения окружения — только из inventory (`A2_TEST_INVENTORY` → `KEYS_DIR`, `VM_KEY_FILE`); в тексте и логах — символические имена.
+Run dir — новый каталог **вне git** с правами 0700; один create, без retry. Имя ВМ — с префиксом `e2e-c2-gitea-`: его покрывают
+шаблон `e2e-<задача>-<время>` стенда (`a2.py task_vms`, `stand.sh find`) и уборщик `a2.py reap` (старше `ttl`/без пульса дольше `idle`),
+а `postcheck.py` ищет остаток ВМ задачи по тому же префиксу `e2e-c2-gitea-`. **Удаление не автономно:** `a2.py create` только пишет
+`ttl`/`idle` в комментарий ВМ; в ручном пути нет своего guardian/таймера — ВМ удаляется шагом 11 по сохранённому `state/id`, а при потере
+оператора — только когда кто-то запустит `a2.py reap` (его вызывает начало `stand.sh run`/`up`) или владелец удалит по `vm_id` из отчёта
+остатков (ранее принято владельцем; отдельный guardian не строится). `devops/servers/gitea/inventory.env` в рабочей среде **нет** — только
+`.example`; для временной ВМ логин администратора не секрет, задаётся явной переменной `ADMIN_USER`; для постоянной ВМ значение — у владельца.
 
 ```bash
 cd <корень монорепо>/wt/c2-gitea && git status --porcelain        # 0. дерево чистое (иначе стоп)
 RUN=$(mktemp -d -p ~/.local/state/neral c2-b8-XXXXXXXX); chmod 700 "$RUN"; mkdir -m 700 "$RUN/state" "$RUN/logs"
 export A2_TEST_INVENTORY=<servers/a2-test/inventory.env>            # 1. только путь; значения не печатать
-GITEA_INV=<servers/gitea/inventory.env>                             #    GITEA_ADMIN_USER — из inventory (не секрет), в файл, не в argv
+ADMIN_USER="${GITEA_ADMIN_USER:-neral-admin}"                       #    логин администратора Gitea (не секрет) — на временной ВМ; для постоянной значение у владельца
 KEY=$(sed -n 's/^KEYS_DIR=//p' "$A2_TEST_INVENTORY")/$(sed -n 's/^VM_KEY_FILE=//p' "$A2_TEST_INVENTORY")
 A2="python3 -I e2e/stand/a2/a2.py"
-git rev-parse HEAD >"$RUN/sha"; $A2 status >"$RUN/pre_status.txt"  # 2. precheck: e2e-*/безымянных ВМ нет; floating_ips used → ниже
-timeout 120 $A2 create "$RUN/state" c2-gitea-accept-$(date -u +%Y%m%d-%H%M%S) 30 m1.2small 30   # 3. ОДИН create (ttl 30 мин)
-cp "$RUN/state/id" "$RUN/vm_id"                                     # 4. id — сразу; при отсутствии ответа STOP без повтора
+# 2. precheck (read-only, ДО create): дерево чистое (шаг 0), e2e-*/безымянных ВМ нет, floating quota до create — в run dir
+git rev-parse HEAD >"$RUN/sha"; $A2 status >"$RUN/pre_status.txt"; grep -qE '^(e2e-|\(без имени\))' "$RUN/pre_status.txt" && { echo "STOP: в проекте есть e2e-*/безымянная ВМ"; exit 4; }
+python3 -I -c 'import sys; from pathlib import Path; sys.path.insert(0, "e2e/stand/a2"); import a2; Path(sys.argv[1]).joinpath("pre_floating_used").write_text(f"{a2.A2().floating_used()}\n")' "$RUN"
+VM="e2e-c2-gitea-accept-$(date -u +%Y%m%d-%H%M%S)"; echo "$VM" >"$RUN/vm_name"   # 3. префикс e2e-c2-gitea-: шаблон стенда/reap и postcheck
+timeout 120 $A2 create "$RUN/state" "$VM" 30 m1.2small 30            #    ОДИН create (ttl 30 мин); при отсутствии ответа STOP без повтора
+cp "$RUN/state/id" "$RUN/vm_id"                                     # 4. id — сразу
 timeout 600 $A2 wait "$RUN/state" 600                               # 5. active/on + адрес → state/ip, state/mask
 IP=$(cat "$RUN/state/ip")                                           # 6. входящий адрес (из API, не ipify)
 SSH="-i $KEY -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ConnectionAttempts=1 -o UserKnownHostsFile=$RUN/known_hosts -o GlobalKnownHostsFile=$RUN/known_hosts -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o LogLevel=ERROR"
-# 7. read-only, ДО любых изменений в облаке после create: известные ID тома/адреса ВМ и floating quota — для postcheck после delete
+# 7. read-only, после wait: СНАЧАЛА известные ID тома/адреса ЭТОЙ ВМ (нужны для postcheck и адресного cleanup), ЗАТЕМ quota — только диагностика
 python3 -I - "$RUN" <<'PY'
 import sys; from pathlib import Path
 sys.path.insert(0, "lab/gitea/acceptance-run"); sys.path.insert(0, "e2e/stand/a2")
 import a2, postcheck
 run_dir = Path(sys.argv[1]); api = a2.A2(); sid = (run_dir / "vm_id").read_text().strip()
-assert api.server(sid), "ВМ из vm_id не найдена в API — сохранение ID невозможно (STOP до delete)"
-(run_dir / "volume_ids").write_text("\n".join(postcheck.volume_ids_of(api, sid)) + "\n")
-(run_dir / "external_ip_ids").write_text("\n".join(postcheck.external_ip_ids_of(api, sid)) + "\n")
-(run_dir / "pre_floating_used").write_text(f"{api.floating_used() - 1}\n")   # минус адрес этой ВМ = уровень до create
-print("ids saved:", {k: len(postcheck.ids(run_dir / k)) for k in ("vm_id", "volume_ids", "external_ip_ids")})
+if api.server(sid):                                   # ВМ найдена — ID сохранены до любой проверки quota
+    (run_dir / "volume_ids").write_text("\n".join(postcheck.volume_ids_of(api, sid)) + "\n")
+    (run_dir / "external_ip_ids").write_text("\n".join(postcheck.external_ip_ids_of(api, sid)) + "\n")
+    print("ids saved:", {k: len(postcheck.ids(run_dir / k)) for k in ("vm_id", "volume_ids", "external_ip_ids")})
+else:
+    print("ВНИМАНИЕ: ВМ из vm_id не найдена в API — volume_ids/external_ip_ids не сохранены; postcheck будет неполным, delete — по state/id")
+pre = int((run_dir / "pre_floating_used").read_text().strip()); now = api.floating_used()
+note = "OK" if now == pre + 1 else "РАСХОЖДЕНИЕ: ожидалось pre+1"
+(run_dir / "floating_check.txt").write_text(f"pre={pre} after_wait={now} {note}\n")   # baseline — pre_floating_used из шага 2 (до create)
+print(f"floating_ips used: до create {pre}, после wait {now} — {note}")
 PY
 git archive --format=tar.gz --prefix=tree/ HEAD lab e2e >"$RUN/tree.tgz"   # 8. дерево целиком (lab + e2e)
 timeout 120 ssh $SSH "e2e@$IP" 'mkdir -p ~/c2'                       # 9. доставка: host и admin_user — файлами через stdin, не в argv
 timeout 120 scp -q -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile="$RUN/known_hosts" -o StrictHostKeyChecking=accept-new \
   "$RUN/tree.tgz" lab/gitea/acceptance-run/remote.sh "e2e@$IP:~/c2/"
 timeout 60 ssh $SSH "e2e@$IP" 'cat > ~/c2/host && chmod 600 ~/c2/host' <<<"$IP"
-timeout 60 ssh $SSH "e2e@$IP" 'cat > ~/c2/admin_user && chmod 644 ~/c2/admin_user' <<<"$(sed -n 's/^GITEA_ADMIN_USER=//p' "$GITEA_INV")"
+timeout 60 ssh $SSH "e2e@$IP" 'cat > ~/c2/admin_user && chmod 644 ~/c2/admin_user' <<<"$ADMIN_USER"   # из переменной шага 1, не из argv
 timeout 1400 ssh $SSH "e2e@$IP" 'tar xzf ~/c2/tree.tgz -C ~/c2 && sudo -n bash ~/c2/remote.sh /home/e2e/c2/tree' 2>&1 \
   | sed -E "s/\b${IP//./\\.}\b/[host]/g" | tee "$RUN/remote.out"; echo "remote rc=${PIPESTATUS[0]}" >"$RUN/remote.rc"   # 10. rc ДО cleanup; 1400 > бюджета 1200 внутри remote.sh
 ```
 
 Шаг 10 — весь ближайший блок: cloud-init/dpkg wait → apt → unittest → `setup.sh` по абсолютному пути (lib.sh через `BASH_SOURCE`) →
 версия 28.4.0 → health `127.0.0.1:3000` → TLS `--cacert` + SAN → `docker ps` → `admin-creds.sh status/forget --yes/status` → повторный
-`setup.sh` без второго admin → `admin user list --admin` ровно 1 (имя — из `~/c2/admin_user`, т.е. `GITEA_ADMIN_USER` из inventory; в
+`setup.sh` без второго admin → `admin user list --admin` ровно 1 (имя — из `~/c2/admin_user`, т.е. `$ADMIN_USER` шага 1; в
 `remote.sh` захардкоженного `neral-admin` больше нет). Диагностика стадий — `/home/e2e/c2/*.out` на ВМ (маскированные); при отказе
 **до** cleanup забрать (≤ 2–3 мин): `timeout 180 scp -q -i "$KEY" -o UserKnownHostsFile="$RUN/known_hosts" -o StrictHostKeyChecking=accept-new "e2e@$IP:~/c2/*.out" "$RUN/logs/"`.
 
-**Согласование времени (ревью п.2).** TTL ВМ 30 мин. Внутри `remote.sh` — один общий бюджет `REMOTE_DEADLINE_S` (по умолчанию 1200 с = 20 мин):
-таймаут каждой стадии = min(заявленный, остаток бюджета), поэтому сумма стадий не может превысить 20 мин даже при отказе на каждой
-(подтверждено сценариями `budget`, `cloud_init_hang`, `sigterm` в dry-матрице). На cleanup остаётся ≥ 10 мин TTL: `delete` (внутри `a2.py` — до 180 с повторы 409/422 +
-до 600 с ожидания исчезновения) и `postcheck` (deadline 300 с) по отдельности ограничены, но их worst-case сумма (≈ 18 мин) превышает запас —
-шаг 11 запускается **сразу** после шага 10 (по блокам 6/7 delete + сверка ≈ 1–3 мин); TTL — это гарантия удаления ВМ даже при потере
-оператора. Внешний `timeout 1400` на ssh (шаг 10) больше внутреннего бюджета 1200, чтобы внутренний deadline срабатывал первым и скрипт сам
+**Согласование времени (ревью п.2).** `ttl 30` в create — только комментарий ВМ для уборщика, **не таймер** (см. выше). Реальный предел
+времени живого блока ведущий задаёт отдельно; в него входят и шаги до remote: create ≤ 120 с + wait ≤ 600 с + доставка ≤ ~6 мин (шаги 8–9),
+т.е. до начала remote может уйти до ~18 мин worst-case (по блокам 6/7 wait ≈ 21–30 с, реально ≈ 1–2 мин). Внутри `remote.sh` — один общий
+бюджет `REMOTE_DEADLINE_S` (по умолчанию 1200 с = 20 мин): таймаут каждой стадии = min(заявленный, остаток бюджета), поэтому сумма стадий не
+может превысить 20 мин даже при отказе на каждой (подтверждено сценариями `budget`, `cloud_init_hang`, `sigterm` в dry-матрице). Worst-case
+«wait 600 с + remote 1200 с» = 30 мин — весь `ttl`, поэтому для реального запуска ведущий либо уменьшает `wait` (например, до 300 с) и/или
+`REMOTE_DEADLINE_S`, либо ставит больший `ttl`; cleanup должен начаться не позднее конца назначенного предела минус запас на `delete`
+(внутри `a2.py` — до 180 с повторы 409/422 + до 600 с ожидания исчезновения) и `postcheck` (deadline 300 с); шаг 11 запускается **сразу**
+после шага 10 (по блокам 6/7 delete + сверка ≈ 1–3 мин). Внешний `timeout 1400` на ssh (шаг 10) больше внутреннего бюджета 1200, чтобы внутренний deadline срабатывал первым и скрипт сам
 доходил до trap EXIT (удаление `*.raw`). При внешнем SIGTERM стадия запущена в фоне в своей группе, `wait` прерывается сигналом, `on_signal` убивает группу стадии и удаляет `*.raw` немедленно (проверено: rc 143 за < 2 с; в первой версии круга bash дочитывал текущую команду до её таймаута с открытым `.raw` — дефект найден и исправлен в этом же круге). SIGKILL — не ловится, поэтому внешний timeout ≤ бюджета запрещён.
 
 ```bash
@@ -237,15 +254,17 @@ timeout 360 python3 -I lab/gitea/acceptance-run/postcheck.py "$RUN" | tee "$RUN/
 ```
 
 `postcheck.py` сверяет по сохранённым ID (шаг 7): `vm_id`, `volume_ids`, `external_ip_ids`, `pre_floating_used` — ВМ нет, тома удалены
-(асинхронно, до deadline), адрес не привязан ни к одной ВМ проекта, quota вернулась к уровню до create, ВМ `c2-gitea-accept-*` в проекте нет.
+(асинхронно, до deadline), адрес не привязан ни к одной ВМ проекта, quota вернулась к уровню **до create** (`pre_floating_used` записан в шаге 2,
+до create, вычитаний нет), ВМ с префиксом `e2e-c2-gitea-` в проекте нет (то же семейство имён, что и шаблон `e2e-<задача>-<время>` в `a2.py`).
 Проверено локально на фейковом API (`a2.A2()` подменён): save-ids пишет ровно ID этой ВМ и отказывает до записи, если ВМ по `vm_id` не найдена;
 postcheck после delete → rc 0, при остатках → rc 1 (bounded), на пустом run dir → rc 2 `vm_id: нужен ровно один сохранённый ID`.
 
 **Ограничения:** (а) dry-прогон не проверяет реальный apt/Docker Hub/Gitea/Caddy — это и есть предмет живого блока; (б) стадии venv/pip/pytest_a2
 в dry пропущены; (в) `remote.sh` по-прежнему рассчитан на `GITEA_HOST` = IPv4 (SAN `IP:`), DNS-имя не проверялось; (г) шаги 3–5 —
 обычный `create`/`wait`, intent-файла нет: при потерянном ответе create — **STOP**, сверка через `status` с владельцем, без повтора;
-(д) шаг 7 вычисляет `pre_floating_used` как `floating_used − 1` (адрес созданной ВМ уже привязан после `wait`) — если API отдаёт quota
-с запаздыванием, postcheck после delete сообщит `floating_used != pre_floating_used` (rc 1) — тогда сверить с `pre_status.txt` шага 2 вручную.
+(д) `pre_floating_used` фиксируется в шаге 2 **до** create (точный baseline); шаг 7 сначала сохраняет ID ВМ, затем только диагностирует
+(`floating_check.txt`), что после `wait` quota = baseline + 1; расхождение не блокирует сохранение ID и cleanup. После delete `postcheck`
+ждёт возвращения к baseline до deadline (rc 1, если не вернулась — остаток адреса или чужое изменение quota в проекте за время прогона).
 
 ### Круг ревью блока 8 (исправления по замечаниям ведущего)
 
@@ -265,3 +284,13 @@ postcheck после delete → rc 0, при остатках → rc 1 (bounded)
 удалённой стадии теряется, отказ remote не становится Stop — именно поэтому ручной путь с явным `PIPESTATUS` в шаге 9 безопаснее);
 `test_delete_failure_is_nonzero_even_if_remote_ok` — зависает (причина не локализована, по заданию не тратился лимит);
 `HappyPath.test_archive_prefix_and_paths` — `['lab','e2e'] != ('lab','e2e')` (тестовая обвязка). `postcheck.py` сам по себе — 3/3 теста зелёные.
+
+### Круг ревью 2 блока 8 (три правки команд по ревью ведущего)
+
+| Пункт | Что сделано | Чем проверено |
+| --- | --- | --- |
+| 1. Имя ВМ `c2-gitea-accept-*` не покрыто уборщиком/postcheck | Шаг 3: `VM="e2e-c2-gitea-accept-<время>"` (в `$RUN/vm_name`); префикс `e2e-c2-gitea-` в postcheck — без изменений в `postcheck.py`; документ приведён к тому же префиксу. Явно записано: удаление **не автономно** — `create` пишет только `ttl`/`idle` в комментарий, guardian не строится, cleanup — адресный по `state/id` (шаг 11), при потере оператора — `a2.py reap` (запускается началом `stand.sh run`/`up`) или владелец по `vm_id` из отчёта остатков | `grep`: в блоке команд имена только `e2e-c2-gitea-accept-*`; `a2.task_vms(…, "c2-gitea-accept", "run")` (шаблон `reap`/`find`) на фейковом списке находит только новое имя; `postcheck` на фейковом API: остаток ВМ `e2e-c2-gitea-accept-*` → `task_vms_left=[task-vm]`, rc 1 (со старым именем без `e2e-` поле пусто — ложный успех), после delete → rc 0 |
+| 2. `GITEA_INV` — несуществующий файл | Убран: `ADMIN_USER="${GITEA_ADMIN_USER:-neral-admin}"` (шаг 1), файл `~/c2/admin_user` — из переменной (шаг 9); пометка, откуда значение для постоянной ВМ | `bash -n` блока команд с плейсхолдерами; `GITEA_ADMIN_USER` не задан → `ADMIN_USER=neral-admin`; проходит regex `remote.sh`; `grep GITEA_INV` — 0 |
+| 3. `pre_floating_used = floating − 1` — эвристика | Baseline `pre_floating_used` записывается в шаге 2 **до** create (`a2.A2().floating_used()`); шаг 7 **сначала** сохраняет `volume_ids`/`external_ip_ids`, затем только диагностирует quota (`floating_check.txt`, `pre+1` или «РАСХОЖДЕНИЕ») — расхождение не препятствует ID и cleanup; вычитание удалено | Фейковый API: baseline 0 → после wait 1 → «OK», ID сохранены; сценарий расхождения (2) → ID сохранены, «РАСХОЖДЕНИЕ»; postcheck после delete с baseline 0 → rc 0 |
+
+Согласование времени дополнено: `ttl` — не таймер; реальный предел живого блока задаёт ведущий отдельно, в нём учтены create ≤ 120 с + wait ≤ 600 с + доставка до ~6 мин до начала remote (worst-case wait + бюджет remote = 30 мин = весь `ttl`; регуляторы — `wait`, `REMOTE_DEADLINE_S`, `ttl`).
