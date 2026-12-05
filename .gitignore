@@ -7,3 +7,6 @@ prompt.md
 
 # Рабочие копии веток (git worktree) — правило в AGENTS.md
 /wt/
+
+# Локальные пакеты pi (pi install --local): физическая установка не в git, settings.json — в git (.pi/README.md)
+/.pi/npm/
