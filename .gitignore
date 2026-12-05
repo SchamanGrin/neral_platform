@@ -8,5 +8,11 @@ prompt.md
 # Рабочие копии веток (git worktree) — правило в AGENTS.md
 /wt/
 
-# Локальные пакеты pi (pi install --local): физическая установка не в git, settings.json — в git (.pi/README.md)
-/.pi/npm/
+# Настройки и пакеты pi для этого проекта — только локально, целиком вне git (pi читает <cwd>/.pi)
+/.pi/
+
+# Служебные файлы субагентов pi-subagents (карта мест от scout, прогресс worker) — черновики, не в git
+/context.md
+**/context.md
+/progress.md
+**/progress.md
