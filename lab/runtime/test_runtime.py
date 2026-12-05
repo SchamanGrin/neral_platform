@@ -752,6 +752,69 @@ class LabShTest(unittest.TestCase):
         self.assertEqual(r2.returncode, 0)
         self.assertEqual((self.state / "secret.env").read_text(), secret)
 
+    def test_init_dataset_is_readable_by_loader_uid_without_publishing_state(self):
+        """Живой прогон run5 (05f6e22): `reset-raw --yes` падал на `PermissionError: /dataset/manifest.json` —
+        набор создавался под umask 077 (каталог 0700, файлы 0600), а загрузчик в контейнере работает
+        от ДРУГОГО непривилегированного uid (`USER loader` в Dockerfile.loader), поэтому не мог даже
+        пройти в смонтированный `/dataset`. Контракт: каталоги набора 0755, файлы 0644 (нужны обход
+        `/dataset` и чтение manifest/CSV), а state (0700), base.env/secret.env/page-password (0600) —
+        по-прежнему закрыты: bind монтирует только dataset, секреты не публикуются."""
+        fake = self.bindir / "docker"
+        fake.write_text(FAKE_DOCKER.replace(
+            "exit 0", '[[ " ${*} " == *" hash-password "* ]] && cat >/dev/null && printf %s "$FAKE_BCRYPT"; exit 0'))
+        self.env["FAKE_BCRYPT"] = "$2y$05$aBcDeFgHiJkLmNoPqRsTuKeXvWz1Yz2X3Y4Z5W6a7b8c9d0e1f"
+        r = self.run_lab("init")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        dataset = self.state / "dataset"
+        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700, "родитель state опубликован")
+        for f in ("base.env", "secret.env", "page-password"):
+            self.assertEqual(stat.S_IMODE((self.state / f).stat().st_mode), 0o600, f)
+        self.assertEqual(stat.S_IMODE(dataset.stat().st_mode), 0o755, "загрузчик не пройдёт в /dataset")
+        # для чтения другим uid нужны биты other (реальное чтение чужим uid — живой блок на ВМ)
+        self.assertTrue(stat.S_IMODE(dataset.stat().st_mode) & stat.S_IROTH, dataset)
+        self.assertTrue(stat.S_IMODE(dataset.stat().st_mode) & stat.S_IXOTH, dataset)
+        names = sorted(p.name for p in dataset.iterdir())
+        self.assertIn("manifest.json", names)
+        self.assertTrue(all(n == "manifest.json" or n.endswith(".csv") for n in names), names)
+        for p in dataset.rglob("*"):
+            want = 0o755 if p.is_dir() else 0o644
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), want, str(p))
+            self.assertTrue(stat.S_IMODE(p.stat().st_mode) & stat.S_IROTH, f"файл не читается другим uid: {p}")
+
+    def test_reset_raw_fixes_dataset_modes_of_existing_state_without_touching_secrets(self):
+        """Существующий state (созданный до исправления) несёт набор 0700/0600 — `reset-raw` чинит права
+        перед загрузкой, генератор при этом не перезапускается. Нормализация ограничена каталогом набора:
+        симлинк внутри dataset не разворачивается (цель остаётся 0600), state/secret.env не меняются,
+        `chmod -R` по state нет."""
+        self._make_state()
+        self._fake_ps_healthy()
+        self.state.chmod(0o700)  # как после init
+        dataset = self.state / "dataset"
+        (dataset / "raw_customer.csv").write_text("id,name\n1,a\n")
+        (dataset / "sub").mkdir()
+        (dataset / "sub" / "extra.csv").write_text("x\n1\n")
+        os.symlink(self.state / "secret.env", dataset / "secret-link")
+        dataset.chmod(0o700)
+        (dataset / "sub").chmod(0o700)
+        for p in (dataset / "manifest.json", dataset / "raw_customer.csv", dataset / "sub" / "extra.csv"):
+            p.chmod(0o600)
+        before = (self.state / "secret.env").read_text()
+        r = self.run_lab("reset-raw", "--yes")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(stat.S_IMODE(dataset.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((dataset / "sub").stat().st_mode), 0o755)
+        for p in (dataset / "manifest.json", dataset / "raw_customer.csv", dataset / "sub" / "extra.csv"):
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o644, str(p))
+        # нормализация не пошла по симлинку и не вышла за dataset
+        self.assertEqual(stat.S_IMODE((self.state / "secret.env").stat().st_mode), 0o600,
+                         "chmod по симлинку/выход за dataset")
+        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
+        self.assertEqual((self.state / "secret.env").read_text(), before)
+        self.assertEqual((dataset / "manifest.json").read_text(), "{}", "набор перегенерирован")
+        body = LAB_SH.read_text().split("normalize_dataset_modes() {", 1)[1].split("\n}", 1)[0]
+        self.assertNotIn("-R", body, "рекурсивный chmod по state недопустим")
+        self.assertIn('"$DATASET_DIR"', body, "нормализация должна быть ограничена каталогом набора")
+
     def test_init_recovers_from_partial_state(self):
         """Частичный сбой прошлого init (остался только base.env или только secret.env): повторный init
         пересоздаёт оба файла, а не считает state готовым с одним файлом."""

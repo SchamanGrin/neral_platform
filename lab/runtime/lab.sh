@@ -103,6 +103,21 @@ dotenv_value() { local l=$1; l=${l#*=}; l=${l#\'}; printf '%s' "${l%\'}"; }
 loader_env_value() { grep "^$1=" "$SECRET_ENV" | while IFS= read -r l; do printf '%s=%s\n' "$1" "$(dotenv_value "$l")"; done; }
 write_atomic() { local f=$1; cat >"$f.tmp" && mv -f "$f.tmp" "$f"; }
 
+# --- dataset: права чтения для непривилегированного загрузчика ---
+# Синтетический набор создаётся под umask 077 (каталог 0700, файлы 0600), а читает его загрузчик в
+# контейнере от ДРУГОГО непривилегированного uid (Dockerfile.loader: `USER loader`). Живой прогон run5
+# падал именно на этом: `PermissionError: /dataset/manifest.json`. Набор — платформенный (генератор seed
+# 42), секретов в нём нет, поэтому каталоги набора делаются 0755, файлы 0644. Родитель state остаётся
+# 0700: секреты не публикуются, bind монтирует только $DATASET_DIR как /dataset (родителя загрузчик не
+# видит). chmod -R по state не делается — права меняются только внутри набора. find вызывается без -L:
+# симлинки не разворачиваются, цель ссылки прав не получает и за пределы набора нормализация не выходит.
+normalize_dataset_modes() {
+  [[ -d $DATASET_DIR ]] || return 0
+  find "$DATASET_DIR" -type d -exec chmod 755 {} + \
+    && find "$DATASET_DIR" -type f -exec chmod 644 {} + \
+    || die "не удалось выставить права чтения набора $DATASET_DIR (нужен владелец state)"
+}
+
 # --- init ---
 cmd_init() {
   [[ -d $GEN ]] || die "нет lab/gen рядом с runtime ($GEN)"
@@ -156,6 +171,7 @@ cmd_init() {
   else
     say "датасет уже есть: $DATASET_DIR (seed 42)"
   fi
+  normalize_dataset_modes
   log "init: ok"
 }
 
@@ -202,6 +218,9 @@ cmd_reset_raw() {
     return 2
   fi
   [[ -f $DATASET_DIR/manifest.json ]] || die "нет датасета в $DATASET_DIR — выполните lab.sh init"
+  # state, созданный до исправления (или копией), уже содержит набор 0700/0600 — права чинятся здесь,
+  # перед загрузкой; набор при этом не перегенерируется
+  normalize_dataset_modes
   [[ $(health_of clickhouse) == healthy ]] || die "ClickHouse не healthy — выполните lab.sh start && lab.sh health"
   # Контейнеру загрузчика — ТОЛЬКО пароль lab_loader (однострочный файл на лету из secret.env; в argv
   # хоста его нет). `docker run --env-file` не понимает кавычек — значение берётся без quotes (dotenv_value).

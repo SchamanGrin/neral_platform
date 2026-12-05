@@ -48,7 +48,10 @@ cd lab/runtime
   заменяет только 7 raw-таблиц базы `retail` (`raw_customer, raw_product, raw_order, raw_order_item,
   raw_payment, raw_refund, raw_ad_spend`) фиксированным набором seed 42. Рабочие базы и таблицы
   кандидата не затрагиваются. Замена не атомарна (отказ после TRUNCATE — частичная замена, ошибка
-  явная, повтор безопасен) — поведение B1, `lab/docs/dataset.md`.
+  явная, повтор безопасен) — поведение B1, `lab/docs/dataset.md`. Сам набор (`state/dataset`) читается
+  непривилегированным загрузчиком: каталоги набора — 0755, файлы — 0644 (`lab.sh init` и перед каждой
+  загрузкой в `reset-raw`, идемпотентно). Родитель `state` остаётся 0700, секреты и `page-password` —
+  0600: в контейнер монтируется только `state/dataset` (`:ro`), остальное не публикуется.
 - **Секреты** генерирует `init` в два файла: `state/base.env` (только теги образов) и `state/secret.env`
   (пароли ClickHouse candidate/lab_loader, Postgres, Airflow, Fernet-ключ, bcrypt-хеш basic-auth Caddy).
   Оба файла передаются compose только как `--env-file` для интерполяции `${…}`; у сервисов **нет**
@@ -241,7 +244,8 @@ BI реализован как **FastAPI + React + TypeScript** в платфо�
 
 ## Статус проверок (честно)
 
-- Проверено локально: 84 теста `test_runtime` (конфиги, команды, секреты, sql-клиент с fake HTTP; `bi-deploy`
+- Проверено локально: 89 тестов `test_runtime` (конфиги, команды, секреты, sql-клиент с fake HTTP;
+  права набора `state/dataset` для непривилегированного загрузчика; `bi-deploy`
   с fake docker — allowlist/offline/лимиты/откат; загрузчик решения с fastapi-заглушкой; контракт
   `Dockerfile.dbt` — база python:3.12-slim, закреплённые dbt-core/dbt-clickhouse, пользователь без
   двусмысленных `||`/`&&`; порядок bootstrap Airflow migrate→sync-perm→users create и отказ sync-perm
@@ -284,11 +288,24 @@ BI реализован как **FastAPI + React + TypeScript** в платфо�
   отброшены. Конфигурация и лимиты памяти ClickHouse по гипотезе **не менялись**. Расширенный сбор
   диагностики (файловый error log + `.State` ExitCode/OOMKilled и RestartCount корня контейнера) проверен только локально
   (fake docker в `test_cleanup_local.py`); вживую он ещё не запускался.
-- **Не проверено** (всё, что идёт в сценарии после `health` и причина ClickHouse): запуск ClickHouse
-  до `running/healthy` и его error log на реальном образе 24.8,
+- **Пятый живой прогон A2 (05.12, `05f6e22`, диагностический)**: причина падения ClickHouse из run4
+  установлена: дефолтный `background_schedule_pool_size=512` не влезал в `pids_limit: 256`, сервер падал
+  при старте с `Couldn't get 512 threads`. Явный пул 64 в `config.xml` **проверен вживую**: сервер
+  стартовал в исходном `pids_limit: 256`, шесть сервисов healthy, `start`/`health` прошли. По логам
+  подтверждены и устранены ещё два отказа: HTTP 516 (Caddy передавал `Authorization` страницы задания в
+  ClickHouse — теперь снимает) и 404 `retail` (запрос метаданных шёл с заголовком базы — теперь без него).
+  Сценарий остановился на `reset-raw --yes`: **`PermissionError: /dataset/manifest.json`** — набор создавался
+  под `umask 077` (0700/0600), а загрузчик работает от другого непривилегированного uid (`USER loader`
+  в `Dockerfile.loader`). Исправление (нормализация прав набора: каталоги 0755, файлы 0644, родитель
+  `state` 0700) **проверено только локально** — два адресных теста в `test_runtime.py` (красные на `05f6e22`)
+  и полная локальная регрессия; вживую чтение набора другим uid ещё не проверено. Очистка run5 сверилась:
+  ВМ удалена, известный ID отдаёт 404, живых ВМ 0. Ограничение процесса: часть диагностических проб шла
+  без `pids_limit` — это не проверка штатной изоляции, дальнейшие такие пробы требуют отдельного допуска.
+- **Не проверено** (всё, что идёт в сценарии после `health`, кроме перечисленного в run5): чтение
+  `state/dataset` загрузчиком от uid `loader` и `reset-raw` вживую,
   `dbt debug` через compose run, `users.xml`
   ClickHouse с `from_env` и загрузка raw, Caddyfile/basic-auth на оба порта, `loader_entry.py sql` против
-  реального HTTP ClickHouse, `reset-raw`, restart, разделение секретов по реальным env контейнеров,
+  реального HTTP ClickHouse, restart, разделение секретов по реальным env контейнеров,
   `bi-deploy` на реальном Docker (права uid 10001 в именованных томах, `--network none` builder'а,
   переключение, откат), браузерная проверка, замеры ресурсов. Сборка всех платформенных образов
   (`Dockerfile.dbt` из `python:3.12-slim`, loader, оба target BI) реальным Docker **проверена** вторым
