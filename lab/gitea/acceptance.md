@@ -130,3 +130,95 @@ Gitea, lab-ctl, общего `reap`, записи в консоль — 0. Вт�
 - IDs/адрес сырые — только в защищённом state; orch-лог маскирован не был (имя ВМ не секретно, IP в файле не печатался: вывод orch в файл 0600).
 
 Следующий шаг — новый блок ведущего после независимого разбора оснастки: тот же исправленный `remote.sh` (cloud-init/lock wait), один create.
+
+## Блок 8 — подготовка минимальной живой приёмки (локально, без облака): исправлены 2 дефекта оснастки, dry-прогон remote.sh
+
+**Начало/конец:** 2026-12-05 20:00Z–20:30Z. Base `240cb46`, ветка `feature/c2-gitea`. Облачных запросов, SSH, Docker, скачиваний — **0**;
+новых ресурсов — 0; стоимость **0 ₽**. Решение ведущего: следующий живой блок идёт **ручными воспроизводимыми командами**
+через штатные `a2.py create/wait/delete` + ssh/scp; `acceptance-run/run.py` и его fake-тесты **не используются и не правятся**
+(остались untracked, как были). Здесь изменены только `acceptance-run/remote.sh` (untracked → добавлен в git) и два доказанных дефекта.
+
+### Что найдено dry-прогоном (локально, на фейках docker/curl/apt/cloud-init, без сети)
+
+`remote.sh` запускался целиком (`bash remote_dry.sh <tree>`; копия настоящего `remote.sh` с подменой только путей `/opt/gitea`,
+`/home/e2e/c2`, `/etc/gitea-secrets` на временный каталог и пропуском venv/pip/pytest — им нужна сеть). Внутри — **настоящие**
+`setup.sh`, `admin-creds.sh`, unittest `test_gitea_api.py` (87) и `test_setup_backup_restore.py` (34), настоящий `openssl`
+(самоподписанный сертификат реально выпускался на TEST-NET-3 `203.0.113.9`).
+
+| № | Дефект | Где | Последствие на живой ВМ | Исправление |
+| --- | --- | --- | --- | --- |
+| 1 | Маскирование применяется к **сохранённому** `.out`, а проверка `grep -F "$GITEA_HOST" cert_san.out` ищет реальный адрес в уже замаскированном файле | `acceptance-run/remote.sh` (`run`, `cert_san`) | Happy path **всегда** `FAIL cert: SAN без GITEA_HOST` (rc 21) при рабочем TLS | `run` держит немаскированный вывод в переменной `RAW_OUT` (в файл — только маскированный, `.raw` удаляется); проверки SAN/версии/docker ps — по `RAW_OUT` (`raw_has`) |
+| 2 | `admin-creds.sh status` без `.admin-create.intent` возвращал **rc 1**: последняя строка ветки `[[ -e intent ]] && echo …` под `set -e` даёт статус `[[ ]]` | `lab/gitea/admin-creds.sh` | `remote.sh` останавливается на `creds_status1` с rc 22 при полностью рабочей установке | явный `exit 0` в ветке `status` (это отчёт, не проверка); регрессия `test_admin_creds_status_is_zero_with_and_without_intent_and_files` (красная на старом коде) |
+
+Оба дефекта — «ложный отказ», а не «ложный успех»: ошибка не превращалась в успех. Но без исправления живой прогон не дошёл бы
+до `done`. Продуктовый код `setup.sh`/`backup.sh`/`restore.sh`/`rehost.sh` **не менялся**.
+
+### Матрица dry-прогона после исправлений (9 сценариев, все rc совпали с ожидаемыми)
+
+| Сценарий | rc | Последняя строка | `admin user create` |
+| --- | --- | --- | --- |
+| happy (setup → TLS → forget → setup₂ → admin list) | **0** | `stage: done rc=0` | **1** (setup₂ — только read-only сверка) |
+| apt update отказ (rc 100) | 10 | `FAIL apt_update: rc=100` | 0 |
+| apt install отказ | 10 | `FAIL apt_venv: rc=100` | 0 |
+| `docker compose up` отказ | 20 | `FAIL setup1: rc=1` | 0 |
+| `admin user create` отказ | 20 | `FAIL setup1: rc=1`; `.admin-create.intent` сохранён | 1 (повтор запрещён до сверки) |
+| TLS `--cacert` отказ (curl 60) | 21 | `FAIL health_tls: rc=60` | 1 |
+| версия не 28.4.0 | 21 | `FAIL version: не 28.4.0` | 1 |
+| зависание стадии (таймаут) | 21 | `FAIL docker_ps: превышен deadline 2s` | 1 |
+
+Во всех сценариях: `.raw`-файлов не остаётся (0), в сохранённых `.out` и stdout нет ни синтетического пароля/токена, ни `GITEA_HOST`
+(маскируются в `[host]`). Секреты в argv отсутствуют по построению (setup.sh читает только окружение; admin user create — `--random-password`).
+
+### Точные команды следующего живого блока (по отдельному допуску ведущего/владельца)
+
+Все значения — только переменные окружения из inventory (`A2_TEST_INVENTORY` → `KEYS_DIR`, `VM_KEY_FILE`; `devops/servers/gitea/inventory.env` →
+`GITEA_ADMIN_USER`); в тексте и логах — символические имена. Run dir — новый каталог **вне git** с правами 0700; один create, без retry.
+
+```bash
+cd <корень монорепо>/wt/c2-gitea && git status --porcelain        # 0. дерево чистое (иначе стоп)
+RUN=$(mktemp -d -p ~/.local/state/neral c2-b8-XXXXXXXX); chmod 700 "$RUN"; mkdir -m 700 "$RUN/state" "$RUN/logs"
+export A2_TEST_INVENTORY=<servers/a2-test/inventory.env>            # 1. только путь; значения не печатать
+KEY=$(sed -n 's/^KEYS_DIR=//p' "$A2_TEST_INVENTORY")/$(sed -n 's/^VM_KEY_FILE=//p' "$A2_TEST_INVENTORY")
+A2="python3 -I e2e/stand/a2/a2.py"
+git rev-parse HEAD >"$RUN/sha"; $A2 status >"$RUN/pre_status.txt"  # 2. precheck: e2e-*/безымянных ВМ нет (читает оператор)
+timeout 120 $A2 create "$RUN/state" c2-gitea-accept-$(date -u +%Y%m%d-%H%M%S) 30 m1.2small 30   # 3. ОДИН create (ttl 30 мин)
+cp "$RUN/state/id" "$RUN/vm_id"                                     # 4. id — сразу; при отсутствии ответа STOP без повтора
+timeout 600 $A2 wait "$RUN/state" 600                               # 5. active/on + адрес → state/ip, state/mask
+IP=$(cat "$RUN/state/ip")                                           # 6. входящий адрес (из API, не ipify)
+SSH="-i $KEY -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ConnectionAttempts=1 -o UserKnownHostsFile=$RUN/known_hosts -o GlobalKnownHostsFile=$RUN/known_hosts -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o LogLevel=ERROR"
+git archive --format=tar.gz --prefix=tree/ HEAD lab e2e >"$RUN/tree.tgz"   # 7. дерево целиком (lab + e2e)
+timeout 120 ssh $SSH "e2e@$IP" 'mkdir -p ~/c2'                       # 8. доставка; host — файлом через stdin, не в argv
+timeout 120 scp -q -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile="$RUN/known_hosts" -o StrictHostKeyChecking=accept-new \
+  "$RUN/tree.tgz" lab/gitea/acceptance-run/remote.sh "e2e@$IP:~/c2/"  # (ssh-опции те же, что в $SSH)
+timeout 60 ssh $SSH "e2e@$IP" 'cat > ~/c2/host && chmod 600 ~/c2/host' <<<"$IP"
+timeout 1500 ssh $SSH "e2e@$IP" 'tar xzf ~/c2/tree.tgz -C ~/c2 && sudo -n bash ~/c2/remote.sh /home/e2e/c2/tree' 2>&1 \
+  | sed -E "s/\b${IP//./\\.}\b/[host]/g" | tee "$RUN/remote.out"; echo "remote rc=${PIPESTATUS[0]}"   # 9. сохранить rc ДО cleanup
+```
+
+Шаг 9 — весь ближайший блок: cloud-init/dpkg wait → apt → unittest → `setup.sh` по абсолютному пути (lib.sh через `BASH_SOURCE`) →
+версия 28.4.0 → health `127.0.0.1:3000` → TLS `--cacert` + SAN → `docker ps` → `admin-creds.sh status/forget --yes/status` → повторный
+`setup.sh` без второго admin → `admin user list --admin` ровно 1. Диагностика стадий — `/home/e2e/c2/*.out` на ВМ (маскированные);
+при отказе **до** cleanup забрать: `scp … "e2e@$IP:~/c2/*.out" "$RUN/logs/"`.
+
+```bash
+# 10. cleanup — при любом исходе (finally), адресно по сохранённому id; затем API-сверка по ID
+python3 -I e2e/stand/a2/a2.py delete "$RUN/state" 2>&1 | tee "$RUN/delete.log"; echo "delete rc=${PIPESTATUS[0]}"
+python3 -I lab/gitea/acceptance-run/postcheck.py "$RUN" | tee "$RUN/post_check.json"   # rc 0 — остатков нет (ВМ/том/адрес/quota)
+```
+
+`postcheck.py` нужны `vm_id`, `volume_ids`, `external_ip_ids`, `pre_floating_used` в run dir — до delete их сохраняет только `run.py`;
+для ручного пути ведущий снимает их одним read-only вызовом `a2.A2()` (`volume_ids_of`, `external_ip_ids_of` из `postcheck.py`) **до** delete,
+либо сверяет остатки по `a2.py status` (ВМ `c2-gitea-accept-*` нет, `floating_ips used` = уровню до create) + `GET /volumes` (нет detached).
+
+**Ограничения:** (а) dry-прогон не проверяет реальный apt/Docker Hub/Gitea/Caddy — это и есть предмет живого блока; (б) стадии venv/pip/pytest_a2
+в dry пропущены; (в) `remote.sh` по-прежнему рассчитан на `GITEA_HOST` = IPv4 (SAN `IP:`), DNS-имя не проверялось; (г) шаги 3–5 —
+обычный `create`/`wait`, intent-файла нет: при потерянном ответе create — **STOP**, сверка через `status` с владельцем, без повтора.
+
+### Известные дефекты `acceptance-run/run.py` (НЕ используется, файлы не менялись)
+
+Воспроизведено bounded-прогоном unittest (60 с/тест): `test_wait_failure_stops_and_deletes` — `2 != 6` (FakeRunner.a2 не поднимает `Stop` с
+`RC["wait"]`, дефект тестовой обвязки); `test_remote_failure_propagates_rc` / `test_remote_timeout_is_deadline` — `0 != 1` / `0 != 11`
+(**дефект run.py**: `Runner.run` с `check=False` возвращает `CompletedProcess`, а `stage_remote` не проверяет `returncode` → rc
+удалённой стадии теряется, отказ remote не становится Stop — именно поэтому ручной путь с явным `PIPESTATUS` в шаге 9 безопаснее);
+`test_delete_failure_is_nonzero_even_if_remote_ok` — зависает (причина не локализована, по заданию не тратился лимит);
+`HappyPath.test_archive_prefix_and_paths` — `['lab','e2e'] != ('lab','e2e')` (тестовая обвязка). `postcheck.py` сам по себе — 3/3 теста зелёные.

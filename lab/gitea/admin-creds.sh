@@ -15,6 +15,7 @@ case $cmd in
   status)
     for f in "${files[@]}"; do [[ -e $f ]] && echo "на ВМ: $(basename "$f")" || echo "нет на ВМ: $(basename "$f")"; done
     [[ -e $SECRETS/.admin-create.intent ]] && echo "ВНИМАНИЕ: есть .admin-create.intent — bootstrap не подтверждён"
+    exit 0    # `status` только сообщает: без intent последняя [[ ]] даёт rc 1 под set -e (дефект, найден dry-прогоном acceptance-run)
     ;;
   forget)
     [[ ${2:-} == --yes ]] || { echo "нужно явное --yes: пароль/токен должны быть уже сохранены на lab-ctl" >&2; exit 1; }

@@ -433,6 +433,25 @@ class Bootstrap(unittest.TestCase):
         self.assertFalse((self.secrets / "admin-token").exists())
         self.assertTrue((self.secrets / ".admin-create.intent").exists(), "intent снимает только оператор")
 
+    def test_admin_creds_status_is_zero_with_and_without_intent_and_files(self):
+        # регрессия: `status` — только отчёт (есть/нет файлы, есть/нет intent), любой из 4 исходов — rc 0.
+        # Дефект: без intent последняя `[[ -e intent ]] && …` давала rc 1 под set -e — acceptance remote.sh
+        # останавливался на creds_status1 как на «ошибке» при полностью рабочей установке.
+        (self.secrets / ".admin-create.intent").unlink(missing_ok=True)
+        for files in (False, True):
+            if files:
+                (self.secrets / "admin-password").write_text("p\n")
+                (self.secrets / "admin-token").write_text("t\n")
+            r = self.env.run(self.home / "admin-creds.sh", "status", env_extra={"GITEA_SECRETS_DIR": str(self.secrets)})
+            self.assertEqual(r.returncode, 0, (files, r.stderr))
+            self.assertNotIn("p\n", r.stdout)
+            self.assertNotIn("ВНИМАНИЕ", r.stdout)
+            self.assertEqual("\nна ВМ: admin-password\n" in "\n" + r.stdout, files)
+        (self.secrets / ".admin-create.intent").write_text("")
+        r = self.env.run(self.home / "admin-creds.sh", "status", env_extra={"GITEA_SECRETS_DIR": str(self.secrets)})
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("ВНИМАНИЕ", r.stdout)
+
 
 class Backup(unittest.TestCase):
     def setUp(self):
