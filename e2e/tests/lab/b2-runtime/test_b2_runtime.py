@@ -43,9 +43,11 @@ RAW_TABLES = ("raw_customer", "raw_product", "raw_order", "raw_order_item", "raw
 WORK_DB, WORK_TABLE = "work", "tech_check"
 # причина падения ClickHouse пишется только в файловый error log контейнера (`compose logs` его не отдаёт)
 CH_ERR_LOG = "/var/log/clickhouse-server/clickhouse-server.err.log"
-# состояние контейнера ClickHouse: только нужные поля State, без env и полного inspect
+# состояние контейнера ClickHouse: только нужные поля Status/ExitCode/OOMKilled/Error из `.State` и
+# RestartCount из корня ContainerJSON (поля `.State.RestartCount` не существует — такой шаблон docker
+# inspect --format завершает ошибкой и ExitCode/OOMKilled тоже не отдаёт). Без env и полного inspect.
 CH_INSPECT_FORMAT = ("status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} "
-                     "restarts={{.State.RestartCount}} error={{.State.Error}}")
+                     "restarts={{.RestartCount}} error={{.State.Error}}")
 
 
 class Runtime:
@@ -190,21 +192,23 @@ def _diagnose_clickhouse(rt: "Runtime"):
     run4 на A2: `compose ps -a` показал clickhouse `restarting`, а `compose logs` — только цикл entrypoint
     (`Skipping initialization` → `Merging configuration file` → `Logging errors to /var/log/clickhouse-server/
     clickhouse-server.err.log`): причина падения пишется в файл внутри контейнера, который `compose logs`
-    не отдаёт. Поэтому дополнительно запрашиваются только нужные поля `.State` (`docker inspect --format`:
-    Status/ExitCode/OOMKilled/RestartCount/Error — без env и полного inspect) и сам файл через `docker cp`
-    (работает и для остановленного/restarting контейнера, без exec и без живого сервера). Файл читается как
+    не отдаёт. Поэтому дополнительно запрашиваются только нужные поля (`docker inspect --format`:
+    `.State` Status/ExitCode/OOMKilled/Error и RestartCount верхнего уровня — без env и полного inspect)
+    и сам файл через `docker cp` (работает и для остановленного/restarting контейнера, без exec и без
+    живого сервера). ID ищется через `compose ps --all -q clickhouse`: без `--all` compose ps не показывает
+    остановленный контейнер (exited/OOM) — именно его и надо диагностировать. Файл читается как
     недоверенный текст в ограниченном хвосте, маскируется и удаляется вместе с временным каталогом 0700;
     в собираемые артефакты (журнал/stdout) попадает только замаскированный текст. Каждый шаг отказан
     отдельно и явно, ни один отказ не прерывает адресную очистку."""
     cid = ""
     try:
-        p = subprocess.run([*_compose_diag_base(rt), "ps", "-q", "clickhouse"], capture_output=True, text=True,
-                           timeout=60)
+        p = subprocess.run([*_compose_diag_base(rt), "ps", "--all", "-q", "clickhouse"], capture_output=True,
+                           text=True, timeout=60)
         cid = next((l.strip() for l in p.stdout.splitlines() if l.strip()), "")
-        _diag_emit(rt, f"$ diagnose compose ps -q clickhouse: код {p.returncode}\n"
+        _diag_emit(rt, f"$ diagnose compose ps --all -q clickhouse: код {p.returncode}\n"
                    + (f"контейнер {cid[:12]}\n" if cid else ""))
     except Exception as e:  # noqa: BLE001 — диагностика не должна прервать cleanup
-        _diag_emit(rt, f"$ diagnose compose ps -q clickhouse: исключение {type(e).__name__}\n")
+        _diag_emit(rt, f"$ diagnose compose ps --all -q clickhouse: исключение {type(e).__name__}\n")
     if not cid:
         _diag_emit(rt, "$ diagnose clickhouse: контейнер не найден — файловый error log и состояние недоступны\n")
         return

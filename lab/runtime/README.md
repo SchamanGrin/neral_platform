@@ -204,9 +204,11 @@ BI реализован как **FastAPI + React + TypeScript** в платфо�
   Airflow за basic-auth (`:8080/airflow/` и `:8081`) → разделение секретов (env контейнера scheduler) →
   секреты вне вывода → destroy. Нет Docker — ошибка, не skip. При любом исходе ДО destroy собирается
   диагностика сервисов (`compose ps -a` с exit-кодами, хвост логов) и дополнительно для ClickHouse —
-  состояние контейнера и его файловый error log: `compose ps -q clickhouse` в том же project/env → `docker
-  inspect --format` только по нужным полям `.State` (Status/ExitCode/OOMKilled/RestartCount/Error, без env и
-  полного inspect) → `docker cp <id>:/var/log/clickhouse-server/clickhouse-server.err.log` во временный
+  состояние контейнера и его файловый error log: `compose ps --all -q clickhouse` в том же project/env
+  (`--all` обязателен: без него compose ps не показывает остановленный exited/OOM-контейнер) → `docker
+  inspect --format` только по нужным полям: `.State` Status/ExitCode/OOMKilled/Error и RestartCount корня
+  ContainerJSON (`{{.RestartCount}}`; поля `.State.RestartCount` не существует, такой шаблон inspect падает)
+  — без env и полного inspect → `docker cp <id>:/var/log/clickhouse-server/clickhouse-server.err.log` во временный
   каталог 0700 (работает и для остановленного/restarting контейнера, без exec). Файл читается только как
   недоверенный текст ограниченным хвостом (20 000 байт), не исполняется и не распаковывается, маскируется по
   фактическим секретам state и удаляется после чтения; отказ inspect/cp или отсутствие контейнера видны явно
@@ -214,7 +216,10 @@ BI реализован как **FastAPI + React + TypeScript** в платфо�
   пишет в собираемый `out/<набор>.log` (журнал и `B2_KEEP_DIR` остаются на удаляемой ВМ), raw state и сырой
   файловый лог не собираются никогда. Затем state и журнал сохраняются в `B2_KEEP_DIR`; отказ cleanup не маскирует
   ошибку теста.
-  Порядок cleanup и сбор error log (`e2e/tests/lab/b2-runtime/test_cleanup_local.py`, без Docker, 7 OK)
+  Порядок cleanup и сбор error log (`e2e/tests/lab/b2-runtime/test_cleanup_local.py`, без Docker, 10 OK;
+  fake docker проверяет фактический контракт: `ps --all` для остановленного контейнера и реальный `--format`
+  inspect, красные контроли на прежних `ps -q` и `{{.State.RestartCount}}` — на них файловый лог/состояние
+  не собираются)
   проверены локально. BI: `/bi/api/ping` и `/bi/` за
   Caddy, env контейнера `bi` без платформенных секретов, BI после restart; `bi-deploy` изменённого
   собственного примера платформы (не кандидатский код): отказ package.json без повреждения, offline-сборка,
@@ -271,7 +276,7 @@ BI реализован как **FastAPI + React + TypeScript** в платфо�
   диагностика (`ps -a` + `logs`) не читала. **Причина падения ClickHouse не установлена**; гипотезы
   (конфликт `listen_host`/`users.d`/`query_masking_rules`, `from_env`, `mem_limit` 1g) не подтверждены и не
   отброшены. Конфигурация и лимиты памяти ClickHouse по гипотезе **не менялись**. Расширенный сбор
-  диагностики (файловый error log + `.State`: ExitCode/OOMKilled/RestartCount) проверен только локально
+  диагностики (файловый error log + `.State` ExitCode/OOMKilled и RestartCount корня контейнера) проверен только локально
   (fake docker в `test_cleanup_local.py`); вживую он ещё не запускался.
 - **Не проверено** (всё, что идёт в сценарии после `health` и причина ClickHouse): запуск ClickHouse
   до `running/healthy` и его error log на реальном образе 24.8,

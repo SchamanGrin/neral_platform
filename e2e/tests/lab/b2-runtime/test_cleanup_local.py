@@ -10,7 +10,6 @@ stdout содержит причину отказа и не содержит с�
 из `e2e/` (стандартная библиотека; pytest подменяется заглушкой только если он не установлен).
 """
 
-import importlib.util
 import io
 import os
 import contextlib
@@ -20,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import types
 import unittest
 from pathlib import Path
 
@@ -31,8 +31,6 @@ if "pytest" not in sys.modules:
     try:
         import pytest  # noqa: F401
     except ImportError:
-        import types
-
         stub = types.ModuleType("pytest")
 
         class _Mark:
@@ -61,18 +59,27 @@ esac
 
 FAKE_DOCKER = r"""#!/usr/bin/env bash
 # фейковый docker: compose ps/logs с секретами (как в реальных логах airflow-init: DSN с паролем),
-# ps -q clickhouse → ID контейнера, inspect — только нужные поля State, cp — файловый error log ClickHouse;
-# отказы включаются FAKE_CP_RC/FAKE_INSPECT_RC, отсутствие контейнера — пустым FAKE_CH_CID
+# ps -q clickhouse → ID контейнера, inspect — только нужные поля, cp — файловый error log ClickHouse;
+# отказы включаются FAKE_CP_RC/FAKE_INSPECT_RC, отсутствие контейнера — пустым FAKE_CH_CID.
+# Контракт Docker проверяется здесь, а не только сравнением константы: compose ps отдаёт остановленный
+# контейнер (exited/OOM) только с --all, а inspect принимает RestartCount только как поле верхнего уровня
+# (`.State.RestartCount` в ContainerJSON нет — реальный `docker inspect --format` на нём падает).
 echo "docker $*" >>"$FAKE_DIR/calls"
 case "$1" in
   compose)
     case "$*" in
       *" ps -a "*) printf 'table\nairflow-init\texited\tunhealthy\t1\npostgres\trunning\thealthy\t0\nclickhouse\trunning\thealthy\t0\n' ;;
-      *" ps -q clickhouse"*) printf '%s\n' "${FAKE_CH_CID:-}" ;;
+      *" -q clickhouse"*)
+        # compose ps по умолчанию исключает остановленные контейнеры: exited (например OOM) виден только с --all
+        if [[ $* == *" --all "* || ${FAKE_CH_STATE:-restarting} != exited ]]; then printf '%s\n' "${FAKE_CH_CID:-}"; fi ;;
       *" logs "*) printf 'airflow-init  | psycopg2.OperationalError: connection to server at "postgres" failed: password authentication failed for user "airflow"\nairflow-init  | conn: postgresql+psycopg2://airflow:pg-secret-7f3a@postgres/airflow\npostgres       | 2026-12-04 FATAL: password authentication failed for user "airflow"\n' ;;
       *) exit 1 ;;
     esac ;;
-  inspect) [[ ${FAKE_INSPECT_RC:-0} == 0 ]] || exit "$FAKE_INSPECT_RC"
+  inspect) prev=""; fmt=""
+           for a in "$@"; do [[ $prev == --format ]] && fmt=$a; prev=$a; done
+           [[ $fmt == *'{{.RestartCount}}'* && $fmt != *'.State.RestartCount'* ]] \
+             || { echo "inspect: нарушен контракт --format: $fmt" >&2; exit 1; }
+           [[ ${FAKE_INSPECT_RC:-0} == 0 ]] || exit "$FAKE_INSPECT_RC"
            printf 'status=%s exit=%s oom=%s restarts=7 error=\n' "${FAKE_CH_STATE:-restarting}" "${FAKE_CH_EXIT:-1}" "${FAKE_CH_OOM:-false}" ;;
   cp) [[ ${FAKE_CP_RC:-0} == 0 ]] || { echo "cp: не удалось прочитать файл" >&2; exit "$FAKE_CP_RC"; }
       cp "$FAKE_DIR/clickhouse-server.err.log" "${@: -1}" ;;
@@ -90,8 +97,11 @@ CH_ERR_LOG = ("2026.12.04 20:59:41.123456 [ 1 ] {} <Error> Application: DB::Exce
 CH_CID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 
-def _load_scenario(fake_dir: Path):
-    """Модуль сценария с LAB_REPO на фейковый runtime (lab.sh есть — первое условие теста)."""
+def _load_scenario(fake_dir: Path, transform=None):
+    """Модуль сценария с LAB_REPO на фейковый runtime (lab.sh есть — первое условие теста).
+
+    `transform` — правка исходника до исполнения: так проверяется красный контроль на прежнем
+    Docker-контракте (неверный `--format`, `ps` без `--all`) без второй копии сценария в репозитории."""
     runtime = fake_dir / "runtime"
     runtime.mkdir(parents=True, exist_ok=True)
     (runtime / "lab.sh").write_text(FAKE_LAB_SH)
@@ -99,9 +109,12 @@ def _load_scenario(fake_dir: Path):
     (runtime / "compose.yml").write_text("name: neral-lab\n")
     os.environ["LAB_REPO"] = str(runtime.parent)
     os.environ["PATH"] = f"{fake_dir}/bin" + os.pathsep + os.environ["PATH"]
-    spec = importlib.util.spec_from_file_location("b2_scenario_under_test", SCENARIO)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    src = SCENARIO.read_text()
+    if transform:
+        src = transform(src)
+    mod = types.ModuleType("b2_scenario_under_test")
+    mod.__file__ = str(SCENARIO)
+    exec(compile(src, str(SCENARIO), "exec"), mod.__dict__)  # noqa: S102 — исполняется только файл сценария
     mod.LAB = runtime.parent
     mod.RUNTIME = runtime
     return mod
@@ -158,7 +171,7 @@ class CleanupLocalTest(unittest.TestCase):
         self.assertIn("$ diagnose compose logs: код 0", log)
         self.assertIn("airflow-init\texited\tunhealthy\t1", log)
         self.assertIn("password authentication failed", log, "диагностика логов не собрана")
-        self.assertIn("$ diagnose compose ps -q clickhouse: код 0", log)
+        self.assertIn("$ diagnose compose ps --all -q clickhouse: код 0", log)
         self.assertIn("$ diagnose docker inspect clickhouse: код 0", log)
         self.assertIn("$ diagnose docker cp clickhouse-server.err.log: код 0", log)
         self.assertIn("clickhouse-server.err.log (хвост", log)
@@ -191,9 +204,9 @@ class CleanupLocalTest(unittest.TestCase):
         self.assertLess(steps.index("cp"), steps.index("destroy: 0"))
         log = (Path(os.environ["B2_KEEP_DIR"]) / "lab.log").read_text()
         for text in (log, stdout):
-            self.assertIn("$ diagnose compose ps -q clickhouse: код 0", text)
+            self.assertIn("$ diagnose compose ps --all -q clickhouse: код 0", text)
             self.assertIn("контейнер 0123456789ab", text)
-            # ExitCode/OOMKilled/RestartCount из нужных полей State (не полный inspect)
+            # состояние: ExitCode/OOMKilled из `.State`, RestartCount из корня ContainerJSON (не полный inspect)
             self.assertIn("status=restarting exit=1 oom=false restarts=7", text)
             # содержательная причина (её нет в ps/logs) и только она обязана дойти до собираемого out/<набор>.log
             self.assertIn("Cannot parse config.xml", text)
@@ -206,9 +219,67 @@ class CleanupLocalTest(unittest.TestCase):
                          "сырой error log контейнера оставлен в keep")
 
     def test_clickhouse_exit_code_and_oom_are_reported(self):
+        # остановленный контейнер (exited 137, OOM) — именно его и надо диагностировать: compose ps без --all
+        # его не показывает, поэтому проверяется не только вывод, но и фактические вызовы inspect/cp до destroy
         os.environ.update(FAKE_CH_STATE="exited", FAKE_CH_EXIT="137", FAKE_CH_OOM="true")
         out, stdout = self._run_failing_scenario()
+        calls = (self.fake / "calls").read_text().splitlines()
+        steps = [c.split(" ")[1] if c.startswith("docker") else c for c in calls]
+        self.assertIn("inspect", steps, "для exited-контейнера inspect не выполнен")
+        self.assertIn("cp", steps, "для exited-контейнера docker cp не выполнен")
+        self.assertLess(steps.index("inspect"), steps.index("destroy: 0"))
+        self.assertLess(steps.index("cp"), steps.index("destroy: 0"))
         self.assertIn("status=exited exit=137 oom=true", stdout)
+        self.assertIn("$ diagnose docker cp clickhouse-server.err.log: код 0", stdout)
+        self.assertIn("Cannot parse config.xml", stdout)
+        self.assertNotIn("pg-secret-7f3a", stdout)
+        self.assertEqual(calls[-1], "destroy: 0")
+
+    def test_diagnose_passes_real_docker_contract_for_inspect_format_and_ps_all(self):
+        # контракт Docker проверяется по фактическим аргументам: RestartCount — поле верхнего уровня
+        # ContainerJSON (`.State.RestartCount` не существует), а остановленный контейнер виден только с --all
+        out, stdout = self._run_failing_scenario()
+        calls = (self.fake / "calls").read_text().splitlines()
+        ps = next(c for c in calls if c.startswith("docker") and c.endswith("q clickhouse"))
+        self.assertIn("ps --all -q clickhouse", ps)
+        inspect = next(c for c in calls if c.startswith("docker inspect"))
+        # запись вызова — одна строка, шаблон в ней содержит пробелы: границы восстанавливаются по ID контейнера
+        fmt = inspect.split("--format ", 1)[1].rsplit(" " + CH_CID, 1)[0]
+        self.assertIn("{{.RestartCount}}", fmt)
+        self.assertNotIn(".State.RestartCount", fmt)
+        self.assertIn("контейнер ", stdout)
+
+    def test_fake_rejects_state_restartcount_format(self):
+        # красный контроль: прежний контракт `{{.State.RestartCount}}` реальный docker inspect отклоняет как
+        # несуществующее поле → fake тоже отказывает кодом 1, т.е. тест ловит контракт, а не сравнивает строку
+        old = 'restarts={{.RestartCount}}'
+        replaced = 'restarts={{.State.RestartCount}}'
+        self.assertIn(old, SCENARIO.read_text(), "красный контроль применим только к текущему контракту")
+        mod = _load_scenario(self.fake, transform=lambda src: src.replace(old, replaced))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(AssertionError):
+            mod.test_runtime_scenario_on_vm()
+        text = out.getvalue()
+        self.assertIn("$ diagnose docker inspect clickhouse: код 1", text)
+        self.assertIn("нарушен контракт --format", text)
+        self.assertNotIn("status=restarting", text, "состояние получено при отвергнутом шаблоне inspect")
+        self.assertIn("destroy: 0", (self.fake / "calls").read_text().splitlines()[-1])
+
+    def test_fake_hides_exited_container_without_ps_all(self):
+        # красный контроль пункта 2: прежний `compose ps -q clickhouse` (без --all) для exited/OOM-контейнера
+        # даёт пустой ID, и файловый error log не собирается — значит fake действительно моделирует остановку
+        old = '"ps", "--all", "-q", "clickhouse"'
+        replaced = '"ps", "-q", "clickhouse"'
+        self.assertIn(old, SCENARIO.read_text(), "красный контроль применим только к текущему контракту")
+        os.environ.update(FAKE_CH_STATE="exited", FAKE_CH_EXIT="137", FAKE_CH_OOM="true")
+        mod = _load_scenario(self.fake, transform=lambda src: src.replace(old, replaced))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(AssertionError):
+            mod.test_runtime_scenario_on_vm()
+        text = out.getvalue()
+        self.assertIn("контейнер не найден", text)
+        self.assertNotIn("$ diagnose docker inspect clickhouse", text)
+        self.assertNotIn("Cannot parse config.xml", text)
         self.assertEqual((self.fake / "calls").read_text().splitlines()[-1], "destroy: 0")
 
     def test_clickhouse_inspect_and_cp_failure_do_not_block_destroy(self):
@@ -227,7 +298,7 @@ class CleanupLocalTest(unittest.TestCase):
     def test_missing_clickhouse_container_does_not_block_destroy(self):
         os.environ["FAKE_CH_CID"] = ""
         out, stdout = self._run_failing_scenario()
-        self.assertIn("$ diagnose compose ps -q clickhouse: код 0", stdout)
+        self.assertIn("$ diagnose compose ps --all -q clickhouse: код 0", stdout)
         self.assertIn("контейнер не найден", stdout)
         steps = [c.split(" ")[1] if c.startswith("docker") else c
                  for c in (self.fake / "calls").read_text().splitlines()]
