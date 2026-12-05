@@ -294,3 +294,68 @@ postcheck после delete → rc 0, при остатках → rc 1 (bounded)
 | 3. `pre_floating_used = floating − 1` — эвристика | Baseline `pre_floating_used` записывается в шаге 2 **до** create (`a2.A2().floating_used()`); шаг 7 **сначала** сохраняет `volume_ids`/`external_ip_ids`, затем только диагностирует quota (`floating_check.txt`, `pre+1` или «РАСХОЖДЕНИЕ») — расхождение не препятствует ID и cleanup; вычитание удалено | Фейковый API: baseline 0 → после wait 1 → «OK», ID сохранены; сценарий расхождения (2) → ID сохранены, «РАСХОЖДЕНИЕ»; postcheck после delete с baseline 0 → rc 0 |
 
 Согласование времени дополнено: `ttl` — не таймер; реальный предел живого блока задаёт ведущий отдельно, в нём учтены create ≤ 120 с + wait ≤ 600 с + доставка до ~6 мин до начала remote (worst-case wait + бюджет remote = 30 мин = весь `ttl`; регуляторы — `wait`, `REMOTE_DEADLINE_S`, `ttl`).
+
+## Блок 9 — живая установка Gitea v28.4.0 на одной временной ВМ: setup с нуля, health, TLS, повторный setup — rc 0
+
+**Начало/конец:** 2026-12-05 22:10Z (run dir, precheck)–22:29Z (финальная API-сверка 22:27Z, локальные регрессии — до 22:29Z; лимит 55 мин,
+cleanup начат на 15-й минуте). Base `fb8896a` → коммиты этого блока, ветка `feature/c2-gitea`. **Один** create штатным `a2.py create`
+(`m1.2small`, ttl/idle 60 в комментарии — не таймер), один bounded `remote.sh` (бюджет 1200 с) на той же ВМ — 7 запусков по ходу
+исправления доказанных дефектов, `finally` — штатный `delete`, затем `postcheck.py` и независимая сверка с baseline. Второго create,
+reap/infra/SG/DNS/ключей, lab-ctl/neral-exp — 0. `run.py` не использовался. Критерии C2 (кандидаты/отзыв/restore/постоянная ВМ)
+этим блоком **не засчитываются**.
+
+### Итог (последний прогон `remote.sh` с чистого состояния, 22:24:28Z–22:25:13Z, 45 с, `remote rc=0`)
+
+| № | Факт | Источник |
+| --- | --- | --- |
+| 1 | Preflight: в проекте 2 ВМ (`lab-ctl`, `neral-exp-e14-cold`), `e2e-*`/безымянных 0, томов 2 (обе `in-use` у существующих ВМ), detached 0, `floating_ips used` 0 — baseline записан **до** create. | API read-only, `baseline.json` |
+| 2 | Create — однозначный ответ (18 с), `state/id` сразу; `active/installing` → `active/on` за 24 с; адрес из API (`state/ip`). Сохранены до любых проверок: `vm_id` 1, `volume_ids` 1, `external_ip_ids` 1. | `create.log`, `wait.log` |
+| 3 | SSH открыт с первого обращения после доставки; cloud-init `done`. Одно `banner exchange timeout` на 6-й минуте (scp прошёл, следующий probe через 5 с — ok), как в блоках 4/6: класс не диагностировался, на результат не повлиял. | `ssh_retry_1.err` |
+| 4 | Установка **с нуля** (после сброса: контейнеры/образы/тома compose, `/opt/gitea`, `/etc/gitea-secrets` удалены на той же ВМ): apt + docker-ce 27.5.1 из официального репозитория, `compose pull` `gitea/gitea:28.4.0-rootless` + `caddy:2.10.2-alpine`, healthz, bootstrap администратора (`admin user create` — ровно 1), сертификат SAN = IP хоста (действует до 2036). | `setup1` в `remote7.out` |
+| 5 | Версия: `gitea version 28.4.0 built with go1.27.4`. Health `http://127.0.0.1:3000/api/healthz` → 200. **TLS:** `curl --cacert /opt/gitea/certs/gitea.crt https://$GITEA_HOST/api/healthz` → 200 (доверие через self-signed CA, без `-k`); `openssl x509 -ext subjectAltName` → `IP Address:<host>`. `docker ps`: `gitea` и `gitea-caddy` Up. | `version`, `health_local`, `health_tls`, `cert_san`, `docker_ps` |
+| 6 | `admin-creds.sh status` → на ВМ `admin-password`, `admin-token`; `forget --yes` → удалены; `status` → нет. В `/etc/gitea-secrets` остался только `bootstrap.done`, intent нет. Значений пароля/токена нет ни в stage-логах, ни в защищённых файлах run dir (grep по шаблонам stdout — 0). | `creds_status1..3`, `post_setup_evidence.txt` |
+| 7 | **Повторный `setup.sh` без второго admin:** `bootstrap.done` есть → read-only сверка, `admin user list --admin` → ровно 1 строка (`neral-admin`), `admin user create` в повторном запуске — 0. | `setup2`, `admin_list` |
+| 8 | Установлены pytest 21/21 (`test_gitea.py`, `test_ctl.py`), unittest 87/87 (`test_gitea_api.py`), 34/34 (`test_setup_backup_restore.py`) — на ВМ в этом же прогоне. | `pytest_a2`, `unittest_api`, `unittest_shell` |
+| 9 | Cleanup: внешний адрес освобождён, ВМ удалена (delete 15 с). `postcheck.py` (hash сверён с pre-run) → rc 0: `vm_present false`, тома/адреса по сохранённым ID отсутствуют, `e2e-c2-gitea-*` 0. Независимая сверка с baseline (второй скрипт, напрямую `a2.A2()`): по 3 сохранённым ID — 0 остатков, ВМ проекта = baseline (2), томов 2 = baseline, detached 0, `floating_ips used` 0 = baseline → `matches_baseline true`. **Остатки: 0.** | `delete.log`, `post_check.json`, `final_check.json` |
+
+### Дефекты, найденные живым прогоном и исправленные на той же ВМ (все — в выданной области)
+
+| № | Проявление (rc, стадия) | Причина (доказана) | Исправление |
+| --- | --- | --- | --- |
+| 1 | rc 13, `pytest_a2` rc 4: `ModuleNotFoundError: httpx` | `remote.sh` ставил в venv только `pytest`; `conftest.py` → `st_kit.py` → `lib/a2api.py` импортирует `httpx` (зависимость `e2e/pyproject.toml`). dry-harness пропускает venv/pip/pytest — не ловилось | `remote.sh`: `pip install -q pytest httpx` |
+| 2 | rc 13, `pytest_a2` rc 1: 1 failed / 20 passed | `test_gitea_delete_requires_state_id_and_identity`: `monkeypatch.setattr(a, "server", …)` на `Fake` без атрибута `server` → `AttributeError` (`raising=True`). Воспроизведено локально; тест красный с момента добавления (5dd45a4) | `test_gitea.py`: `Fake.server(sid)` как реальный `A2.server` |
+| 3 | rc 20, `setup1` rc 141 (SIGPIPE) после `apt-get update` | (а) `apt-cache policy docker-ce \| grep -q …`: на выводе > буфера пайпа `grep -q` закрывается после первого совпадения, `apt-cache` получает SIGPIPE, `pipefail` → 141, `if ! 141` → ветка «репозиторий не настроен» выполняется ложно. Воспроизведено локально. (б) `docker.sources` создавался под `umask 027` скрипта → 600, `_apt` его не читал → кандидатов `docker-ce` нет (на ВМ: `Candidate: (none)`, `Permission denied`) | `setup.sh`: `grep -c … >/dev/null` (без раннего закрытия), `chmod 644 docker.sources` |
+| 4 | rc 20, `setup1` rc 141 после установки пакетов | тот же SIGPIPE в `DOCKER_PKG=$(apt-cache madison docker-ce \| awk '… {print $2; exit}')`: `exit` в awk закрывает пайп; на ВМ доказано `PIPESTATUS=141 0` | `setup.sh`: awk читает весь вывод (`!found && …; found = 1`), без `exit` |
+| 5 | rc 22, `setup2`: «маркер bootstrap.done есть, а администратора в БД нет» | **`gitea admin user list --admin` в v28.4.0 печатает таблицу, выровненную ПРОБЕЛАМИ**, а не TSV (на ВМ: `ID   Username   Email   IsActive   Type`). `admin_exists` парсил `-F'\t'` → на свежей установке всегда «нет». Ложный отказ на повторном setup; на ВМ с admin без маркера adopt-ветка не сработала бы. Замечание в README/тестах «tab-separated, как в исходнике» — ошибка | `setup.sh`: парсинг по пробелам; `remote.sh` `admin_list` — то же; fake в `test_setup_backup_restore.py` и `remote_dry.sh` — реальный формат |
+
+Доказательство дефекта 5: с реальным пробельным fake и **старым** парсером 3 теста красные (`test_bootstrap_forget_setup_never_creates_second_admin`,
+`test_incomplete_state_without_marker_is_stop_not_create`, `test_success_writes_600_removes_intent_no_secret_in_output`), с исправленным — 34/34.
+Все дефекты — «ложный отказ», кроме 5, где дополнительный риск — пропуск adopt-ветки; «ложного успеха» ни один не давал. Версия, архитектура,
+права SG не менялись. Продуктовые `backup.sh`/`restore.sh`/`rehost.sh`/`lib.sh`/`compose.yaml`/`Caddyfile`/`admin-creds.sh` не менялись.
+
+### Локальные регрессии после исправлений (машина разработки, без сети/облака)
+
+`bash lab/gitea/acceptance-run/remote_dry.sh` → 12/12 OK, расхождений 0 (≈100 с); `python3 -m unittest discover -s lab/gitea -p 'test_setup_backup_restore.py'` → 34 OK;
+`python3 -m unittest discover -s lab/scripts -p test_gitea_api.py` → 87 OK; pytest `test_gitea.py`+`test_ctl.py` (venv с pytest/httpx) → 21 passed.
+
+### Стоимость
+
+ВМ существовала 22:12:44Z–22:25:54Z ≈ 13 мин по тарифу 5,38 ₽/ч → **≈1,2 ₽** (оценка по тарифу, **не фактические списания** — endpoint'а биллинга в API нет).
+Сумма задачи ≈4,1 ₽ из 1000. Скачивания (apt, Docker Hub) — только на временной A2 ВМ.
+
+### Замечания и ограничения
+
+- `floating_ips used` по `/tenant/quota` не изменился после create (0 → 0), хотя ВМ получила внешний адрес (сохранён `external_ip_ids` 1, освобождён при delete). Счётчик quota для этого проекта **не отражает** адреса ВМ стенда — сверка остатков адреса сделана по ID (`external_ip_ids` не привязан ни к одной ВМ), а не по quota. Для постоянной установки это значит: «floating 0» не доказывает отсутствие адресов.
+- TLS проверен с самой ВМ по входящему адресу (`--cacert`, SAN = IP). **HTTPS с машины владельца в этом блоке не проверялся** — на временной ВМ группа `e2e-ssh` открывает только 22 (443 от всех — группа `gitea` постоянной ВМ, вне этого допуска).
+- `/user/sign_up` отвечает 200 — это страница с сообщением о закрытой регистрации (`DISABLE_REGISTRATION = true` в app.ini, строка подтверждена), не форма; критерием не является.
+- `curl: (56) Recv failure` в цикле ожидания healthz — ожидаемые попытки до готовности Gitea (setup.sh затем выходит по успеху).
+- В `restore.sh:63` есть та же схема `tar tzvf … | awk … | grep -q .` под `pipefail`: на большом архиве возможен SIGPIPE → условие ложно → пропуск проверки «нет посторонних типов файлов». **Не исправлено** (restore — вне области блока 9), передаётся в блок backup/restore.
+- После 5-й правки полный прогон с нуля выполнен один раз (`remote7`), не «до зелени»: каждый отказ фиксировался по причине, исправление — одно на дефект.
+
+### Защищённые доказательства (вне git, dir 0700 / files 0600)
+
+`~/.local/state/neral/c2-live9-<суффикс>/`: `baseline.json`, `pre_status.txt`, `pre_floating_used`, `vm_id`, `volume_ids`, `external_ip_ids`,
+`state/`, `create.log`, `wait.log`, `remote.out`…`remote7.out` + `remote*.rc` (все 7 запусков, маскированные), `diag_setup1.txt`,
+`diag_setup2.txt`, `reset.txt`, `post_setup_evidence.txt`, `logs/*.out` (маскированные stage-логи с ВМ, 19 файлов), `delete.log`,
+`post_check.json`, `final_check.json`, `sha` (HEAD на начало), `sha256_tools.txt` (hash `postcheck.py`/`remote.sh` до прогона; `postcheck.py`
+при применении совпал — он не менялся). Проверка утечек: сырой IP — 0 файлов в логах (только `state/`), значений секретов — 0, `known_hosts` hashed.
