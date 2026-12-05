@@ -7,6 +7,14 @@
 # forget временных секретов → повторный setup без второго admin. Revoke/backup/restore — отдельный блок.
 # Каждая стадия — с реальным deadline (`timeout`) и явной проверкой rc; любая ошибка → немедленный rc≠0,
 # «done» печатается только после успеха всех стадий. Вывод маскируется по GITEA_HOST; секретов не печатает.
+#
+# Общий deadline (ревью блока 8, п.2): REMOTE_DEADLINE_S (по умолчанию 1200 с = 20 мин) — один бюджет на все стадии;
+# таймаут каждой стадии = min(заявленный, остаток бюджета), поэтому сумма стадий не может превысить бюджет.
+# Бюджет + запас на cleanup (delete + API-сверка) должны укладываться в TTL ВМ: TTL 30 мин = 20 мин remote + 10 мин cleanup.
+# Внешний `timeout` на ssh не нужен; если он всё же стоит — он должен быть больше бюджета, иначе он убивает скрипт
+# раньше внутреннего deadline (остаток *.raw в этом случае чистит trap EXIT ниже).
+# Вход:  $1 — каталог дерева; /home/e2e/c2/host — GITEA_HOST; /home/e2e/c2/admin_user — логин администратора (не секрет,
+#        из devops/servers/gitea/inventory.env, передаётся файлом, не argv).
 set -euo pipefail
 exec </dev/null
 umask 022
@@ -14,22 +22,54 @@ export DEBIAN_FRONTEND=noninteractive
 
 TREE=${1:?нужен каталог дерева}
 HOSTF=/home/e2e/c2/host
+ADMINF=/home/e2e/c2/admin_user
 LOG=/home/e2e/c2
+REMOTE_DEADLINE_S=${REMOTE_DEADLINE_S:-1200}
+[[ $REMOTE_DEADLINE_S =~ ^[0-9]+$ && $REMOTE_DEADLINE_S -gt 0 ]] || { echo "FAIL REMOTE_DEADLINE_S: нужно целое > 0"; exit 11; }
 [[ -d $TREE/lab/gitea && -f $TREE/e2e/stand/a2/a2.py ]] || { echo "FAIL tree: нет lab/gitea или e2e/stand/a2/a2.py"; exit 11; }
 GITEA_HOST=$(tr -d ' \t\n' < "$HOSTF")
 [[ $GITEA_HOST =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || { echo "FAIL host: пустой/неверный файл host"; exit 11; }
+GITEA_ADMIN_USER=$(tr -d ' \t\n' < "$ADMINF")
+[[ $GITEA_ADMIN_USER =~ ^[A-Za-z0-9][A-Za-z0-9_-]{1,39}$ ]] || { echo "FAIL admin_user: пустой/неверный файл admin_user (логин администратора Gitea)"; exit 11; }
+install -d -m 700 "$LOG"
+# Немаскированный вывод стадий живёт только в *.raw на время стадии. Удаление при любом исходе: после стадии — сразу,
+# при SIGTERM/INT/HUP — немедленно (стадия запускается в фоне и ждётся прерываемым `wait`, иначе bash дочитывал бы
+# текущую команду до её таймаута с открытым .raw — найдено проверкой trap в круге ревью), при выходе — trap EXIT.
+# SIGKILL не ловится — поэтому внешний `timeout` на ssh не должен быть меньше внутреннего бюджета (см. выше).
+RAW_OUT=
+RUN_PID=
+cleanup_raw() { rm -f -- "$LOG"/*.raw; }
+on_signal() {
+  local sig=$1
+  if [[ -n $RUN_PID ]]; then kill -TERM -- "-$RUN_PID" 2>/dev/null || kill -TERM -- "$RUN_PID" 2>/dev/null; fi
+  cleanup_raw
+  echo "FAIL: remote.sh прерван сигналом $sig; *.raw удалены" >&2
+  exit 143
+}
+trap cleanup_raw EXIT
+trap 'on_signal TERM' TERM
+trap 'on_signal INT' INT
+trap 'on_signal HUP' HUP
+T0=$(date +%s)
+DEADLINE=$((T0 + REMOTE_DEADLINE_S))
+left() { local l=$((DEADLINE - $(date +%s))); ((l > 0)) || l=0; echo "$l"; }
 # `timeout` в argv самого ssh-процесса не участвует; deadline ниже — настоящие (SIGTERM, затем SIGKILL).
 mask() { sed -E "s/\b${GITEA_HOST//./\\.}\b/[host]/g"; }
-T0=$(date +%s)
-stage() { echo "== $(date -u +%FT%TZ) +$(( $(date +%s) - T0 ))s stage: $*"; }
+stage() { echo "== $(date -u +%FT%TZ) +$(( $(date +%s) - T0 ))s (остаток бюджета $(left)s) stage: $*"; }
 
 # run <имя> <timeout_s> <rc_при_отказе> <команда...> — полный вывод в $LOG/<имя>.out (маскированный), rc проверяется сразу.
 run() {
   local name=$1 to=$2 failrc=$3; shift 3
   [[ $to =~ ^[0-9]+$ && $to -gt 0 ]] || { echo "FAIL run: плохой timeout"; return 90; }
+  local budget; budget=$(left)
+  if ((budget <= 0)); then echo "FAIL $name: общий deadline ${REMOTE_DEADLINE_S}s исчерпан до стадии"; RAW_OUT=; return "$failrc"; fi
+  ((to <= budget)) || to=$budget                     # стадия не может выйти за общий бюджет
+  # стадия — в своей группе процессов (setsid), в фоне; `wait` прерывается сигналом → on_signal убивает группу и чистит .raw
+  setsid timeout --foreground -k 10 "$to" "$@" > "$LOG/$name.raw" 2>&1 < /dev/null &
+  RUN_PID=$!
   set +e
-  timeout --foreground -k 10 "$to" "$@" > "$LOG/$name.raw" 2>&1 < /dev/null
-  local rc=$?
+  wait "$RUN_PID"; local rc=$?
+  RUN_PID=
   set -e
   # немаскированный вывод остаётся только в переменной (не в файле): по нему проверяем содержание (SAN, версия),
   # в $LOG уходит маскированный. Найдено dry-прогоном: grep GITEA_HOST по маскированному .out всегда ложен.
@@ -44,13 +84,14 @@ run() {
 raw_has() { [[ $RAW_OUT == *"$1"* ]]; }
 
 remote_main() {
-  install -d -m 700 "$LOG"
   stage "system: cloud-init и apt locks"
   # SSH открывается раньше конца cloud-init; `status --wait` может вернуть nonzero (degraded) — это не отказ
-  # (пакеты ниже ставятся всё равно), отказ — только выход за deadline; locks ожидаем ограниченно.
-  set +e; timeout --foreground -k 10 300 cloud-init status --wait >/dev/null 2>&1; ci=$?; set -e
-  [[ $ci -eq 124 || $ci -eq 137 ]] && { echo "FAIL cloud-init не завершён за 300s"; exit 10; }
+  # (пакеты ниже ставятся всё равно), отказ — только выход за deadline; locks ожидаем ограниченно (не дольше остатка бюджета).
+  local ci_to=$(( $(left) < 300 ? $(left) : 300 ))
+  set +e; timeout --foreground -k 10 "$ci_to" cloud-init status --wait >/dev/null 2>&1; ci=$?; set -e
+  [[ $ci -eq 124 || $ci -eq 137 ]] && { echo "FAIL cloud-init не завершён за ${ci_to}s"; exit 10; }
   for _ in $(seq 1 60); do
+    (( $(left) > 0 )) || { echo "FAIL dpkg locks: общий deadline исчерпан"; exit 10; }
     fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock >/dev/null 2>&1 || break
     sleep 3
   done
@@ -73,7 +114,7 @@ remote_main() {
   install -d -m 755 /opt/gitea
   install -m 644 "$TREE/lab/gitea/compose.yaml" "$TREE/lab/gitea/Caddyfile" /opt/gitea/
   install -m 755 "$TREE/lab/gitea/lib.sh" "$TREE/lab/gitea/setup.sh" "$TREE/lab/gitea/admin-creds.sh" /opt/gitea/
-  run setup1 900 20 env GITEA_HOST="$GITEA_HOST" GITEA_ADMIN_USER=neral-admin bash /opt/gitea/setup.sh
+  run setup1 900 20 env GITEA_HOST="$GITEA_HOST" GITEA_ADMIN_USER="$GITEA_ADMIN_USER" bash /opt/gitea/setup.sh
 
   stage "версия, health, TLS"
   run version 60 21 docker exec gitea gitea --version
@@ -89,13 +130,15 @@ remote_main() {
   run creds_status1 60 22 bash /opt/gitea/admin-creds.sh status
   run creds_forget 60 22 bash /opt/gitea/admin-creds.sh forget --yes
   run creds_status2 60 22 bash /opt/gitea/admin-creds.sh status
-  run setup2 600 22 env GITEA_HOST="$GITEA_HOST" GITEA_ADMIN_USER=neral-admin bash /opt/gitea/setup.sh
+  run setup2 600 22 env GITEA_HOST="$GITEA_HOST" GITEA_ADMIN_USER="$GITEA_ADMIN_USER" bash /opt/gitea/setup.sh
   run admin_list 60 22 docker exec gitea gitea --config /etc/gitea/app.ini admin user list --admin
-  n=$(awk -F'\t' 'NR>1 && NF>1' "$LOG/admin_list.out" | grep -c . || true)
+  # admin-лист маскировать не нужно (логин не секрет), но он прошёл через mask — считаем по немаскированному RAW_OUT
+  n=$(awk -F'\t' 'NR>1 && NF>1' <<<"$RAW_OUT" | grep -c . || true)
   [[ $n -eq 1 ]] || { echo "FAIL admin_list: администраторов $n, ожидался 1"; exit 22; }
+  raw_has "$GITEA_ADMIN_USER" || { echo "FAIL admin_list: в списке нет администратора $GITEA_ADMIN_USER"; exit 22; }
   run creds_status3 60 22 bash /opt/gitea/admin-creds.sh status
 
-  stage "done rc=0 (ближайший блок: pytest/unittest/setup/TLS/повторный setup)"
+  stage "done rc=0 (ближайший блок: pytest/unittest/setup/TLS/повторный setup; израсходовано $(( $(date +%s) - T0 ))s из бюджета ${REMOTE_DEADLINE_S}s)"
   return 0
 }
 
