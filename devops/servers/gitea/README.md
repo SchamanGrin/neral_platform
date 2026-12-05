@@ -118,7 +118,7 @@ Backup — согласованный: `compose ps` (ошибка — fail-close
 `up -d`, rc 1) → подтверждение остановки → `quick_check` SQLite (путь из реального `app.ini` + mount compose) → архив
 `data config certs` (БД, repositories, сессии, `app.ini`, сертификат) → `compose up` (trap). Неудачный restart — rc 1,
 путь к архиву не публикуется. `rehost.sh` после успешной подготовки конфига/сертификата явно пересоздаёт gitea
-(`up -d --force-recreate`), ждёт health, перезапускает caddy; при неудаче подготовки старые файлы сохранены. Restore отказывает на непустом каталоге/symlink, при ошибке `docker ps` (fail-closed),
+(`up -d --force-recreate`), ждёт health, перезапускает caddy; при неудаче подготовки старые файлы сохранены. Restore отказывает на непустом каталоге/symlink, при ошибке `docker ps` (fail-closed), при ошибке перечисления архива (`tar tzf`/`tzvf`),
 запущенных контейнерах, чужом архиве, symlink/hardlink/спецфайлах; архив не удаляется. **Plaintext admin-пароля в архиве
 нет** — он на lab-ctl (вне git) и хранится отдельно; PAT lab-ctl восстанавливается с БД. Временные admin-файлы bootstrap
 на ВМ удаляются после переноса (`admin-creds.sh forget --yes`).

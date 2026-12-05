@@ -359,3 +359,241 @@ reap/infra/SG/DNS/ключей, lab-ctl/neral-exp — 0. `run.py` не испо�
 `diag_setup2.txt`, `reset.txt`, `post_setup_evidence.txt`, `logs/*.out` (маскированные stage-логи с ВМ, 19 файлов), `delete.log`,
 `post_check.json`, `final_check.json`, `sha` (HEAD на начало), `sha256_tools.txt` (hash `postcheck.py`/`remote.sh` до прогона; `postcheck.py`
 при применении совпал — он не менялся). Проверка утечек: сырой IP — 0 файлов в логах (только `state/`), значений секретов — 0, `known_hosts` hashed.
+
+## Блок 10 — локально, без облака: закрыт риск restore (SIGPIPE в проверке архива) + команды следующего живого блока
+
+**Границы:** машина разработки, без сети/SSH/Docker/скачиваний; цена **0 ₽**, облачных ресурсов нет, остатков нет. Base `8fed952`.
+Три untracked `acceptance-run/{run.py,postcheck.py,test_acceptance_run.py}` сохранены, не менялись, не используются.
+Критерии C2 (кандидаты/отзыв/restore на отдельной ВМ/постоянный сервис) этим блоком **не засчитываются** — они предмет следующего
+живого допуска (команды ниже).
+
+### Исправление: проверка типов и состава архива в `restore.sh` обходилась на большом архиве
+
+В `8fed952` две проверки архива были `… | grep -q` под `set -o pipefail` (строки 63 и 67). При **многих** запрещённых или посторонних
+записях `awk`/`sort` пишут порцию, `grep` выходит после первого совпадения, upstream получает SIGPIPE (141) — `pipefail` делает условие
+ложным, и запрет пропускается. Ошибка tar при перечислении тем более неотличима от «находок нет».
+
+**Воспроизведение на реальном `restore.sh` (локальный tar, только перечисление/отказ/распаковка во временный каталог):**
+
+| Архив (backup-структура + записи) | `8fed952` (старый) | после фикса |
+| --- | --- | --- |
+| 1500 symlink в `data/` | проверка типов **пропущена**: `tar xzf` выполнен, во временном каталоге **1500 symlink**; отказ лишь позже («в app.ini нет PATH») | отказ «symlink, hardlink, спецфайл» **до распаковки** |
+| 1500 hardlink | пропущено: **1501** жёсткая ссылка распакована | отказ до распаковки |
+| 10000 уникальных посторонних каталогов верхнего уровня | проверка верхнего уровня **пропущена**: распакованы **10000** чужих каталогов | отказ «посторонние записи верхнего уровня» до распаковки |
+| 1500/5000 посторонних (меньше) | ловился (порог зависит от объёма — потому и «большой архив») | ловится |
+
+Уточнение к формулировке задания: дело не в «большом выводе вообще» — при **одной** запрещённой записи в конце большого архива старый
+код работал (проверено: 3000–20000 regular-записей + 1 symlink → REJECTED). Обход воспроизводится, когда запрещённых/посторонних записей
+много (≥ ~1000). Для реального backup это маловероятно (репозитории без symlink), но архив для restore — внешний вход, и отказ должен быть
+гарантированным, а не вероятностным.
+
+**Фикс (узкий, `lab/gitea/restore.sh`):** перечисление — в файлы, проверки — по файлам без pipe с ранним выходом: `tar tzf` → `list`
+(пути: `..`/absolute, верхний уровень, обязательные файлы), `tar tzvf` → `vlist` (первое поле = тип записи). **Ошибка tar — отказ**
+(«архив не читается»), а не «запрещённых типов нет». Порядок и остальные проверки не менялись. Первый вариант фикса сам содержал дефект
+(путь брался из `$1` строки `tzvf`, т.е. из прав) — пойман позитивным тестом restore из реального архива `backup.sh` и исправлен.
+
+**Регрессия:** `Restore.test_refuses_bad_type_in_large_archive_before_extract` (настоящий tar.gz с 1500 symlink / 1500 hardlink /
+10000 посторонних записей + одиночные записи в большом архиве + не-gzip архив): отказ до переноса в `GITEA_HOME` и до `compose up`,
+затем позитивный backup/restore. Старый `restore.sh` + новый тест → **1 failure** ровно на нём (доказательство «до»); новый код → 35/35 OK
+(3 прогона). `bash -n` и `git diff --check` — чисто. `backup.sh`/`rehost.sh`/`lib.sh`/`setup.sh` не менялись: в них `grep -q` работает
+с `<<<"$var"` или файлом, без upstream-процесса в pipe (проверено grep'ом).
+
+### Точный недостающий ввод для следующего живого блока (проверено без вывода значений)
+
+- `devops/servers/gitea/inventory.env` **отсутствует** (есть только `.example`) → для `a2.py gitea-infra`/`gitea-create` процессу недоступны
+  `GITEA_SSH_FROM` (ровно IPv4 /32 адреса владельца — `gitea_ssh_from()` отклоняет до API), `GITEA_ADMIN_USER`. `GITEA_HOST` станет известен
+  после `gitea-wait` (`state/ip`). **Нужно от владельца:** файл `inventory.env` (или явный допуск задать значения окружением на время прогона).
+- `servers/a2-test/inventory.env` доступен **штатно** через `devops/servers/lab-ctl/inventory.env` → `A2_TEST_INVENTORY` (существует, 600;
+  `KEYS_DIR` и `VM_KEY_FILE` на месте, 600). Значения не читались и не выводились.
+- Доступ к `lab-ctl`: в паспорте ключ по умолчанию — тот же тестовый `VM_KEY_FILE`, адрес ВМ — по `a2.py status`; отдельного ключа не требуется.
+  `GITEA_ADMIN_TOKEN` на lab-ctl появится только после переноса с ВМ gitea (шаг 4 ниже) — сейчас его нет.
+- Существование/состояние ВМ `lab-ctl` и `gitea` в проекте в этом блоке **не проверялись** (read-only API = сеть, вне допуска).
+
+### Минимальные команды следующего живого блока (по отдельному допуску; не выполнялись)
+
+Принципы: только существующие `a2.py gitea-*`/`create`/`wait`/`delete`, клиент `gitea_api.py`, git и stdlib. Один create постоянной
+ВМ `gitea` и один create временной ВМ для restore. Секреты — только файлы 600/stdin/окружение, не argv и не вывод; TLS без `-k`.
+Скрипта-обвязки нет: команды выполняются по шагам **вручную**, rc каждой проверяется оператором; любой отказ — STOP (диагностика в run dir,
+затем адресный cleanup по сохранённым ID). Блок `bash` ниже проверен только синтаксически (`bash -n`); облачная часть не запускалась.
+
+**Шаг A — постоянная ВМ и установка (машина разработки):**
+
+```bash
+cd <корень монорепо>/wt/c2-gitea && git status --porcelain                  # дерево чистое (3 untracked старой оснастки — как есть)
+A2_INV='<путь к servers/a2-test/inventory.env>'; export A2_TEST_INVENTORY="$A2_INV"          # путь; значения не печатать
+export GITEA_SSH_FROM='<IPv4/32 адреса владельца — GITEA_SSH_FROM из servers/gitea/inventory.env>'
+ADMIN_USER='<GITEA_ADMIN_USER из servers/gitea/inventory.env>'                # логин администратора Gitea (не секрет)
+RUN=$(mktemp -d -p ~/.local/state/neral c2-live10-XXXXXXXX); chmod 700 "$RUN"; mkdir -m 700 "$RUN/state" "$RUN/restore" "$RUN/logs"
+A2="python3 -I e2e/stand/a2/a2.py"
+KEY="$(sed -n 's/^KEYS_DIR=//p' "$A2_TEST_INVENTORY")/$(sed -n 's/^VM_KEY_FILE=//p' "$A2_TEST_INVENTORY")"
+SSHOPTS="-i $KEY -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ConnectionAttempts=1 -o UserKnownHostsFile=$RUN/known_hosts -o GlobalKnownHostsFile=$RUN/known_hosts -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o LogLevel=ERROR"
+git rev-parse HEAD >"$RUN/sha"; $A2 status >"$RUN/pre_status.txt"             # read-only baseline (есть ли уже ВМ `gitea`/`lab-ctl`)
+$A2 gitea-infra                                                               # группа gitea: 22 только с адреса владельца, 443 от всех; повтор безопасен
+timeout 120 $A2 gitea-create "$RUN/state"                                     # ОДИН create постоянной ВМ; нет ответа — STOP, intent не снимать
+cp "$RUN/state/id" "$RUN/gitea_vm_id"                                         # id — сразу, до любых проверок
+timeout 600 $A2 gitea-wait "$RUN/state" 600                                   # active/on + адрес -> state/ip
+IP=$(cat "$RUN/state/ip")
+ssh $SSHOPTS "e2e@$IP" 'sudo install -d -m 755 /opt/gitea'
+for f in compose.yaml Caddyfile; do ssh $SSHOPTS "e2e@$IP" "sudo install -m 644 /dev/stdin /opt/gitea/$f" < lab/gitea/$f || break; done
+for f in lib.sh setup.sh admin-creds.sh backup.sh restore.sh rehost.sh; do ssh $SSHOPTS "e2e@$IP" "sudo install -m 755 /dev/stdin /opt/gitea/$f" < lab/gitea/$f || break; done
+ssh $SSHOPTS "e2e@$IP" "sudo env GITEA_HOST=$IP GITEA_ADMIN_USER=$ADMIN_USER bash /opt/gitea/setup.sh" \
+  2>&1 | sed -E "s/\b${IP//./\\.}\b/[host]/g" | tee "$RUN/setup.out"          # GITEA_HOST — адрес ВМ (не секрет); пароль/токен не печатаются
+ssh $SSHOPTS "e2e@$IP" 'curl -fsS -o /dev/null -w "%{http_code}\n" --cacert /opt/gitea/certs/gitea.crt https://'"$IP"'/api/healthz; sudo docker exec gitea gitea --version'
+```
+
+**Шаг B — HTTPS с машины владельца (критерий «без -k») и перенос admin-секретов на lab-ctl:**
+
+```bash
+ssh $SSHOPTS "e2e@$IP" 'sudo install -m 644 /opt/gitea/certs/gitea.crt /tmp/gitea.crt && sudo chown e2e /tmp/gitea.crt'
+scp -q $SSHOPTS "e2e@$IP:/tmp/gitea.crt" "$RUN/gitea.crt" && ssh $SSHOPTS "e2e@$IP" 'rm -f /tmp/gitea.crt'   # сертификат — открытый
+curl -fsS -o /dev/null -w '%{http_code}\n' --cacert "$RUN/gitea.crt" "https://$IP/api/healthz"             # ожидается 200 (нет -k)
+ssh $SSHOPTS "e2e@$IP" 'sudo bash /opt/gitea/admin-creds.sh status'                                          # на ВМ: admin-password, admin-token
+# lab-ctl: адрес — из `$A2 status` (state lab-ctl / паспорт), ключ — тот же VM_KEY_FILE; файлы 600, владелец lab, значения идут по pipe, не в argv
+LC_IP='<адрес ВМ lab-ctl — из $A2 status / state lab-ctl>'; export GITEA_HOST="$IP"   # GITEA_HOST используется в шагах C–D
+ssh $SSHOPTS "e2e@$LC_IP" 'install -d -m 700 -o lab -g lab ~lab/.secrets ~lab/gitea && install -m 644 /dev/stdin ~lab/gitea/gitea.crt' < "$RUN/gitea.crt"
+ssh $SSHOPTS "e2e@$LC_IP" 'install -d -m 755 /srv/lab/bin 2>/dev/null; sudo install -m 755 /dev/stdin /srv/lab/bin/gitea_api.py' < lab/scripts/gitea_api.py
+for s in admin-token admin-password; do
+  ssh $SSHOPTS "e2e@$IP" "sudo cat /etc/gitea-secrets/$s" \
+    | ssh $SSHOPTS "e2e@$LC_IP" "umask 077; cat > ~lab/.secrets/gitea-$s.tmp && mv ~lab/.secrets/gitea-$s.tmp ~lab/.secrets/gitea-$s"   # ничего не печатается
+done
+ssh $SSHOPTS "e2e@$LC_IP" 'stat -c "%a %U %n" ~lab/.secrets/gitea-admin-token ~lab/.secrets/gitea-admin-password'   # 600 lab — подтверждение ДО forget
+ssh $SSHOPTS "e2e@$IP" 'sudo bash /opt/gitea/admin-creds.sh forget --yes'                                    # только после подтверждения переноса
+```
+
+`admin-password` нужен только `revoke` (удаление PAT кандидата — Basic auth администратора); после приёмки его копию на lab-ctl хранит
+владелец по паспорту lab-ctl, в отчёт и логи он не попадает.
+
+'**Шаг C — два кандидата, clone/push own, deny other/admin, head/set-status (на lab-ctl, пользователь `lab`):**
+
+```bash
+sudo -u lab -i bash --norc                                                   # далее — от lab; секреты только в окружении/файлах, не в argv
+export GITEA_URL="https://$IP" GITEA_CA_FILE=$HOME/gitea/gitea.crt GITEA_STATE_DIR=/srv/lab/state/gitea GITEA_HOST=$IP
+export GITEA_ADMIN_TOKEN="$(cat ~/.secrets/gitea-admin-token)"
+install -d -m 700 /srv/lab/state/gitea "$HOME/accept" "$HOME/accept/t1" && echo "print('hi')" > "$HOME/accept/t1/main.py"   # синтетический шаблон
+for a in cand-a01 cand-b02; do python3 -B /srv/lab/bin/gitea_api.py create-assignment "$a" --template-dir "$HOME/accept/t1" || echo "STOP: $a"; done
+python3 -B /srv/lab/bin/gitea_api.py assignment-status cand-a01              # state ready; repo private; collaborator write
+# helpers (0600, владельца lab). cand_pass — пароль кандидата из state в stdout (только в pipe). cand_auth — curl-конфиг в stdin:
+#   Basic-пара кандидата; секрет в argv/файле не появляется (проверено локально: curl -K - отправляет корректный Authorization)
+cat > "$HOME/accept/cand_pass" <<'EOF'
+#!/usr/bin/env python3
+import json, os, sys
+print(json.load(open(os.path.join(os.environ["GITEA_STATE_DIR"], os.environ["CAND"] + ".json")))["password"])
+EOF
+cat > "$HOME/accept/cand_auth" <<'EOF'
+#!/usr/bin/env python3
+# stdin: пароль кандидата; stdout: curl-config для `-K` (user = "login:password"). Экранирование по правилам curl: \ и ".
+import os, sys
+pw = sys.stdin.read().rstrip("\n").replace("\\", "\\\\").replace('"', '\\"')
+print('user = "%s:%s"' % (os.environ["CAND"], pw))
+EOF
+chmod 700 "$HOME/accept/cand_pass" "$HOME/accept/cand_auth"
+cat > "$HOME/accept/askpass.sh" <<'EOF'
+#!/usr/bin/env bash
+# git спрашивает «Username for …» / «Password for …»: имя — CAND, пароль — cand_pass; в argv и выводе пароля нет
+case "$1" in [Uu]sername*) echo "$CAND";; *) "$HOME/accept/cand_pass";; esac
+EOF
+chmod 700 "$HOME/accept/askpass.sh"
+export GIT_ASKPASS="$HOME/accept/askpass.sh" GIT_TERMINAL_PROMPT=0
+g() { git -c http.sslCAInfo="$GITEA_CA_FILE" "$@"; }                         # TLS без -k: доверие через CA-файл
+other=cand-b02
+for a in cand-a01 cand-b02; do
+  export CAND=$a
+  g clone -q "https://$GITEA_HOST/assignments/$a.git" "$HOME/accept/$a" || echo "FAIL own clone $a"          # ожидается OK
+  ( cd "$HOME/accept/$a" && g -c user.name="$a" -c user.email="$a@invalid" commit -q --allow-empty -m "c2 $a" \
+      && g push -q origin HEAD:main ) || echo "FAIL own push $a"                                             # ожидается OK
+  # чужой приватный repo: чтение и запись запрещены (не-участник получает 404); «OK» ниже = команда НЕ удалась
+  g ls-remote -q "https://$GITEA_HOST/assignments/$other.git" >/dev/null 2>&1 && echo "FAIL: $a читает чужой $other" || echo "ok: $a не читает $other"
+  ( cd "$HOME/accept/$a" && g push -q "https://$GITEA_HOST/assignments/$other.git" HEAD:refs/heads/main ) >/dev/null 2>&1 \
+      && echo "FAIL: $a пишет в чужой $other" || echo "ok: $a не пишет в $other"
+  # admin API с реквизитами кандидата: код ответа фиксируется (ожидается 403; 200 = FAIL)
+  curl -sS --cacert "$GITEA_CA_FILE" -K <("$HOME/accept/cand_auth" <<<"$("$HOME/accept/cand_pass")") -o /dev/null \
+       -w "admin API как $a: %{http_code}\n" "https://$GITEA_HOST/api/v1/admin/users"
+  other=cand-a01
+done
+SHA=$(python3 -B /srv/lab/bin/gitea_api.py head cand-a01 | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])')   # = SHA после push cand-a01
+t0=$SECONDS; python3 -B /srv/lab/bin/gitea_api.py head cand-a01 >/dev/null && echo "head: $((SECONDS - t0)) с (<= 30)"
+python3 -B /srv/lab/bin/gitea_api.py set-status cand-a01 "$SHA" success "c2 live10"       # виден в Gitea (context lab/deploy)
+python3 -B /srv/lab/bin/gitea_api.py head cand-a01; python3 -B /srv/lab/bin/gitea_api.py set-status cand-a01 "$SHA" success "c2 live10"   # повтор безопасен
+```
+
+`$IP`/`GITEA_HOST` экспортированы в шаге B (`sudo -u lab -i` запускает login-shell: значения, заданные в окружении вызывающего, **не
+наследуются** — внутри shell lab их нужно задать заново: `export IP=<адрес постоянной gitea>`). Отрицательные проверки фиксируются по
+**фактическому коду ответа** (403/404), а не «не получилось».
+
+**Шаг D — выдача PAT/SSH-key/cookie и revoke с отрицательными проверками:**
+
+```bash
+# (продолжение shell lab из шага C) PAT, SSH-key и cookie создаёт сам кандидат — это то, что отзывается
+export CAND=cand-a01; P="$("$HOME/accept/cand_pass")"                          # переменная окружения; в argv не передаётся
+auth_cand() { "$HOME/accept/cand_auth" <<<"$P"; }                               # curl-config в stdout -> process substitution
+curl -fsS --cacert "$GITEA_CA_FILE" -K <(auth_cand) -H 'Content-Type: application/json' \
+     -d '{"name":"c2-live10","scopes":["write:repository"]}' "https://$GITEA_HOST/api/v1/users/cand-a01/tokens" \
+     | python3 -c 'import json,sys; open(sys.argv[1],"w").write(json.load(sys.stdin)["sha1"])' "$HOME/accept/pat" && chmod 600 "$HOME/accept/pat"
+# SSH-key: одноразовый тестовый ключ кандидата (только в этом допущенном блоке); публичная часть -> в Gitea
+ssh-keygen -q -t ed25519 -N '' -f "$HOME/accept/cand_key" -C cand-a01
+python3 - "$HOME/accept/cand_key.pub" >"$HOME/accept/key.json" <<'EOF'
+import json, sys
+print(json.dumps({"title": "c2-live10", "key": open(sys.argv[1]).read().strip()}))
+EOF
+curl -fsS --cacert "$GITEA_CA_FILE" -K <(auth_cand) -H 'Content-Type: application/json' -d @"$HOME/accept/key.json" "https://$GITEA_HOST/api/v1/user/keys" -o /dev/null
+# cookie-сессия (web login): тело — из stdin, пароль не в argv
+printf 'user_name=cand-a01&password=%s' "$(python3 -c 'import os,sys,urllib.parse; print(urllib.parse.quote(os.environ["P"], safe=""))')" \
+  | curl -fsS --cacert "$GITEA_CA_FILE" -c "$HOME/accept/cookie" -o /dev/null -H 'Content-Type: application/x-www-form-urlencoded' -d @- "https://$GITEA_HOST/user/login"
+chmod 600 "$HOME/accept/cookie"
+export P
+api_user() { curl -sS --cacert "$GITEA_CA_FILE" -o /dev/null -w "%{http_code}" "$@" "https://$GITEA_HOST/api/v1/user"; }   # stdout — код ответа
+tok_auth() { printf 'header = "Authorization: token %s"\n' "$(cat "$HOME/accept/pat")"; }
+# ДО revoke: все три реквизита работают (иначе отрицательные проверки после ничего не докажут)
+echo "PAT до revoke: $(api_user -K <(tok_auth))"                                 # 200
+echo "cookie до revoke: $(api_user -b "$HOME/accept/cookie")"                    # 200
+echo "password до revoke: $(api_user -K <(auth_cand))"                           # 200
+export GITEA_ADMIN_USERNAME='<GITEA_ADMIN_USER>' GITEA_ADMIN_PASSWORD="$(cat ~/.secrets/gitea-admin-password)"
+python3 -B /srv/lab/bin/gitea_api.py revoke cand-a01                               # blocked true, tokens_deleted >= 1, keys_deleted >= 1, rc 0
+# ПОСЛЕ revoke: ожидается 401/403 по каждому ранее выданному реквизиту; 200 = FAIL
+echo "PAT после revoke: $(api_user -K <(tok_auth))"
+echo "cookie после revoke: $(api_user -b "$HOME/accept/cookie")"
+echo "password после revoke: $(api_user -K <(auth_cand))"
+g ls-remote -q "https://$GITEA_HOST/assignments/cand-a01.git" >/dev/null 2>&1 && echo "FAIL: clone после revoke работает" || echo "ok: clone после revoke запрещён"
+unset P; python3 -B /srv/lab/bin/gitea_api.py assignment-status cand-a01       # blocked true; повтор revoke безопасен
+rm -f "$HOME/accept/pat" "$HOME/accept/cookie" "$HOME/accept/cand_key" "$HOME/accept/cand_key.pub" "$HOME/accept/key.json"   # тестовые реквизиты — одноразовые
+```
+
+Проверка SSH-ключа после revoke: SSH-сервер Gitea выключен (`DISABLE_SSH`), поэтому ключ проверяется только как **запись API** — после
+revoke `keys_deleted ≥ 1` и список ключей сверен пустым клиентом. Живого входа по SSH нет по построению. Cookie-сессия **не удаляется**
+физически — она заблокирована через `prohibit_login` (см. README, «Что такое revoke»); отрицательная проверка это и доказывает.
+
+**Шаг E — backup на постоянной ВМ и восстановление на отдельной пустой временной ВМ (NFR-07):**
+
+```bash
+# на постоянной ВМ (из машины разработки): backup -> вынос -> временная ВМ -> restore -> rehost -> сверка repo/SHA
+ssh $SSHOPTS "e2e@$IP" 'sudo install -d -m 700 /srv/gitea-backup; sudo /opt/gitea/backup.sh live10 | sudo tee /tmp/live10.path; sudo install -m 600 "$(cat /tmp/live10.path)" /tmp/live10.tar.gz && sudo chown e2e /tmp/live10.tar.gz && sudo rm -f /tmp/live10.path'
+scp -q $SSHOPTS "e2e@$IP:/tmp/live10.tar.gz" "$RUN/live10.tar.gz" && ssh $SSHOPTS "e2e@$IP" 'rm -f /tmp/live10.tar.gz'; chmod 600 "$RUN/live10.tar.gz"
+RVM="e2e-c2-gitea-restore-$(date -u +%Y%m%d-%H%M%S)"; echo "$RVM" >"$RUN/restore/vm_name"
+timeout 120 $A2 create "$RUN/restore" "$RVM" 60 m1.2small 30                      # ОДИН create временной ВМ (ttl 60 — комментарий, не таймер)
+cp "$RUN/restore/id" "$RUN/restore/vm_id"; timeout 600 $A2 wait "$RUN/restore" 600; RIP=$(cat "$RUN/restore/ip")
+# известные ID тома/адреса временной ВМ — до проверок (postcheck/cleanup), как в блоке 8, шаг 7
+ssh $SSHOPTS "e2e@$RIP" 'sudo install -d -m 755 /opt/gitea'
+for f in compose.yaml Caddyfile; do ssh $SSHOPTS "e2e@$RIP" "sudo install -m 644 /dev/stdin /opt/gitea/$f" < lab/gitea/$f || break; done
+for f in lib.sh restore.sh rehost.sh; do ssh $SSHOPTS "e2e@$RIP" "sudo install -m 755 /dev/stdin /opt/gitea/$f" < lab/gitea/$f || break; done
+ssh $SSHOPTS "e2e@$RIP" 'sudo install -d -m 700 /etc/gitea-secrets'                 # bootstrap.done не нужен: restore не создаёт admin
+scp -q $SSHOPTS "$RUN/live10.tar.gz" "e2e@$RIP:/tmp/live10.tar.gz"
+ssh $SSHOPTS "e2e@$RIP" 'sudo bash /opt/gitea/restore.sh /tmp/live10.tar.gz --yes'  # исправленная проверка архива — предмет этого блока
+ssh $SSHOPTS "e2e@$RIP" "sudo bash /opt/gitea/rehost.sh $RIP --yes"                 # ROOT_URL/SAN в архиве — адрес постоянной ВМ
+curl -fsS -o /dev/null -w '%{http_code}\n' --cacert "$RUN/gitea.crt" "https://$RIP/api/healthz" || echo "ожидается отказ: сертификат после rehost новый"
+ssh $SSHOPTS "e2e@$RIP" 'sudo install -m 644 /opt/gitea/certs/gitea.crt /tmp/gitea-restore.crt && sudo chown e2e /tmp/gitea-restore.crt'
+scp -q $SSHOPTS "e2e@$RIP:/tmp/gitea-restore.crt" "$RUN/gitea-restore.crt"
+curl -fsS -o /dev/null -w '%{http_code}\n' --cacert "$RUN/gitea-restore.crt" "https://$RIP/api/healthz"     # 200: восстановленная Gitea отвечает по HTTPS
+# подтверждение repo/SHA: admin-токен восстановлен с БД; с lab-ctl клиент временно направляется на восстановленную ВМ
+ssh $SSHOPTS "e2e@$LC_IP" 'cat > ~lab/accept/restore.crt' < "$RUN/gitea-restore.crt"
+ssh $SSHOPTS "e2e@$LC_IP" 'GITEA_URL="https://'"$RIP"'" GITEA_CA_FILE=$HOME/accept/restore.crt GITEA_ADMIN_TOKEN="$(cat ~/.secrets/gitea-admin-token)" python3 -B /srv/lab/bin/gitea_api.py head cand-b02'
+# совпадает с head cand-b02 на постоянной ВМ до backup; cand-a01 — revoked (blocked true). Затем:
+$A2 delete "$RUN/restore"                                                          # finally: только временная ВМ; постоянная gitea НЕ удаляется
+```
+
+Cleanup/сверка остатков временной ВМ — по сохранённым `restore/vm_id` (+ тома/адреса, как в блоке 8, шаг 7): `postcheck.py` с run dir
+`$RUN/restore` не подходит без `pre_floating_used` — сверка вручную по ID через `a2.A2().server(id)`, тома/адрес — по сохранённым ID.
+Постоянная ВМ `gitea` — остаток **по назначению** (критерий): в отчёт с её id/стоимостью.
+
+**Правила живого блока:** бюджет/TTL/предел времени — ведущий; цена: постоянная `gitea` от создания (≈129 ₽/сутки по тарифу lab-ctl,
+не фактическое списание), временная ВМ restore — единицы ₽; облачных ключей/SA/DNS не создаётся; тестовый ключ кандидата — одноразовый,
+только в этом блоке. Отчёт различает: проверено / смоделировано / не проверено.

@@ -148,9 +148,13 @@ running (иначе отказ без tar) → `PRAGMA quick_check` SQLite по 
 Restore — только на пустой `$GITEA_HOME` (нет `data`/`config`/`certs`/`caddy`; `$GITEA_HOME` и его путь — не symlink;
 `compose.yaml`, `Caddyfile`, `lib.sh` на месте) и с явным `--yes`. Отказ до действий: архив не regular file / symlink в его
 пути; `docker ps` недоступен или ошибся (**fail-closed**: нельзя доказать, что контейнеры не запущены) либо контейнеры
-`gitea`/`gitea-caddy` запущены; в архиве есть что-либо кроме regular files/directories (symlink, hardlink, спецфайл),
+`gitea`/`gitea-caddy` запущены; tar не смог перечислить архив (ошибка `tzf`/`tzvf` — отказ, а не «запрещённых типов нет»);
+в архиве есть что-либо кроме regular files/directories (symlink, hardlink, спецфайл),
 путь с `..`/absolute, посторонние записи верхнего уровня; нет `config/app.ini`, `certs/gitea.*`, SQLite по пути из `app.ini`
-архива + mount целевого `compose.yaml`; `quick_check` ≠ ok. Распаковка во временный каталог → проверка → перенос → `compose up`
+архива + mount целевого `compose.yaml`; `quick_check` ≠ ok. Состав проверяется **по файлам перечисления** (`list` — пути,
+`vlist` — типы), без `… | grep -q` в pipe под `pipefail`: при многих запрещённых/посторонних записях ранний выход grep давал
+SIGPIPE upstream и проверка молча пропускалась — дефект блока 10, регрессия `test_refuses_bad_type_in_large_archive_before_extract`.
+Распаковка во временный каталог → проверка → перенос → `compose up`
 → healthz. **Архив не удаляется.** `caddy_data` в backup не входит — не нужно.
 
 **Что восстанавливается, а что нет.** БД (hashes паролей, PAT, в т.ч. токен lab-ctl), repositories, сессии, `app.ini`

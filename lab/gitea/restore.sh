@@ -4,7 +4,8 @@
 # Отказ (код 1, до изменений в $GITEA_HOME), если:
 #   - нет --yes; архив отсутствует, не regular file, symlink в его пути, не наш архив (нет data/, config/app.ini,
 #     certs/gitea.crt, certs/gitea.key, SQLite по пути из app.ini+compose);
-#   - в архиве что-либо кроме regular files и directories (symlink, hardlink, char/block/fifo) или путь с `..`/absolute;
+#   - tar не смог перечислить архив, в нём что-либо кроме regular files и directories (symlink, hardlink, char/block/fifo)
+#     или путь с `..`/absolute;
 #   - $GITEA_HOME или его путь — symlink; в $GITEA_HOME уже есть data/config/certs/caddy;
 #   - docker недоступен/ошибка `docker ps` (fail-closed: нельзя доказать, что контейнеры не запущены) или контейнеры
 #     gitea/gitea-caddy запущены; SQLite quick_check не ok.
@@ -56,19 +57,27 @@ fi
 # --- состав и типы архива — до распаковки в целевой каталог
 tmp=$(mktemp -d /tmp/gitea-restore.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-tar tzf "$archive" >"$tmp/list" || { echo "отказ: архив не читается (tar tzf)" >&2; exit 1; }
+# Перечисление — в файлы, проверки — по файлам без `… | grep -q` под pipefail: при многих запрещённых/посторонних записях
+# ранний выход grep закрывает pipe, upstream (awk/sort) получает SIGPIPE (141), `if` ложно — запрет молча пропускался (блок 10).
+# list — только пути (tar tzf); vlist — тип каждой записи (первое поле tar tzvf). Ошибка tar — отказ, не «находок нет».
+if ! tar tzf "$archive" >"$tmp/list" 2>"$tmp/tar.err"; then
+  echo "отказ: архив не читается (tar tzf)" >&2; exit 1
+fi
+if ! tar tzvf "$archive" >"$tmp/vlist" 2>>"$tmp/tar.err"; then
+  echo "отказ: архив не читается (tar tzvf)" >&2; exit 1
+fi
 if grep -Eq '(^/|(^|/)\.\.(/|$))' "$tmp/list"; then
   echo 'отказ: в архиве путь с .. или absolute' >&2; exit 1
 fi
-if tar tzvf "$archive" 2>/dev/null | awk '$1 !~ /^[-d]/ { print $1, $NF }' | grep -q .; then
+if awk '$1 !~ /^[-d]/ { bad = 1 } END { exit !bad }' "$tmp/vlist"; then
   echo "отказ: в архиве есть не regular file/каталог (symlink, hardlink, спецфайл)" >&2; exit 1
 fi
 # верхнеуровневые записи — ровно наши три каталога, ничего чужого
-if cut -d/ -f1 "$tmp/list" | sort -u | grep -qxv -e data -e config -e certs -e ''; then
+if awk -F/ '{ if ($1 != "data" && $1 != "config" && $1 != "certs") bad = 1 } END { exit !bad }' "$tmp/list"; then
   echo "отказ: в архиве посторонние записи верхнего уровня" >&2; exit 1
 fi
 for must in config/app.ini certs/gitea.crt certs/gitea.key; do
-  grep -qx "$must" "$tmp/list" || { echo "отказ: в архиве нет $must — это не архив backup.sh" >&2; exit 1; }
+  grep -qxF "$must" "$tmp/list" || { echo "отказ: в архиве нет $must — это не архив backup.sh" >&2; exit 1; }
 done
 tar xzf "$archive" -C "$tmp" --no-same-owner || { echo "отказ: распаковка не удалась" >&2; exit 1; }
 [[ -s $tmp/config/app.ini ]] || { echo "отказ: config/app.ini пуст" >&2; exit 1; }

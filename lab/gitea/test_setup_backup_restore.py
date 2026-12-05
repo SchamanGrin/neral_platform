@@ -11,10 +11,13 @@
   admin-creds.sh forget удаляет только два файла и только с --yes;
 - backup.sh: отказы, stop→архив→start, архив 600/dir 700, при неудачном restart — rc 1 без пути в stdout, tmp удалён;
 - restore.sh: отказы (без --yes, непустой/symlink home, docker ps ошибка — fail-closed, запущенные контейнеры, чужой архив,
-  hardlink/спецфайл/посторонний верхний уровень, SQLite не по пути app.ini) и успешный restore без удаления архива;
+  hardlink/спецфайл/посторонний верхний уровень, SQLite не по пути app.ini), много symlink/hardlink/посторонних записей
+  (ранний SIGPIPE старого `tar tzvf | awk | grep -q` / `cut | sort -u | grep -qxv` под pipefail), ошибка tar;
+  успешный restore без удаления архива;
 - rehost.sh: меняет только DOMAIN/ROOT_URL, перевыпускает сертификат, не трогает секреты.
 """
 
+import io
 import os
 import socket
 import stat
@@ -731,6 +734,80 @@ class Restore(unittest.TestCase):
         self.assertIn("посторонние", r.stderr)
         self.assertFalse((self.dst / "data").exists())
         self.assertNotIn("up -d", self.env.log.read_text())
+
+    def _big_pack(self, name, tail, n=3000):
+        """Настоящий tar.gz: n regular-записей (реалистичные длинные пути git-objects) + tail-записи в конце.
+        Сам по себе большой вывод tar недостаточен: старый `… | grep -q` обходится, когда запрещённых/посторонних
+        записей МНОГО (awk/sort пишут их порцией, grep выходит после первой, upstream получает SIGPIPE 141).
+        Поэтому запрещённые записи генерируются отдельным помощником `_many_bad`."""
+        p = self.bdir / name
+        base = ["config/app.ini", "certs/gitea.crt", "certs/gitea.key", "data/data/gitea.db"]
+        with tarfile.open(p, "w:gz") as t:
+            for n_ in base:
+                ti = tarfile.TarInfo(n_); ti.size = 10; t.addfile(ti, io.BytesIO(b"sqlite-3\0\0"))
+            for i in range(n):
+                ti = tarfile.TarInfo(f"data/data/gitea/log/x{i:06d}"); ti.size = 1; t.addfile(ti, io.BytesIO(b"x"))
+            for kind, arc in tail:
+                if kind == "symlink":
+                    ti = tarfile.TarInfo(arc); ti.type = tarfile.SYMTYPE; ti.linkname = "/etc/passwd"; t.addfile(ti)
+                elif kind == "hardlink":
+                    ti = tarfile.TarInfo(arc); ti.type = tarfile.LNKTYPE; ti.linkname = "data/data/gitea.db"; t.addfile(ti)
+                else:
+                    ti = tarfile.TarInfo(arc); ti.size = 1; t.addfile(ti, io.BytesIO(b"x"))
+        return p
+
+    def _many_bad(self, name, kind, n=1500):
+        """Архив backup-структуры с n запрещённых (symlink/hardlink) ИЛИ посторонних верхних записей: старые проверки
+        `tar tzvf | awk | grep -q .` (типы) и `cut | sort -u | grep -qxv` (верхний уровень) под pipefail при этом
+        получали SIGPIPE и пропускали запрет (блок 10)."""
+        p = self.bdir / name
+        with tarfile.open(p, "w:gz") as t:
+            for n_ in ("config/app.ini", "certs/gitea.crt", "certs/gitea.key", "data/data/gitea.db"):
+                ti = tarfile.TarInfo(n_); ti.size = 10; t.addfile(ti, io.BytesIO(b"sqlite-3\0\0"))
+            for i in range(n):
+                arc = f"data/data/gitea/repositories/assignments/case-{'x' * 40}.git/objects/{i:07d}"
+                if kind == "symlink":
+                    ti = tarfile.TarInfo(arc); ti.type = tarfile.SYMTYPE; ti.linkname = "/etc/passwd"; t.addfile(ti)
+                elif kind == "hardlink":
+                    ti = tarfile.TarInfo(arc); ti.type = tarfile.LNKTYPE; ti.linkname = "data/data/gitea.db"; t.addfile(ti)
+                else:
+                    ti = tarfile.TarInfo(f"evil{i:07d}/passwd"); ti.size = 1; t.addfile(ti, io.BytesIO(b"x"))
+        return p
+
+    def test_refuses_bad_type_in_large_archive_before_extract(self):
+        """Регрессия блока 10: много symlink/hardlink/посторонних записей — старый `| grep -q` под pipefail получал
+        SIGPIPE и пропускал запрет (архив распаковывался). Отказ ДО переноса в GITEA_HOME и до compose up;
+        позитивный restore сохраняется."""
+        for kind in ("symlink", "hardlink"):
+            r = self.restore("--yes", archive=self._many_bad(f"many_{kind}.tar.gz", kind))
+            self.assertEqual(r.returncode, 1, kind)
+            self.assertIn("symlink, hardlink", r.stderr)
+            self.assertFalse((self.dst / "data").exists(), kind)
+        r = self.restore("--yes", archive=self._many_bad("many_top.tar.gz", "top", n=10000))   # <5000 старый код ещё ловил
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("посторонние", r.stderr)
+        self.assertFalse((self.dst / "data").exists())
+        # одиночные запрещённая/посторонняя записи в большом архиве — как раньше, отказ
+        r = self.restore("--yes", archive=self._big_pack("big_link.tar.gz", [("symlink", "data/data/lnk")]))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("symlink, hardlink", r.stderr)
+        r = self.restore("--yes", archive=self._big_pack("big_top.tar.gz", [("file", "etc/passwd")]))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("посторонние", r.stderr)
+        # архив не читается (не gzip) — отказ до распаковки
+        broken = self.bdir / "broken.tar.gz"
+        broken.write_bytes(b"not a gzip archive")
+        r = self.restore("--yes", archive=broken)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("архив не читается", r.stderr)
+        self.assertFalse((self.dst / "data").exists())
+        self.assertNotIn("up -d", self.env.log.read_text(), "отказ до compose up")
+        self.assertFalse((self.dst / "data").exists(), "отказ до переноса в GITEA_HOME")
+        # позитивный backup/restore сохраняется
+        r = self.restore("--yes")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((self.dst / "data" / "data" / "gitea.db").exists())
+        self.assertTrue(self.archive.exists())
 
     def test_restore_into_empty_keeps_archive(self):
         self.env.log.write_text("")
