@@ -346,6 +346,19 @@ esac
         self.assertEqual(tag.group(1), "1.8.4", "тег образа соответствует dbt-core==1.8.4")
         self.assertIn("${DBT_IMAGE:-neral-lab/dbt:1.8.4}", COMPOSE["services"]["dbt"]["image"])
 
+    def test_dbt_image_installs_git_for_required_dependencies_check(self):
+        """Живой run6 на A2: `lab.sh dbt debug` завершался кодом 1 на проверке обязательных
+        зависимостей (`Required dependencies: - git [ERROR]`) при OK подключении к ClickHouse — в
+        образе не было git, хотя README предлагает кандидату `dbt debug`. git ставится apt при сборке
+        образа (до USER dbt), в рантайме установок нет."""
+        df = (HERE / "images" / "Dockerfile.dbt").read_text(encoding="utf-8")
+        code = "\n".join(l for l in df.splitlines() if not l.lstrip().startswith("#"))
+        self.assertRegex(code, r"apt-get install -y --no-install-recommends git",
+                         "Dockerfile.dbt: git не ставится — `dbt debug` падает на Required dependencies")
+        self.assertLess(code.index("install -y --no-install-recommends git"), code.index("USER dbt"),
+                        "git — при сборке образа, до непривилегированного пользователя")
+        self.assertIn("rm -rf /var/lib/apt/lists/*", code, "списки apt не остаются в образе")
+
     def test_dbt_image_user_creation_without_ambiguous_operators(self):
         """Задание круга 4: groupadd/useradd без двусмысленного `|| … &&` (приоритет && выше || — ветка читалась
         неоднозначно). Пользователь dbt создаётся явно: группа, затем пользователь в ней, домашний каталог."""
@@ -378,8 +391,31 @@ esac
         m_bi = re.search(r"handle_path /bi/\* \{\n\s*reverse_proxy bi:8090 \{\n\s*header_up -Authorization\n\s*\}\n\s*\}", caddyfile)
         self.assertTrue(m_bi, "Caddyfile: нет маршрута /bi/* → bi:8090 без Authorization")
         self.assertEqual(caddyfile.count("reverse_proxy bi:"), 1, "BI published more than once")
-        # :8081 — только Airflow, без BI
-        self.assertNotIn("bi:8090", caddyfile.split(":8081")[1], "BI не должен публиковаться на 8081")
+        # ClickHouse: Authorization basic-auth страницы задания не доходит до сервера вместе с
+        # X-ClickHouse-* — ClickHouse 24.8 отвечает 516 AUTHENTICATION_FAILED на оба вида авторизации
+        # сразу (дефект живого прогона B2)
+        m_ch = re.search(r"handle_path /clickhouse/\* \{\n\s*reverse_proxy clickhouse:8123 \{\n\s*header_up -Authorization\n\s*\}\n\s*\}",
+                         caddyfile)
+        self.assertTrue(m_ch, "Caddyfile: /clickhouse/* → clickhouse:8123 без header_up -Authorization")
+        # :8081 — только Airflow, без BI (делим по началу блока :8081, а не по первому упоминанию порта:
+        # порт называется и в шапке Caddyfile)
+        self.assertIn("\n:8081 {", caddyfile, "Caddyfile: нет блока :8081")
+        self.assertNotIn("bi:8090", caddyfile.split("\n:8081 {")[1], "BI не должен публиковаться на 8081")
+
+    def test_airflow_base_url_carries_public_prefix_and_caddy_does_not_strip_it(self):
+        """Живой run7 на A2: при base_url без пути Airflow отвечал на снятый Caddy `/login`
+        редиректом `308 http://127.0.0.1:8080/login/` — без префикса, и клиент получал 404 корня Caddy.
+        Поэтому base_url включает /airflow, а маршрут Caddy — `handle` без снятия префикса; healthcheck
+        webserver проверяет тот же базовый путь (иначе healthy не значит «UI отвечает»)."""
+        ws = COMPOSE["services"]["airflow-webserver"]
+        self.assertEqual(ws["environment"]["AIRFLOW__WEBSERVER__BASE_URL"],
+                         "${AIRFLOW_BASE_URL:-http://127.0.0.1:8080/airflow}")
+        self.assertIn("/airflow/health", " ".join(ws["healthcheck"]["test"]),
+                      "healthcheck webserver должен идти по base_url-пути Airflow")
+        caddyfile = (HERE / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+        self.assertIn("handle /airflow/* {", caddyfile, "Caddy не снимает префикс /airflow")
+        self.assertNotIn("handle_path /airflow/*", caddyfile,
+                         "handle_path снимает /airflow — редиректы Airflow уйдут за пределы префикса")
 
     def test_env_example_has_no_secret_values(self):
         for line in (HERE / ".env.example").read_text(encoding="utf-8").splitlines():
@@ -422,6 +458,21 @@ class ClickhouseUsersTest(unittest.TestCase):
     def test_clickhouse_listens_internally_only(self):
         self.assertEqual(self.config.find("listen_host").text, "0.0.0.0")
         self.assertIsNotNone(self.config.find("max_server_memory_usage_to_ram_ratio"))
+
+    def test_background_schedule_pool_fits_container_pids_limit(self):
+        """Пул фоновых задач ClickHouse должен укладываться в pids_limit контейнера.
+
+        Живой прогон A2 (clickhouse 24.8.14.39, pids_limit 256 из compose.yml x-limits): с дефолтным
+        background_schedule_pool_size=512 сервер падал при каждом старте (`BackgroundSchedulePool:
+        Couldn't get 512 threads from global thread pool: Not enough threads` → сигнал 6, `restarting`),
+        на простое занимал ~670 потоков; с пулом 64 — стартовал, pids.current=222. Контракт: пул задан явно
+        и заметно меньше pids_limit, иначе конфиг и лимит контейнера расходятся (дефект живого прогона B2)."""
+        pool = self.config.find("background_schedule_pool_size")
+        self.assertIsNotNone(pool, "config.xml: нет background_schedule_pool_size")
+        limit = int(COMPOSE["services"]["clickhouse"]["pids_limit"])
+        self.assertGreater(int(pool.text), 0)
+        self.assertLessEqual(int(pool.text), 64, f"пул {pool.text} потоков не влезает в pids_limit {limit}")
+        self.assertLess(int(pool.text), limit, f"пул {pool.text} потоков не меньше pids_limit {limit}")
 
 
 class LabShTest(unittest.TestCase):
@@ -595,6 +646,56 @@ class LabShTest(unittest.TestCase):
                     self.assertIn("sql: HTTP 404", err)
                     self.assertNotIn("Traceback", err, "traceback при отказе HTTP")
 
+    def test_loader_connects_with_default_database_before_creating_target(self):
+        """Живой run6 на A2 (`lab.sh reset-raw --yes`, первая загрузка): DSN загрузчика выбирал базу
+        `retail` — clickhouse-driver делает `USE retail` при подключении, и загрузка падала
+        `Code: 81 UNKNOWN_DATABASE: Database retail does not exist` ДО того, как `load_dataset` её
+        создаст (`CREATE DATABASE IF NOT EXISTS`). Соединение — с текущей базой `default`; база
+        загрузки передаётся в load_dataset явно, пароль остаётся только в DSN в памяти процесса."""
+        entry = HERE / "images" / "loader_entry.py"
+        fake = self.tmp / "fake_gen"
+        fake.mkdir()
+        capture = self.tmp / "load.json"
+        # fake loader B1: фиксирует DSN подключения и аргументы load_dataset (в образе — код lab/gen)
+        (fake / "loader.py").write_text(
+            "import json, os, pathlib\n"
+            "CAPTURE = pathlib.Path(os.environ['FAKE_CAPTURE'])\n"
+            "def _save(**kw):\n"
+            "    data = json.loads(CAPTURE.read_text()) if CAPTURE.exists() else {}\n"
+            "    data.update(kw)\n"
+            "    CAPTURE.write_text(json.dumps(data))\n"
+            "def connect(dsn):\n"
+            "    _save(dsn=dsn)\n"
+            "    return object()\n"
+            "def load_dataset(client, dataset, db):\n"
+            "    _save(db=db, dataset=str(dataset))\n"
+            "    return {'manifest': {'seed': 42, 'generator_version': 'test'}, 'counts': {'raw_order': 3}}\n")
+        runner = self.tmp / "run-load.py"
+        # fake loader важнее lab/gen в sys.path (путь /app/gen из образа здесь не существует)
+        runner.write_text(
+            "import runpy, sys\n"
+            "sys.path.insert(0, " + repr(str(fake)) + ")\n"
+            "sys.argv = [" + repr(str(entry)) + "]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+        dataset = self.tmp / "dataset"
+        dataset.mkdir()
+        env = {"CLICKHOUSE_LOADER_PASSWORD": "s3cret/loader", "CLICKHOUSE_HOST": "clickhouse",
+               "CLICKHOUSE_DB": "retail", "LOADER_DATASET": str(dataset), "FAKE_CAPTURE": str(capture),
+               "PATH": os.environ["PATH"]}
+        r = subprocess.run([sys.executable, "-I", str(runner)], capture_output=True, env=env, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
+        got = json.loads(capture.read_text())
+        from urllib.parse import unquote, urlsplit
+        u = urlsplit(got["dsn"])
+        self.assertEqual(u.path.strip("/"), "default",
+                         "DSN выбирает базу загрузки до её создания (USE при connect → Code 81)")
+        self.assertEqual((u.hostname, u.port, u.username), ("clickhouse", 9000, "lab_loader"))
+        self.assertEqual(unquote(u.password), "s3cret/loader", "пароль загрузчика не в DSN или не экранирован")
+        self.assertEqual(got["db"], "retail", "база загрузки не передана в load_dataset")
+        self.assertEqual(got["dataset"], str(dataset))
+        self.assertNotIn("s3cret/loader", r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace"))
+        self.assertIn("загружено: база retail", r.stdout.decode("utf-8", "replace"))
+
     def test_dotenv_q_refuses_apostrophe_without_random_substitution(self):
         """Ревью круга 3, п.3: dotenv_q при апострофе в значении подставляла случайную замену (для bcrypt —
         неверный хеш). Теперь — явный отказ кодом 1 без печати значения."""
@@ -607,12 +708,26 @@ class LabShTest(unittest.TestCase):
         self.assertNotIn("abc'defghij", r.stdout + r.stderr, "значение с апострофом напечатано")
         self.assertFalse((self.state / "secret.env").exists(), "отказ должен быть до записи secret.env (атомарность)")
 
+    def test_bi_builder_prepares_writable_vite_temp_dir_for_uid_10001(self):
+        """Живой run7 на A2: bi-deploy падал на сборке frontend — `EACCES ... open
+        '/platform/node_modules/.vite-temp/vite.config.mjs.timestamp-….mjs'`: vite бандлит ESM-конфиг во
+        временный файл рядом с конфигом сборки, а node_modules в образе root-овый, сборка идёт от uid 10001
+        без CAP_DAC_OVERRIDE. Каталог `.vite-temp` обязан принадлежать bi в образе builder (сами зависимости
+        при этом остаются root-овыми — сборка решения их только читает)."""
+        df = (BI / "Dockerfile").read_text(encoding="utf-8")
+        builder = df.split("FROM python:3.12-slim AS runtime")[0]
+        self.assertIn("/platform/node_modules/.vite-temp", builder, "builder не готовит каталог .vite-temp vite")
+        self.assertRegex(builder, r"chown bi:bi [^\n]*/platform/node_modules/\.vite-temp",
+                         "каталог .vite-temp vite не принадлежит bi — uid 10001 получит EACCES")
+        self.assertNotRegex(builder, r"chown -R [^\n]*/platform/node_modules\b",
+                            "зависимости образа не должны принадлежать сборке решения")
+
     def test_caddy_healthcheck_probes_both_published_ports(self):
         """Ревью круга 3, п.2: комментарий обещал готовность двух портов, проверялся один."""
         test = COMPOSE["services"]["caddy"]["healthcheck"]["test"]
         self.assertEqual(test[0], "CMD-SHELL")
         cmd = test[1]
-        for port, path in (("8080", "/airflow/health"), ("8081", "/health")):
+        for port, path in (("8080", "/airflow/health"), ("8081", "/airflow/health")):
             self.assertIn(f"http://127.0.0.1:{port}{path}", cmd, f"порт {port} не проверяется")
         self.assertIn("&&", cmd, "оба порта обязаны пройти (И), иначе частично сломанный прокси — healthy")
 
@@ -730,6 +845,69 @@ class LabShTest(unittest.TestCase):
         r2 = self.run_lab("init")
         self.assertEqual(r2.returncode, 0)
         self.assertEqual((self.state / "secret.env").read_text(), secret)
+
+    def test_init_dataset_is_readable_by_loader_uid_without_publishing_state(self):
+        """Живой прогон run5 (05f6e22): `reset-raw --yes` падал на `PermissionError: /dataset/manifest.json` —
+        набор создавался под umask 077 (каталог 0700, файлы 0600), а загрузчик в контейнере работает
+        от ДРУГОГО непривилегированного uid (`USER loader` в Dockerfile.loader), поэтому не мог даже
+        пройти в смонтированный `/dataset`. Контракт: каталоги набора 0755, файлы 0644 (нужны обход
+        `/dataset` и чтение manifest/CSV), а state (0700), base.env/secret.env/page-password (0600) —
+        по-прежнему закрыты: bind монтирует только dataset, секреты не публикуются."""
+        fake = self.bindir / "docker"
+        fake.write_text(FAKE_DOCKER.replace(
+            "exit 0", '[[ " ${*} " == *" hash-password "* ]] && cat >/dev/null && printf %s "$FAKE_BCRYPT"; exit 0'))
+        self.env["FAKE_BCRYPT"] = "$2y$05$aBcDeFgHiJkLmNoPqRsTuKeXvWz1Yz2X3Y4Z5W6a7b8c9d0e1f"
+        r = self.run_lab("init")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        dataset = self.state / "dataset"
+        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700, "родитель state опубликован")
+        for f in ("base.env", "secret.env", "page-password"):
+            self.assertEqual(stat.S_IMODE((self.state / f).stat().st_mode), 0o600, f)
+        self.assertEqual(stat.S_IMODE(dataset.stat().st_mode), 0o755, "загрузчик не пройдёт в /dataset")
+        # для чтения другим uid нужны биты other (реальное чтение чужим uid — живой блок на ВМ)
+        self.assertTrue(stat.S_IMODE(dataset.stat().st_mode) & stat.S_IROTH, dataset)
+        self.assertTrue(stat.S_IMODE(dataset.stat().st_mode) & stat.S_IXOTH, dataset)
+        names = sorted(p.name for p in dataset.iterdir())
+        self.assertIn("manifest.json", names)
+        self.assertTrue(all(n == "manifest.json" or n.endswith(".csv") for n in names), names)
+        for p in dataset.rglob("*"):
+            want = 0o755 if p.is_dir() else 0o644
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), want, str(p))
+            self.assertTrue(stat.S_IMODE(p.stat().st_mode) & stat.S_IROTH, f"файл не читается другим uid: {p}")
+
+    def test_reset_raw_fixes_dataset_modes_of_existing_state_without_touching_secrets(self):
+        """Существующий state (созданный до исправления) несёт набор 0700/0600 — `reset-raw` чинит права
+        перед загрузкой, генератор при этом не перезапускается. Нормализация ограничена каталогом набора:
+        симлинк внутри dataset не разворачивается (цель остаётся 0600), state/secret.env не меняются,
+        `chmod -R` по state нет."""
+        self._make_state()
+        self._fake_ps_healthy()
+        self.state.chmod(0o700)  # как после init
+        dataset = self.state / "dataset"
+        (dataset / "raw_customer.csv").write_text("id,name\n1,a\n")
+        (dataset / "sub").mkdir()
+        (dataset / "sub" / "extra.csv").write_text("x\n1\n")
+        os.symlink(self.state / "secret.env", dataset / "secret-link")
+        dataset.chmod(0o700)
+        (dataset / "sub").chmod(0o700)
+        for p in (dataset / "manifest.json", dataset / "raw_customer.csv", dataset / "sub" / "extra.csv"):
+            p.chmod(0o600)
+        before = (self.state / "secret.env").read_text()
+        r = self.run_lab("reset-raw", "--yes")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(stat.S_IMODE(dataset.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((dataset / "sub").stat().st_mode), 0o755)
+        for p in (dataset / "manifest.json", dataset / "raw_customer.csv", dataset / "sub" / "extra.csv"):
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o644, str(p))
+        # нормализация не пошла по симлинку и не вышла за dataset
+        self.assertEqual(stat.S_IMODE((self.state / "secret.env").stat().st_mode), 0o600,
+                         "chmod по симлинку/выход за dataset")
+        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
+        self.assertEqual((self.state / "secret.env").read_text(), before)
+        self.assertEqual((dataset / "manifest.json").read_text(), "{}", "набор перегенерирован")
+        body = LAB_SH.read_text().split("normalize_dataset_modes() {", 1)[1].split("\n}", 1)[0]
+        self.assertNotIn("-R", body, "рекурсивный chmod по state недопустим")
+        self.assertIn('"$DATASET_DIR"', body, "нормализация должна быть ограничена каталогом набора")
 
     def test_init_recovers_from_partial_state(self):
         """Частичный сбой прошлого init (остался только base.env или только secret.env): повторный init
@@ -1084,6 +1262,114 @@ class BiImageTest(unittest.TestCase):
             self.assertEqual(out["/healthz"], [{"ok": False, "error": err}, 503])
             self.assertNotIn("/api/ping", out["routes"], "сломанное решение молча подменено нейтральной страницей")
             self.assertNotIn("s3cret-token", json.dumps(out))
+
+    def test_solution_fixture_from_b2_scenario_is_served_by_loader(self):
+        """Шаг 7c сценария B2 деплоит самостоятельный API решения (`e2e/tests/lab/b2-runtime/
+        solution_7c_api.py`), а не копию платформенного загрузчика: живой run7 падал именно на
+        ошибочной фикстуре — копия загрузчика рекурсивно импортировала себя. Тест берёт ту же фикстуру
+        через её helper (не ручную копию в тесте) и проверяет, что реальный загрузчик обслуживает её
+        как есть: /healthz 200 добавляет платформа, /api/deployed отдаёт маркер 7c, /api/ping делает
+        настоящий SELECT 1 (fake-HTTP фиксирует запрос), а при отказе базы отвечает 503, не выдавая успех.
+        Отдельно проверяется контракт статики: решение само отдаёт собранный frontend — index по / и
+        /assets/* из BI_STATIC_DIR (живой run9: страница /bi/ после deploy была 404 без этой раздачи)."""
+        self.tmp = Path(tempfile.mkdtemp(prefix="lab-bi-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        stubs = self.tmp / "stubs" / "fastapi"
+        stubs.mkdir(parents=True)
+        # роут — объект с .path, как в реальном FastAPI: по нему загрузчик решает, добавлять ли /healthz
+        (stubs / "__init__.py").write_text(
+            "class _Route:\n"
+            "    def __init__(self, path, fn): self.path = path; self.fn = fn\n"
+            "class FastAPI:\n"
+            "    def __init__(self, **kw): self.routes = []; self.title = kw.get('title', '')\n"
+            "    def get(self, path, **k):\n"
+            "        def deco(f): self.routes.append(_Route(path, f)); return f\n"
+            "        return deco\n"
+            "    def add_api_route(self, path, f, **k): self.routes.append(_Route(path, f))\n"
+            "    def mount(self, path, *a, **k): self.routes.append(_Route(path, None))\n")
+        (stubs / "responses.py").write_text(
+            "def JSONResponse(body, status_code=None): return (body, status_code)\n"
+            "class FileResponse:\n    def __init__(self, path, *a, **k): self.path = path\n")
+        (stubs / "staticfiles.py").write_text("class StaticFiles:\n    def __init__(self, **k): pass\n")
+        fake_srv = self.tmp / "fake_urlopen.py"
+        # fake: фиксирует фактический запрос решения в FAKE_CAPTURE.<режим>; ok — ответ ClickHouse `1`, http — 401
+        fake_srv.write_text(
+            "import io, json, os, pathlib, urllib.error\n"
+            "def urlopen(req, timeout=None):\n"
+            "    m = os.environ['FAKE_MODE']\n"
+            "    h = {k.lower(): v for k, v in req.headers.items()}\n"
+            "    pathlib.Path(os.environ['FAKE_CAPTURE'] + '.' + m).write_text(json.dumps({'url': req.full_url,\n"
+            "        'method': req.method, 'user': h.get('x-clickhouse-user'), 'key': h.get('x-clickhouse-key'),\n"
+            "        'body': req.data.decode()}))\n"
+            "    if m == 'http':\n"
+            "        raise urllib.error.HTTPError(req.full_url, 401, 'err', {}, io.BytesIO(b'password rejected'))\n"
+            "    class R:\n"
+            "        def __init__(s, b): s.status = 200; s.b = b\n"
+            "        def read(s, n=-1): return s.b\n"
+            "        def __enter__(s): return s\n"
+            "        def __exit__(s, *a): return False\n"
+            "    return R(b'1\\n')\n")
+        # фикстура шага 7c — тот же файл и тот же helper, что у сценария на ВМ
+        fixture_dir = HERE.parents[1] / "e2e" / "tests" / "lab" / "b2-runtime"
+        sys.path.insert(0, str(fixture_dir))
+        try:
+            from solution_fixture import write_solution_api
+        finally:
+            sys.path.remove(str(fixture_dir))
+        sol = self.tmp / "solution"
+        write_solution_api(sol / "api")
+        # layout снимка bi-deploy: собранный frontend рядом с api/ (BI_STATIC_DIR); решение отдаёт его само
+        static = sol / "static"
+        (static / "assets").mkdir(parents=True)
+        (static / "index.html").write_text('<div id="root"></div>', encoding="utf-8")
+        (static / "assets" / "app.js").write_text("console.log('7c')", encoding="utf-8")
+        captured = self.tmp / "cap.json"
+        out_path = self.tmp / "out.json"
+        runner = self.tmp / "run_fixture.py"
+        runner.write_text(
+            "import json, os, pathlib, runpy, sys, urllib.request\n"
+            "sys.path.insert(0, " + repr(str(stubs.parent)) + ")\n"
+            "sys.path.insert(0, " + repr(str(fake_srv.parent)) + ")\n"
+            "import fake_urlopen\n"
+            "urllib.request.urlopen = fake_urlopen.urlopen\n"
+            "ns = runpy.run_path(" + repr(str(HERE / 'bi' / 'api' / 'main.py')) + ", run_name='bi_main')\n"
+            "routes = {r.path: r.fn for r in ns['app'].routes}\n"
+            "out = {'title': ns['app'].title, 'routes': sorted(routes),\n"
+            "       'index_path': str(routes['/']().path),\n"
+            "       'healthz': routes['/healthz'](), 'deployed': routes['/api/deployed']()}\n"
+            "for mode in ('ok', 'http'):\n"
+            "    os.environ['FAKE_MODE'] = mode\n"
+            "    out['ping_' + mode] = list(routes['/api/ping']())\n"
+            "pathlib.Path(os.environ['FAKE_OUT']).write_text(json.dumps(out, default=str))\n")
+        pwd = "s3cret-candidate"
+        env = {"HOME": str(self.tmp), "TMPDIR": str(self.tmp), "PATH": os.environ.get("PATH", ""),
+               "BI_SOLUTION_DIR": str(sol), "BI_STATIC_DIR": str(sol / "static"),
+               "BI_FALLBACK_STATIC_DIR": str(self.tmp / "none"),
+               # env сервиса bi: пароль candidate под тем же именем, что отдаёт compose
+               "CLICKHOUSE_CANDIDATE_PASSWORD": pwd, "BI_CLICKHOUSE_HOST": "clickhouse",
+               "BI_CLICKHOUSE_PORT": "8123", "FAKE_CAPTURE": str(captured), "FAKE_OUT": str(out_path)}
+        r = subprocess.run([sys.executable, "-I", str(runner)], capture_output=True, env=env, cwd=self.tmp, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
+        out = json.loads(out_path.read_text())
+        self.assertEqual(out["title"], "Neral BI Lab — решение 7c", "загружено не то решение")
+        self.assertEqual(out["healthz"], {"ok": True}, "фикстура без своего /healthz: платформенный не добавлен")
+        self.assertEqual(out["deployed"], {"deployed": "7c"}, "роут решения /api/deployed не обслужен")
+        self.assertIn("/", out["routes"], "фикстура не отдаёт index.html (страница BI после deploy — 404)")
+        self.assertIn("/assets", out["routes"], "фикстура не монтирует /assets (JS/CSS после deploy — 404)")
+        self.assertTrue(out["index_path"].endswith("/static/index.html"),
+                        f"index отдан не из BI_STATIC_DIR: {out['index_path']!r}")
+        self.assertEqual(out["ping_ok"], [{"ok": True, "value": 1, "error": None}, 200],
+                         "ping решения (SELECT 1) не отдал 200/value 1")
+        self.assertEqual(out["ping_http"], [{"ok": False, "value": None, "error": "HTTP401"}, 503],
+                         "отказ ClickHouse выдан за успех")
+        req = json.loads(Path(str(captured) + ".ok").read_text())
+        self.assertEqual(req["body"], "SELECT 1", "ping фикстуры не делает реальный SELECT 1")
+        self.assertEqual(req["method"], "POST")
+        self.assertEqual(req["user"], "candidate")
+        self.assertEqual(req["key"], pwd, "к ClickHouse ушёл не пароль из env сервиса")
+        self.assertNotIn(pwd, req["url"], "пароль в URL")
+        for text in (r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace"), out_path.read_text()):
+            self.assertNotIn(pwd, text, "пароль в выводе")
 
 
 class BiApiTest(unittest.TestCase):

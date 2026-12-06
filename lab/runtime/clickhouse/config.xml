@@ -8,6 +8,12 @@
     <http_port>8123</http_port>
     <tcp_port>9000</tcp_port>
     <interserver_http_port>9009</interserver_http_port>
+    <!-- Пул фоновых задач под pids_limit контейнера (256 в compose.yml, x-limits). Дефолт 24.8 — 512 потоков:
+         серверу нужно ~670 потоков даже на простое, и при pids_limit 256 старт падал (живой прогон A2,
+         24.8.14.39: `BackgroundSchedulePool: Couldn't get 512 threads from global thread pool: Not enough
+         threads` → Abort, restarting). С пулом 64 сервер поднимается при том же pids_limit 256
+         (pids.current=222). Проверяет test_runtime (`…pool_fits_container_pids_limit`). -->
+    <background_schedule_pool_size>64</background_schedule_pool_size>
     <!-- лимиты под 2 vCPU / 8 ГБ: память на запрос и на пользователя, время запроса -->
     <max_concurrent_queries>32</max_concurrent_queries>
     <mark_cache_size>268435456</mark_cache_size>

@@ -30,7 +30,12 @@ COPY runtime/bi/build/ /platform/build/
 COPY runtime/bi/build.sh /platform/build.sh
 RUN chmod 755 /platform/build.sh \
     && addgroup -g 10001 -S bi && adduser -u 10001 -S -G bi -h /work -s /sbin/nologin bi \
-    && mkdir -p /work /out && chown bi:bi /work /out
+    && mkdir -p /work /out /platform/node_modules/.vite-temp \
+    && chown bi:bi /work /out /platform/node_modules/.vite-temp
+# /platform/node_modules/.vite-temp принадлежит bi: vite при сборке бандлит ESM-конфиг во временный файл
+# рядом с конфигом сборки — `<configDir>/../node_modules/.vite-temp/` (живой run7: uid 10001 без
+# CAP_DAC_OVERRIDE получал EACCES на root-овый node_modules и bi-deploy падал на сборке frontend). Каталог
+# готовится здесь, а сами зависимости остаются root-овыми и только читаются сборкой решения.
 # нейтральный пример платформы собирается тем же build.sh, что и решение (здесь — от root, при сборке образа;
 # его статика переходит в runtime как default). /work — рабочий каталог bi (writable): build.sh копирует туда
 # исходники и кладёт symlink node_modules → /platform/node_modules, поэтому импорты пакетов из src/ разрешаются
