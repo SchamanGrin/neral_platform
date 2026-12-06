@@ -162,6 +162,75 @@ def _http_full(url: str, headers: dict | None = None):
         return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
 
 
+# Пути, на которых Caddy публикует Airflow: :8080 — по префиксу /airflow (handle_path снимает префикс),
+# :8081 — тот же webserver от корня (технический резерв). На :8081 /airflow/... маршрута Airflow нет.
+AIRFLOW_PROBE = (("http://127.0.0.1:8080", ("/airflow/login", "/airflow/login/")),
+                 ("http://127.0.0.1:8081", ("/login", "/login/", "/airflow/login")))
+# запросы к самому webserver изнутри контейнера: мимо Caddy, поэтому видно, что он отвечает на /login
+_UPSTREAM_PROBE = """import urllib.error, urllib.request
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+opener = urllib.request.build_opener(_NoRedirect)
+for path in ("", "/login", "/login/", "/health"):
+    try:
+        with opener.open("http://127.0.0.1:8080" + path, timeout=30) as r:
+            print(path or "/", r.status, r.headers.get("Location"))
+    except urllib.error.HTTPError as e:
+        print(path or "/", e.code, e.headers.get("Location") if e.headers else "")
+    except Exception as e:  # noqa: BLE001 — проба печатает отказ, а не падает
+        print(path or "/", type(e).__name__, e)
+"""
+
+
+def _http_no_redirect(url: str, headers: dict | None = None):
+    """GET БЕЗ следования редиректам → (код, Location, тело).
+
+    `_http` следует редиректам, поэтому показывает итог цепочки, а не первый ответ: при переносе префикса
+    (`handle_path /airflow/*`) редирект Airflow на путь без префикса уводит клиента на другой маршрут
+    Caddy, и 404 конца цепочки ничего не говорит о причине."""
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+            return None  # 3xx → HTTPError: виден первый код и Location
+
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(
+                urllib.request.Request(url, headers=headers or {}), timeout=60) as r:
+            return r.status, r.headers.get("Location", ""), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, (e.headers.get("Location", "") if e.headers else ""), e.read()
+
+
+def _first_line(body: bytes, limit: int = 160) -> str:
+    text = body.decode("utf-8", "replace").strip()
+    return text.splitlines()[0][:limit] if text else ""
+
+
+def _probe_airflow(rt: "Runtime"):
+    """Пробы Airflow (первый ответ через Caddy, base_url, ответы webserver изнутри) — печатаются в stdout.
+
+    Различают три варианта отказа: 404 отдаёт сам Airflow (путь ему не подходит), редирект Airflow уводит на
+    путь без префикса /airflow и его ловит корневой handle Caddy, или запрос до Airflow не доходит. Значения
+    секретов не печатаются: basic-auth уходит заголовком, текст проходит `_diag_emit`."""
+    auth = {"Authorization": rt._basic()}
+    lines = ["$ probe airflow: первый ответ без следования редиректам (basic-auth)"]
+    for base, paths in AIRFLOW_PROBE:
+        for path in paths:
+            code, loc, body = _http_no_redirect(base + path, auth)
+            lines.append(f"  {base}{path}: {code} Location={loc!r} тело={_first_line(body)!r}")
+    base = _compose_diag_base(rt)
+    for label, args in (("base_url", ("exec", "-T", "airflow-webserver", "airflow", "config", "get-value",
+                                      "webserver", "base_url")),
+                        ("upstream", ("exec", "-T", "airflow-webserver", "python3", "-c", _UPSTREAM_PROBE))):
+        p = subprocess.run([*base, *args], capture_output=True, text=True, timeout=120)
+        lines.append(f"$ probe airflow {label}: код {p.returncode}\n{p.stdout}{p.stderr}")
+    _diag_emit(rt, "\n".join(lines) + "\n")
+
+
 def test_runtime_scenario_on_vm():
     # нет Docker — ошибка, а не skip: пропуск нельзя принять за пройденную проверку
     assert shutil.which("docker"), "нет docker: интеграционная проверка выполняется только на ВМ стенда (stand.sh)"
@@ -354,6 +423,7 @@ def _scenario(rt: "Runtime"):
     # 6. предлагаемые инструменты: dbt подключается по профилю платформы; Airflow за basic-auth
     p = rt.run("dbt", "debug")
     assert _dbt_connection_ok(p.stdout), p.stdout
+    _probe_airflow(rt)
     for base in ("http://127.0.0.1:8080", "http://127.0.0.1:8081"):
         code, _ = _http(f"{base}/airflow/login")
         assert code == 401, f"{base}: Airflow без basic-auth: HTTP {code}"
