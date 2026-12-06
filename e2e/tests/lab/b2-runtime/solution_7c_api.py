@@ -2,9 +2,11 @@
 
 Это НЕ копия платформенного загрузчика (`lab/runtime/bi/api/main.py`) и не предметное решение: минимальный
 API «подключение к ClickHouse работает» — реальный SELECT 1 к базе через env сервиса bi — плюс маркер
-деплоя 7c. Сценарий кладёт этот файл как `api/main.py` решения (layout bi-deploy), загрузчик платформы
-импортирует его как модуль `solution_main` и обслуживает его `app`. Своего `/healthz` файл не задаёт:
-платформа добавляет свой, если у решения такого роута нет (контракт загрузчика).
+деплоя 7c и раздача собранного frontend из BI_STATIC_DIR (контракт решения: `/, /assets/*` отдаёт само
+решение, платформа страницу не подменяет). Сценарий кладёт этот файл как `api/main.py` решения (layout
+bi-deploy), загрузчик платформы импортирует его как модуль `solution_main` и обслуживает его `app`.
+Своего `/healthz` файл не задаёт: платформа добавляет свой, если у решения такого роута нет (контракт
+загрузчика).
 
 Хост этот модуль не импортирует (fastapi установлен только в образе): файл копируется в решение и
 исполняется в контейнере bi, либо в тесте загрузчика — с stub-модулем fastapi.
@@ -17,8 +19,14 @@ import socket
 import urllib.error
 import urllib.request
 
+from pathlib import Path
+
 from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+# Собранный frontend снимка bi-deploy (compose: BI_STATIC_DIR=/solution/current/static), read-only.
+STATIC = Path(os.environ.get("BI_STATIC_DIR", "/solution/current/static"))
 
 CH_HOST = os.environ.get("BI_CLICKHOUSE_HOST", "clickhouse")
 CH_PORT = os.environ.get("BI_CLICKHOUSE_PORT", "8123")
@@ -62,3 +70,13 @@ def ping():
 @app.get("/api/deployed", include_in_schema=False)
 def deployed():
     return {"deployed": "7c"}
+
+
+# Собранный frontend: /assets/* — реальные файлы Vite, / — index.html. Префикс /bi/ снимает Caddy.
+# Catch-all здесь не нужен и опасен: он затенил бы /healthz, который платформа добавляет после импорта.
+if (STATIC / "index.html").is_file():
+    app.mount("/assets", StaticFiles(directory=STATIC / "assets"), name="assets")
+
+    @app.get("/", include_in_schema=False)
+    def index_html():
+        return FileResponse(STATIC / "index.html")

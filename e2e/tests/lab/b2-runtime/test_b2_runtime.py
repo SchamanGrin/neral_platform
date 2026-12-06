@@ -589,6 +589,14 @@ def _scenario(rt: "Runtime", tmp: Path):
     assets = sorted(set(m.group(1).decode() for m in re.finditer(rb'<script[^>]+src="(/bi/assets/[^"]+\.js)"', body)))
     js = b"".join(_http(f"http://127.0.0.1:8080{a}", {"Authorization": rt._basic()})[1] for a in assets)
     assert b"deployed 7c" in js, "frontend решения после restart не виден"
+    # 7e. повторный deploy: второй успешный bi-deploy после restart (не только первый запуск) — механизм
+    #     идемпотентен, решение снова healthy и отдаёт страницу/API, а не 404 и не прежний образ
+    p = rt.run("bi-deploy", str(sol))
+    assert "задеплоено" in p.stdout, p.stdout
+    code, body = _http("http://127.0.0.1:8080/bi/api/deployed", {"Authorization": rt._basic()})
+    assert code == 200 and json.loads(body) == {"deployed": "7c"}, f"повторный deploy: API HTTP {code} {body!r}"
+    code, body = _http("http://127.0.0.1:8080/bi/", {"Authorization": rt._basic()})
+    assert code == 200 and b'<div id="root"></div>' in body, f"повторный deploy: страница HTTP {code}"
     # браузерная проверка — ОБЯЗАТЕЛЬНЫЙ шаг сценария до teardown (без try/except: HTTP не подменяет браузерную
     # приёмку). Браузер — chrome-headless-shell закреплённой сборки (reports/scripts/chrome.sh, версия+sha256),
     # его готовит на ВМ стенда рецепт e2e/stand/a2/recipes/lab.sh prepare → REPORTS_CHROME; нет браузера —
@@ -605,7 +613,8 @@ def _scenario(rt: "Runtime", tmp: Path):
 def _browser_check(rt: "Runtime"):
     """Реальная браузерная проверка (chrome-headless-shell через CDP, e2e/lib/chrome.py — без установки):
     страница BI исполняет JS, React рендерит результат /bi/api/ping (data-testid=ok), консоль без ошибок,
-    secrets в network-запросах нет. Обязательный шаг сценария после deploy (7d), до teardown стека."""
+    secrets в network-запросах нет. Обязательный шаг сценария после deploy/повторного deploy (7d/7e),
+    до teardown стека."""
     sys.path.insert(0, str(E2E / "lib"))
     import chrome  # e2e/lib/chrome.py
 

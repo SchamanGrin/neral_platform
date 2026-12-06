@@ -1269,7 +1269,9 @@ class BiImageTest(unittest.TestCase):
         ошибочной фикстуре — копия загрузчика рекурсивно импортировала себя. Тест берёт ту же фикстуру
         через её helper (не ручную копию в тесте) и проверяет, что реальный загрузчик обслуживает её
         как есть: /healthz 200 добавляет платформа, /api/deployed отдаёт маркер 7c, /api/ping делает
-        настоящий SELECT 1 (fake-HTTP фиксирует запрос), а при отказе базы отвечает 503, не выдавая успех."""
+        настоящий SELECT 1 (fake-HTTP фиксирует запрос), а при отказе базы отвечает 503, не выдавая успех.
+        Отдельно проверяется контракт статики: решение само отдаёт собранный frontend — index по / и
+        /assets/* из BI_STATIC_DIR (живой run9: страница /bi/ после deploy была 404 без этой раздачи)."""
         self.tmp = Path(tempfile.mkdtemp(prefix="lab-bi-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         stubs = self.tmp / "stubs" / "fastapi"
@@ -1284,10 +1286,10 @@ class BiImageTest(unittest.TestCase):
             "        def deco(f): self.routes.append(_Route(path, f)); return f\n"
             "        return deco\n"
             "    def add_api_route(self, path, f, **k): self.routes.append(_Route(path, f))\n"
-            "    def mount(self, *a, **k): pass\n")
+            "    def mount(self, path, *a, **k): self.routes.append(_Route(path, None))\n")
         (stubs / "responses.py").write_text(
             "def JSONResponse(body, status_code=None): return (body, status_code)\n"
-            "class FileResponse:\n    def __init__(self, *a, **k): pass\n")
+            "class FileResponse:\n    def __init__(self, path, *a, **k): self.path = path\n")
         (stubs / "staticfiles.py").write_text("class StaticFiles:\n    def __init__(self, **k): pass\n")
         fake_srv = self.tmp / "fake_urlopen.py"
         # fake: фиксирует фактический запрос решения в FAKE_CAPTURE.<режим>; ok — ответ ClickHouse `1`, http — 401
@@ -1316,6 +1318,11 @@ class BiImageTest(unittest.TestCase):
             sys.path.remove(str(fixture_dir))
         sol = self.tmp / "solution"
         write_solution_api(sol / "api")
+        # layout снимка bi-deploy: собранный frontend рядом с api/ (BI_STATIC_DIR); решение отдаёт его само
+        static = sol / "static"
+        (static / "assets").mkdir(parents=True)
+        (static / "index.html").write_text('<div id="root"></div>', encoding="utf-8")
+        (static / "assets" / "app.js").write_text("console.log('7c')", encoding="utf-8")
         captured = self.tmp / "cap.json"
         out_path = self.tmp / "out.json"
         runner = self.tmp / "run_fixture.py"
@@ -1327,8 +1334,9 @@ class BiImageTest(unittest.TestCase):
             "urllib.request.urlopen = fake_urlopen.urlopen\n"
             "ns = runpy.run_path(" + repr(str(HERE / 'bi' / 'api' / 'main.py')) + ", run_name='bi_main')\n"
             "routes = {r.path: r.fn for r in ns['app'].routes}\n"
-            "out = {'title': ns['app'].title, 'healthz': routes['/healthz'](),\n"
-            "       'deployed': routes['/api/deployed']()}\n"
+            "out = {'title': ns['app'].title, 'routes': sorted(routes),\n"
+            "       'index_path': str(routes['/']().path),\n"
+            "       'healthz': routes['/healthz'](), 'deployed': routes['/api/deployed']()}\n"
             "for mode in ('ok', 'http'):\n"
             "    os.environ['FAKE_MODE'] = mode\n"
             "    out['ping_' + mode] = list(routes['/api/ping']())\n"
@@ -1346,6 +1354,10 @@ class BiImageTest(unittest.TestCase):
         self.assertEqual(out["title"], "Neral BI Lab — решение 7c", "загружено не то решение")
         self.assertEqual(out["healthz"], {"ok": True}, "фикстура без своего /healthz: платформенный не добавлен")
         self.assertEqual(out["deployed"], {"deployed": "7c"}, "роут решения /api/deployed не обслужен")
+        self.assertIn("/", out["routes"], "фикстура не отдаёт index.html (страница BI после deploy — 404)")
+        self.assertIn("/assets", out["routes"], "фикстура не монтирует /assets (JS/CSS после deploy — 404)")
+        self.assertTrue(out["index_path"].endswith("/static/index.html"),
+                        f"index отдан не из BI_STATIC_DIR: {out['index_path']!r}")
         self.assertEqual(out["ping_ok"], [{"ok": True, "value": 1, "error": None}, 200],
                          "ping решения (SELECT 1) не отдал 200/value 1")
         self.assertEqual(out["ping_http"], [{"ok": False, "value": None, "error": "HTTP401"}, 503],
