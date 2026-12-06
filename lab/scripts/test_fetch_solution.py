@@ -52,9 +52,21 @@ MODE = %(mode)r
 RECORD = %(record)r
 MARKER = %(marker)r
 PIDS = %(pids)r
+BULK_BYTES = %(bulk_bytes)d
+BULK_FILES = %(bulk_files)d
 args = sys.argv[1:]
 with open(RECORD, "a", encoding="utf-8") as handle:
     handle.write(json.dumps({"argv": args, "env": dict(os.environ)}, sort_keys=True) + "\\n")
+workdir = os.path.dirname(args[args.index("-C") + 1]) if "-C" in args else RECORD
+bulk = os.path.join(workdir, "bulk.bin")
+
+
+def spread(count):
+    for index in range(count):
+        with open(os.path.join(workdir, "f%%05d" %% index), "wb") as handle:
+            handle.write(b"y" * BULK_BYTES)
+
+
 if "init" in args:
     sys.exit(0)
 if "fetch" in args:
@@ -79,6 +91,38 @@ if "fetch" in args:
     if MODE == "weird":
         sys.stderr.write("fatal: something weird at https://gitea.example/secret\\n")
         sys.exit(128)
+    if MODE == "child_fsize":
+        # Потомок git пишет больше hard-лимита: RLIMIT_FSIZE наследуется и убивает его.
+        code = "open(" + repr(bulk) + ", 'wb').write(b'x' * (" + str(BULK_BYTES) + " + 1))"
+        child = __import__("subprocess").run([sys.executable, "-c", code])
+        size = os.path.getsize(bulk) if os.path.exists(bulk) else -1
+        with open(MARKER, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"returncode": child.returncode, "size": size}))
+        sys.stderr.write("fatal: fetch-pack: invalid index-pack output\\n")
+        sys.exit(128)
+    if MODE == "spread":
+        spread(BULK_FILES)
+        time.sleep(30)
+    if MODE == "spread_flood":
+        for index in range(BULK_FILES):
+            with open(os.path.join(workdir, "f%%05d" %% index), "wb") as handle:
+                handle.write(b"y" * BULK_BYTES)
+            os.write(2, b"e" * 65536)
+        time.sleep(30)
+    if MODE == "orphan_writer":
+        # Лидер выходит, а его потомок продолжает писать в workdir и держит pipe.
+        code = ("import os, time\\n"
+                "index = 0\\n"
+                "while True:\\n"
+                "    path = os.path.join(" + repr(workdir) + ", 'w%%05d' %% index)\\n"
+                "    with open(path, 'wb') as handle:\\n"
+                "        handle.write(b'z' * 65536)\\n"
+                "    index += 1\\n"
+                "    time.sleep(0.005)\\n")
+        child = __import__("subprocess").Popen([sys.executable, "-c", code])
+        with open(PIDS, "w", encoding="utf-8") as handle:
+            handle.write(str(child.pid))
+        sys.exit(0)
     sys.exit(0)
 if "cat-file" in args:
     sys.stdout.write("commit\\n")
@@ -126,6 +170,16 @@ def git(root, *args, input=None):
 
 def git_text(root, *args, input=None):
     return git(root, *args, input=input).decode("ascii").strip()
+
+
+def object_layout(mirror):
+    """(packs, loose) в mirror: россыпь loose objects означает, что Git распаковал полученный pack."""
+    root = Path(mirror) / "objects"
+    packs = len(list((root / "pack").glob("*.pack")))
+    loose = sum(1 for bucket in root.iterdir()
+                if bucket.is_dir() and len(bucket.name) == 2
+                for item in bucket.iterdir() if item.is_file())
+    return {"packs": packs, "loose": loose}
 
 
 class Repo:
@@ -190,14 +244,20 @@ class FetchTestCase(unittest.TestCase):
         git(self.tmp, "clone", "-q", "--bare", str(repo.path), str(path))
         return path
 
-    def fetch(self, sha, transport, source=None, timeout=60, assignment=ASSIGNMENT):
+    def fetch(self, sha, transport, source=None, timeout=60, assignment=ASSIGNMENT, limits=None):
         return fetch_solution.fetch_snapshot(source or self.source(), assignment, sha,
-                                             str(self.parent), transport=transport,
-                                             git_timeout=timeout)
+                                            str(self.parent), transport=transport,
+                                            git_timeout=timeout, limits=limits)
 
-    def assert_refused(self, sha, pattern, transport, source=None, timeout=60):
+    def small_limits(self, hard_file_bytes=1024 * 1024, total_bytes=8 * 1024 * 1024, max_files=64,
+                     poll_interval=0.02):
+        return fetch_solution.FetchLimits(hard_file_bytes=hard_file_bytes,
+                                          total_bytes=total_bytes, max_files=max_files,
+                                          poll_interval=poll_interval)
+
+    def assert_refused(self, sha, pattern, transport, source=None, timeout=60, limits=None):
         with self.assertRaises(fetch_solution.FetchError) as caught:
-            self.fetch(sha, transport, source=source, timeout=timeout)
+            self.fetch(sha, transport, source=source, timeout=timeout, limits=limits)
         self.assertIn(pattern, str(caught.exception))
         self.assert_workdirs_cleaned()
         return caught.exception
@@ -218,7 +278,7 @@ class FetchTestCase(unittest.TestCase):
         for path in self._workdirs() - self.workdirs:
             shutil.rmtree(path, True)
 
-    def fake_git(self, mode):
+    def fake_git(self, mode, bulk_bytes=0, bulk_files=0):
         """PATH с инертным fake git: записывает argv/env в temp-файл."""
         bindir = self.tmp / ("fake-bin-" + mode)
         bindir.mkdir(mode=0o700)
@@ -227,7 +287,8 @@ class FetchTestCase(unittest.TestCase):
         pids = self.tmp / ("fake-pids-" + mode)
         script = bindir / "git"
         script.write_text(FAKE_GIT % {"mode": mode, "record": str(record), "secret": SECRET,
-                                      "marker": str(marker), "pids": str(pids)})
+                                      "marker": str(marker), "pids": str(pids),
+                                      "bulk_bytes": bulk_bytes, "bulk_files": bulk_files})
         script.chmod(0o700)
         self.addCleanup(self._kill_path_child, pids)
         return bindir, record
@@ -413,7 +474,7 @@ class FetchTestCase(unittest.TestCase):
         with self.fake_env(bindir), mock.patch.dict(os.environ, inherited):
             command = fetch_solution._fetch_command(str(workdir / "mirror.git"), transport,
                                                     "0" * 40)
-            fetch_solution._run_git("git fetch", command, env, 10)
+            fetch_solution._run_git("git fetch", command, env, 10, str(workdir))
         entries = self.records(record)
         self.assertEqual(len(entries), 1)
         recorded = entries[0]
@@ -553,9 +614,9 @@ class FetchTestCase(unittest.TestCase):
         modes = {}
         original = fetch_solution._run_git
 
-        def spy(label, command, env, timeout):
+        def spy(label, command, env, timeout, workdir=None, limits=None):
             try:
-                return original(label, command, env, timeout)
+                return original(label, command, env, timeout, workdir, limits)
             finally:
                 mirror = command[command.index("-C") + 1] if "-C" in command else command[-1]
                 if os.path.isdir(mirror):
@@ -652,6 +713,195 @@ class FetchTestCase(unittest.TestCase):
 
         self.assert_refused(sha, "symlink", transport)
         self.assertFalse((self.parent / ASSIGNMENT / sha).exists())
+
+    # --- лимиты недоверенного получения ------------------------------------------
+
+    def test_production_limits_are_fixed_and_validated(self):
+        """Production-границы — константы модуля; меньшие значения только внутренний API."""
+        self.assertEqual(fetch_solution.DEFAULT_LIMITS.hard_file_bytes, 64 * 1024 * 1024)
+        self.assertEqual(fetch_solution.DEFAULT_LIMITS.total_bytes, 128 * 1024 * 1024)
+        self.assertEqual(fetch_solution.DEFAULT_LIMITS.max_files, 4096)
+        self.assertEqual(fetch_solution.DEFAULT_LIMITS.poll_interval, 0.1)
+        self.assertGreaterEqual(fetch_solution.PACK_UNPACK_LIMIT, 1)
+        for name, kwargs in (("hard_file_bytes", {"hard_file_bytes": 0}),
+                             ("total_bytes", {"total_bytes": -1}),
+                             ("max_files", {"max_files": True}),
+                             ("poll_interval", {"poll_interval": 0})):
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    fetch_solution.FetchLimits(**kwargs)
+
+    def test_fetch_command_keeps_received_objects_packed(self):
+        transport = fetch_solution.Transport("file:///tmp/origin.git", "file")
+        command = fetch_solution._fetch_command("/m", transport, "0" * 40)
+        limit = "%d" % fetch_solution.PACK_UNPACK_LIMIT
+        self.assertIn("fetch.unpackLimit=" + limit, command)
+        self.assertIn("transfer.unpackLimit=" + limit, command)
+        self.assertEqual(command[-2:], [transport.url, "0" * 40])
+
+    def test_normal_fetch_stores_one_pack_without_loose_objects(self):
+        """Нормальное локальное получение — один pack: россыпи loose objects после fetch нет."""
+        repo = Repo(self.tmp / "src")
+        repo.write("dbt/models/m.sql", "select 1\n")
+        repo.write("bi/api/main.py", "app = None\n")
+        sha = repo.commit()
+        transport = self.local_transport(self.origin(repo))
+        layouts = {}
+        original = fetch_solution._run_git
+
+        def spy(label, command, env, timeout, workdir=None, limits=None):
+            try:
+                return original(label, command, env, timeout, workdir, limits)
+            finally:
+                if label == "git fetch" and "-C" in command:
+                    layouts[label] = object_layout(command[command.index("-C") + 1])
+
+        with mock.patch.object(fetch_solution, "_run_git", spy):
+            result = self.fetch(sha, transport)
+
+        self.assertEqual(result["status"], "published")
+        self.assertEqual(layouts, {"git fetch": {"packs": 1, "loose": 0}})
+        self.assert_workdirs_cleaned()
+
+    def test_descendant_of_git_inherits_hard_file_limit(self):
+        """RLIMIT_FSIZE получает не только git, но и его потомок: писать больше лимита нельзя."""
+        bindir, _ = self.fake_git("child_fsize", bulk_bytes=256 * 1024)
+        limits = self.small_limits(hard_file_bytes=64 * 1024)
+        with self.fake_env(bindir):
+            error = self.assert_refused("0" * 40, "pack не принят",
+                                        self.local_transport(self.tmp), limits=limits)
+        marker = json.loads((self.tmp / "fake-marker-child_fsize").read_text())
+        self.assertNotEqual(marker["returncode"], 0, marker)
+        self.assertLessEqual(marker["size"], limits.hard_file_bytes, marker)
+        self.assertNotIn(SECRET, str(error))
+        self.assertNotIn("gitea.example", str(error))
+
+    def test_workdir_total_volume_limit_refuses_during_fetch(self):
+        """Совокупный объём своего workdir выше soft-лимита: отказ до снимка и уборка своего."""
+        bindir, _ = self.fake_git("spread", bulk_bytes=8192, bulk_files=64)
+        limits = self.small_limits(total_bytes=64 * 1024)
+        with self.fake_env(bindir):
+            started = time.monotonic()
+            error = self.assert_refused("0" * 40, "soft-лимит объёма",
+                                        self.local_transport(self.tmp), limits=limits)
+            self.assertLess(time.monotonic() - started, 10)
+        self.assertNotIn("не завершился", str(error))
+        self.assertNotIn(SECRET, str(error))
+        self.assertNotIn("gitea.example", str(error))
+        self.assertFalse((self.parent / ASSIGNMENT).exists())
+
+    def test_workdir_file_count_limit_refuses_during_fetch(self):
+        bindir, _ = self.fake_git("spread", bulk_bytes=1, bulk_files=64)
+        limits = self.small_limits(max_files=12)
+        with self.fake_env(bindir):
+            error = self.assert_refused("0" * 40, "soft-лимит числа файлов",
+                                        self.local_transport(self.tmp), limits=limits)
+        self.assertNotIn("не завершился", str(error))
+        self.assertFalse((self.parent / ASSIGNMENT).exists())
+
+    def test_real_git_pack_over_hard_file_limit_is_refused(self):
+        """Настоящий git: pack больше hard-лимита файла — отказ до снимка, своего не остаётся."""
+        repo = Repo(self.tmp / "src")
+        repo.write("dbt/models/big.bin", os.urandom(300 * 1024))
+        sha = repo.commit()
+        transport = self.local_transport(self.origin(repo))
+        limits = self.small_limits(hard_file_bytes=64 * 1024)
+        error = self.assert_refused(sha, "pack не принят", transport, limits=limits)
+        self.assertNotIn(SECRET, str(error))
+        self.assertNotIn("gitea.example", str(error))
+        self.assertFalse((self.parent / ASSIGNMENT / sha).exists())
+
+    def test_real_git_total_volume_limit_is_enforced(self):
+        """Настоящий git: pack укладывается в лимит файла, но каталог выше soft-лимита."""
+        repo = Repo(self.tmp / "src")
+        repo.write("dbt/models/a.bin", os.urandom(200 * 1024))
+        repo.write("dbt/models/b.bin", os.urandom(200 * 1024))
+        sha = repo.commit()
+        transport = self.local_transport(self.origin(repo))
+        limits = self.small_limits(hard_file_bytes=4 * 1024 * 1024, total_bytes=128 * 1024)
+        self.assert_refused(sha, "soft-лимит объёма", transport, limits=limits)
+        self.assertFalse((self.parent / ASSIGNMENT / sha).exists())
+
+    def test_workdir_walk_skips_symlink_and_special_file(self):
+        """Обход своего каталога не идёт по symlink и не задерживается на спецфайле."""
+        workdir = self.tmp / "walk"
+        workdir.mkdir(mode=0o700)
+        (workdir / "regular.bin").write_bytes(b"x" * 1024)
+        os.symlink("/etc/passwd", workdir / "outside-link")
+        os.mkfifo(workdir / "pipe")
+        limits = self.small_limits(total_bytes=4096, max_files=1)
+
+        self.assertEqual(fetch_solution._check_workdir_limits(str(workdir), limits), (1024, 1))
+
+        (workdir / "second.bin").write_bytes(b"y")
+        with self.assertRaises(fetch_solution._WorkdirLimit) as caught:
+            fetch_solution._check_workdir_limits(str(workdir), limits)
+        self.assertIn("soft-лимит числа файлов", str(caught.exception))
+
+    def test_limit_check_works_without_stdout_and_under_stderr_flood(self):
+        """Молчащий stdout и постоянный поток stderr не мешают проверке границ."""
+        bindir, _ = self.fake_git("spread_flood", bulk_bytes=8192, bulk_files=64)
+        limits = self.small_limits(total_bytes=64 * 1024)
+        with self.fake_env(bindir):
+            started = time.monotonic()
+            error = self.assert_refused("0" * 40, "soft-лимит объёма",
+                                        self.local_transport(self.tmp), limits=limits)
+            self.assertLess(time.monotonic() - started, 10)
+        self.assertNotIn("не завершился", str(error))
+
+    def test_orphan_writer_child_does_not_survive_limit_refusal(self):
+        """Лидер вышел, но потомок продолжает писать: превышение границ убивает всю группу."""
+        bindir, _ = self.fake_git("orphan_writer")
+        pids = self.tmp / "fake-pids-orphan_writer"
+        limits = self.small_limits(total_bytes=512 * 1024)
+        with self.fake_env(bindir):
+            started = time.monotonic()
+            error = self.assert_refused("0" * 40, "soft-лимит объёма",
+                                        self.local_transport(self.tmp), limits=limits, timeout=30)
+            self.assertLess(time.monotonic() - started, 15)
+        self.assertNotIn("не завершился", str(error))
+        child = int(pids.read_text())
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
+        else:
+            self.fail("потомок git продолжил писать после отказа по лимиту")
+
+    def test_missing_prlimit_is_explicit_refusal(self):
+        """Без prlimit hard-лимит файла не применить: отказ до запуска git."""
+        bindir, record = self.fake_git("happy")
+        real_which = shutil.which
+
+        def which(name, *args, **kwargs):
+            if name == fetch_solution.PRLIMIT_NAME:
+                return None
+            return real_which(name, *args, **kwargs)
+
+        with self.fake_env(bindir), mock.patch.object(fetch_solution.shutil, "which", which):
+            error = self.assert_refused("0" * 40, "prlimit не найден",
+                                        self.local_transport(self.tmp))
+        self.assertEqual(self.records(record), [])
+        self.assertNotIn(SECRET, str(error))
+
+    def test_prlimit_that_cannot_apply_limit_refuses(self):
+        """prlimit есть, но лимит не применился: отказ, а не загрузка без границы файла."""
+        bindir, record = self.fake_git("happy")
+        bindir_prlimit = self.tmp / "fake-prlimit-bin"
+        bindir_prlimit.mkdir(mode=0o700)
+        script = bindir_prlimit / fetch_solution.PRLIMIT_NAME
+        script.write_text("#!/bin/sh\nexit 1\n")
+        script.chmod(0o700)
+        environ = {"PATH": str(bindir) + os.pathsep + str(bindir_prlimit) + os.pathsep
+                   + os.environ["PATH"]}
+        with mock.patch.dict(os.environ, environ):
+            error = self.assert_refused("0" * 40, "не применил hard-лимит",
+                                        self.local_transport(self.tmp))
+        self.assertEqual(self.records(record), [])
+        self.assertNotIn(SECRET, str(error))
 
     # --- отказы и deadline fake git ---------------------------------------------
 

@@ -16,6 +16,13 @@ credential helpers, пользовательский и системный confi
 TLS проверяется, lazy fetch запрещён. Наружу отдаётся только классификация ошибки без сырого stderr
 (в нём бывают host/URL). Результат — commit/manifest/status без токена и URL.
 
+Полученное недоверенно, поэтому диск ограничен простым Linux-средством: приём идёт одним pack
+(`fetch.unpackLimit`/`transfer.unpackLimit` = 1: 0 этот Git не применяет и распаковывает объекты),
+каждый дочерний git запускается под `prlimit` с hard-лимитом файла 64 МиБ (RLIMIT_FSIZE
+наследуется всей группой, включая index-pack), а свой временный каталог ограничен soft-границами
+128 МиБ и 4096 файлов, которые опрашиваются во время работы git и перед снимком. Это граница R&D,
+не квота ФС: между опросами возможен overshoot, жёстко ограничен только отдельный файл.
+
 Реальная Gitea и TLS — отдельная живая приёмка: локальные тесты подменяют только слой сети
 (собственный локальный git origin) и fake git, поэтому не доказывают настоящую аутентификацию/TLS.
 """
@@ -70,6 +77,17 @@ WORKDIR_PREFIX = "neral-fetch-"
 MIRROR_NAME = "mirror.git"
 MIRROR_MODE = 0o700
 TEMPLATE_NAME = "git-template"
+# Границы недоверенного получения: hard RLIMIT_FSIZE каждого дочернего git и soft-границы
+# своего временного каталога. Production-значения фиксированы; меньшие — только внутренний API.
+HARD_FILE_LIMIT = 64 * 1024 * 1024
+WORKDIR_TOTAL_LIMIT = 128 * 1024 * 1024
+WORKDIR_FILE_LIMIT = 4096
+LIMIT_POLL_INTERVAL = 0.1
+PRLIMIT_NAME = "prlimit"
+FSIZE_CHECK_TIMEOUT = 10
+# Значения измерены на git 2.43: 0 сам Git не применяет (пак всё равно распаковывается), а при 1
+# любой непустой fetch остаётся одним pack-файлом: число объектов никогда не меньше лимита.
+PACK_UNPACK_LIMIT = 1
 GIT_TIMEOUT = 120
 READ_CHUNK = 64 * 1024
 MAX_STDOUT_BYTES = 4096
@@ -79,6 +97,9 @@ _AUTH_MARKERS = (b"authentication failed", b"could not read username", b"could n
                  b"invalid credentials", b"access denied", b"http 401", b"http 403",
                  b"the requested url returned error: 401", b"the requested url returned error: 403")
 _MISSING_MARKERS = (b"not our ref", b"couldn't find remote ref", b"unadvertised object")
+# index-pack обрывается и на hard-лимите файла (SIGXFSZ), и на настоящем повреждении pack.
+_PACK_MARKERS = (b"invalid index-pack output", b"died of signal 25", b"file size limit exceeded",
+                 b"file too large")
 _NETWORK_MARKERS = (b"could not resolve host", b"unable to access", b"connection refused",
                     b"connection timed out", b"operation timed out", b"ssl certificate",
                     b"certificate verify failed", b"proxy")
@@ -90,6 +111,43 @@ class FetchError(Exception):
 
 class _Timeout(Exception):
     """Истёк общий deadline дочернего git."""
+
+
+class _WorkdirLimit(Exception):
+    """Свой временный каталог вышел за soft-границы: получение останавливается и убирается."""
+
+
+def _positive_int(name, value):
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError("%s: ожидается положительное целое, найдено %r" % (name, value))
+    return value
+
+
+def _positive_float(name, value):
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not value > 0:
+        raise ValueError("%s: ожидается положительное число, найдено %r" % (name, value))
+    return float(value)
+
+
+class FetchLimits:
+    """Границы недоверенного получения (production-значения — константы модуля).
+
+    `hard_file_bytes` — жёсткий RLIMIT_FSIZE каждого дочернего git: он наследуется потомками
+    (index-pack, askpass) и не может быть поднят обратно. `total_bytes`/`max_files` — soft-границы
+    своего временного каталога: проверяются опросом во время работы subprocess и перед снимком.
+    Soft-границы не являются квотой файловой системы, между опросами возможен overshoot;
+    жёстко ограничен только отдельный файл.
+    """
+
+    def __init__(self, hard_file_bytes=HARD_FILE_LIMIT, total_bytes=WORKDIR_TOTAL_LIMIT,
+                 max_files=WORKDIR_FILE_LIMIT, poll_interval=LIMIT_POLL_INTERVAL):
+        self.hard_file_bytes = _positive_int("hard_file_bytes", hard_file_bytes)
+        self.total_bytes = _positive_int("total_bytes", total_bytes)
+        self.max_files = _positive_int("max_files", max_files)
+        self.poll_interval = _positive_float("poll_interval", poll_interval)
+
+
+DEFAULT_LIMITS = FetchLimits()
 
 
 class Transport:
@@ -250,7 +308,12 @@ def _init_command(mirror, template):
 
 
 def _fetch_command(mirror, transport, sha):
-    return _git_options(mirror) + ["fetch", "--no-tags", "--depth=1", transport.url, sha]
+    """Приём всегда одним pack: иначе Git распаковывает мелкий fetch в россыпь loose objects."""
+    return _git_options(mirror) + [
+        "-c", "fetch.unpackLimit=%d" % PACK_UNPACK_LIMIT,
+        "-c", "transfer.unpackLimit=%d" % PACK_UNPACK_LIMIT,
+        "fetch", "--no-tags", "--depth=1", transport.url, sha,
+    ]
 
 
 def _type_command(mirror, sha):
@@ -317,6 +380,64 @@ def _remaining(deadline):
     return left
 
 
+def _prlimit_path():
+    """Системный prlimit обязателен: без него hard-лимит файла не применяется и загрузка не идёт."""
+    path = shutil.which(PRLIMIT_NAME)
+    if not path:
+        raise FetchError("системный %s не найден: hard-лимит файла дочернего git не применить"
+                         % PRLIMIT_NAME)
+    return path
+
+
+def _limited_command(command, limits):
+    """git запускается под prlimit: RLIMIT_FSIZE наследуется всей группой, включая index-pack."""
+    return [_prlimit_path(), "--fsize=%d" % limits.hard_file_bytes, "--"] + list(command)
+
+
+def _fsize_limit_applied(text, limits):
+    """Вывод `prlimit --fsize` подтверждает, что soft и hard равны заданному лимиту."""
+    expected = "%d" % limits.hard_file_bytes
+    for line in text.splitlines():
+        fields = line.split()
+        if fields and fields[0] == "FSIZE":
+            return fields[-3:-1] == [expected, expected]
+    return False
+
+
+def _check_workdir_limits(workdir, limits):
+    """(байты, файлов) своего каталога или `_WorkdirLimit`.
+
+    Обход не открывает файлы и не следует symlink, поэтому спецфайл в каталоге проверку
+    не подвешивает; обычные файлы считаются по lstat-размеру. Гонка с удалением файла
+    (запись уже убрана) пропускается, а не превращается в отказ.
+    """
+    total = files = 0
+    stack = [workdir]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as scan:
+                entries = list(scan)
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                stack.append(entry.path)
+            elif stat.S_ISREG(info.st_mode):
+                files += 1
+                total += info.st_size
+                if files > limits.max_files:
+                    raise _WorkdirLimit("получение превысило soft-лимит числа файлов во временном "
+                                        "каталоге (%d)" % limits.max_files)
+                if total > limits.total_bytes:
+                    raise _WorkdirLimit("получение превысило soft-лимит объёма временного каталога "
+                                        "(%d МиБ)" % (limits.total_bytes // (1024 * 1024)))
+    return total, files
+
+
 def _kill_group(proc):
     """SIGKILL своей process group: git запускается лидером новой сессии, чужие не затрагиваются."""
     try:
@@ -348,19 +469,31 @@ def _terminate(proc):
     proc.wait()
 
 
-def _run_bounded(command, env, timeout):
-    """git в отдельной сессии с общим deadline: чтение pipe ограничено, зависание не держит процесс."""
+def _run_bounded(command, env, timeout, workdir, limits=None):
+    """git в отдельной сессии с общим deadline под hard-лимитом файла и опросом soft-границ.
+
+    Ожидание pipe никогда не дольше `poll_interval`, поэтому рост своего временного каталога
+    проверяется и при молчащем stdout, и при постоянном потоке stderr. Превышение границ
+    завершает всю свою process group и убирает своё так же, как timeout и ошибка.
+    """
+    limits = limits or DEFAULT_LIMITS
     deadline = time.monotonic() + timeout
-    proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, env=env, bufsize=0, start_new_session=True)
+    next_check = time.monotonic()
+    proc = subprocess.Popen(_limited_command(command, limits), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, bufsize=0,
+                            start_new_session=True)
     stdout_fd, stderr_fd = proc.stdout.fileno(), proc.stderr.fileno()
     out, tail = bytearray(), bytearray()
     open_fds = {stdout_fd, stderr_fd}
     try:
         while open_fds:
-            ready, _, _ = select.select(list(open_fds), [], [], _remaining(deadline))
-            if not ready:
-                raise _Timeout()
+            left = _remaining(deadline)
+            now = time.monotonic()
+            if now >= next_check:
+                _check_workdir_limits(workdir, limits)
+                next_check = now + limits.poll_interval
+            ready, _, _ = select.select(list(open_fds), [], [],
+                                        min(left, max(next_check - time.monotonic(), 0.0)))
             for ready_fd in ready:
                 chunk = os.read(ready_fd, READ_CHUNK)
                 if not chunk:
@@ -386,14 +519,37 @@ def _run_bounded(command, env, timeout):
     return returncode, bytes(out), bytes(tail)
 
 
-def _run_git(label, command, env, timeout):
+def _run_git(label, command, env, timeout, workdir, limits=None):
     """(код, stdout, хвост stderr); хвост нужен только для классификации, наружу не выводится."""
     try:
-        return _run_bounded(command, env, timeout)
+        return _run_bounded(command, env, timeout, workdir, limits)
     except _Timeout:
         raise FetchError("%s не завершился за %g с" % (label, timeout)) from None
+    except _WorkdirLimit as exc:
+        raise FetchError(str(exc)) from None
     except OSError as exc:
         raise FetchError("%s не запустился: %s" % (label, exc.strerror)) from None
+
+
+def _verify_hard_file_limit(env, workdir, limits):
+    """Проверить на месте, что prlimit реально применяет hard-лимит файла потомку.
+
+    Явный отказ лучше загрузки без границы: без применения лимита не запускается ни один git.
+    """
+    prlimit = _prlimit_path()
+    command = [prlimit, "--fsize=%d" % limits.hard_file_bytes, "--", prlimit, "--fsize"]
+    try:
+        returncode, out, _ = _run_bounded(command, env, FSIZE_CHECK_TIMEOUT, workdir, limits)
+    except _Timeout:
+        raise FetchError("проверка hard-лимита файла (prlimit) не завершилась за %g с"
+                         % FSIZE_CHECK_TIMEOUT) from None
+    except _WorkdirLimit as exc:
+        raise FetchError(str(exc)) from None
+    except OSError as exc:
+        raise FetchError("prlimit не запустился: %s" % exc.strerror) from None
+    if returncode != 0 or not _fsize_limit_applied(out.decode("utf-8", "replace"), limits):
+        raise FetchError("prlimit не применил hard-лимит файла %d байт: получение без границы "
+                         "размера файла не выполняется" % limits.hard_file_bytes)
 
 
 def _fetch_failure(tail, sha):
@@ -403,6 +559,9 @@ def _fetch_failure(tail, sha):
         return "git fetch: отказ доступа к repo задания (проверьте read-only пользователя и токен)"
     if any(marker in text for marker in _MISSING_MARKERS):
         return "git fetch: сервер не отдал точный объект %s" % sha
+    if any(marker in text for marker in _PACK_MARKERS):
+        return ("git fetch: полученный pack не принят (обрыв index-pack; возможное превышение "
+                "hard-лимита размера файла)")
     if any(marker in text for marker in _NETWORK_MARKERS):
         return "git fetch: сетевая ошибка или ошибка TLS к Gitea"
     return "git fetch завершился отказом"
@@ -441,25 +600,35 @@ def _validate_inputs(assignment_id, sha):
         raise FetchError("неверный sha: ожидается полный 40-hex commit SHA, не ветка/тег")
 
 
-def _fetch_and_snapshot(source, transport, assignment_id, sha, output_parent, workdir, timeout):
+def _fetch_and_snapshot(source, transport, assignment_id, sha, output_parent, workdir, timeout,
+                        limits=DEFAULT_LIMITS):
     template = os.path.join(workdir, TEMPLATE_NAME)
     os.mkdir(template, 0o700)
     mirror = _create_mirror(workdir)
     askpass = _write_askpass(os.path.join(workdir, ASKPASS_NAME))
     env = _git_env(source, transport, workdir, askpass)
-    returncode, _, _ = _run_git("git init", _init_command(mirror, template), env, timeout)
+    _verify_hard_file_limit(env, workdir, limits)
+    returncode, _, _ = _run_git("git init", _init_command(mirror, template), env, timeout, workdir,
+                                limits)
     if returncode != 0:
         raise FetchError("git init завершился с кодом %d" % returncode)
     _require_private_mirror(mirror)
-    returncode, _, tail = _run_git("git fetch", _fetch_command(mirror, transport, sha), env, timeout)
+    returncode, _, tail = _run_git("git fetch", _fetch_command(mirror, transport, sha), env,
+                                  timeout, workdir, limits)
     if returncode != 0:
         raise FetchError(_fetch_failure(tail, sha))
-    returncode, out, _ = _run_git("git cat-file", _type_command(mirror, sha), env, timeout)
+    returncode, out, _ = _run_git("git cat-file", _type_command(mirror, sha), env, timeout,
+                                 workdir, limits)
     if returncode != 0:
         raise FetchError("объект %s отсутствует в полученном mirror" % sha)
     kind = out.decode("ascii", "replace").strip()
     if kind != "commit":
         raise FetchError("объект %s не является commit (тип: %s)" % (sha, kind or "нет"))
+    # Soft-границы проверяются и перед снимком: после последнего опроса каталог мог вырасти.
+    try:
+        _check_workdir_limits(workdir, limits)
+    except _WorkdirLimit as exc:
+        raise FetchError(str(exc)) from None
     try:
         result = solution_snapshot.create_snapshot(mirror, assignment_id, sha, output_parent,
                                                    git_timeout=timeout)
@@ -476,9 +645,10 @@ def _fetch_and_snapshot(source, transport, assignment_id, sha, output_parent, wo
 
 
 def fetch_snapshot(source, assignment_id, sha, output_parent, transport=None,
-                   git_timeout=GIT_TIMEOUT):
+                   git_timeout=GIT_TIMEOUT, limits=None):
     """Получить точный commit задания и подготовить снимок; повтор того же SHA безопасен.
 
+    `limits` — границы недоверенного получения; production-вызов их не задаёт (DEFAULT_LIMITS).
     `transport` — только слой сети: production-вызов его не задаёт и всегда получает HTTPS к Gitea.
     Свой временный workdir удаляется в `finally`, поэтому очистка идёт и при KeyboardInterrupt, и
     при SIGTERM (через `main`), и при неожиданном исключении; отмена при этом не превращается в
@@ -487,12 +657,13 @@ def fetch_snapshot(source, assignment_id, sha, output_parent, transport=None,
     печатается предупреждение в stderr (тип исключения и код выхода не меняются).
     """
     _validate_inputs(assignment_id, sha)
+    limits = limits or DEFAULT_LIMITS
     transport = transport or _https_transport(source, assignment_id)
     workdir = tempfile.mkdtemp(prefix=WORKDIR_PREFIX)
     result = error = cleanup_error = None
     try:
         result = _fetch_and_snapshot(source, transport, assignment_id, sha, output_parent,
-                                     workdir, git_timeout)
+                                     workdir, git_timeout, limits)
     except FetchError as exc:
         error = exc
     except OSError as exc:
