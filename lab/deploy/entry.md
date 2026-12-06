@@ -104,6 +104,28 @@ ss -ltnp | grep -E ':(8443|18443)\b'    # 8443 — все интерфейсы, 
 нужен обновлённый адрес (живой refresh A3 — следующий блок) и повторная установка входа: туннель
 перечитывает `ssh_config` при перезапуске юнита.
 
+### Публичный URL Airflow (`base.env` ВМ задания)
+
+Внутри ВМ Airflow видит соединение Caddy как `http` и по умолчанию считает canonical URL
+`http://127.0.0.1:8080/airflow`. Выданный вход — `https://<entry_host>:<entry_port>/airflow`,
+поэтому публичный canonical URL задаётся штатной переменной runtime (`AIRFLOW_BASE_URL`, её уже читает
+`lab/runtime/compose.yml`) в private `state/base.env` ВМ задания и применяется обычной командой
+runtime — это нормальная настройка под выданный вход, а не ручное исправление после ошибки:
+
+~~~bash
+# на ВМ задания (runtime state принадлежит root платформы — см. lab/deploy/README.md)
+# entry_host/entry_port — те же, что в entry.json
+sudo sed -i '/^AIRFLOW_BASE_URL=/d' <runtime>/state/base.env
+printf 'AIRFLOW_BASE_URL=https://<entry_host>:<entry_port>/airflow\n' \
+  | sudo tee -a <runtime>/state/base.env >/dev/null
+sudo <runtime>/lab.sh start    # compose up -d пересоздаёт airflow-webserver/scheduler с новым env
+~~~
+
+Внутренние прогоны e2e на `127.0.0.1:8080` этот шаг не трогают: без переменной действует default
+compose (`http://127.0.0.1:8080/airflow`), а внешний HTTPS-сценарий использует свой `BASE_URL`.
+После изменения переменной проверяется `airflow config get-value webserver base_url` в контейнере
+webserver — это же проверяет healthcheck и `/airflow/health`.
+
 ## Живая приёмка (рецепт; в блоке 2c не выполнялся)
 
 Допуск на живой прогон (облако, TTL, бюджет) даёт ведущий отдельно. Сценарий — команды поверх
@@ -130,16 +152,19 @@ Caddy входа, туннель, TLS, браузер и CH вживую не з
    basic-auth); `SELECT count() FROM larch_valley.fact_sale` и список таблиц проверяются штатным
    способом из `lab/runtime/README.md` («Доступ к ClickHouse через прокси», пароль из state, только
    в заголовках). Кандидат делает то же в Play по инструкции страницы.
-6. **Airflow.** `https://<entry_host>:8443/airflow/` → форма входа Airflow, вход реквизитами кандидата.
-   Проверять именно `/airflow/`: на `/airflow/login` Airflow ВМ отвечает абсолютным `308`
+6. **Airflow.** Сначала — публичный URL из шага выше (`AIRFLOW_BASE_URL` в `base.env` ВМ задания,
+   `lab.sh start`). Затем `https://<entry_host>:8443/airflow/` → форма входа Airflow, вход реквизитами
+   кандидата. Проверять именно `/airflow/`: на `/airflow/login` Airflow ВМ отвечает абсолютным `308`
    (redirect trailing slash строит Werkzeug из схемы и Host запроса). Для этого в блоке 2c включён
    штатный ProxyFix Airflow (`AIRFLOW__WEBSERVER__ENABLE_PROXY_FIX=True`, хоп схемы один — значение в
    заголовке одно) и **оба** Caddy передают схему: вход — `X-Forwarded-Proto: https` в туннель, Caddy
    ВМ — тот же заголовок в Airflow для запросов от входа (Caddyfile, `@airflow_via_entry`); прямой
-   запрос на `127.0.0.1:8080` (e2e, отладка) остаётся http. Заголовки и флаг проверены локально
-   только текстом конфигурации: **живые редиректы и вход этим не доказаны** — проверяет браузер на
-   стенде (`Location` 308 обязан вести на тот же `https://<entry_host>:8443/airflow/…`). Если `Location`
-   останется `http://`, вход неисправен и это блокер приёмки, а не повод для обхода через другой URL.
+   запрос на `127.0.0.1:8080` (e2e, отладка) остаётся http. Поддержка этого ключа Airflow 2.9.3 и
+   значения ProxyFix локально **не проверены** (образа нет): здесь проверяется браузером и `curl` на
+   стенде — `Location` 308 обязан вести на тот же `https://<entry_host>:8443/airflow/…`. Если форма
+   не достигается или `Location` уводит на `http://`/чужой адрес, вход неисправен и это блокер
+   приёмки, а не повод для обхода через другой URL: снимается причина (заголовки/ProxyFix/base_url)
+   и проверка повторяется.
 7. **BI.** Одноразовая ВМ без привилегированных учётных данных, существующий chrome/CDP
    (`e2e/lib/chrome.py`): `https://<адрес>:8443/bi/` показывает нейтральный marker стартера.
 8. **Кандидат.** `git clone https://<gitea>/assignments/larch-01`, правка видимого marker в
@@ -176,7 +201,9 @@ Caddy входа, туннель, TLS, браузер и CH вживую не з
 ## Границы
 
 - Не проверено этим блоком вживую: Caddy входа в контейнере, SSH-туннель, самоподписанный TLS,
-  браузер, ClickHouse/Airflow/BI через вход — это шаг 4–9 живого прогона.
+  браузер, ClickHouse/Airflow/BI через вход — это шаг 4–9 живого прогона. Отдельно не проверены
+  поддержка `AIRFLOW__WEBSERVER__ENABLE_PROXY_FIX` в Airflow 2.9.3 и число forwarded-хопов
+  ProxyFix (x_proto=1 выбрано по числу значений заголовка, не по живому редиректу).
 - Локально проверяется `lab/scripts/test_install_entry.py`: рендер ssh/Caddy конфигурации на
   синтетическом private state (loopback-only forward, pin host key, отсутствие agent forwarding),
   порты из диапазона `8443–8452`, `entry_url` от публичного host `lab_ctl` (не от адреса ВМ задания),

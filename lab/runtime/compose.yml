@@ -69,10 +69,10 @@ x-airflow-env: &airflow-env
   AIRFLOW__WEBSERVER__BASE_URL: ${AIRFLOW_BASE_URL:-http://127.0.0.1:8080/airflow}
   # Схема за двойным прокси: внешний Caddy на lab_ctl терминирует TLS и присылает
   # X-Forwarded-Proto: https, Caddy ВМ повторяет его Airflow (Caddyfile, маршрут @airflow_via_entry).
-  # ProxyFix читает ОДНО значение схемы из этого заголовка (x_proto=1; у Airflow 2.9.3
-  # x_for/x_proto/x_host/x_port жёстко =1). Без него Airflow строит абсолютные 308 по схеме
-  # соединения (http) — и внешний HTTPS-вход в браузере уводит на http://. Живые редиректы/логин
-  # этим флагом не доказаны: проверяются браузером на стенде (lab/deploy/entry.md).
+  # ProxyFix читает ОДНО последнее значение схемы из этого заголовка (x_proto=1) — это обоснование
+  # одного хопа, а не проверенный факт: поддержка ключа и значения x_for/x_proto/x_host/x_port
+  # у Airflow 2.9.3 локально не проверялись (образа нет) — их подтверждает живой прогон
+  # (lab/deploy/entry.md). Без ProxyFix Airflow строит абсолютные 308 по схеме соединения (http).
   AIRFLOW__WEBSERVER__ENABLE_PROXY_FIX: "True"
 
 x-solution-env: &solution-env
