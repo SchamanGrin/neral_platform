@@ -9,7 +9,9 @@ smudge, hooks и фильтров — читаются только объект
 Конфигурация процесса — env и защищённые файлы (`GITEA_URL`, `GITEA_CA_FILE`, `GITEA_DEPLOY_USER`,
 `GITEA_DEPLOY_TOKEN_FILE`). Токен не является аргументом CLI и не попадает в URL, argv, временные
 файлы и вывод: пароль читает одноразовый askpass-скрипт из файла 0600 нашего uid; сам скрипт и mirror
-удаляются и при успехе, и при отказе. Git запускается с чистым окружением: не наследует `GIT_*`,
+удаляются и при успехе, и при отказе, и при прерывании (`finally`). Git запускается в отдельной
+сессии, поэтому timeout/ошибка/отмена завершают всю свою process group, а не только лидера.
+Git запускается с чистым окружением: не наследует `GIT_*`,
 credential helpers, пользовательский и системный config; разрешён только https, redirects выключены,
 TLS проверяется, lazy fetch запрещён. Наружу отдаётся только классификация ошибки без сырого stderr
 (в нём бывают host/URL). Результат — commit/manifest/status без токена и URL.
@@ -25,6 +27,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -65,6 +68,7 @@ TOKEN_FILE_MODE = 0o600
 TOKEN_MAX_BYTES = 4096
 WORKDIR_PREFIX = "neral-fetch-"
 MIRROR_NAME = "mirror.git"
+MIRROR_MODE = 0o700
 TEMPLATE_NAME = "git-template"
 GIT_TIMEOUT = 120
 READ_CHUNK = 64 * 1024
@@ -276,6 +280,21 @@ def _git_env(source, transport, home, askpass):
     return env
 
 
+def _create_mirror(workdir):
+    """Собственный bare mirror: каталог 0700 создаётся сам, права не зависят от umask процесса."""
+    mirror = os.path.join(workdir, MIRROR_NAME)
+    os.mkdir(mirror, MIRROR_MODE)
+    return mirror
+
+
+def _require_private_mirror(mirror):
+    """Права mirror проверяются, а не предполагаются: umask пользователя их не понижает."""
+    mode = stat.S_IMODE(os.lstat(mirror).st_mode)
+    if mode != MIRROR_MODE:
+        raise FetchError("mirror загрузки должен иметь права %04o, найдено %04o"
+                         % (MIRROR_MODE, mode))
+
+
 def _write_askpass(path):
     """Одноразовый askpass нашего uid: 0700, без symlink, токен читает из защищённого файла."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
@@ -298,24 +317,42 @@ def _remaining(deadline):
     return left
 
 
-def _terminate(proc):
-    """Гарантированное завершение и сбор дочернего процесса, в том числе после ошибки."""
-    if proc.poll() is None:
-        proc.kill()
+def _kill_group(proc):
+    """SIGKILL своей process group: git запускается лидером новой сессии, чужие не затрагиваются."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    except OSError:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def _close_streams(proc):
     for stream in (proc.stdin, proc.stdout, proc.stderr):
         if stream is not None:
             try:
                 stream.close()
             except OSError:
                 pass
+
+
+def _terminate(proc):
+    """Гарантированное завершение всей своей группы и сбор процесса, в том числе после ошибки.
+
+    Лидер мог уже выйти, но его потомки (git-remote-https, index-pack, askpass) держат pipe и
+    продолжают работу: группа добивается до сбора лидера, пока его pid ещё не переиспользован.
+    """
+    _kill_group(proc)
+    _close_streams(proc)
     proc.wait()
 
 
 def _run_bounded(command, env, timeout):
-    """git с общим deadline: чтение pipe ограничено, зависание не держит доверенный процесс."""
+    """git в отдельной сессии с общим deadline: чтение pipe ограничено, зависание не держит процесс."""
     deadline = time.monotonic() + timeout
     proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, env=env, bufsize=0)
+                            stderr=subprocess.PIPE, env=env, bufsize=0, start_new_session=True)
     stdout_fd, stderr_fd = proc.stdout.fileno(), proc.stderr.fileno()
     out, tail = bytearray(), bytearray()
     open_fds = {stdout_fd, stderr_fd}
@@ -340,8 +377,12 @@ def _run_bounded(command, env, timeout):
             returncode = proc.wait(timeout=_remaining(deadline))
         except subprocess.TimeoutExpired:
             raise _Timeout() from None
-    finally:
+    except BaseException:
+        # Timeout, ошибка чтения или отмена: убрать всю свою группу, а не только лидера.
         _terminate(proc)
+        raise
+    finally:
+        _close_streams(proc)
     return returncode, bytes(out), bytes(tail)
 
 
@@ -388,14 +429,15 @@ def _validate_inputs(assignment_id, sha):
 
 
 def _fetch_and_snapshot(source, transport, assignment_id, sha, output_parent, workdir, timeout):
-    mirror = os.path.join(workdir, MIRROR_NAME)
     template = os.path.join(workdir, TEMPLATE_NAME)
     os.mkdir(template, 0o700)
+    mirror = _create_mirror(workdir)
     askpass = _write_askpass(os.path.join(workdir, ASKPASS_NAME))
     env = _git_env(source, transport, workdir, askpass)
     returncode, _, _ = _run_git("git init", _init_command(mirror, template), env, timeout)
     if returncode != 0:
         raise FetchError("git init завершился с кодом %d" % returncode)
+    _require_private_mirror(mirror)
     returncode, _, tail = _run_git("git fetch", _fetch_command(mirror, transport, sha), env, timeout)
     if returncode != 0:
         raise FetchError(_fetch_failure(tail, sha))
@@ -425,11 +467,14 @@ def fetch_snapshot(source, assignment_id, sha, output_parent, transport=None,
     """Получить точный commit задания и подготовить снимок; повтор того же SHA безопасен.
 
     `transport` — только слой сети: production-вызов его не задаёт и всегда получает HTTPS к Gitea.
+    Свой временный workdir удаляется в `finally`, поэтому очистка идёт и при KeyboardInterrupt, и
+    при SIGTERM (через `main`), и при неожиданном исключении; отмена при этом не превращается в
+    FetchError, а ошибка очистки не подменяет исходное исключение.
     """
     _validate_inputs(assignment_id, sha)
     transport = transport or _https_transport(source, assignment_id)
     workdir = tempfile.mkdtemp(prefix=WORKDIR_PREFIX)
-    error = None
+    result = error = cleanup_error = None
     try:
         result = _fetch_and_snapshot(source, transport, assignment_id, sha, output_parent,
                                      workdir, git_timeout)
@@ -438,7 +483,8 @@ def fetch_snapshot(source, assignment_id, sha, output_parent, transport=None,
     except OSError as exc:
         error = FetchError("сбой временного каталога загрузки: %s"
                            % (exc.strerror or exc.__class__.__name__))
-    cleanup_error = _remove_workdir(workdir)
+    finally:
+        cleanup_error = _remove_workdir(workdir)
     if error is not None:
         if cleanup_error:
             raise FetchError("%s; %s" % (error, cleanup_error)) from None
@@ -446,6 +492,11 @@ def fetch_snapshot(source, assignment_id, sha, output_parent, transport=None,
     if cleanup_error:
         raise FetchError("%s; снимок подготовлен: %s" % (cleanup_error, result["destination"]))
     return result
+
+
+def _sigterm_to_exit(signum, _frame):
+    """SIGTERM → SystemExit: `finally`-очистка workdir выполняется штатно, код выхода 128+15."""
+    raise SystemExit(128 + signum)
 
 
 def main(argv=None):
@@ -460,7 +511,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         source = GiteaSource.from_env()
-        result = fetch_snapshot(source, args.assignment_id, args.sha, args.output_parent)
+        previous = signal.signal(signal.SIGTERM, _sigterm_to_exit)
+        try:
+            result = fetch_snapshot(source, args.assignment_id, args.sha, args.output_parent)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
     except FetchError as exc:
         print("отказ: %s" % exc, file=sys.stderr)
         return 2

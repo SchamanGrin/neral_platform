@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -48,6 +49,8 @@ import time
 
 MODE = %(mode)r
 RECORD = %(record)r
+MARKER = %(marker)r
+PIDS = %(pids)r
 args = sys.argv[1:]
 with open(RECORD, "a", encoding="utf-8") as handle:
     handle.write(json.dumps({"argv": args, "env": dict(os.environ)}, sort_keys=True) + "\\n")
@@ -60,6 +63,14 @@ if "fetch" in args:
         for _ in range(8):
             os.write(2, b"e" * 65536)
         time.sleep(30)
+    if MODE == "orphan":
+        # Инертный потомок в той же process group держит pipe после выхода лидера.
+        code = ("__import__('time').sleep(1.2); "
+                "__import__('pathlib').Path(" + repr(MARKER) + ").write_text('late')")
+        child = __import__("subprocess").Popen([sys.executable, "-c", code])
+        with open(PIDS, "w", encoding="utf-8") as handle:
+            handle.write(str(child.pid))
+        sys.exit(0)
     if MODE == "auth":
         sys.stderr.write("fatal: Authentication failed for 'https://gitea.example/assignments/x.git/' "
                          "token=%(secret)s\\n")
@@ -72,6 +83,34 @@ if "cat-file" in args:
     sys.stdout.write("commit\\n")
     sys.exit(0)
 sys.exit(4)
+'''
+
+
+SIGTERM_STAND_IN = '''import os
+import sys
+import time
+
+sys.path.insert(0, %(script_dir)r)
+import fetch_solution
+
+FIXED = %(workdir)r
+os.mkdir(FIXED, 0o700)
+
+
+def stand_in_mkdtemp(prefix=None):
+    return FIXED
+
+
+def blocked_fetch(*args, **kwargs):
+    sys.stdout.write("ready\\n")
+    sys.stdout.flush()
+    time.sleep(30)
+
+
+fetch_solution.tempfile.mkdtemp = stand_in_mkdtemp
+fetch_solution._fetch_and_snapshot = blocked_fetch
+sys.exit(fetch_solution.main(["--assignment-id", "retail-demo", "--sha", "0" * 40,
+                              "--output-parent", %(parent)r]))
 '''
 
 
@@ -166,10 +205,25 @@ class FetchTestCase(unittest.TestCase):
         bindir = self.tmp / ("fake-bin-" + mode)
         bindir.mkdir(mode=0o700)
         record = self.tmp / ("fake-record-" + mode)
+        marker = self.tmp / ("fake-marker-" + mode)
+        pids = self.tmp / ("fake-pids-" + mode)
         script = bindir / "git"
-        script.write_text(FAKE_GIT % {"mode": mode, "record": str(record), "secret": SECRET})
+        script.write_text(FAKE_GIT % {"mode": mode, "record": str(record), "secret": SECRET,
+                                      "marker": str(marker), "pids": str(pids)})
         script.chmod(0o700)
+        self.addCleanup(self._kill_path_child, pids)
         return bindir, record
+
+    def _kill_path_child(self, pids):
+        """Страховка теста: потомок fake git не должен пережить прогон."""
+        try:
+            pid = int(Path(pids).read_text())
+        except (OSError, ValueError):
+            return
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
 
     def fake_env(self, bindir):
         return mock.patch.dict(os.environ, {"PATH": str(bindir) + os.pathsep + os.environ["PATH"]})
@@ -375,6 +429,45 @@ class FetchTestCase(unittest.TestCase):
                                   capture_output=True, env=env)
         self.assertEqual((password.returncode, password.stdout), (0, SECRET.encode()))
 
+    def test_workdir_is_removed_on_unexpected_exception_and_interrupt(self):
+        """Очистка своего workdir не зависит от типа исключения и не скрывает отмену."""
+        for exc_type in (TypeError, KeyboardInterrupt):
+            with self.subTest(exc=exc_type.__name__):
+                def boom(*args, **kwargs):
+                    raise exc_type("inert")
+
+                with mock.patch.object(fetch_solution, "_fetch_and_snapshot", boom):
+                    with self.assertRaises(exc_type):
+                        self.fetch("0" * 40, self.local_transport(self.tmp))
+                self.assert_workdirs_cleaned()
+
+    def test_mirror_directory_is_0700_under_umask_022(self):
+        """mirror создаётся 0700 сам и проверяется после init: umask пользователя его не раскрывает."""
+        repo = Repo(self.tmp / "src")
+        repo.write("dbt/models/m.sql", "select 1\n")
+        sha = repo.commit()
+        transport = self.local_transport(self.origin(repo))
+        modes = {}
+        original = fetch_solution._run_git
+
+        def spy(label, command, env, timeout):
+            try:
+                return original(label, command, env, timeout)
+            finally:
+                mirror = command[command.index("-C") + 1] if "-C" in command else command[-1]
+                if os.path.isdir(mirror):
+                    modes[label] = stat.S_IMODE(os.lstat(mirror).st_mode)
+
+        previous = os.umask(0o022)
+        try:
+            with mock.patch.object(fetch_solution, "_run_git", spy):
+                result = self.fetch(sha, transport)
+        finally:
+            os.umask(previous)
+        self.assertEqual(result["status"], "published")
+        self.assertEqual(modes, {"git init": 0o700, "git fetch": 0o700, "git cat-file": 0o700})
+        self.assert_workdirs_cleaned()
+
     # --- настоящее получение с локальным origin ---------------------------------
 
     def test_fetches_exact_old_sha_and_materializes_snapshot(self):
@@ -477,6 +570,22 @@ class FetchTestCase(unittest.TestCase):
                                 timeout=0.5)
             self.assertLess(time.monotonic() - started, 10)
 
+    def test_timeout_terminates_whole_process_group(self):
+        """Лидер fake git уже вышел, его потомок держит pipe и пишет marker позже deadline."""
+        bindir, _ = self.fake_git("orphan")
+        marker = self.tmp / "fake-marker-orphan"
+        pids = self.tmp / "fake-pids-orphan"
+        with self.fake_env(bindir):
+            started = time.monotonic()
+            self.assert_refused("0" * 40, "не завершился за", self.local_transport(self.tmp),
+                                timeout=0.3)
+            self.assertLess(time.monotonic() - started, 10)
+        child = int(pids.read_text())
+        time.sleep(1.5)  # marker был бы записан через 1.2 с, если бы потомок выжил
+        self.assertFalse(marker.exists(), "потомок git пережил timeout и дописал marker")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
+
     def test_auth_failure_is_classified_without_raw_stderr(self):
         bindir, _ = self.fake_git("auth")
         with self.fake_env(bindir):
@@ -530,6 +639,30 @@ class FetchTestCase(unittest.TestCase):
         self.assertEqual((Path(result["destination"]) / "bi/api/main.py").read_text(),
                          "app = None\n")
         self.assert_workdirs_cleaned()
+
+    def test_cli_sigterm_cleans_workdir(self):
+        """SIGTERM в CLI — штатная отмена: workdir удаляется, код выхода 128+15."""
+        workdir = self.tmp / "sigterm-workdir"
+        script = self.tmp / "sigterm-stand-in.py"
+        script.write_text(SIGTERM_STAND_IN % {
+            "script_dir": str(Path(fetch_solution.__file__).parent), "workdir": str(workdir),
+            "parent": str(self.parent)})
+        environ = dict(os.environ, **{fetch_solution.ENV_GITEA_URL: "https://gitea.example.test",
+                                      fetch_solution.ENV_DEPLOY_USER: "lab-deploy",
+                                      fetch_solution.ENV_TOKEN_FILE: str(self.token)})
+        proc = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=environ)
+        self.addCleanup(self._reap_process, proc)
+        self.assertEqual(proc.stdout.readline(), b"ready\n")
+        proc.send_signal(signal.SIGTERM)
+        _out, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 128 + signal.SIGTERM, err)
+        self.assertFalse(workdir.exists(), "временный каталог должен быть удалён при SIGTERM")
+
+    def _reap_process(self, proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate()
 
     def test_cli_refuses_branch_and_reports_code_2(self):
         with self.cli_env():
