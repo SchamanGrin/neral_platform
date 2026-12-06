@@ -1,0 +1,556 @@
+"""Локальные тесты получения точного commit задания из Gitea (stdlib unittest, временный git).
+
+Сеть не используется: production-слой сети подменяется либо собственным локальным git origin
+(`file://`), либо инертным fake git, который ничего не исполняет и обращается только к temp-файлам.
+Содержимое фикстур инертное; код кандидата не исполняется. Настоящие Gitea/TLS/токены этими
+тестами не проверяются.
+"""
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, __file__.rsplit("/", 1)[0])
+import fetch_solution  # noqa: E402
+
+ASSIGNMENT = "retail-demo"
+SECRET = "synthetic-token-123"
+GIT_ENV = {
+    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+    "HOME": tempfile.gettempdir(),
+    "LC_ALL": "C",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_AUTHOR_NAME": "fetch-test",
+    "GIT_AUTHOR_EMAIL": "fetch@example.test",
+    "GIT_COMMITTER_NAME": "fetch-test",
+    "GIT_COMMITTER_EMAIL": "fetch@example.test",
+    "GIT_AUTHOR_DATE": "2024-01-01T00:00:00+0000",
+    "GIT_COMMITTER_DATE": "2024-01-01T00:00:00+0000",
+}
+FAKE_GIT = '''#!/usr/bin/env python3
+"""Инертный fake git: пишет argv/env в temp-файл и воспроизводит отказы; к git не обращается."""
+import json
+import os
+import sys
+import time
+
+MODE = %(mode)r
+RECORD = %(record)r
+args = sys.argv[1:]
+with open(RECORD, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({"argv": args, "env": dict(os.environ)}, sort_keys=True) + "\\n")
+if "init" in args:
+    sys.exit(0)
+if "fetch" in args:
+    if MODE == "hang":
+        time.sleep(30)
+    if MODE == "flood":
+        for _ in range(8):
+            os.write(2, b"e" * 65536)
+        time.sleep(30)
+    if MODE == "auth":
+        sys.stderr.write("fatal: Authentication failed for 'https://gitea.example/assignments/x.git/' "
+                         "token=%(secret)s\\n")
+        sys.exit(128)
+    if MODE == "weird":
+        sys.stderr.write("fatal: something weird at https://gitea.example/secret\\n")
+        sys.exit(128)
+    sys.exit(0)
+if "cat-file" in args:
+    sys.stdout.write("commit\\n")
+    sys.exit(0)
+sys.exit(4)
+'''
+
+
+def git(root, *args, input=None):
+    proc = subprocess.run(["git", "-C", str(root)] + list(args), input=input,
+                          capture_output=True, env=GIT_ENV)
+    if proc.returncode != 0:
+        raise AssertionError("git %s: %s" % (args[0], proc.stderr.decode("utf-8", "replace")))
+    return proc.stdout
+
+
+def git_text(root, *args, input=None):
+    return git(root, *args, input=input).decode("ascii").strip()
+
+
+class Repo:
+    """Временный репозиторий с инертным содержимым; коммиты только через git."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        subprocess.run(["git", "init", "-q", "--initial-branch=main", str(self.path)],
+                       capture_output=True, env=GIT_ENV, check=True)
+
+    def write(self, rel, data):
+        target = self.path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
+        return target
+
+    def commit(self, message="commit"):
+        git(self.path, "add", "-A", "--", ".")
+        git(self.path, "commit", "-q", "--allow-empty", "-m", message)
+        return self.head()
+
+    def head(self):
+        return git_text(self.path, "rev-parse", "HEAD")
+
+
+class FetchTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="fetch-test-"))
+        os.chmod(self.tmp, 0o700)
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.parent = self.tmp / "out"
+        self.parent.mkdir(mode=0o700)
+        self.token = self.write_token()
+        self.workdirs = self._workdirs()
+
+    # --- фикстуры ---------------------------------------------------------------
+
+    def _workdirs(self):
+        return set(str(path) for path in
+                   Path(tempfile.gettempdir()).glob(fetch_solution.WORKDIR_PREFIX + "*"))
+
+    def assert_workdirs_cleaned(self):
+        self.assertEqual(self._workdirs() - self.workdirs, set(),
+                         "временный каталог загрузки должен быть удалён")
+
+    def write_token(self, name="token", data=(SECRET + "\n").encode("ascii"), mode=0o600):
+        path = self.tmp / name
+        path.write_bytes(data)
+        os.chmod(path, mode)
+        return path
+
+    def source(self, token_file=None, ca_file=None, base_url="https://gitea.example.test",
+               user="lab-deploy"):
+        return fetch_solution.GiteaSource(base_url, user, str(token_file or self.token),
+                                          ca_file=ca_file)
+
+    def local_transport(self, origin):
+        return fetch_solution.Transport("file://" + str(origin), "file")
+
+    def origin(self, repo):
+        path = self.tmp / ("origin-%d.git" % len(list(self.tmp.glob("origin-*.git"))))
+        git(self.tmp, "clone", "-q", "--bare", str(repo.path), str(path))
+        return path
+
+    def fetch(self, sha, transport, source=None, timeout=60, assignment=ASSIGNMENT):
+        return fetch_solution.fetch_snapshot(source or self.source(), assignment, sha,
+                                             str(self.parent), transport=transport,
+                                             git_timeout=timeout)
+
+    def assert_refused(self, sha, pattern, transport, source=None, timeout=60):
+        with self.assertRaises(fetch_solution.FetchError) as caught:
+            self.fetch(sha, transport, source=source, timeout=timeout)
+        self.assertIn(pattern, str(caught.exception))
+        self.assert_workdirs_cleaned()
+        return caught.exception
+
+    def fake_git(self, mode):
+        """PATH с инертным fake git: записывает argv/env в temp-файл."""
+        bindir = self.tmp / ("fake-bin-" + mode)
+        bindir.mkdir(mode=0o700)
+        record = self.tmp / ("fake-record-" + mode)
+        script = bindir / "git"
+        script.write_text(FAKE_GIT % {"mode": mode, "record": str(record), "secret": SECRET})
+        script.chmod(0o700)
+        return bindir, record
+
+    def fake_env(self, bindir):
+        return mock.patch.dict(os.environ, {"PATH": str(bindir) + os.pathsep + os.environ["PATH"]})
+
+    def records(self, record):
+        if not record.exists():
+            return []
+        return [json.loads(line) for line in record.read_text().splitlines() if line]
+
+    # --- конфигурация и проверка входа ------------------------------------------
+
+    def test_base_url_is_bare_https_without_ambiguity(self):
+        good = {
+            "https://gitea.example": "https://gitea.example",
+            "https://gitea.example:8443/": "https://gitea.example:8443",
+            "https://GITEA.example": "https://gitea.example",
+            "https://[::1]:8443": "https://[::1]:8443",
+        }
+        for url, expected in good.items():
+            with self.subTest(url=url):
+                self.assertEqual(fetch_solution._validate_base_url(url), expected)
+        bad = [
+            "", "http://gitea.example", "https://gitea.example/assignments",
+            "https://user:pw@gitea.example", "https://gitea.example?x=1",
+            "https://gitea.example#frag", "https://gitea.example:0", "https://gitea.example:70000",
+            "https://gitea_account.example", "https://gitea.example.", "https://",
+            "https://gitea.example /", "https://gitea.example\n",
+        ]
+        for url in bad:
+            with self.subTest(url=url):
+                with self.assertRaises(fetch_solution.FetchError):
+                    fetch_solution._validate_base_url(url)
+
+    def test_config_from_env_requires_url_user_and_token_path(self):
+        base = {fetch_solution.ENV_GITEA_URL: "https://gitea.example",
+                fetch_solution.ENV_DEPLOY_USER: "lab-deploy",
+                fetch_solution.ENV_TOKEN_FILE: str(self.token)}
+        source = fetch_solution.GiteaSource.from_env(base)
+        self.assertEqual(source.base_url, "https://gitea.example")
+        self.assertEqual(source.user, "lab-deploy")
+        self.assertEqual(source.token_file, str(self.token))
+        self.assertIsNone(source.ca_file)
+        for missing in (fetch_solution.ENV_GITEA_URL, fetch_solution.ENV_DEPLOY_USER,
+                        fetch_solution.ENV_TOKEN_FILE):
+            with self.subTest(missing=missing):
+                environ = dict(base)
+                environ.pop(missing)
+                with self.assertRaises(fetch_solution.FetchError) as caught:
+                    fetch_solution.GiteaSource.from_env(environ)
+                self.assertIn(missing, str(caught.exception))
+        with self.assertRaises(fetch_solution.FetchError):
+            fetch_solution.GiteaSource.from_env({fetch_solution.ENV_GITEA_URL: "https://gitea.example",
+                                                fetch_solution.ENV_DEPLOY_USER: "bad user",
+                                                fetch_solution.ENV_TOKEN_FILE: str(self.token)})
+
+    def test_token_file_must_be_private_regular_file(self):
+        cases = {
+            "mode-0644": (self.write_token("t644", mode=0o644), "права 0600"),
+            "mode-0640": (self.write_token("t640", mode=0o640), "права 0600"),
+            "mode-0700": (self.write_token("t700", mode=0o700), "права 0600"),
+            "empty": (self.write_token("tempty", data=b""), "пуст"),
+            "two-lines": (self.write_token("tlines", data=b"a\nb\n"), "одну строку"),
+            "space": (self.write_token("tspace", data=b"a b\n"), "одну строку"),
+            "missing": (self.tmp / "no-token", "не найден"),
+        }
+        for name, (path, pattern) in cases.items():
+            with self.subTest(name=name):
+                with self.assertRaises(fetch_solution.FetchError) as caught:
+                    fetch_solution.GiteaSource("https://gitea.example", "lab-deploy", str(path))
+                self.assertIn(pattern, str(caught.exception))
+
+        link = self.tmp / "token-symlink"
+        os.symlink(str(self.token), link)
+        with self.assertRaises(fetch_solution.FetchError) as caught:
+            fetch_solution.GiteaSource("https://gitea.example", "lab-deploy", str(link))
+        self.assertIn("symlink", str(caught.exception))
+
+        directory = self.tmp / "token-dir"
+        directory.mkdir(mode=0o700)
+        with self.assertRaises(fetch_solution.FetchError):
+            fetch_solution.GiteaSource("https://gitea.example", "lab-deploy", str(directory))
+
+        with mock.patch.object(os, "geteuid", return_value=os.geteuid() + 1):
+            with self.assertRaises(fetch_solution.FetchError) as caught:
+                fetch_solution.GiteaSource("https://gitea.example", "lab-deploy", str(self.token))
+            self.assertIn("другому пользователю", str(caught.exception))
+
+    def test_ca_file_is_optional_and_must_exist(self):
+        ca = self.tmp / "ca.pem"
+        ca.write_text("inert\n")
+        source = self.source(ca_file=str(ca))
+        self.assertEqual(source.ca_file, os.path.realpath(str(ca)))
+        with self.assertRaises(fetch_solution.FetchError):
+            self.source(ca_file=str(self.tmp / "absent.pem"))
+
+    def test_branch_or_short_sha_is_refused_before_any_git(self):
+        bindir, record = self.fake_git("happy")
+        with self.fake_env(bindir):
+            for sha in ("main", "HEAD", "v1", "0" * 39, "0" * 41, "A" * 40, "", "0" * 40 + "\n"):
+                with self.subTest(sha=sha):
+                    with self.assertRaises(fetch_solution.FetchError) as caught:
+                        self.fetch(sha, self.local_transport(self.tmp))
+                    self.assertIn("sha", str(caught.exception))
+        self.assertEqual(self.records(record), [])
+        self.assertFalse((self.parent / ASSIGNMENT).exists())
+
+    # --- production-слой сети и окружение git -----------------------------------
+
+    def test_production_transport_is_https_for_validated_assignment(self):
+        transport = fetch_solution._https_transport(self.source(), "retail-demo")
+        self.assertEqual(transport.url, "https://gitea.example.test/assignments/retail-demo.git")
+        self.assertEqual(transport.allowed_protocols, "https")
+        self.assertNotIn("@", transport.url)
+        for url in ("ssh://gitea.example/assignments/x.git", "file:///tmp/x.git",
+                    "ext::sh -c evil", ""):
+            with self.subTest(url=url):
+                with self.assertRaises(fetch_solution.FetchError):
+                    fetch_solution.Transport(url, "https")
+        for assignment in ("../evil", "a/b", "retail demo", ""):
+            with self.subTest(assignment=assignment):
+                with self.assertRaises(fetch_solution.FetchError):
+                    fetch_solution._validate_inputs(assignment, "0" * 40)
+
+    def test_git_command_and_environment_are_restricted(self):
+        ca = self.tmp / "ca.pem"
+        ca.write_text("inert\n")
+        source = self.source(ca_file=str(ca))
+        transport = fetch_solution._https_transport(source, ASSIGNMENT)
+        workdir = self.tmp / "work"
+        workdir.mkdir(mode=0o700)
+        env = fetch_solution._git_env(source, transport, str(workdir), str(workdir / "askpass.sh"))
+        command = fetch_solution._fetch_command(str(workdir / "mirror.git"), transport, "0" * 40)
+
+        self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "https")
+        self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(env["GIT_NO_LAZY_FETCH"], "1")
+        self.assertEqual(env["GIT_NO_REPLACE_OBJECTS"], "1")
+        self.assertEqual(env["HOME"], str(workdir))
+        self.assertEqual(env["GIT_CONFIG_GLOBAL"], str(workdir / "gitconfig-absent"))
+        self.assertEqual(env["GIT_SSL_CAINFO"], os.path.realpath(str(ca)))
+        self.assertEqual(env[fetch_solution.ASKPASS_TOKEN_ENV], str(self.token))
+        self.assertNotIn(SECRET, json.dumps(env))
+        for option in ("credential.helper=", "http.followRedirects=false", "http.sslVerify=true",
+                       "fetch.recurseSubmodules=false"):
+            self.assertIn(option, command)
+        self.assertNotIn("http.sslVerify=false", command)
+        self.assertIn("--no-tags", command)
+        self.assertIn("--depth=1", command)
+        self.assertEqual(command[-2:], [transport.url, "0" * 40])
+        self.assertNotIn(SECRET, json.dumps(command))
+        self.assertNotIn(SECRET, json.dumps(fetch_solution._type_command("/m", "0" * 40)))
+
+    def test_inherited_git_settings_and_credential_helper_are_not_used(self):
+        bindir, record = self.fake_git("happy")
+        source = self.source()
+        transport = fetch_solution._https_transport(source, ASSIGNMENT)
+        workdir = self.tmp / "work"
+        workdir.mkdir(mode=0o700)
+        askpass = fetch_solution._write_askpass(str(workdir / "askpass.sh"))
+        self.assertEqual(stat.S_IMODE(os.lstat(askpass).st_mode), 0o700)
+        env = fetch_solution._git_env(source, transport, str(workdir), askpass)
+        inherited = {
+            "GIT_DIR": "/tmp/evil", "GIT_ASKPASS": "/tmp/evil-askpass",
+            "GIT_CONFIG_GLOBAL": "/tmp/evil-config", "GIT_CONFIG_SYSTEM": "/tmp/evil-system",
+            "GIT_SSL_NO_VERIFY": "1", "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": "store --evil",
+            "GIT_SSH_COMMAND": "/tmp/evil-ssh", "GIT_ALLOW_PROTOCOL": "ext",
+        }
+        with self.fake_env(bindir), mock.patch.dict(os.environ, inherited):
+            command = fetch_solution._fetch_command(str(workdir / "mirror.git"), transport,
+                                                    "0" * 40)
+            fetch_solution._run_git("git fetch", command, env, 10)
+        entries = self.records(record)
+        self.assertEqual(len(entries), 1)
+        recorded = entries[0]
+        child_env = recorded["env"]
+        for name, value in inherited.items():
+            with self.subTest(name=name):
+                self.assertNotEqual(child_env.get(name), value)
+        self.assertEqual(child_env["GIT_ASKPASS"], askpass)
+        self.assertEqual(child_env["GIT_ALLOW_PROTOCOL"], "https")
+        self.assertEqual(child_env[fetch_solution.ASKPASS_TOKEN_ENV], str(self.token))
+        self.assertNotIn(SECRET, json.dumps(child_env))
+        self.assertNotIn(SECRET, json.dumps(recorded["argv"]))
+        self.assertIn("credential.helper=", recorded["argv"])
+
+    def test_askpass_script_reads_protected_file_and_has_no_secret(self):
+        workdir = self.tmp / "work"
+        workdir.mkdir(mode=0o700)
+        askpass = Path(fetch_solution._write_askpass(str(workdir / "askpass.sh")))
+        text = askpass.read_text()
+        self.assertNotIn(SECRET, text)
+        self.assertIn(fetch_solution.ASKPASS_TOKEN_ENV, text)
+        self.assertIn(fetch_solution.ASKPASS_USER_ENV, text)
+        self.assertEqual(stat.S_IMODE(askpass.stat().st_mode), 0o700)
+        source = self.source()
+        env = fetch_solution._git_env(source, fetch_solution._https_transport(source, ASSIGNMENT),
+                                      str(workdir), str(askpass))
+        user = subprocess.run(["/bin/sh", str(askpass), "Username for 'https://gitea.example': "],
+                              capture_output=True, env=env)
+        self.assertEqual((user.returncode, user.stdout), (0, b"lab-deploy"))
+        password = subprocess.run(["/bin/sh", str(askpass), "Password for 'https://lab-deploy@host': "],
+                                  capture_output=True, env=env)
+        self.assertEqual((password.returncode, password.stdout), (0, SECRET.encode()))
+
+    # --- настоящее получение с локальным origin ---------------------------------
+
+    def test_fetches_exact_old_sha_and_materializes_snapshot(self):
+        repo = Repo(self.tmp / "src")
+        repo.write("README.md", "readme\n")
+        repo.write("docker-compose.yml", "services: {}\n")
+        repo.write("airflow/dags/dag.py", "print('old')\n")
+        repo.write("dbt/models/m.sql", "select 1\n")
+        old_sha = repo.commit("old")
+        repo.write("airflow/dags/dag.py", "print('new')\n")
+        new_sha = repo.commit("new")
+        self.assertNotEqual(old_sha, new_sha)
+        transport = self.local_transport(self.origin(repo))
+
+        result = self.fetch(old_sha, transport)
+
+        self.assertEqual(result["commit"], old_sha)
+        self.assertEqual(result["assignment_id"], ASSIGNMENT)
+        self.assertEqual(result["status"], "published")
+        self.assertFalse(result["reused"])
+        destination = Path(result["destination"])
+        self.assertEqual(destination.name, old_sha)
+        self.assertEqual(destination.parent.name, ASSIGNMENT)
+        self.assertEqual((destination / "airflow/dags/dag.py").read_text(), "print('old')\n")
+        self.assertEqual((destination / "dbt/models/m.sql").read_text(), "select 1\n")
+        self.assertFalse((destination / "docker-compose.yml").exists())
+        self.assertFalse((destination / "README.md").exists())
+        self.assertEqual(sorted(item["path"] for item in result["manifest"]["files"]),
+                         ["airflow/dags/dag.py", "dbt/models/m.sql"])
+        self.assertNotIn("https://", json.dumps(result))
+        self.assertNotIn(SECRET, json.dumps(result))
+        self.assert_workdirs_cleaned()
+
+    def test_repeat_of_same_commit_is_reused(self):
+        repo = Repo(self.tmp / "src")
+        repo.write("dbt/models/m.sql", "select 1\n")
+        sha = repo.commit()
+        transport = self.local_transport(self.origin(repo))
+
+        first = self.fetch(sha, transport)
+        second = self.fetch(sha, transport)
+
+        self.assertFalse(first["reused"])
+        self.assertTrue(second["reused"])
+        self.assertEqual(second["status"], "reused")
+        self.assertEqual(second["destination"], first["destination"])
+        self.assertEqual(second["manifest"], first["manifest"])
+        self.assert_workdirs_cleaned()
+
+    def test_missing_commit_is_refused_without_snapshot(self):
+        repo = Repo(self.tmp / "src")
+        repo.write("dbt/models/m.sql", "select 1\n")
+        repo.commit()
+        transport = self.local_transport(self.origin(repo))
+
+        error = self.assert_refused("1" * 40, "сервер не отдал точный объект", transport)
+
+        self.assertIn("1" * 40, str(error))
+        self.assertFalse((self.parent / ASSIGNMENT).exists())
+
+    def test_object_that_is_not_commit_is_refused(self):
+        repo = Repo(self.tmp / "src")
+        repo.write("dbt/models/m.sql", "select 1\n")
+        repo.commit()
+        git(repo.path, "tag", "-a", "v1", "-m", "inert tag")
+        tag_sha = git_text(repo.path, "rev-parse", "v1")
+        self.assertEqual(git_text(repo.path, "cat-file", "-t", tag_sha), "tag")
+        transport = self.local_transport(self.origin(repo))
+
+        self.assert_refused(tag_sha, "не является commit", transport)
+        self.assertFalse((self.parent / ASSIGNMENT / tag_sha).exists())
+
+    def test_snapshot_refusal_keeps_no_destination(self):
+        repo = Repo(self.tmp / "src")
+        repo.write("dbt/models/m.sql", "select 1\n")
+        os.symlink("m.sql", repo.path / "dbt/link.sql")
+        sha = repo.commit()
+        transport = self.local_transport(self.origin(repo))
+
+        self.assert_refused(sha, "symlink", transport)
+        self.assertFalse((self.parent / ASSIGNMENT / sha).exists())
+
+    # --- отказы и deadline fake git ---------------------------------------------
+
+    def test_hung_fetch_is_bounded(self):
+        bindir, record = self.fake_git("hang")
+        with self.fake_env(bindir):
+            started = time.monotonic()
+            self.assert_refused("0" * 40, "не завершился за", self.local_transport(self.tmp),
+                                timeout=0.5)
+            elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 10)
+        self.assertTrue(any("fetch" in entry["argv"] for entry in self.records(record)))
+
+    def test_flooded_stderr_hanging_fetch_is_bounded(self):
+        bindir, _ = self.fake_git("flood")
+        with self.fake_env(bindir):
+            started = time.monotonic()
+            self.assert_refused("0" * 40, "не завершился за", self.local_transport(self.tmp),
+                                timeout=0.5)
+            self.assertLess(time.monotonic() - started, 10)
+
+    def test_auth_failure_is_classified_without_raw_stderr(self):
+        bindir, _ = self.fake_git("auth")
+        with self.fake_env(bindir):
+            error = self.assert_refused("0" * 40, "отказ доступа", self.local_transport(self.tmp))
+        text = str(error)
+        self.assertNotIn(SECRET, text)
+        self.assertNotIn("gitea.example", text)
+        self.assertNotIn("fatal", text)
+
+    def test_unexpected_fetch_failure_is_generic(self):
+        bindir, _ = self.fake_git("weird")
+        with self.fake_env(bindir):
+            error = self.assert_refused("0" * 40, "завершился отказом",
+                                        self.local_transport(self.tmp))
+        self.assertNotIn("gitea.example", str(error))
+        self.assertNotIn("secret", str(error))
+
+    # --- CLI ---------------------------------------------------------------------
+
+    def cli_env(self, **overrides):
+        environ = {
+            fetch_solution.ENV_GITEA_URL: "https://gitea.example.test",
+            fetch_solution.ENV_DEPLOY_USER: "lab-deploy",
+            fetch_solution.ENV_TOKEN_FILE: str(self.token),
+        }
+        environ.update(overrides)
+        return mock.patch.dict(os.environ, environ)
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = fetch_solution.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_cli_publishes_snapshot_without_url_or_secret(self):
+        repo = Repo(self.tmp / "src")
+        repo.write("bi/api/main.py", "app = None\n")
+        sha = repo.commit()
+        transport = self.local_transport(self.origin(repo))
+        with self.cli_env(), mock.patch.object(fetch_solution, "_https_transport",
+                                               return_value=transport):
+            code, out, err = self.run_cli("--assignment-id", ASSIGNMENT, "--sha", sha,
+                                          "--output-parent", str(self.parent))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        result = json.loads(out)
+        self.assertEqual(result["commit"], sha)
+        self.assertEqual(result["status"], "published")
+        self.assertNotIn("https://", out)
+        self.assertNotIn(SECRET, out)
+        self.assertEqual((Path(result["destination"]) / "bi/api/main.py").read_text(),
+                         "app = None\n")
+        self.assert_workdirs_cleaned()
+
+    def test_cli_refuses_branch_and_reports_code_2(self):
+        with self.cli_env():
+            code, out, err = self.run_cli("--assignment-id", ASSIGNMENT, "--sha", "main",
+                                          "--output-parent", str(self.parent))
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("отказ:", err)
+        self.assertIn("полный 40-hex", err)
+        self.assertNotIn(SECRET, err)
+        self.assert_workdirs_cleaned()
+
+    def test_cli_refuses_unsafe_token_file_without_reading_it(self):
+        unsafe = self.write_token("token-0644", mode=0o644)
+        with self.cli_env(**{fetch_solution.ENV_TOKEN_FILE: str(unsafe)}):
+            code, _, err = self.run_cli("--assignment-id", ASSIGNMENT, "--sha", "0" * 40,
+                                        "--output-parent", str(self.parent))
+        self.assertEqual(code, 2)
+        self.assertIn("0600", err)
+        self.assertNotIn(SECRET, err)
+
+
+if __name__ == "__main__":
+    unittest.main()

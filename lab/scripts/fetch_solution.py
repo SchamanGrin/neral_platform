@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""Получение точного commit задания из Gitea и подготовка снимка решения (neral_platform#11).
+
+Команда `lab-ctl` получает объекты ровно одного commit приватного repo `assignments/<assignment_id>`
+с фиксированного HTTPS remote Gitea в собственный временный bare mirror 0700 и передаёт его принятой
+`solution_snapshot.create_snapshot`. Код кандидата не исполняется: нет checkout, submodules, LFS,
+smudge, hooks и фильтров — читаются только объекты Git.
+
+Конфигурация процесса — env и защищённые файлы (`GITEA_URL`, `GITEA_CA_FILE`, `GITEA_DEPLOY_USER`,
+`GITEA_DEPLOY_TOKEN_FILE`). Токен не является аргументом CLI и не попадает в URL, argv, временные
+файлы и вывод: пароль читает одноразовый askpass-скрипт из файла 0600 нашего uid; сам скрипт и mirror
+удаляются и при успехе, и при отказе. Git запускается с чистым окружением: не наследует `GIT_*`,
+credential helpers, пользовательский и системный config; разрешён только https, redirects выключены,
+TLS проверяется, lazy fetch запрещён. Наружу отдаётся только классификация ошибки без сырого stderr
+(в нём бывают host/URL). Результат — commit/manifest/status без токена и URL.
+
+Реальная Gitea и TLS — отдельная живая приёмка: локальные тесты подменяют только слой сети
+(собственный локальный git origin) и fake git, поэтому не доказывают настоящую аутентификацию/TLS.
+"""
+
+import argparse
+import ipaddress
+import json
+import os
+import re
+import select
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import gitea_api  # noqa: E402  — единое правило assignment id и layout repo задания
+import solution_snapshot  # noqa: E402  — принятая материализация и сверка SHA
+
+ASSIGNMENT_RE = gitea_api.ASSIGNMENT_RE
+SHA_RE = gitea_api.SHA_RE
+ORG = gitea_api.ORG
+
+ENV_GITEA_URL = "GITEA_URL"
+ENV_GITEA_CA_FILE = "GITEA_CA_FILE"
+ENV_DEPLOY_USER = "GITEA_DEPLOY_USER"
+ENV_TOKEN_FILE = "GITEA_DEPLOY_TOKEN_FILE"
+# Имена для одноразового askpass-скрипта: он читает путь, а не значение токена.
+ASKPASS_USER_ENV = "NERAL_GITEA_USER"
+ASKPASS_TOKEN_ENV = "NERAL_GITEA_TOKEN_FILE"
+ASKPASS_NAME = "askpass.sh"
+# askpass-скрипт наш, кода из repo он не содержит; токен читается из защищённого файла.
+ASKPASS_SCRIPT = """#!/bin/sh
+# Одноразовый askpass текущей загрузки: имя — из окружения, пароль — из файла 0600.
+case "$1" in
+  [Uu]sername*) printf '%s' "$NERAL_GITEA_USER" ;;
+  *) printf '%s' "$(cat -- "$NERAL_GITEA_TOKEN_FILE")" ;;
+esac
+"""
+USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
+HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$")
+TOKEN_FILE_MODE = 0o600
+TOKEN_MAX_BYTES = 4096
+WORKDIR_PREFIX = "neral-fetch-"
+MIRROR_NAME = "mirror.git"
+TEMPLATE_NAME = "git-template"
+GIT_TIMEOUT = 120
+READ_CHUNK = 64 * 1024
+MAX_STDOUT_BYTES = 4096
+MAX_STDERR_TAIL = 8192
+# Классификация отказа git fetch: сырой stderr наружу не выводится, только категория.
+_AUTH_MARKERS = (b"authentication failed", b"could not read username", b"could not read password",
+                 b"invalid credentials", b"access denied", b"http 401", b"http 403",
+                 b"the requested url returned error: 401", b"the requested url returned error: 403")
+_MISSING_MARKERS = (b"not our ref", b"couldn't find remote ref", b"unadvertised object")
+_NETWORK_MARKERS = (b"could not resolve host", b"unable to access", b"connection refused",
+                    b"connection timed out", b"operation timed out", b"ssl certificate",
+                    b"certificate verify failed", b"proxy")
+
+
+class FetchError(Exception):
+    """Отказ получения; текст безопасен для печати (без токена, URL и сырого stderr)."""
+
+
+class _Timeout(Exception):
+    """Истёк общий deadline дочернего git."""
+
+
+class Transport:
+    """Слой сети получения объектов.
+
+    Production-путь всегда строит https-URL из проверенного assignment_id и разрешает git только
+    https; тесты блока подменяют лишь этот слой собственным локальным git transport.
+    """
+
+    def __init__(self, url, allowed_protocols):
+        scheme = urllib.parse.urlsplit(url).scheme
+        allowed = [item for item in allowed_protocols.split(",") if item]
+        if not scheme or scheme not in allowed:
+            raise FetchError("транспорт получения не разрешён: %s" % (scheme or "нет схемы"))
+        self.url = url
+        self.allowed_protocols = ",".join(allowed)
+
+
+class GiteaSource:
+    """Проверенный источник: HTTPS base URL Gitea, CA, read-only пользователь и путь файла токена."""
+
+    def __init__(self, base_url, user, token_file, ca_file=None):
+        self.base_url = _validate_base_url(base_url)
+        self.user = _validate_user(user)
+        self.token_file = _validate_token_file(token_file)
+        self.ca_file = _validate_ca_file(ca_file) if ca_file else None
+
+    @classmethod
+    def from_env(cls, environ=None):
+        """Конфигурация процесса через env; значение токена в env не принимается."""
+        environ = os.environ if environ is None else environ
+        base_url = environ.get(ENV_GITEA_URL) or ""
+        user = environ.get(ENV_DEPLOY_USER) or ""
+        token_file = environ.get(ENV_TOKEN_FILE) or ""
+        if not base_url:
+            raise FetchError("%s не задан" % ENV_GITEA_URL)
+        if not user:
+            raise FetchError("%s не задан" % ENV_DEPLOY_USER)
+        if not token_file:
+            raise FetchError("%s не задан" % ENV_TOKEN_FILE)
+        return cls(base_url, user, token_file, ca_file=environ.get(ENV_GITEA_CA_FILE) or None)
+
+
+def _validate_base_url(base_url):
+    """Голый https://host[:port] без path, userinfo, query и fragment; host без неоднозначностей."""
+    if not isinstance(base_url, str) or any(c in base_url for c in "\r\n\t ") or not base_url:
+        raise FetchError("%s не задан или содержит пробелы и управляющие символы" % ENV_GITEA_URL)
+    try:
+        parsed = urllib.parse.urlsplit(base_url)
+        host, port = parsed.hostname, parsed.port
+    except ValueError:
+        raise FetchError("%s: ожидается https://host[:port] без path, userinfo, query и fragment"
+                         % ENV_GITEA_URL) from None
+    if (parsed.scheme != "https" or not host or (port is not None and not 1 <= port <= 65535)
+            or parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment or parsed.path not in ("", "/")):
+        raise FetchError("%s: ожидается https://host[:port] без path, userinfo, query и fragment"
+                         % ENV_GITEA_URL)
+    if ":" in host:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            raise FetchError("%s: неоднозначный host" % ENV_GITEA_URL) from None
+        netloc = "[" + host + "]"
+    elif HOST_RE.match(host):
+        netloc = host
+    else:
+        raise FetchError("%s: неоднозначный host" % ENV_GITEA_URL)
+    if port is not None:
+        netloc += ":%d" % port
+    return "https://" + netloc
+
+
+def _validate_user(user):
+    if not isinstance(user, str) or not USER_RE.match(user):
+        raise FetchError("%s: ожидается имя пользователя Gitea [A-Za-z0-9._-], 1-40 символов"
+                         % ENV_DEPLOY_USER)
+    return user
+
+
+def _validate_token_file(token_file):
+    """Файл токена: обычный файл 0600 нашего uid, не symlink, ровно одна непустая строка."""
+    if not isinstance(token_file, str) or not token_file:
+        raise FetchError("%s не задан" % ENV_TOKEN_FILE)
+    try:
+        info = os.lstat(token_file)
+    except OSError:
+        raise FetchError("файл токена не найден: %s" % ENV_TOKEN_FILE) from None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise FetchError("файл токена должен быть обычным файлом, не symlink: %s" % ENV_TOKEN_FILE)
+    if info.st_uid != os.geteuid():
+        raise FetchError("файл токена принадлежит другому пользователю: %s" % ENV_TOKEN_FILE)
+    if stat.S_IMODE(info.st_mode) != TOKEN_FILE_MODE:
+        raise FetchError("файл токена должен иметь права %04o, найдено %04o: %s"
+                         % (TOKEN_FILE_MODE, stat.S_IMODE(info.st_mode), ENV_TOKEN_FILE))
+    if not 0 < info.st_size <= TOKEN_MAX_BYTES:
+        raise FetchError("файл токена пуст или больше %d байт: %s" % (TOKEN_MAX_BYTES, ENV_TOKEN_FILE))
+    try:
+        fd = os.open(token_file, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise FetchError("файл токена не читается: %s" % ENV_TOKEN_FILE) from None
+    try:
+        raw = os.read(fd, TOKEN_MAX_BYTES + 1)
+    except OSError:
+        raise FetchError("файл токена не читается: %s" % ENV_TOKEN_FILE) from None
+    finally:
+        os.close(fd)
+    body = raw[:-1] if raw.endswith(b"\n") else raw
+    if len(raw) > TOKEN_MAX_BYTES or not body or any(b < 0x21 or b > 0x7E for b in body):
+        raise FetchError("файл токена должен содержать одну строку без пробелов и управляющих "
+                         "символов: %s" % ENV_TOKEN_FILE)
+    return os.path.abspath(token_file)
+
+
+def _validate_ca_file(ca_file):
+    """CA — открытый сертификат: путь передаётся git через GIT_SSL_CAINFO, проверка TLS остаётся."""
+    if not isinstance(ca_file, str) or not ca_file:
+        raise FetchError("%s должен быть путём к файлу сертификата" % ENV_GITEA_CA_FILE)
+    path = os.path.realpath(ca_file)
+    if not os.path.isfile(path):
+        raise FetchError("%s: файл сертификата не найден" % ENV_GITEA_CA_FILE)
+    return path
+
+
+def _repo_url(source, assignment_id):
+    """URL repo задания строит программа из проверенного id; remote кандидата не принимается."""
+    return source.base_url + "/" + ORG + "/" + urllib.parse.quote(assignment_id, safe="") + ".git"
+
+
+def _https_transport(source, assignment_id):
+    return Transport(_repo_url(source, assignment_id), "https")
+
+
+def _git_binary():
+    git = shutil.which("git")
+    if not git:
+        raise FetchError("системный git не найден")
+    return git
+
+
+def _git_options(mirror=None):
+    """git без shell и без внешних credential helpers/redirects/отключения TLS."""
+    options = [_git_binary(), "--no-replace-objects"]
+    if mirror is not None:
+        options += ["-C", mirror]
+    return options + [
+        "-c", "credential.helper=",
+        "-c", "http.followRedirects=false",
+        "-c", "http.sslVerify=true",
+        "-c", "fetch.recurseSubmodules=false",
+    ]
+
+
+def _init_command(mirror, template):
+    # Пустой template: никаких hooks и шаблонов в собственном mirror.
+    return [_git_binary(), "--no-replace-objects", "init", "--bare", "-q",
+            "--template=" + template, mirror]
+
+
+def _fetch_command(mirror, transport, sha):
+    return _git_options(mirror) + ["fetch", "--no-tags", "--depth=1", transport.url, sha]
+
+
+def _type_command(mirror, sha):
+    return _git_options(mirror) + ["cat-file", "-t", sha]
+
+
+def _git_env(source, transport, home, askpass):
+    """Чистое окружение git: без наследованных GIT_*, config и credential helpers."""
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": home,
+        "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.path.join(home, "gitconfig-absent"),
+        "GIT_ATTR_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_ALLOW_PROTOCOL": transport.allowed_protocols,
+        "GIT_ASKPASS": askpass,
+        ASKPASS_USER_ENV: source.user,
+        ASKPASS_TOKEN_ENV: source.token_file,
+    }
+    if source.ca_file:
+        env["GIT_SSL_CAINFO"] = source.ca_file
+    return env
+
+
+def _write_askpass(path):
+    """Одноразовый askpass нашего uid: 0700, без symlink, токен читает из защищённого файла."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
+    try:
+        os.fchmod(fd, 0o700)
+        view = memoryview(ASKPASS_SCRIPT.encode("utf-8"))
+        while view:
+            view = view[os.write(fd, view):]
+    finally:
+        os.close(fd)
+    if stat.S_IMODE(os.lstat(path).st_mode) != 0o700:
+        raise FetchError("не удалось выставить права 0700 одноразовому askpass-скрипту")
+    return path
+
+
+def _remaining(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise _Timeout()
+    return left
+
+
+def _terminate(proc):
+    """Гарантированное завершение и сбор дочернего процесса, в том числе после ошибки."""
+    if proc.poll() is None:
+        proc.kill()
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    proc.wait()
+
+
+def _run_bounded(command, env, timeout):
+    """git с общим deadline: чтение pipe ограничено, зависание не держит доверенный процесс."""
+    deadline = time.monotonic() + timeout
+    proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=env, bufsize=0)
+    stdout_fd, stderr_fd = proc.stdout.fileno(), proc.stderr.fileno()
+    out, tail = bytearray(), bytearray()
+    open_fds = {stdout_fd, stderr_fd}
+    try:
+        while open_fds:
+            ready, _, _ = select.select(list(open_fds), [], [], _remaining(deadline))
+            if not ready:
+                raise _Timeout()
+            for ready_fd in ready:
+                chunk = os.read(ready_fd, READ_CHUNK)
+                if not chunk:
+                    open_fds.discard(ready_fd)
+                    continue
+                if ready_fd == stdout_fd:
+                    if len(out) < MAX_STDOUT_BYTES:
+                        out += chunk[:MAX_STDOUT_BYTES - len(out)]
+                else:
+                    tail += chunk
+                    if len(tail) > MAX_STDERR_TAIL:
+                        tail[:] = tail[-MAX_STDERR_TAIL:]
+        try:
+            returncode = proc.wait(timeout=_remaining(deadline))
+        except subprocess.TimeoutExpired:
+            raise _Timeout() from None
+    finally:
+        _terminate(proc)
+    return returncode, bytes(out), bytes(tail)
+
+
+def _run_git(label, command, env, timeout):
+    """(код, stdout, хвост stderr); хвост нужен только для классификации, наружу не выводится."""
+    try:
+        return _run_bounded(command, env, timeout)
+    except _Timeout:
+        raise FetchError("%s не завершился за %g с" % (label, timeout)) from None
+    except OSError as exc:
+        raise FetchError("%s не запустился: %s" % (label, exc.strerror)) from None
+
+
+def _fetch_failure(tail, sha):
+    """Классификация отказа git fetch без сырого stderr: в нём могут быть host/URL/секрет."""
+    text = tail.lower()
+    if any(marker in text for marker in _AUTH_MARKERS):
+        return "git fetch: отказ доступа к repo задания (проверьте read-only пользователя и токен)"
+    if any(marker in text for marker in _MISSING_MARKERS):
+        return "git fetch: сервер не отдал точный объект %s" % sha
+    if any(marker in text for marker in _NETWORK_MARKERS):
+        return "git fetch: сетевая ошибка или ошибка TLS к Gitea"
+    return "git fetch завершился отказом"
+
+
+def _remove_workdir(path):
+    """Удалить только свой временный каталог; значимая ошибка очистки не глотается."""
+    try:
+        shutil.rmtree(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return "не удалось удалить временный каталог загрузки %s (%s)" % (
+            path, exc.strerror or exc.__class__.__name__)
+    return None
+
+
+def _validate_inputs(assignment_id, sha):
+    # fullmatch: `$` в шаблоне пропускал бы перевод строки внутри значения.
+    if not isinstance(assignment_id, str) or not ASSIGNMENT_RE.fullmatch(assignment_id):
+        raise FetchError("неверный assignment id: ожидается [A-Za-z0-9_-], 1-64 символа")
+    if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
+        raise FetchError("неверный sha: ожидается полный 40-hex commit SHA, не ветка/тег")
+
+
+def _fetch_and_snapshot(source, transport, assignment_id, sha, output_parent, workdir, timeout):
+    mirror = os.path.join(workdir, MIRROR_NAME)
+    template = os.path.join(workdir, TEMPLATE_NAME)
+    os.mkdir(template, 0o700)
+    askpass = _write_askpass(os.path.join(workdir, ASKPASS_NAME))
+    env = _git_env(source, transport, workdir, askpass)
+    returncode, _, _ = _run_git("git init", _init_command(mirror, template), env, timeout)
+    if returncode != 0:
+        raise FetchError("git init завершился с кодом %d" % returncode)
+    returncode, _, tail = _run_git("git fetch", _fetch_command(mirror, transport, sha), env, timeout)
+    if returncode != 0:
+        raise FetchError(_fetch_failure(tail, sha))
+    returncode, out, _ = _run_git("git cat-file", _type_command(mirror, sha), env, timeout)
+    if returncode != 0:
+        raise FetchError("объект %s отсутствует в полученном mirror" % sha)
+    kind = out.decode("ascii", "replace").strip()
+    if kind != "commit":
+        raise FetchError("объект %s не является commit (тип: %s)" % (sha, kind or "нет"))
+    try:
+        result = solution_snapshot.create_snapshot(mirror, assignment_id, sha, output_parent,
+                                                   git_timeout=timeout)
+    except solution_snapshot.SnapshotError as exc:
+        raise FetchError(str(exc)) from None
+    return {
+        "assignment_id": assignment_id,
+        "commit": result["manifest"]["commit"],
+        "destination": result["destination"],
+        "manifest": result["manifest"],
+        "reused": result["reused"],
+        "status": "reused" if result["reused"] else "published",
+    }
+
+
+def fetch_snapshot(source, assignment_id, sha, output_parent, transport=None,
+                   git_timeout=GIT_TIMEOUT):
+    """Получить точный commit задания и подготовить снимок; повтор того же SHA безопасен.
+
+    `transport` — только слой сети: production-вызов его не задаёт и всегда получает HTTPS к Gitea.
+    """
+    _validate_inputs(assignment_id, sha)
+    transport = transport or _https_transport(source, assignment_id)
+    workdir = tempfile.mkdtemp(prefix=WORKDIR_PREFIX)
+    error = None
+    try:
+        result = _fetch_and_snapshot(source, transport, assignment_id, sha, output_parent,
+                                     workdir, git_timeout)
+    except FetchError as exc:
+        error = exc
+    except OSError as exc:
+        error = FetchError("сбой временного каталога загрузки: %s"
+                           % (exc.strerror or exc.__class__.__name__))
+    cleanup_error = _remove_workdir(workdir)
+    if error is not None:
+        if cleanup_error:
+            raise FetchError("%s; %s" % (error, cleanup_error)) from None
+        raise error
+    if cleanup_error:
+        raise FetchError("%s; снимок подготовлен: %s" % (cleanup_error, result["destination"]))
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="fetch_solution.py",
+        description="Получение точного commit задания из Gitea и снимок решения "
+                    "(airflow/dags, dbt, bi) на этот SHA.")
+    parser.add_argument("--assignment-id", required=True, help="идентификатор задания")
+    parser.add_argument("--sha", required=True, help="полный 40-hex commit SHA (не ветка/тег)")
+    parser.add_argument("--output-parent", required=True,
+                        help="защищённый каталог 0700 вне репозитория для снимков")
+    args = parser.parse_args(argv)
+    try:
+        source = GiteaSource.from_env()
+        result = fetch_snapshot(source, args.assignment_id, args.sha, args.output_parent)
+    except FetchError as exc:
+        print("отказ: %s" % exc, file=sys.stderr)
+        return 2
+    print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

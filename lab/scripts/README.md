@@ -4,6 +4,7 @@
 | --- | --- |
 | `gitea_api.py` | клиент admin API Gitea: head, статусы, создание/отзыв задания (C2) |
 | `solution_snapshot.py` | подготовка снимка каталогов решения на точном SHA для доставки на ВМ задания (C1) |
+| `fetch_solution.py` | получение точного commit задания из Gitea в закрытый временный mirror и снимок (C1) |
 
 ## Снимок решения: `solution_snapshot.py`
 
@@ -59,3 +60,50 @@ python3 lab/scripts/solution_snapshot.py \
   формулы, качество решения и обязательность компонентов подготовка не проверяет.
 - Требуется системный `git`, сторонних пакетов нет. Тесты:
   `python3 -m unittest discover -s lab/scripts -p 'test_*.py'`.
+
+## Получение commit задания из Gitea: `fetch_solution.py`
+
+~~~bash
+export GITEA_URL=https://<gitea-host>                 # голый https://host[:port]
+export GITEA_CA_FILE=/etc/neral/gitea.crt            # необязательно: только штатный CA
+export GITEA_DEPLOY_USER=lab-deploy                  # read-only пользователь
+export GITEA_DEPLOY_TOKEN_FILE=/var/lib/neral/state/gitea-deploy-token   # 0600, свой uid
+python3 lab/scripts/fetch_solution.py --assignment-id retail-demo \
+  --sha 2dc320d07d6c545895e0b70f68f2ea479d775859 --output-parent ~/.local/state/neral/deploy
+~~~
+
+- Команда сама получает объекты ровно одного commit из приватного repo `assignments/<assignment_id>`
+  и вызывает принятый `solution_snapshot.create_snapshot`; снимок и его сверка не дублируются.
+  URL repo строит программа (`<GITEA_URL>/assignments/<assignment_id>.git`): remote, ветка, тег,
+  сокращённый SHA и токен аргументами не принимаются. Ветка/тег вместо полного 40-hex SHA —
+  отказ до запуска git. Получение идёт по SHA, а не по head ветки.
+- Токен читается только из `GITEA_DEPLOY_TOKEN_FILE`: обычный файл ровно 0600, владелец — текущий
+  uid, не symlink, одна строка без пробелов и управляющих символов. Значение не попадает в argv,
+  URL, окружение, временные файлы и результат: пароль читает одноразовый askpass-скрипт 0700,
+  которому передаётся только путь к файлу. `GITEA_URL` — голый `https://host[:port]` без path,
+  userinfo, query и fragment; неоднозначный host отвергается.
+- Получение: собственный bare mirror 0700 в закрытом временном каталоге,
+  `git fetch --no-tags --depth=1 <https-url> <sha>` без checkout, submodules, LFS, smudge, hooks и
+  фильтров. Затем объект обязан быть `commit` (тег/дерево/блоб — отказ), после чего готовится снимок.
+  Повтор того же задания/SHA даёт `status: reused`; mirror между вызовами не сохраняется.
+- Окружение git чистое: `GIT_CONFIG_NOSYSTEM`, отсутствующий `GIT_CONFIG_GLOBAL`,
+  `GIT_ATTR_NOSYSTEM`, `GIT_NO_REPLACE_OBJECTS`, `GIT_TERMINAL_PROMPT=0`; наследованные `GIT_*`,
+  credential helpers, пользовательский и системный config не используются. Запрещены
+  file/ext/ssh-протоколы (`GIT_ALLOW_PROTOCOL=https`), redirects на другой origin
+  (`http.followRedirects=false`), отключение проверки TLS (`http.sslVerify=true`), рекурсия
+  submodules (`fetch.recurseSubmodules=false`) и неявная загрузка отсутствующих объектов
+  (`GIT_NO_LAZY_FETCH=1`). CA — только `GIT_SSL_CAINFO` из `GITEA_CA_FILE`. Токен не передаётся
+  следующему процессу подготовки снимка, mirror и askpass удаляются при успехе и при отказе.
+- Deadline `GIT_TIMEOUT` (120 с, в API — параметр `git_timeout`) на каждый git-вызов, чтение pipe
+  ограничено по размеру, зависший процесс завершается и собирается. Наружу отдаётся только
+  классификация отказа (доступ, отсутствующий объект, сеть/TLS, код), сырой stderr не печатается:
+  в нём бывают host и URL.
+- Результат — JSON `{"assignment_id", "commit", "destination", "manifest", "reused", "status"}`
+  без токена и URL; отказ — код 2 и сообщение без секретов. `output-parent` проверяется
+  `create_snapshot` (ровно 0700, свой uid, не symlink, вне репозитория).
+- Границы проверки: локально проверены конфигурация и валидация входа, безопасность файла токена,
+  чистота окружения git, получение точного старого SHA с собственного локального git origin,
+  отказ на отсутствующем объекте и на объекте-не-commit, deadline на зависшем и «залившем stderr»
+  fake git, отсутствие токена в argv/выводе, повтор и очистка. Настоящая Gitea, TLS, права
+  read-only токена и поведение её upload-pack (`want` по произвольному SHA, shallow) не проверялись:
+  это отдельная живая приёмка. Тесты не доказывают настоящую аутентификацию и TLS.
