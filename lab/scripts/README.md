@@ -10,6 +10,8 @@
 | `activate_solution.py` | активация доставленного release в рабочем runtime ВМ и честный state деплоя (C1, блок 3b) |
 | `install_runtime.py` | идемпотентная установка платформенных файлов и каталогов на уже подготовленной ВМ (C1, блок 4a) |
 | `render_page.py` | статическая страница задания `state/page/index.html`: только реквизиты кандидата из allowlist (FR-12, ADR-029; #37 блок 2a) |
+| `deploy_assignment.py` | автодеплой на `lab_ctl`: точный SHA → снимок → доставка → активация на ВМ → commit status; `poll-once` для таймера 30 с (#37 блок 2b) |
+| `lab_dispatch.py` | entrypoint ВМ задания (узкий sudo): активация release и обновление страницы задания (#37 блок 2b) |
 
 ## Снимок решения: `solution_snapshot.py`
 
@@ -402,6 +404,46 @@ python3 lab/scripts/activate_solution.py \
   сервисов; `SIGKILL` процесса оставляет state `deploying` (сверка такого state проверена локально
   подменённым файлом, а не настоящим SIGKILL).
 
+## Автодеплой: `deploy_assignment.py` и `lab_dispatch.py`
+
+Соединение `push → deploy` (#37 блок 2b). `deploy_assignment.py` работает на `lab_ctl`:
+
+~~~bash
+python3 lab/scripts/deploy_assignment.py deploy --config <private.json> --sha <40hex>
+python3 lab/scripts/deploy_assignment.py poll-once --config <private.json>
+~~~
+
+- `deploy` — одна команда точного SHA: `fetch_solution.fetch_snapshot` →
+  `deliver_solution.deliver_prepared` (готовый снимок, без второго mirror/clone) →
+  `deliver_solution.run_remote_deploy` → `lab_dispatch.py deploy` на ВМ задания. Штатный
+  `deliver_snapshot` не вызывается, поэтому повторного git нет; тест это проверяет подменой
+  `deliver_snapshot` на исключение.
+- `poll-once` — один цикл опроса: `GiteaClient.head` → сравнение с локальным успешным SHA (повтор —
+  `skipped`) → `pending` → тот же деплой → `success`/`failure`. Один `flock` на задание: параллельный
+  цикл получает `busy`. Отказ кода/доставки/активации не становится `success`, а локальная запись
+  успешного SHA при отказе не меняется.
+- Конфигурация — private JSON (0600) с фиксированным набором полей: `assignment_id`, `components`,
+  `snapshot_parent`, `assignment_state`, `ssh_key`, `known_hosts`, `gitea_state`, `task_file`,
+  `state_dir`. Это не registry: одно задание — один файл в защищённом state `lab_ctl`; Gitea-доступы —
+  env-файл сервиса (`GITEA_URL`, `GITEA_ADMIN_TOKEN`, `GITEA_DEPLOY_USER`,
+  `GITEA_DEPLOY_TOKEN_FILE`). На страницу уходит только документ allowlist (реквизиты кандидата +
+  текст задания + адрес Gitea), admin-токен и state Gitea целиком — никогда.
+- `lab_dispatch.py` — entrypoint ВМ задания: тот же SSH-допуск, что у доставки (sudoers строка
+  `... /opt/neral/lab/scripts/lab_dispatch.py deploy` без wildcard и лишних аргументов), документ
+  только по stdin, пути — фиксированный layout (`/srv/lab/solutions`, `/opt/neral/lab/runtime`,
+  `/srv/lab/deploy-state`, `<runtime>/state/page`). Вызывает принятый
+  `activate_solution.activate_release` и `render_page.render_candidate_page`; итог — structured ack
+  (`status`, `assignment_id`, `sha`, `attempted_sha`, `deployed_sha`, `step`, `page`):
+  `status=failed` — известный отказ активации (state уже записан), код 0; ненулевой код — попытка не
+  выполнялась или состояние неизвестно.
+- Таймер и стендовая подготовка (пользователь `lab`, env-файл, права, команда включения) —
+  `lab/deploy/README.md`, `lab/deploy/neral-lab-poll@.service`/`.timer` (30 с, один цикл на задание).
+- Проверено локально (`python3 -m unittest lab.scripts.test_deploy_assignment
+  lab.scripts.test_lab_dispatch`): настоящие fetch/delivery/receiver/activation/render на tempFS,
+  точный git-репозиторий, Gitea/SSH/`lab.sh` — инертные подмены внешних границ. Не проверено: живые
+  Gitea/SSH/Docker/ClickHouse/ВМ, внешняя выдача и TLS `lab_ctl`, refresh A3 после `start` прерываемой
+  ВМ.
+
 ## Установка платформенных файлов: `install_runtime.py`
 
 Шаг bootstrap блока 4a C1 на **уже подготовленной** ВМ (Ubuntu с Python и Docker): раскладывает
@@ -420,7 +462,9 @@ python3 lab/scripts/install_runtime.py --source-root /path/to/platform-checkout
 - Layout фиксирован и совпадает с ожиданиями принятых модулей: `lab/runtime` → `runtime/`,
   `lab/gen` → `gen/` рядом (это ищет `lab.sh`), `lab/scripts/*.py` → `scripts/`; библиотека
   receiver-а дублируется в `/usr/local/lib/neral/receive_solution.py` — точный путь из
-  `deliver_solution.REMOTE_RECEIVER`. Плоско файлы не копируются, весь репозиторий не копируется.
+  `deliver_solution.REMOTE_RECEIVER`; dispatcher активации ставится в `scripts/lab_dispatch.py` —
+  точный путь из `deliver_solution.REMOTE_DISPATCHER`. Плоско файлы не копируются, весь репозиторий не
+  копируется.
 - Manifest — явный список исходных файлов (runtime/gen/скрипты, `.env.example` как безопасный
   шаблон), без рекурсивных glob. В `gen/` входит и `larch_valley.py`: `loader` импортирует его
   безусловно (выбор контракта по `manifest.case`), поэтому без него установленный загрузчик не
@@ -440,9 +484,11 @@ python3 lab/scripts/install_runtime.py --source-root /path/to/platform-checkout
   чужих объектов и volume'ы не меняются: symlink/спецфайл/чужой владелец/неверный режим — отказ,
   а не `chmod`/`chown` чужого. `base.env` создаёт `lab.sh init` в следующем блоке — installer
   state не трогает и `LAB_SOLUTION_*` не пишет.
-- Sudoers drop-in `/etc/sudoers.d/neral-receiver` (root:root 0440) содержит ровно
-  `ubuntu ALL=(root) NOPASSWD: /usr/bin/python3 -I /usr/local/lib/neral/receive_solution.py`:
-  без wildcard, SETENV, дополнительных аргументов и без `--release-root`. Перед публикацией
+- Sudoers drop-in `/etc/sudoers.d/neral-receiver` (root:root 0440) содержит ровно две строки:
+  `ubuntu ALL=(root) NOPASSWD: /usr/bin/python3 -I /usr/local/lib/neral/receive_solution.py` и
+  `ubuntu ALL=(root) NOPASSWD: /usr/bin/python3 -I /opt/neral/lab/scripts/lab_dispatch.py deploy`:
+  без wildcard, SETENV и дополнительных аргументов (без `--release-root` и без чужих подкоманд).
+  Перед публикацией
   выполняется `visudo -cf` временного файла 0600, затем атомарная замена; ошибка visudo/записи —
   явный отказ, grant не появляется. Ограничение угроз названо прямо: A3 уже даёт входу `ubuntu`
   `NOPASSWD: ALL`, поэтому drop-in не сужает существующие права и не является снижением
@@ -608,7 +654,11 @@ lab/runtime/lab.sh render-page \
   встроенный интерфейс запросов `/clickhouse/play` (basic-auth страницы до ClickHouse не доходит; в
   Play вводятся `candidate` и пароль) и проверочный `SELECT count() FROM larch_valley.fact_sale`;
   из кода — HTTP POST с заголовками `X-ClickHouse-User`/`X-ClickHouse-Key`.
-- Без файла `--deploy-status` страница честно сообщает, что автодеплой ещё не включён (опрос Gitea —
-  следующий блок, 2b), а не выдаёт деплой за выполненный.
+- Без файла `--deploy-status` страница честно сообщает, что деплой ещё не выполнялся, а не выдаёт его за
+  выполненный.
+- Второй вход — `render_candidate_page`: его вызывает entrypoint ВМ `lab_dispatch.py` после каждой
+  попытки активации (автодеплой, `lab/deploy/README.md`), потому что state Gitea остаётся на `lab_ctl`.
+  На ВМ приходит только документ allowlist: `assignment`, `user`, `password`, `gitea_url`, текст
+  задания; админ-токены и state Gitea целиком не передаются.
 - Тесты — `python3 -m unittest discover -s lab/scripts -p 'test_*.py'` (синтетические фикстуры, без
   сети, Docker, БД и настоящих реквизитов).
