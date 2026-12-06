@@ -32,7 +32,11 @@
   — только после успешного загрузчика. Если intent есть, а маркера нет (обрыв, отмена, ошибка), то
   автоматического повтора НЕТ: raw мог изменить кандидат, слепой `reset-raw` уничтожил бы его
   работу. Такое состояние возвращается как `incomplete`, а осознанное решение оператора —
-  `--reload-raw` (он же явно заменяет raw фиксированным набором seed 42).
+  `--reload-raw` (заменяет raw фиксированным набором seed 42). Опция ограничена ТОЛЬКО этим
+  случаем: если маркер `raw-loaded` уже подтверждает загрузку, `--reload-raw` даёт явный отказ без
+  `reset-raw` (общий reset — команда `lab.sh reset-raw --yes`). Маркеры проверяются как учётные
+  файлы (обычный файл, наш uid, ровно 0600, ожидаемое содержимое): пустой/битый/чужой маркер —
+  отказ, а не `done` и не `new`.
 
 State подготовки — вне git, в `<state>/initialize/` (0700, файлы 0600, атомарная запись, flock на
 всю подготовку, чтобы два запуска не смешивались): `.lock`, `raw-intent`, `raw-loaded`,
@@ -43,7 +47,11 @@ ClickHouse маркер не подтверждает.
 Секреты: команда не печатает и не возвращает значения `state/*.env` и `page-password`; значения
 читаются только для проверки полноты. Вывод подпроцессов не транслируется (сырые docker-логи не
 выдаются): `lab.sh` сам пишет маскированный журнал в `<state>/lab.log`, туда и смотреть при
-ошибке. Защищённый перенос секретов на `lab-ctl` эта команда не обещает — пока секреты только на
+ошибке. Окружение подпроцессов минимальное (`PATH`, `LC_ALL`/`LANG`, `LAB_STATE` и проверенный
+`LAB_LOADER_IMAGE`): унаследованные `LAB_*`/`COMPOSE_*`/`DOCKER_*`/`GIT_*`/токены не передаются.
+Подпроцесс ограничен deadline и своей process group: группа завершается по `SIGKILL` и при
+таймауте, и при любом исключении/`SIGTERM` (state — `unknown`, intent raw сохраняется).
+Защищённый перенос секретов на `lab-ctl` эта команда не обещает — пока секреты только на
 ВМ; это отдельный блок orchestration C1.
 
 Запуск (root на ВМ, после `install_runtime.py`):
@@ -110,6 +118,9 @@ REQUIRED_SECRETS = ("POSTGRES_PASSWORD", "AIRFLOW_FERNET_KEY", "AIRFLOW_WEBSERVE
 # Bind-каталоги решения в base.env: те же пути/владельцы, что создаёт bootstrap (install_runtime).
 BINDINGS = (("LAB_SOLUTION_DAGS", "dags"), ("LAB_SOLUTION_DBT", "dbt"))
 BINDINGS_HEADER = "# bind-каталоги решения (install_runtime, блок 4a)"
+# Содержимое маркеров raw: UTC-отметка шага (см. `_write_atomic` ниже), не проверка базы.
+RAW_INTENT_RE = re.compile(r"^started=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+RAW_LOADED_RE = re.compile(r"^loaded=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
 
 TIMEOUTS = {"docker": 60, "init": 900, "start": 900, "health": 360, "raw": 900}
 STATUSES = ("ready", "blocked", "incomplete", "failed", "unknown")
@@ -123,6 +134,20 @@ class PrepareError(Exception):
         super().__init__(message)
         self.phase = phase
         self.status = status
+
+
+class Cancelled(Exception):
+    """Отмена по SIGTERM: подпроцессы своей группы завершаются, state — `unknown`."""
+
+
+class _Phase:
+    """Текущая фаза подготовки — чтобы отмена/обрыв записались с честной фазой."""
+
+    def __init__(self):
+        self.name = "validate"
+
+    def set(self, name):
+        self.name = name
 
 
 # --- проверка установленного дерева ---
@@ -395,8 +420,9 @@ def _run(argv, env, timeout, phase):
     """Выполнить команду без вывода в отдельной группе процессов; вернуть код завершения.
 
     Сырой stdout/stderr не накапливается и не транслируется (в них бывают секреты и адреса);
-    `lab.sh` ведёт свой маскированный журнал `<state>/lab.log`. Таймаут — отказ `unknown` с
-    SIGKILL всей группы процесса (потомки не остаются).
+    `lab.sh` ведёт свой маскированный журнал `<state>/lab.log`. Таймаут — отказ `unknown`, отмена
+    (SIGTERM/KeyboardInterrupt) и любое иное исключение — проброс дальше; во всех случаях группа
+    получает SIGKILL, поэтому `lab.sh`/`docker`-потомки не остаются.
     """
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -409,6 +435,9 @@ def _run(argv, env, timeout, phase):
         _kill_group(proc)
         raise PrepareError("превышен предел %s с на фазе %s" % (timeout, phase),
                            phase=phase, status="unknown")
+    except BaseException:
+        _kill_group(proc)
+        raise
 
 
 def _run_lab(lab_sh, args, env, timeout, phase):
@@ -418,17 +447,29 @@ def _run_lab(lab_sh, args, env, timeout, phase):
                            % (phase, code), phase=phase, status="failed")
 
 
-def _child_env(state_dir):
-    env = dict(os.environ)
-    env["LAB_STATE"] = state_dir
-    return env
+# Окружение подпроцессов: только доверенные значения платформы. Унаследованные переменные не
+# передаются — иначе `LAB_LOADER_IMAGE`/`LAB_BI_BUILDER_IMAGE`/`COMPOSE_*`/`DOCKER_HOST`/контексты/
+# `GIT_*`/токены окружения вызывающего меняли бы образ и адресаты, которые проверяла команда.
+DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def _child_env(state_dir, loader_image):
+    """Минимальное окружение runtime-процессов; `LAB_LOADER_IMAGE` — ровно проверенный образ."""
+    return {"PATH": os.environ.get("PATH") or DEFAULT_PATH, "LC_ALL": "C", "LANG": "C",
+            "LAB_STATE": state_dir, "LAB_LOADER_IMAGE": loader_image}
 
 
 # --- образы ---
 
 
 def _image_refs(state_kind, state_dir, runtime_root):
-    """Образы, которые будут использованы: base.env полного state, иначе .env.example runtime."""
+    """Образы, которые будут использованы: base.env полного state, иначе .env.example runtime.
+
+    Возвращает (`refs` — образы для `docker image inspect`, `loader` — образ загрузчика, который
+    надо передать подпроцессам). `lab.sh` берёт образ загрузчика `reset-raw` из `.env.example`
+    (или `LAB_LOADER_IMAGE`), поэтому проверенный ref передаётся явно: проверяется ровно тот
+    образ, который будет запущен, а не одноимённый из другого файла.
+    """
     if state_kind == "full":
         raw = _read_state_bytes(os.path.join(state_dir, "base.env"), "state/base.env")
         values = _parse_env(raw, "state/base.env")
@@ -442,7 +483,7 @@ def _image_refs(state_kind, state_dir, runtime_root):
     if absent:
         raise PrepareError("в %s нет значений образов: %s" % (source, ", ".join(absent)),
                            phase="images")
-    return [values[key] for key in REQUIRED_IMAGES]
+    return [values[key] for key in REQUIRED_IMAGES], values["LOADER_IMAGE"]
 
 
 def _check_images(refs, env, timeouts):
@@ -489,14 +530,41 @@ def _apply_bindings(state_dir):
 
 
 def _raw_state(work_dir):
-    """`done` — загрузка подтверждена маркером; `interrupted` — intent без маркера; `new` — не начинали."""
-    for name in (RAW_LOADED, RAW_INTENT):
-        info = _lstat(os.path.join(work_dir, name))
+    """`done` — загрузка подтверждена маркером; `interrupted` — intent без маркера; `new` — не начинали.
+
+    Маркеры — учётные файлы подготовки: обычный файл нашего uid, ровно 0600, ожидаемое содержимое
+    (`loaded=<UTC>`/`started=<UTC>`). Симлинк, чужой владелец/режим, пустой или испорченный маркер —
+    отказ: такое состояние не выдаётся ни за `done`, ни за `new` (а не тихо перезаписывается).
+    """
+    present = {}
+    for name, label, pattern in ((RAW_LOADED, "raw-loaded", RAW_LOADED_RE),
+                                 (RAW_INTENT, "raw-intent", RAW_INTENT_RE)):
+        path = os.path.join(work_dir, name)
+        info = _lstat(path)
         if info is None:
             continue
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-            raise PrepareError("маркер %s должен быть обычным файлом" % name, phase="state")
-        return "done" if name == RAW_LOADED else "interrupted"
+            raise PrepareError("маркер %s должен быть обычным файлом, не symlink" % label,
+                               phase="state")
+        if info.st_uid != os.geteuid():
+            raise PrepareError("маркер %s принадлежит другому пользователю" % label,
+                               phase="state")
+        if stat.S_IMODE(info.st_mode) != STATE_FILE_MODE:
+            raise PrepareError("маркер %s должен иметь права %04o" % (label, STATE_FILE_MODE),
+                               phase="state")
+        data = _read_regular_bytes(path, "маркер %s" % label, MAX_STATE_BYTES, "state")
+        try:
+            text = data.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            text = ""
+        if not pattern.match(text):
+            raise PrepareError("маркер %s пустой или испорчен — состояние raw не определить"
+                               % label, phase="state")
+        present[name] = True
+    if present.get(RAW_LOADED):
+        return "done"
+    if present.get(RAW_INTENT):
+        return "interrupted"
     return "new"
 
 
@@ -511,20 +579,36 @@ def _prepare(prefix, platform_uid, lab_sh, state_dir, owners, reload_raw, timeou
     work_dir = os.path.join(state_dir, INIT_DIR_NAME)
     _ensure_private_dir(work_dir, "каталог state/initialize")
 
-    env = _child_env(state_dir)
+    phase = _Phase()
     with _preparation_lock(os.path.join(work_dir, LOCK_NAME)):
         try:
-            return _prepare_locked(state_dir, work_dir, runtime_root, lab_sh, env, reload_raw,
-                                   timeouts)
+            return _prepare_locked(state_dir, work_dir, runtime_root, lab_sh, reload_raw,
+                                   timeouts, phase)
         except PrepareError as exc:
             try:
                 _record(work_dir, status=exc.status, phase=exc.phase, detail=str(exc))
             except PrepareError:
                 pass  # исходная ошибка важнее: state.json — учёт шага, не проверка
             raise
+        except (Cancelled, KeyboardInterrupt) as exc:
+            detail = ("подготовка отменена (%s): состояние не подтверждено, raw-намерение "
+                      "сохранено" % type(exc).__name__)
+            try:
+                _record(work_dir, status="unknown", phase=phase.name, detail=detail)
+            except PrepareError:
+                pass
+            raise PrepareError(detail, phase=phase.name, status="unknown")
+        except BaseException as exc:
+            detail = "подготовка прервана неожиданной ошибкой (%s)" % type(exc).__name__
+            try:
+                _record(work_dir, status="unknown", phase=phase.name, detail=detail)
+            except PrepareError:
+                pass
+            raise
 
 
-def _prepare_locked(state_dir, work_dir, runtime_root, lab_sh, env, reload_raw, timeouts):
+def _prepare_locked(state_dir, work_dir, runtime_root, lab_sh, reload_raw, timeouts, phase):
+    phase.set("state")
     state_kind = _classify_state(state_dir)
     if state_kind == "partial":
         raise PrepareError(
@@ -532,7 +616,13 @@ def _prepare_locked(state_dir, work_dir, runtime_root, lab_sh, env, reload_raw, 
             "init нет: разберите state вручную" % "; ".join(_state_file_problems(state_dir)),
             phase="state")
 
+    phase.set("raw")
     raw_state = _raw_state(work_dir)
+    if raw_state == "done" and reload_raw:
+        raise PrepareError(
+            "raw уже загружен и подтверждён маркером raw-loaded: --reload-raw применяется "
+            "только к прерванной загрузке (intent без маркера); явный общий reset raw — "
+            "lab.sh reset-raw --yes", phase="raw")
     if raw_state == "interrupted" and not reload_raw:
         _record(work_dir, status="incomplete", phase="raw",
                 detail="raw не подтверждён маркером")
@@ -541,10 +631,14 @@ def _prepare_locked(state_dir, work_dir, runtime_root, lab_sh, env, reload_raw, 
                           "не выполняется (raw мог изменить кандидат); повторная загрузка "
                           "фиксированного набора — только явно, с --reload-raw"}
 
-    _check_images(_image_refs(state_kind, state_dir, runtime_root), env, timeouts)
+    phase.set("images")
+    refs, loader_image = _image_refs(state_kind, state_dir, runtime_root)
+    env = _child_env(state_dir, loader_image)
+    _check_images(refs, env, timeouts)
 
     init_done = "skipped"
     if state_kind == "absent":
+        phase.set("init")
         _run_lab(lab_sh, ["init"], env, timeouts["init"], "init")
         init_done = "performed"
         if _classify_state(state_dir) != "full":
@@ -552,11 +646,15 @@ def _prepare_locked(state_dir, work_dir, runtime_root, lab_sh, env, reload_raw, 
                 "после init state неполный (%s)" % "; ".join(_state_file_problems(state_dir)),
                 phase="init", status="failed")
 
+    phase.set("bindings")
     bindings = _apply_bindings(state_dir)
 
+    phase.set("start")
     _run_lab(lab_sh, ["start"], env, timeouts["start"], "start")
+    phase.set("health")
     _run_lab(lab_sh, ["health"], env, timeouts["health"], "health")
 
+    phase.set("raw")
     if raw_state == "done":
         raw = "already"
     else:
@@ -610,6 +708,24 @@ def initialize(prefix="/", platform_uid=0, lab_sh=None, state_dir=None,
         return _prepare(prefix, platform_uid, lab, state, owners, reload_raw, timeouts)
     except PrepareError as exc:
         return {"status": exc.status, "phase": exc.phase, "detail": str(exc)}
+    except (Cancelled, KeyboardInterrupt):
+        # отмена до входа в lock/фазы (например, во время проверки установки): состояние не определено
+        return {"status": "unknown", "phase": "validate",
+                "detail": "подготовка отменена до начала фаз: состояние не подтверждено"}
+
+
+def _cancel_on_sigterm(signum, frame):
+    raise Cancelled()
+
+
+@contextlib.contextmanager
+def _sigterm_cancellation():
+    """SIGTERM → штатная отмена: группа подпроцесса завершается, state — `unknown`."""
+    previous = signal.signal(signal.SIGTERM, _cancel_on_sigterm)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 def main(argv=None):
@@ -618,13 +734,15 @@ def main(argv=None):
         description="Подготовка установленного платформенного runtime (init первый раз, bindings, "
                     "start, health, однократная загрузка raw).")
     parser.add_argument("--reload-raw", action="store_true",
-                        help="явно перезагрузить исходный raw после начатой и не подтверждённой "
-                             "загрузки (raw-таблицы заменяются фиксированным набором seed 42)")
+                        help="повторить загрузку raw после начатой и не подтверждённой "
+                             "(intent без маркера); если raw уже подтверждён маркером — отказ; "
+                             "raw-таблицы заменяются фиксированным набором seed 42")
     args = parser.parse_args(argv)
     if os.geteuid() != 0:
         print("отказ: подготовка runtime выполняется от root", file=sys.stderr)
         return EXIT_CODES["blocked"]
-    result = initialize(reload_raw=args.reload_raw)
+    with _sigterm_cancellation():
+        result = initialize(reload_raw=args.reload_raw)
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return EXIT_CODES[result["status"]]
 

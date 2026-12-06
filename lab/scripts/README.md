@@ -470,7 +470,7 @@ Docker/образов: пакеты, `docker build`/`pull`, TLS/прокси, с
 
 ~~~bash
 python3 /opt/neral/lab/scripts/initialize_runtime.py            # подготовка; повтор безопасен
-python3 /opt/neral/lab/scripts/initialize_runtime.py --reload-raw
+python3 /opt/neral/lab/scripts/initialize_runtime.py --reload-raw  # только если raw прерван (intent без маркера)
 ~~~
 
 Порядок (фиксированный, без «умных» обходов):
@@ -485,7 +485,10 @@ python3 /opt/neral/lab/scripts/initialize_runtime.py --reload-raw
   загрузчик raw). `DBT_IMAGE` (профиль `tools`) и `BI_BUILDER_IMAGE` (только `lab.sh bi-deploy`)
   этой командой не используются: их отсутствие подготовку не ломает. Значения образов берутся из
   `state/base.env` (полный state; там же можно закрепить digest), иначе из `.env.example`
-  установленного runtime.
+  установленного runtime. `lab.sh` берёт образ загрузчика не из `base.env`, а из `.env.example`
+  (или `LAB_LOADER_IMAGE`), поэтому проверенный ref передаётся подпроцессам явно как
+  `LAB_LOADER_IMAGE`: `image inspect` проверяет ровно тот образ, который будет запущен, а
+  расхождение `base.env`/`.env.example` не подменяет проверенный образ.
   Граница честно: precheck гарантирует наличие байтов образа до `start`, поэтому `compose up` с
   политикой по умолчанию (`missing`) не тянет их из сети, но **жёсткой** блокировки неявного
   пула нет — `pull_policy: never` задаётся только в `compose.yml`, а runtime B2 в этом блоке не
@@ -516,6 +519,11 @@ python3 /opt/neral/lab/scripts/initialize_runtime.py --reload-raw
   `reset-raw` уничтожил бы его работу. Итог — статус `incomplete` с явной инструкцией;
   осознанное решение оператора — `--reload-raw` (заменяет только 7 raw-таблиц фиксированным
   набором seed 42, рабочие таблицы кандидата не трогает — семантика принятого `reset-raw --yes`).
+  Опция `--reload-raw` ограничена именно этим случаем: если маркер `raw-loaded` уже подтверждает
+  загрузку, команда отказывает (`blocked`, фаза `raw`) без `reset-raw`; общий reset raw остаётся
+  за `lab.sh reset-raw --yes`. Маркеры проверяются как учётные файлы (обычный файл нашего uid,
+  ровно 0600, содержимое `started=<UTC>`/`loaded=<UTC>`): пустой, испорченный, чужой по
+  владельцу/режиму или symlink маркер — отказ, а не `done` и не `new`.
 - **State подготовки** — вне git, `<state>/initialize/` (0700; файлы 0600; атомарная запись;
   `flock` на всю подготовку, занятый lock — явный отказ без ожидания): `.lock`, `raw-intent`,
   `raw-loaded`, `state.json` (последний итог: статус, фаза, что сделано). Маркеры — учёт шагов, а
@@ -524,8 +532,14 @@ python3 /opt/neral/lab/scripts/initialize_runtime.py --reload-raw
 - **Секреты и вывод.** Значения `state/*.env` и `page-password` не печатаются и не возвращаются
   (читаются только для проверки полноты). Вывод подпроцессов не транслируется и не накапливается
   (stdout/stderr — `/dev/null`): `lab.sh` ведёт свой маскированный журнал `<state>/lab.log`, туда и
-  смотреть при ошибке. Каждый подпроцесс ограничен deadline и своей process group (`SIGKILL` по
-  группе при timeout — потомки не остаются).
+  смотреть при ошибке. Окружение подпроцессов минимальное: `PATH`, `LC_ALL`/`LANG`, `LAB_STATE` и
+  проверенный `LAB_LOADER_IMAGE`; унаследованные `LAB_*`, `COMPOSE_*`, `DOCKER_HOST`/контексты,
+  `GIT_*` и токены окружения вызывающего не передаются (иначе они меняли бы образ и адресатов,
+  которые проверяет команда). Каждый подпроцесс ограничен deadline и своей process group:
+  `SIGKILL` по группе при таймауте, при любом исключении и при `SIGTERM` CLI — потомки не остаются.
+  При `SIGTERM`/прерывании статус — `unknown`, intent raw сохраняется, повтор даёт `incomplete`.
+  Остаточный риск: `SIGKILL` клиента `docker` не гарантирует остановку уже созданного контейнера
+  Swarm/compose; адресный cleanup контейнера — в будущем контракте, до живой приёмки не обещан.
 - **Итог** — JSON `{"status", "phase", "init", "bindings", "raw", "detail"}` без значений env;
   статусы: `ready`, `blocked` (установка/state/образы/lock), `incomplete` (raw не подтверждён),
   `failed` (команда runtime вернула ошибку), `unknown` (deadline/состояние определить нельзя).
@@ -542,7 +556,12 @@ python3 /opt/neral/lab/scripts/initialize_runtime.py --reload-raw
   убийством process group, занятый lock, ошибка/отмена raw → `failed`/`incomplete` без слепого
   повтора → `--reload-raw`, отсутствие секретов и вывода подпроцессов в stdout/stderr/fd и в
   результате, соответствие ключей блокам `.env.example`, наличие файла в manifest установки,
-  обязательный root и коды выхода.
+  обязательный root и коды выхода. Круг исправлений 1 добавил: минимальное окружение подпроцессов
+  (canary-переменные `LAB_LOADER_IMAGE`/`COMPOSE_*`/`DOCKER_*`/`GIT_*`/токенов не наследуются),
+  совпадение проверенного и переданного образа загрузчика при расхождении `base.env`/`.env.example`,
+  `SIGKILL` группы при неожиданном исключении, `SIGTERM` CLI в фазе raw (`unknown`, intent
+  сохранён, потомок мёртв, повтор → `incomplete`), отказ на пустой/битый/неверного режима/symlink
+  маркер, отказ `--reload-raw` после подтверждённой загрузки.
 - Не проверено этим блоком: настоящие Docker/образы/`lab.sh init/start/health/reset-raw`/ClickHouse,
   реальные `/opt/neral`, `/srv/lab/work` и владельцы 50000/10001, ВМ/SSH/облако, `systemd`-перезапуск.
   Защищённый перенос секретов на `lab-ctl` не обещается: пока секреты только на ВМ, это отдельный

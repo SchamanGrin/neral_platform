@@ -14,9 +14,12 @@ import io
 import json
 import os
 import shutil
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -67,8 +70,12 @@ with open(os.path.join(here, "lab-config.json"), encoding="utf-8") as handle:
 argv = sys.argv[1:]
 cmd = argv[0] if argv else ""
 state = os.environ["LAB_STATE"]
+TRACKED_ENV = ["LAB_STATE", "LAB_LOADER_IMAGE", "LAB_BI_BUILDER_IMAGE", "COMPOSE_PROJECT_NAME",
+               "COMPOSE_FILE", "DOCKER_HOST", "DOCKER_CONTEXT", "GIT_TOKEN", "GIT_DIR",
+               "AWS_SECRET_ACCESS_KEY", "GATEWAY_TOKEN", "PATH"]
 with open(os.path.join(here, "lab-calls.jsonl"), "a", encoding="utf-8") as handle:
-    handle.write(json.dumps({"argv": argv, "lab_state": state}) + "\n")
+    handle.write(json.dumps({"argv": argv, "lab_state": state,
+                             "env": {k: os.environ.get(k) for k in TRACKED_ENV}}) + "\n")
 
 # «сырой» вывод команды с секретом: подготовка не должна его транслировать
 leak = "SYNTHETIC-SECRETVALUE-output-of-" + cmd
@@ -125,6 +132,9 @@ if cmd == "health":
     sys.exit(int(config.get("health_exit", 0)))
 if cmd == "reset-raw":
     if config.get("raw_sleep"):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        with open(os.path.join(here, "raw-child.pid"), "w", encoding="utf-8") as handle:
+            handle.write(str(child.pid))
         time.sleep(float(config["raw_sleep"]))
     sys.exit(int(config.get("raw_exit", 0)))
 sys.exit(int(config.get("default_exit", 0)))
@@ -258,6 +268,30 @@ class Fixture(unittest.TestCase):
         for argv in self.docker_calls():
             self.assertEqual(argv[:2], ["image", "inspect"], argv)
 
+    def reset_journals(self):
+        for path in (os.path.join(self.runtime, "lab-calls.jsonl"),
+                     os.path.join(self.bin, "docker-calls.jsonl")):
+            if os.path.exists(path):
+                os.unlink(path)
+
+    def wait_for_file(self, path, timeout=20):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if os.path.exists(path):
+                return True
+            time.sleep(0.02)
+        return False
+
+    def assert_process_dead(self, pid, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        self.fail("процесс %d остался жив после отмены/ошибки" % pid)
+
     # --- основной сценарий ----------------------------------------------
     def test_first_run_prepares_state_bindings_and_raw(self):
         result = self.initialize()
@@ -346,6 +380,59 @@ class Fixture(unittest.TestCase):
         self.assertEqual((result["status"], result["phase"]), ("unknown", "images"))
         self.assertLess(time.monotonic() - started, 5)
         self.assertEqual(self.lab_commands(), [])
+
+    def test_child_environment_is_minimal(self):
+        self.assertEqual(self.initialize()["status"], "ready")
+        self.reset_journals()
+        canaries = {"LAB_LOADER_IMAGE": "neral-lab/loader:evil",
+                    "LAB_BI_BUILDER_IMAGE": "neral-lab/bi-builder:evil",
+                    "COMPOSE_PROJECT_NAME": "evil", "COMPOSE_FILE": "/evil.yml",
+                    "DOCKER_HOST": "ssh://evil", "DOCKER_CONTEXT": "evil-context",
+                    "GIT_TOKEN": "evil-token", "GIT_DIR": "/evil.git",
+                    "AWS_SECRET_ACCESS_KEY": "evil", "GATEWAY_TOKEN": "evil"}
+        with mock.patch.dict(os.environ, canaries):
+            self.assertEqual(self.initialize()["status"], "ready")
+        loader = "neral-lab/loader:1"  # значение из созданного init base.env
+        self.assertEqual([argv[2] for argv in self.docker_calls()],
+                         ["clickhouse/clickhouse-server:24.8", "postgres:16",
+                          "apache/airflow:2.9.3-python3.11", "caddy:2.8", "neral-lab/bi:1",
+                          loader])
+        for call in self.lab_calls():
+            self.assertEqual(call["env"]["LAB_STATE"], self.state)
+            self.assertEqual(call["env"]["LAB_LOADER_IMAGE"], loader,
+                             "образ загрузчика передаётся явно и совпадает с проверенным")
+            self.assertTrue(call["env"]["PATH"], "PATH нужен для docker/sed")
+            for key in canaries:
+                if key == "LAB_LOADER_IMAGE":
+                    continue
+                self.assertIsNone(call["env"][key], key)
+
+    def test_loader_image_checked_is_the_one_passed_to_runtime(self):
+        self.assertEqual(self.initialize()["status"], "ready")
+        base = self.read_state_file("base.env").replace(
+            "LOADER_IMAGE=neral-lab/loader:1", "LOADER_IMAGE=neral-lab/loader:pinned")
+        self.assertIn("LOADER_IMAGE=neral-lab/loader:pinned", base)
+        _write(self.state_file("base.env"), base, initialize_runtime.STATE_FILE_MODE)
+        self.reset_journals()
+        self.assertEqual(self.initialize()["status"], "ready")
+        inspected = [argv[2] for argv in self.docker_calls()]
+        self.assertIn("neral-lab/loader:pinned", inspected)
+        self.assertNotIn("neral-lab/loader:1", inspected,
+                         ".env.example не должен подменять проверенный образ загрузчика")
+        self.assertEqual({call["env"]["LAB_LOADER_IMAGE"] for call in self.lab_calls()},
+                         {"neral-lab/loader:pinned"})
+
+    def test_missing_pinned_loader_blocks_before_any_lab_command(self):
+        self.assertEqual(self.initialize()["status"], "ready")
+        base = self.read_state_file("base.env").replace(
+            "LOADER_IMAGE=neral-lab/loader:1", "LOADER_IMAGE=neral-lab/loader:pinned")
+        _write(self.state_file("base.env"), base, initialize_runtime.STATE_FILE_MODE)
+        self.configure_docker({"missing": ["neral-lab/loader:pinned"]})
+        self.reset_journals()
+        result = self.initialize()
+        self.assertEqual((result["status"], result["phase"]), ("blocked", "images"))
+        self.assertEqual(self.lab_commands(), [])
+        self.assert_no_pull_or_build()
 
     # --- state: полный / отсутствующий / неполный ------------------------
     def test_partial_state_blocks_without_recreating_secrets(self):
@@ -476,6 +563,69 @@ class Fixture(unittest.TestCase):
         else:
             self.fail("потомок fake lab.sh остался жив после timeout")
 
+    def test_unexpected_error_kills_process_group(self):
+        self.configure_lab({"raw_sleep": 60})
+        pidfile = os.path.join(self.runtime, "raw-child.pid")
+        real_wait = subprocess.Popen.wait
+        injected = {"done": False}
+
+        def failing_wait(proc, timeout=None):
+            argv = list(proc.args) if isinstance(proc.args, (list, tuple)) else []
+            if not injected["done"] and len(argv) > 1 and argv[1] == "reset-raw":
+                self.assertTrue(self.wait_for_file(pidfile), "потомок raw не запустился")
+                injected["done"] = True
+                raise RuntimeError("injected failure")
+            return real_wait(proc, timeout=timeout)
+
+        with mock.patch.object(subprocess.Popen, "wait", failing_wait):
+            with self.assertRaises(RuntimeError):
+                self.initialize()
+        self.assertTrue(injected["done"])
+        with open(pidfile, encoding="utf-8") as handle:
+            self.assert_process_dead(int(handle.read().strip()))
+        intent = os.path.join(self.work, initialize_runtime.RAW_INTENT)
+        self.assertTrue(os.path.isfile(intent), "intent raw сохраняется при обрыве")
+        self.assertFalse(os.path.exists(os.path.join(self.work,
+                                                     initialize_runtime.RAW_LOADED)))
+        with open(os.path.join(self.work, initialize_runtime.STATE_RECORD),
+                  encoding="utf-8") as handle:
+            record = json.load(handle)
+        self.assertEqual((record["status"], record["phase"]), ("unknown", "raw"))
+
+    def test_sigterm_during_raw_cancels_and_keeps_intent(self):
+        self.configure_lab({"raw_sleep": 60})
+        pidfile = os.path.join(self.runtime, "raw-child.pid")
+        started = time.monotonic()
+
+        def send_sigterm():
+            if self.wait_for_file(pidfile):
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        thread = threading.Thread(target=send_sigterm, daemon=True)
+        with initialize_runtime._sigterm_cancellation():
+            thread.start()
+            result = self.initialize()
+        thread.join(timeout=10)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual((result["status"], result["phase"]), ("unknown", "raw"))
+        self.assertIn("отменена", result["detail"])
+        self.assertEqual(self.lab_commands(), [["init"], ["start"], ["health"],
+                                               ["reset-raw", "--yes"]])
+        intent = os.path.join(self.work, initialize_runtime.RAW_INTENT)
+        self.assertTrue(os.path.isfile(intent), "intent raw сохраняется при SIGTERM")
+        self.assertFalse(os.path.exists(os.path.join(self.work,
+                                                     initialize_runtime.RAW_LOADED)))
+        with open(os.path.join(self.work, initialize_runtime.STATE_RECORD),
+                  encoding="utf-8") as handle:
+            record = json.load(handle)
+        self.assertEqual((record["status"], record["phase"]), ("unknown", "raw"))
+        with open(pidfile, encoding="utf-8") as handle:
+            self.assert_process_dead(int(handle.read().strip()))
+        # повтор после отмены — incomplete без повторного raw
+        self.reset_journals()
+        self.assertEqual(self.initialize()["status"], "incomplete")
+        self.assertEqual(self.lab_commands(), [])
+
     def test_held_lock_blocks_without_commands(self):
         _mkdir(self.state, install_runtime.PRIVATE_MODE)
         _mkdir(self.work, install_runtime.PRIVATE_MODE)
@@ -520,6 +670,63 @@ class Fixture(unittest.TestCase):
         os.unlink(os.path.join(self.runtime, "lab-calls.jsonl"))
         self.assertEqual(self.initialize()["status"], "incomplete")
         self.assertEqual(self.lab_commands(), [])
+
+    def test_unsafe_or_broken_raw_markers_are_refused(self):
+        self.assertEqual(self.initialize()["status"], "ready")
+        loaded = os.path.join(self.work, initialize_runtime.RAW_LOADED)
+        intent = os.path.join(self.work, initialize_runtime.RAW_INTENT)
+        with open(loaded, "rb") as handle:
+            valid_loaded = handle.read()
+        self.assertRegex(valid_loaded.decode(), initialize_runtime.RAW_LOADED_RE)
+        cases = {
+            "mode": (lambda: os.chmod(loaded, 0o644), "права"),
+            "empty": (lambda: _write(loaded, b"", initialize_runtime.STATE_FILE_MODE),
+                      "испорчен"),
+            "garbage": (lambda: _write(loaded, b"loaded=garbage\n",
+                                       initialize_runtime.STATE_FILE_MODE), "испорчен"),
+            "symlink": (lambda: (os.unlink(loaded), os.symlink(intent, loaded)), "symlink"),
+        }
+        for name, (mutate, expected) in cases.items():
+            with self.subTest(marker=name):
+                if os.path.lexists(loaded):
+                    os.unlink(loaded)
+                _write(loaded, valid_loaded, initialize_runtime.STATE_FILE_MODE)
+                mutate()
+                self.reset_journals()
+                result = self.initialize()
+                self.assertEqual((result["status"], result["phase"]), ("blocked", "state"),
+                                 (name, result))
+                self.assertIn(expected, result["detail"], name)
+                self.assertEqual(self.lab_commands(), [], name)
+                self.assertTrue(os.path.lexists(loaded), "маркер не удаляется молча")
+
+        # intent без маркера: битый intent не превращается в `new` (нелепый повтор raw)
+        os.unlink(loaded)
+        _write(intent, b"started=garbage\n", initialize_runtime.STATE_FILE_MODE)
+        result = self.initialize()
+        self.assertEqual((result["status"], result["phase"]), ("blocked", "state"))
+        self.assertIn("raw-intent", result["detail"])
+        self.assertEqual(self.lab_commands(), [])
+
+    def test_reload_raw_after_done_is_refused_without_reset(self):
+        self.assertEqual(self.initialize()["status"], "ready")
+        self.reset_journals()
+        loaded = os.path.join(self.work, initialize_runtime.RAW_LOADED)
+        before = os.lstat(loaded)
+        with open(loaded, "rb") as handle:
+            content = handle.read()
+        result = self.initialize(reload_raw=True)
+        self.assertEqual((result["status"], result["phase"]), ("blocked", "raw"))
+        self.assertIn("--reload-raw", result["detail"])
+        self.assertIn("raw-loaded", result["detail"])
+        self.assertEqual(self.lab_commands(), [])
+        after = os.lstat(loaded)
+        with open(loaded, "rb") as handle:
+            self.assertEqual(handle.read(), content)
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        with open(os.path.join(self.work, initialize_runtime.STATE_RECORD),
+                  encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["status"], "blocked")
 
     # --- секреты и вывод ------------------------------------------------
     def test_no_secret_values_or_subprocess_output_leak(self):
