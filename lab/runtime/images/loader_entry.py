@@ -10,6 +10,8 @@
   CLICKHOUSE_LOADER_PASSWORD — пароль пользователя ClickHouse lab_loader (обязательно)
   CLICKHOUSE_HOST, CLICKHOUSE_PORT, CLICKHOUSE_USER, CLICKHOUSE_DB — host/port/user/база загрузки
   LOADER_DATASET — каталог датасета (по умолчанию /dataset)
+База загрузки в DSN подключения не выбирается: соединение открывается с текущей базой `default`, а
+`load_dataset` создаёт базу загрузки сам (см. `load_dsn`).
 
 Окружение (задаёт `lab.sh sql` через --env-file с одной строкой):
   CLICKHOUSE_CANDIDATE_PASSWORD — пароль пользователя ClickHouse candidate (обязательно)
@@ -35,6 +37,17 @@ def _host_port(default_port: str, port_var: str) -> tuple[str, str]:
     return os.environ.get("CLICKHOUSE_HOST", "clickhouse"), os.environ.get(port_var, default_port)
 
 
+def load_dsn(user: str, password: str, host: str, port: str) -> str:
+    """DSN подключения загрузчика: текущая база — `default`, не база загрузки.
+
+    clickhouse-driver выполняет `USE <database>` из DSN при подключении. С базой загрузки в DSN первая
+    загрузка падала раньше, чем `loader.load_dataset` успевал её создать (`Code: 81 UNKNOWN_DATABASE:
+    Database retail does not exist`, живой run6 на A2). База загрузки передаётся в load_dataset явно,
+    все запросы B1 идут с полным именем `<db>.<table>`.
+    """
+    return f"clickhouse://{user}:{quote(password, safe='')}@{host}:{port}/default"
+
+
 def run_load() -> int:
     password = os.environ.get("CLICKHOUSE_LOADER_PASSWORD")
     if not password:
@@ -44,7 +57,7 @@ def run_load() -> int:
     user = os.environ.get("CLICKHOUSE_USER", "lab_loader")
     db = os.environ.get("CLICKHOUSE_DB", "retail")
     dataset = Path(os.environ.get("LOADER_DATASET", "/dataset"))
-    dsn = f"clickhouse://{user}:{quote(password, safe='')}@{host}:{port}/{db}"
+    dsn = load_dsn(user, password, host, port)
     try:
         client = loader.connect(dsn)
         summary = loader.load_dataset(client, dataset, db)

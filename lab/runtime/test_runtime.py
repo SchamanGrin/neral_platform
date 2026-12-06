@@ -616,6 +616,56 @@ class LabShTest(unittest.TestCase):
                     self.assertIn("sql: HTTP 404", err)
                     self.assertNotIn("Traceback", err, "traceback при отказе HTTP")
 
+    def test_loader_connects_with_default_database_before_creating_target(self):
+        """Живой run6 на A2 (`lab.sh reset-raw --yes`, первая загрузка): DSN загрузчика выбирал базу
+        `retail` — clickhouse-driver делает `USE retail` при подключении, и загрузка падала
+        `Code: 81 UNKNOWN_DATABASE: Database retail does not exist` ДО того, как `load_dataset` её
+        создаст (`CREATE DATABASE IF NOT EXISTS`). Соединение — с текущей базой `default`; база
+        загрузки передаётся в load_dataset явно, пароль остаётся только в DSN в памяти процесса."""
+        entry = HERE / "images" / "loader_entry.py"
+        fake = self.tmp / "fake_gen"
+        fake.mkdir()
+        capture = self.tmp / "load.json"
+        # fake loader B1: фиксирует DSN подключения и аргументы load_dataset (в образе — код lab/gen)
+        (fake / "loader.py").write_text(
+            "import json, os, pathlib\n"
+            "CAPTURE = pathlib.Path(os.environ['FAKE_CAPTURE'])\n"
+            "def _save(**kw):\n"
+            "    data = json.loads(CAPTURE.read_text()) if CAPTURE.exists() else {}\n"
+            "    data.update(kw)\n"
+            "    CAPTURE.write_text(json.dumps(data))\n"
+            "def connect(dsn):\n"
+            "    _save(dsn=dsn)\n"
+            "    return object()\n"
+            "def load_dataset(client, dataset, db):\n"
+            "    _save(db=db, dataset=str(dataset))\n"
+            "    return {'manifest': {'seed': 42, 'generator_version': 'test'}, 'counts': {'raw_order': 3}}\n")
+        runner = self.tmp / "run-load.py"
+        # fake loader важнее lab/gen в sys.path (путь /app/gen из образа здесь не существует)
+        runner.write_text(
+            "import runpy, sys\n"
+            "sys.path.insert(0, " + repr(str(fake)) + ")\n"
+            "sys.argv = [" + repr(str(entry)) + "]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+        dataset = self.tmp / "dataset"
+        dataset.mkdir()
+        env = {"CLICKHOUSE_LOADER_PASSWORD": "s3cret/loader", "CLICKHOUSE_HOST": "clickhouse",
+               "CLICKHOUSE_DB": "retail", "LOADER_DATASET": str(dataset), "FAKE_CAPTURE": str(capture),
+               "PATH": os.environ["PATH"]}
+        r = subprocess.run([sys.executable, "-I", str(runner)], capture_output=True, env=env, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
+        got = json.loads(capture.read_text())
+        from urllib.parse import unquote, urlsplit
+        u = urlsplit(got["dsn"])
+        self.assertEqual(u.path.strip("/"), "default",
+                         "DSN выбирает базу загрузки до её создания (USE при connect → Code 81)")
+        self.assertEqual((u.hostname, u.port, u.username), ("clickhouse", 9000, "lab_loader"))
+        self.assertEqual(unquote(u.password), "s3cret/loader", "пароль загрузчика не в DSN или не экранирован")
+        self.assertEqual(got["db"], "retail", "база загрузки не передана в load_dataset")
+        self.assertEqual(got["dataset"], str(dataset))
+        self.assertNotIn("s3cret/loader", r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace"))
+        self.assertIn("загружено: база retail", r.stdout.decode("utf-8", "replace"))
+
     def test_dotenv_q_refuses_apostrophe_without_random_substitution(self):
         """Ревью круга 3, п.3: dotenv_q при апострофе в значении подставляла случайную замену (для bcrypt —
         неверный хеш). Теперь — явный отказ кодом 1 без печати значения."""
