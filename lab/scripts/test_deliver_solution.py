@@ -376,7 +376,7 @@ class DeliveryTests(Fixture):
         fake = self.fake_ssh(mode="orphan")
         with self.assertRaises(deliver_solution.DeliveryError) as caught:
             self.deliver(ssh_binary=fake, timeout=0.8)
-        self.assertIn("не завершилась", str(caught.exception))
+        self.assertIn("не завершил", str(caught.exception))
         self.assertIn("состояние неизвестно", str(caught.exception))
         child = int((self.tmp / "child.pid").read_text())
         deadline = time.monotonic() + 3
@@ -421,7 +421,7 @@ class DeliveryTests(Fixture):
         fake = self.fake_ssh(mode="flood-ack")
         with self.assertRaises(deliver_solution.DeliveryError) as caught:
             self.deliver(ssh_binary=fake)
-        self.assertIn("ответ receiver больше предела", str(caught.exception))
+        self.assertIn("ответ удалённого процесса больше предела", str(caught.exception))
 
     def test_tampered_snapshot_is_not_delivered(self):
         result, _ = self.snapshot_entries()

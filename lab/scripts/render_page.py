@@ -20,10 +20,14 @@
                                     `<state-dir>/<assignment>/deploy.json`): `attempted_sha`,
                                     `deployed_sha`, `status`, `step`, `attempted_at`, `deployed_at`
                                     (ключи вне списка игнорируются). Файла нет — на странице честно
-                                    сказано, что деплой ещё не выполнялся (опрос Gitea — следующий
-                                    блок платформы, 2b);
+                                    сказано, что деплой ещё не выполнялся;
   --out <каталог>                   каталог страницы (создаёт `lab.sh init`; рендерер требует
                                     существующий каталог и пишет `<каталог>/index.html`).
+
+Второй вход — `render_candidate_page`: его вызывает платформенный dispatcher ВМ
+(`lab/scripts/lab_dispatch.py`), когда автодеплой уже обновляет страницу после активации. На ВМ нет
+state Gitea (там admin-токен и реквизиты кандидата остаются на lab-ctl), поэтому страница собирается
+из документа allowlist, который присылает `lab/scripts/deploy_assignment.py`, а не из state-файлов.
 
 Секреты: файл страницы — 0600, атомарная замена; в stdout/stderr попадают только путь и статус —
 ни одного значения из state. Ссылки на сервисы на странице относительные (`/clickhouse/`,
@@ -277,9 +281,9 @@ def _row(label, value, note=""):
 def deploy_section(deploy):
     """Раздел статуса деплоя: поля state активации; без файла — честное «ещё не выполнялся»."""
     if deploy is None:
-        return ("<p>Автоматический деплой ещё не включён: опрос Gitea — следующий блок платформы. "
-                "Пуш в <code>main</code> — целевой контракт: после включения опроса каждый новый "
-                "commit в <code>main</code> разворачивается без ваших действий.</p>")
+        return ("<p>Деплой этого задания ещё не выполнялся. Пуш в <code>main</code> — рабочий "
+                "контракт: платформа опрашивает Gitea каждые 30 секунд и разворачивает точный "
+                "commit из <code>main</code> без ваших действий; здесь появятся его SHA и статус.</p>")
     rows = "".join([
         _row("Попытка (attempted_sha)", deploy.get("attempted_sha", "—"),
              "commit, который платформа пыталась развернуть"),
@@ -419,13 +423,23 @@ ClickHouse за тем же прокси (адрес — тот же, что у 
 
 def render(state_dir, gitea_state_path, gitea_url, task_path, deploy_path, out_dir):
     """Собрать и записать страницу; вернуть путь файла (значения секретов не возвращаются)."""
+    gitea = read_gitea_fields(gitea_state_path)
+    return render_candidate_page(state_dir, gitea, gitea_url, read_task(task_path), deploy_path,
+                                 out_dir)
+
+
+def render_candidate_page(state_dir, gitea, gitea_url, task_text, deploy_path, out_dir):
+    """Записать страницу из уже прочитанных полей кандидата (вход платформенного dispatcher-а ВМ).
+
+    `gitea` — только поля кандидата (`assignment`, `user`, `password`); admin-токен, state Gitea и
+    маршрут его чтения остаются на lab-ctl. `task_text` — текст задания, который тоже приходит извне
+    (на ВМ копии кандидатского комплекта нет).
+    """
     if not os.path.isdir(out_dir):
         raise Refused("нет каталога страницы %s: его создаёт 'lab.sh init'" % out_dir)
     secret = read_secret_fields(state_dir)
-    gitea = read_gitea_fields(gitea_state_path)
     repository = repo_url(gitea_url, gitea["assignment"])
-    page = build_page(secret, gitea, repository, read_deploy_status(deploy_path),
-                      read_task(task_path))
+    page = build_page(secret, gitea, repository, read_deploy_status(deploy_path), task_text)
     target = os.path.join(out_dir, PAGE_FILE)
     try:
         fd, temp = tempfile.mkstemp(prefix=".page-", dir=out_dir)

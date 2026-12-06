@@ -115,13 +115,13 @@ class Fixture(unittest.TestCase):
             self.assertEqual(self.info(path).st_uid, self.owner[0], component)
         self.assert_mode(install_runtime.SUDOERS_PATH, 0o440)
         with open(self.dest(install_runtime.SUDOERS_PATH), encoding="utf-8") as handle:
-            self.assertEqual(handle.read(), install_runtime.SUDOERS_LINE)
+            self.assertEqual(handle.read(), install_runtime.SUDOERS_CONTENT)
         call = self.visudo_call()
         self.assertIsNotNone(call)
         self.assertEqual(call["argv"][0], "-cf")
         self.assertEqual(os.path.dirname(call["argv"][1]),
                          os.path.dirname(self.dest(install_runtime.SUDOERS_PATH)))
-        self.assertEqual(call["content"], install_runtime.SUDOERS_LINE)
+        self.assertEqual(call["content"], install_runtime.SUDOERS_CONTENT)
         self.assertEqual(call["mode"], 0o600)
 
     def test_repeat_is_noop_and_does_not_rewrite_files(self):
@@ -247,6 +247,22 @@ class Fixture(unittest.TestCase):
             "/usr/bin/sudo -n /usr/bin/python3 -I "
             "/usr/local/lib/neral/receive_solution.py")
 
+    def test_dispatcher_sudoers_line_is_exact_single_deploy_argument(self):
+        """Активация разрешена той же точной строкой: единственный аргумент `deploy`, без wildcard."""
+        self.assertEqual(
+            install_runtime.DISPATCHER_SUDOERS_LINE,
+            "ubuntu ALL=(root) NOPASSWD: /usr/bin/python3 -I "
+            "/opt/neral/lab/scripts/lab_dispatch.py deploy\n")
+        self.assertEqual(install_runtime.DISPATCHER_SUDOERS_LINE.count("\n"), 1)
+        for forbidden in ("*", "?", "[", "]", "{", "}", "SETENV", "NOPASSWD: ALL",
+                          "--release-root", "sh -c"):
+            self.assertNotIn(forbidden, install_runtime.DISPATCHER_SUDOERS_LINE, forbidden)
+        import deliver_solution
+        self.assertEqual(deliver_solution.REMOTE_DEPLOY_COMMAND,
+                         "/usr/bin/sudo -n /usr/bin/python3 -I "
+                         "/opt/neral/lab/scripts/lab_dispatch.py deploy")
+        self.assertEqual(install_runtime.DISPATCHER_PATH, deliver_solution.REMOTE_DISPATCHER)
+
     def test_manifest_lists_only_platform_files_without_secrets_or_tests(self):
         seen = set()
         for rel, absolute, _mode in install_runtime.PLATFORM_FILES:
@@ -367,7 +383,7 @@ class Fixture(unittest.TestCase):
         self.assertEqual(caught.exception.step, "sudoers")
         self.assertEqual(stat.S_IMODE(os.lstat(target).st_mode), 0o644)
         with open(target, encoding="utf-8") as handle:
-            self.assertEqual(handle.read(), install_runtime.SUDOERS_LINE)
+            self.assertEqual(handle.read(), install_runtime.SUDOERS_CONTENT)
         self.assertIsNone(self.visudo_call())
 
 

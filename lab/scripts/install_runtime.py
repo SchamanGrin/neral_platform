@@ -19,10 +19,13 @@ Layout фиксирован и совпадает с ожиданиями при
 state активации `/srv/lab/deploy-state` 0700 root; bind-каталоги `/srv/lab/work/{dags,dbt}` —
 0755 владельцев контейнеров 50000:50000 / 10001:10001. Всё это — диапазон блока 4a.
 
-Доставка: `deliver_solution.py` вызывает receiver через `sudo -n` с точными аргументами.
-Drop-in `/etc/sudoers.d/neral-receiver` содержит ровно одну строку без wildcard/SETENV/добавочных
-аргументов; `--release-root` через sudo не разрешён. Перед публикацией обязательно `visudo -cf`
-временного файла, затем атомарная замена; ошибка не игнорируется. Оговорка об угрозе: A3 уже даёт
+Доставка и активация: `deliver_solution.py` вызывает receiver через `sudo -n` с точными
+аргументами, а автодеплой — dispatcher активации `lab_dispatch.py deploy`. Drop-in
+`/etc/sudoers.d/neral-receiver` содержит ровно две строки без wildcard/SETENV/добавочных
+аргументов: receiver (`... -I /usr/local/lib/neral/receive_solution.py`, `--release-root` через
+sudo не разрешён) и dispatcher (`... -I /opt/neral/lab/scripts/lab_dispatch.py deploy`). Перед
+публикацией обязательно `visudo -cf` временного файла, затем атомарная замена; ошибка не
+игнорируется. Оговорка об угрозе: A3 уже даёт
 входу ubuntu `NOPASSWD: ALL`, поэтому этот drop-in не сужает существующие права и не является
 снижением привилегий — он фиксирует намеренный путь доставки и сработает как ограничение, только
 если общий NOPASSWD будет убран. Новых прав кандидату через SSH это не даёт: receiver валидирует
@@ -72,6 +75,9 @@ REMOTE_PYTHON = "/usr/bin/python3"
 REMOTE_SUDO = "/usr/bin/sudo"
 SUDOERS_PATH = "/etc/sudoers.d/neral-receiver"
 SUDOERS_LOGIN = "ubuntu"
+# Фиксированный путь dispatcher-а активации: его вызывает автодеплой (`deploy_assignment.py` →
+# deliver_solution.run_remote_deploy) тем же SSH-допуском, что receiver.
+DISPATCHER_PATH = SCRIPTS_ROOT + "/lab_dispatch.py"
 RELEASE_ROOT = "/srv/lab/solutions"
 DEPLOY_STATE_ROOT = "/srv/lab/deploy-state"
 WORK_ROOT = "/srv/lab/work"
@@ -128,9 +134,9 @@ RUNTIME_FILES = (
 # безусловно (выбор контракта по manifest.case), поэтому адаптер обязан стоять рядом и для retail.
 GEN_FILES = tuple(("lab/gen/%s.py" % name, GEN_ROOT + "/%s.py" % name, CONFIG_MODE)
                   for name in ("generator", "larch_valley", "loader", "schema", "verify"))
-SCRIPT_NAMES = ("activate_solution", "deliver_solution", "fetch_solution", "gitea_api",
-                "initialize_runtime", "install_runtime", "receive_solution", "render_page",
-                "solution_snapshot")
+SCRIPT_NAMES = ("activate_solution", "deliver_solution", "deploy_assignment", "fetch_solution",
+                "gitea_api", "initialize_runtime", "install_runtime", "lab_dispatch",
+                "receive_solution", "render_page", "solution_snapshot")
 SCRIPT_FILES = tuple(("lab/scripts/%s.py" % name, SCRIPTS_ROOT + "/%s.py" % name, SCRIPT_MODE)
                      for name in SCRIPT_NAMES)
 # фиксированный путь receiver из deliver_solution.REMOTE_RECEIVER — та же библиотека для sudo
@@ -154,7 +160,19 @@ def _sudoers_line(login=SUDOERS_LOGIN, python=REMOTE_PYTHON, receiver=RECEIVER_P
     return "%s ALL=(root) NOPASSWD: %s -I %s\n" % (login, python, receiver)
 
 
+def _dispatcher_sudoers_line(login=SUDOERS_LOGIN, python=REMOTE_PYTHON,
+                             dispatcher=DISPATCHER_PATH):
+    """Точная строка для активации: тот же логин/python, единственный аргумент `deploy`."""
+    for value in (login, python, dispatcher):
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_./-]+", value):
+            raise InstallError("недопустимый элемент строки sudoers")
+    return "%s ALL=(root) NOPASSWD: %s -I %s deploy\n" % (login, python, dispatcher)
+
+
 SUDOERS_LINE = _sudoers_line()
+DISPATCHER_SUDOERS_LINE = _dispatcher_sudoers_line()
+# Один drop-in: доставка release и активация — две точные команды без wildcard/SETENV.
+SUDOERS_CONTENT = SUDOERS_LINE + DISPATCHER_SUDOERS_LINE
 
 
 def _lstat(path):
@@ -469,7 +487,7 @@ def _publish_sudoers(prefix, uid, gid, visudo, timeouts):
     fd, temp = tempfile.mkstemp(prefix=".neral-receiver-", dir=directory)
     try:
         with os.fdopen(fd, "wb") as handle:
-            handle.write(SUDOERS_LINE.encode("ascii"))
+            handle.write(SUDOERS_CONTENT.encode("ascii"))
             handle.flush()
             os.fsync(handle.fileno())
         _run_visudo(visudo, temp, timeouts["visudo"])
@@ -498,7 +516,7 @@ def _install_sudoers(prefix, uid, gid, visudo, timeouts):
                                % SUDOERS_MODE,
                                step="sudoers")
         if _read_installed(resolved, uid, gid, "файл sudoers") == \
-                SUDOERS_LINE.encode("ascii"):
+                SUDOERS_CONTENT.encode("ascii"):
             return "unchanged"
     _publish_sudoers(prefix, uid, gid, visudo, timeouts)
     return "changed"

@@ -159,7 +159,7 @@ class RenderPageTest(unittest.TestCase):
         """Поля статуса — те же, что пишет активация (`activate_solution._base_state`): иначе
         реальный deploy.json давал бы на странице пустые SHA."""
         self.assertEqual(self.render(), 0)
-        self.assertIn("Автоматический деплой ещё не включён", self.page(),
+        self.assertIn("Деплой этого задания ещё не выполнялся", self.page(),
                       "без файла статуса страница не должна выдавать деплой за выполненный")
         previous = {"deployed_sha": DEPLOYED, "deployed_at": "2026-12-06T09:00:00Z"}
         doc = activate_solution._base_state(previous, ASSIGNMENT, ATTEMPTED, ["bi"], "deploying",
@@ -174,7 +174,7 @@ class RenderPageTest(unittest.TestCase):
         for value in (ATTEMPTED, DEPLOYED, "deploying", "bi_apply"):
             self.assertIn(value, page, "поле state активации не показано: %s" % value)
         self.assertNotIn(LOADER_PW, page, "ключ вне allowlist статуса попал на страницу")
-        self.assertNotIn("Автоматический деплой ещё не включён", page)
+        self.assertNotIn("Деплой этого задания ещё не выполнялся", page)
 
     def test_refuses_missing_or_insecure_inputs(self):
         (self.state / "secret.env").write_text("AIRFLOW_USERNAME=candidate\n", encoding="utf-8")
