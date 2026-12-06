@@ -133,9 +133,13 @@ Backup — согласованный: `compose ps` (ошибка — fail-close
 = rc 1, tmp удаляется), restore (fail-closed `docker ps`, чужой/битый архив, hardlink/спецфайлы), `admin-creds.sh`,
 `rehost.sh`; 15 fake-тестов `e2e-stand-a2/test_gitea.py` + 6 `test_ctl.py` (регрессия `ctl-*`); `bash -n`; `git diff --check`.
 
-**Не проверено:** всё облачное — создание ВМ и группы через реальный API A2, `setup.sh` на ВМ (apt/docker/pull/entrypoint/
-healthz), реальный stdout `gitea admin user create`, реальная маршрутизация Caddy, TLS, backup/restore/rehost на контейнерах,
-цена по счёту. Закрывается следующим блоком #12 после ревью.
+**Проверено живьём (A2, #12 блоки 9 и 11–17, отчёты — `lab/gitea/acceptance.md`):** создание ВМ и группы `gitea` реальным API; `setup.sh`
+с нуля и повторный setup без второго admin (apt/docker/pull/healthz); реальный stdout `gitea admin user create/list`; маршрутизация
+Caddy catch-all и TLS по CA с машины владельца; **реальный `backup.sh`** на постоянной ВМ (блок 17: согласованная остановка → архив →
+подтверждённый restart, репозитории/SHA до и после совпали).
+
+**Не проверено:** **restore/rehost на отдельной пустой ВМ** (блок 17: оба create временной restore ВМ завершились `failed` на стороне
+платформы A2 — не продукт, не квота; критерий NFR-07 открыт); цена по счёту (все значения — тариф по API, оценка).
 
 ## Источники
 

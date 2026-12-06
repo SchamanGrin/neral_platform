@@ -222,8 +222,11 @@ cert/key/app.ini сохранены, gitea не тронута**; правитс
 
 **Проверено на живой ВМ (блок 9, `acceptance.md`):** `setup.sh` с нуля (apt/docker 27.x, `compose pull`, rootless, healthz),
 stdout `admin user create`/`admin user list`, `docker exec gitea gitea --config …`, повторный `setup.sh` без второго admin,
-маршрутизация Caddy `https://:443`, TLS `--cacert` + SAN.
-**Не проверено:** реальные backup/restore/rehost на контейнерах; группа `gitea` и create в реальном API A2. pytest
+маршрутизация Caddy `https://:443`, TLS `--cacert` + SAN. **Проверено на постоянной ВМ (блок 11–17, `acceptance.md`):** установка с
+закреплённой версией 28.4.0, внешний HTTPS по CA, кандидаты (clone/push/deny/head/status/revoke), **реальный `backup.sh`** (блок 17:
+согласованная остановка → архив → подтверждённый restart, исходные данные не изменены).
+**Не проверено:** **restore/rehost на отдельной пустой ВМ живьём** (блок 17: оба create временной ВМ завершились `failed` на стороне
+платформы A2, критерий NFR-07 остаётся открытым); отзыв web-cookie (блоки 14–16). pytest
 локально не установлен — `test_gitea.py`/`test_ctl.py` прогнаны одноразовым mini-раннером (monkeypatch/tmp_path/raises).
 
 Всё это закрывается облачной приёмкой в A2 (следующий блок #12). До этой приёмки C2 и ISO-05 не считаются принятыми.
