@@ -469,7 +469,13 @@ def _scenario(rt: "Runtime"):
     for key in ("CLICKHOUSE_LOADER_PASSWORD", "LAB_BASIC_AUTH_HASH", "AIRFLOW_PASSWORD"):
         assert f"{key}=" not in inspect.stdout, f"scheduler env содержит {key}"
     assert "CLICKHOUSE_CANDIDATE_PASSWORD=" in inspect.stdout, "scheduler env без пароля candidate"
-    for key in ("POSTGRES_PASSWORD", "LAB_BASIC_AUTH_HASH", "CLICKHOUSE_LOADER_PASSWORD"):
+    # Пароль Postgres у scheduler ЕСТЬ — внутри собственного DSN Airflow (AIRFLOW__CORE__SQL_ALCHEMY_CONN),
+    # и это именованное ограничение из compose/README: DAG исполняется дочерним процессом контейнера
+    # scheduler и видит реквизиты самого Airflow. Платформенные же реквизиты (loader, basic-auth страницы
+    # задания) в scheduler не попадают ни именем, ни значением.
+    dsn = next((l for l in inspect.stdout.splitlines() if l.startswith("AIRFLOW__CORE__SQL_ALCHEMY_CONN=")), "")
+    assert rt.env["POSTGRES_PASSWORD"] in dsn, "scheduler: пароль Postgres не в собственном DSN Airflow"
+    for key in ("LAB_BASIC_AUTH_HASH", "CLICKHOUSE_LOADER_PASSWORD"):
         assert rt.env[key] not in inspect.stdout, f"scheduler env содержит значение {key}"
     # BI — платформенный сервис (не код решения), но та же граница: только пароль candidate
     inspect_bi = subprocess.run(["docker", "compose", "--project-directory", str(RUNTIME), "--env-file", str(rt.state / "base.env"),
