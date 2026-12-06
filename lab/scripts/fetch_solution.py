@@ -420,6 +420,19 @@ def _remove_workdir(path):
     return None
 
 
+def _warn_cleanup_failure(message):
+    """Сообщить о сбое очистки, когда исходное исключение уже уходит наружу, не подменяя его.
+
+    Отмена (`KeyboardInterrupt`) и `SystemExit` сохраняют свой тип и код выхода: `SystemExit`
+    с числовым кодом не печатает traceback, поэтому сообщение выводится сразу. Текст сообщения
+    содержит только путь временного каталога и `strerror` — без токена, URL и сырого stderr.
+    """
+    try:
+        print("предупреждение: %s" % message, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        return
+
+
 def _validate_inputs(assignment_id, sha):
     # fullmatch: `$` в шаблоне пропускал бы перевод строки внутри значения.
     if not isinstance(assignment_id, str) or not ASSIGNMENT_RE.fullmatch(assignment_id):
@@ -469,7 +482,9 @@ def fetch_snapshot(source, assignment_id, sha, output_parent, transport=None,
     `transport` — только слой сети: production-вызов его не задаёт и всегда получает HTTPS к Gitea.
     Свой временный workdir удаляется в `finally`, поэтому очистка идёт и при KeyboardInterrupt, и
     при SIGTERM (через `main`), и при неожиданном исключении; отмена при этом не превращается в
-    FetchError, а ошибка очистки не подменяет исходное исключение.
+    FetchError, а ошибка очистки не подменяет исходное исключение и не теряется: при отказе
+    получения она добавляется в сообщение FetchError, при отмене и неожиданном исключении
+    печатается предупреждение в stderr (тип исключения и код выхода не меняются).
     """
     _validate_inputs(assignment_id, sha)
     transport = transport or _https_transport(source, assignment_id)
@@ -485,6 +500,10 @@ def fetch_snapshot(source, assignment_id, sha, output_parent, transport=None,
                            % (exc.strerror or exc.__class__.__name__))
     finally:
         cleanup_error = _remove_workdir(workdir)
+        if cleanup_error and error is None and result is None:
+            # Отмена или неожиданное исключение уходит наружу как есть: сбой очистки добавляется
+            # предупреждением, иначе он пропал бы вместе с разворачиванием стека.
+            _warn_cleanup_failure(cleanup_error)
     if error is not None:
         if cleanup_error:
             raise FetchError("%s; %s" % (error, cleanup_error)) from None

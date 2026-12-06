@@ -7,6 +7,7 @@
 """
 
 import contextlib
+import errno
 import io
 import json
 import os
@@ -92,6 +93,7 @@ import time
 
 sys.path.insert(0, %(script_dir)r)
 import fetch_solution
+%(cleanup)s
 
 FIXED = %(workdir)r
 os.mkdir(FIXED, 0o700)
@@ -199,6 +201,22 @@ class FetchTestCase(unittest.TestCase):
         self.assertIn(pattern, str(caught.exception))
         self.assert_workdirs_cleaned()
         return caught.exception
+
+    def fail_cleanup(self):
+        """Отказ `rmtree` только для нашего workdir загрузки: остальная очистка теста работает."""
+        real = shutil.rmtree
+
+        def rmtree(path, *args, **kwargs):
+            if os.path.basename(str(path)).startswith(fetch_solution.WORKDIR_PREFIX):
+                raise OSError(errno.EACCES, "Permission denied")
+            return real(path, *args, **kwargs)
+
+        self.addCleanup(self._remove_extra_workdirs)
+        return mock.patch.object(fetch_solution.shutil, "rmtree", rmtree)
+
+    def _remove_extra_workdirs(self):
+        for path in self._workdirs() - self.workdirs:
+            shutil.rmtree(path, True)
 
     def fake_git(self, mode):
         """PATH с инертным fake git: записывает argv/env в temp-файл."""
@@ -441,6 +459,91 @@ class FetchTestCase(unittest.TestCase):
                         self.fetch("0" * 40, self.local_transport(self.tmp))
                 self.assert_workdirs_cleaned()
 
+    # --- сбой очистки: сообщение не теряется, отмена сохраняется -------------------
+
+    def test_cleanup_failure_keeps_cancellation_and_is_reported(self):
+        """Отмена не превращается в FetchError, код выхода тот же, сбой очистки виден в stderr."""
+        for exc_type, arg in ((KeyboardInterrupt, None), (SystemExit, 128 + signal.SIGTERM)):
+            with self.subTest(exc=exc_type.__name__):
+                def boom(*args, **kwargs):
+                    raise exc_type("inert") if arg is None else exc_type(arg)
+
+                err = io.StringIO()
+                with self.fail_cleanup(), mock.patch.object(fetch_solution, "_fetch_and_snapshot",
+                                                          boom):
+                    with contextlib.redirect_stderr(err):
+                        with self.assertRaises(exc_type) as caught:
+                            self.fetch("0" * 40, self.local_transport(self.tmp))
+                self.assertNotIsInstance(caught.exception, fetch_solution.FetchError)
+                if arg is not None:
+                    self.assertEqual(caught.exception.code, arg)
+                else:
+                    self.assertEqual(str(caught.exception), "inert")
+                report = err.getvalue().splitlines()
+                self.assertEqual(len(report), 1, report)
+                self.assertIn("предупреждение: не удалось удалить временный каталог", report[0])
+                self.assertIn("Permission denied", report[0])
+                self.assertNotIn(SECRET, report[0])
+                self.assertNotIn("gitea.example", report[0])
+
+    def test_cleanup_failure_is_reported_on_unexpected_exception(self):
+        """Неожиданное исключение не подменяется, но сбой очистки не теряется."""
+        def boom(*args, **kwargs):
+            raise RuntimeError("inert")
+
+        err = io.StringIO()
+        with self.fail_cleanup(), mock.patch.object(fetch_solution, "_fetch_and_snapshot", boom):
+            with contextlib.redirect_stderr(err):
+                with self.assertRaises(RuntimeError):
+                    self.fetch("0" * 40, self.local_transport(self.tmp))
+        self.assertIn("предупреждение: не удалось удалить временный каталог", err.getvalue())
+        self.assertNotIn(SECRET, err.getvalue())
+
+    def test_cleanup_failure_on_refusal_is_reported_once_in_fetcherror(self):
+        """Отказ получения и сбой очистки — одно сообщение FetchError без дублирования в stderr."""
+        def boom(*args, **kwargs):
+            raise fetch_solution.FetchError("inert отказ")
+
+        err = io.StringIO()
+        with self.fail_cleanup(), mock.patch.object(fetch_solution, "_fetch_and_snapshot", boom):
+            with contextlib.redirect_stderr(err):
+                with self.assertRaises(fetch_solution.FetchError) as caught:
+                    self.fetch("0" * 40, self.local_transport(self.tmp))
+        text = str(caught.exception)
+        self.assertTrue(text.startswith("inert отказ; "), text)
+        self.assertEqual(text.count("не удалось удалить временный каталог"), 1)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_cleanup_failure_after_publish_names_published_snapshot(self):
+        """Снимок уже опубликован: сбой очистки — FetchError с путём, а не мнимая неудача."""
+        repo = Repo(self.tmp / "src")
+        repo.write("dbt/models/m.sql", "select 1\n")
+        sha = repo.commit()
+        transport = self.local_transport(self.origin(repo))
+        err = io.StringIO()
+        with self.fail_cleanup():
+            with contextlib.redirect_stderr(err):
+                with self.assertRaises(fetch_solution.FetchError) as caught:
+                    self.fetch(sha, transport)
+        text = str(caught.exception)
+        self.assertIn("снимок подготовлен", text)
+        self.assertIn(str(self.parent / ASSIGNMENT / sha), text)
+        self.assertEqual(err.getvalue(), "")
+        self.assertTrue((self.parent / ASSIGNMENT / sha / "dbt/models/m.sql").is_file())
+
+    def test_successful_cleanup_reports_nothing_on_cancel(self):
+        """Штатная очистка при отмене не добавляет никакой диагностики."""
+        def boom(*args, **kwargs):
+            raise KeyboardInterrupt("inert")
+
+        err = io.StringIO()
+        with mock.patch.object(fetch_solution, "_fetch_and_snapshot", boom):
+            with contextlib.redirect_stderr(err):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.fetch("0" * 40, self.local_transport(self.tmp))
+        self.assertEqual(err.getvalue(), "")
+        self.assert_workdirs_cleaned()
+
     def test_mirror_directory_is_0700_under_umask_022(self):
         """mirror создаётся 0700 сам и проверяется после init: umask пользователя его не раскрывает."""
         repo = Repo(self.tmp / "src")
@@ -646,7 +749,7 @@ class FetchTestCase(unittest.TestCase):
         script = self.tmp / "sigterm-stand-in.py"
         script.write_text(SIGTERM_STAND_IN % {
             "script_dir": str(Path(fetch_solution.__file__).parent), "workdir": str(workdir),
-            "parent": str(self.parent)})
+            "parent": str(self.parent), "cleanup": ""})
         environ = dict(os.environ, **{fetch_solution.ENV_GITEA_URL: "https://gitea.example.test",
                                       fetch_solution.ENV_DEPLOY_USER: "lab-deploy",
                                       fetch_solution.ENV_TOKEN_FILE: str(self.token)})
@@ -658,6 +761,31 @@ class FetchTestCase(unittest.TestCase):
         _out, err = proc.communicate(timeout=30)
         self.assertEqual(proc.returncode, 128 + signal.SIGTERM, err)
         self.assertFalse(workdir.exists(), "временный каталог должен быть удалён при SIGTERM")
+
+    def test_cli_sigterm_reports_cleanup_failure_and_keeps_exit_code(self):
+        """SIGTERM со сбоем очистки: код выхода 128+15 сохраняется, сообщение видно в stderr."""
+        workdir = self.tmp / "sigterm-cleanup-fail-workdir"
+        script = self.tmp / "sigterm-cleanup-fail.py"
+        script.write_text(SIGTERM_STAND_IN % {
+            "script_dir": str(Path(fetch_solution.__file__).parent), "workdir": str(workdir),
+            "parent": str(self.parent),
+            "cleanup": "fetch_solution._remove_workdir = lambda path: "
+                       "'не удалось удалить временный каталог загрузки %s (synthetic)' % path"})
+        self.addCleanup(shutil.rmtree, workdir, True)
+        environ = dict(os.environ, **{fetch_solution.ENV_GITEA_URL: "https://gitea.example.test",
+                                      fetch_solution.ENV_DEPLOY_USER: "lab-deploy",
+                                      fetch_solution.ENV_TOKEN_FILE: str(self.token)})
+        proc = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=environ)
+        self.addCleanup(self._reap_process, proc)
+        self.assertEqual(proc.stdout.readline(), b"ready\n")
+        proc.send_signal(signal.SIGTERM)
+        _out, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 128 + signal.SIGTERM, err)
+        text = err.decode("utf-8", "replace")
+        self.assertIn("предупреждение: не удалось удалить временный каталог загрузки", text)
+        self.assertNotIn(SECRET, text)
+        self.assertTrue(workdir.exists(), "сбой очистки должен быть виден по оставшемуся каталогу")
 
     def _reap_process(self, proc):
         if proc.poll() is None:
