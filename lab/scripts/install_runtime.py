@@ -127,7 +127,8 @@ RUNTIME_FILES = (
 GEN_FILES = tuple(("lab/gen/%s.py" % name, GEN_ROOT + "/%s.py" % name, CONFIG_MODE)
                   for name in ("generator", "loader", "schema", "verify"))
 SCRIPT_NAMES = ("activate_solution", "deliver_solution", "fetch_solution", "gitea_api",
-                "install_runtime", "receive_solution", "solution_snapshot")
+                "initialize_runtime", "install_runtime", "receive_solution",
+                "solution_snapshot")
 SCRIPT_FILES = tuple(("lab/scripts/%s.py" % name, SCRIPTS_ROOT + "/%s.py" % name, SCRIPT_MODE)
                      for name in SCRIPT_NAMES)
 # фиксированный путь receiver из deliver_solution.REMOTE_RECEIVER — та же библиотека для sudo
