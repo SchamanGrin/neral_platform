@@ -25,6 +25,11 @@
   ctl-create <state>               заказать управляющую ВМ `lab-ctl` ( тариф LAB_CTL_FLAVOR, без срока — уборщик её не трогает)
   ctl-wait <state> <timeout_s>     ждать active/on и публичный адрес; адрес — в <state>/ip
   ctl-delete <state>               удалить lab-ctl (с адресом и дисками) — только по решению владельца
+  gitea-infra                      группа `gitea`: найти или создать, правила — ssh только с адреса владельца /32,
+                                   tcp 443 от всех (адрес — GITEA_SSH_FROM); группы e2e-ssh и lab-ctl не трогает
+  gitea-create <state>             заказать постоянную ВМ `gitea` (тариф m1.2small, без срока — уборщик не трогает)
+  gitea-wait <state> <timeout_s>   ждать active/on и публичный адрес; адрес — в <state>/ip
+  gitea-delete <state>             удалить ВМ `gitea` — только по точному id из state и подтверждённой принадлежности
 """
 
 import json
@@ -48,6 +53,11 @@ CTL_NAME, CTL_GROUP = "lab-ctl", "lab-ctl"
 CTL_DISK_GB = 40
 CTL_PORTS = (8443, 8452)                 # вход кандидатов: https-прокси и порт на задание (Caddy — в C1)
 CTL_SSH_KEY_NAME = "neral-e2e-test-vm"    # имя ключа lab-ctl в кабинете (вносит владелец; переопределяется LAB_CTL_SSH_KEY)
+# постоянная ВМ Gitea (паспорт devops/servers/gitea): имя без префикса e2e-, своя группа, публично только 443
+GITEA_VM_NAME, GITEA_GROUP, GITEA_VM_COMMENT = "gitea", "gitea", "neral-gitea: постоянная ВМ Gitea, без срока"
+GITEA_GROUP_DESC = "neral-gitea: ssh только с адреса владельца, https 443 от всех"   # маркер принадлежности группы
+GITEA_CREATE_INTENT = "gitea-create.intent"                                        # <state>/…: create начат, результат не подтверждён
+GITEA_VM_FLAVOR, GITEA_VM_DISK_GB, GITEA_HTTPS_PORT = "m1.2small", 40, 443
 DEFAULT_TTL_MIN = 180                    # ВМ `e2e-…` без срока в комментарии
 ORPHAN_S = 600                           # безымянная ВМ старше — сирота с потерянным ответом создания
 
@@ -493,20 +503,18 @@ def ctl_rule_is(r: dict, wanted_rule: tuple) -> bool:
             and str(r.get("port_range_min")) == str(pmin) and str(r.get("port_range_max")) == str(pmax))
 
 
-def ctl_group(a: A2) -> dict:
-    """Группа безопасности lab-ctl с нужными правилами; лишние входящие снимает (как cmd_infra у e2e-ssh)."""
-    ssh_from = ctl_ssh_from()
-    groups = [g for g in a.groups() if g.get("name") == CTL_GROUP]
+def ensure_group(a: A2, name: str, description: str, wanted: list) -> dict:
+    """Группа безопасности с ровно нужными входящими правилами; лишние входящие снимает (как cmd_infra у e2e-ssh).
+    Общая часть для lab-ctl и gitea: поведение ctl-* не меняет (ctl_group вызывает её с прежними правилами)."""
+    groups = [g for g in a.groups() if g.get("name") == name]
     if groups:
         g = groups[0]
-        print(f"группа {CTL_GROUP}: есть")
+        print(f"группа {name}: есть")
     else:
-        g = a.call("POST", "/security-groups", {"project_id": a.project, "name": CTL_GROUP,
-                                                "description": "lab-ctl: ssh только с адреса владельца, 8443–8452 от всех"})
-        print(f"группа {CTL_GROUP}: создана")
+        g = a.call("POST", "/security-groups", {"project_id": a.project, "name": name, "description": description})
+        print(f"группа {name}: создана")
     g = a.call("GET", f"/security-groups/{g['id']}")
     ingress = [r for r in g.get("rules", []) if r.get("direction") == "ingress"]
-    wanted = [("tcp", 22, 22, ssh_from), ("tcp", CTL_PORTS[0], CTL_PORTS[1], "0.0.0.0/0")]
     for w in wanted:
         proto, pmin, pmax, remote = w
         if any(ctl_rule_is(r, w) for r in ingress):
@@ -514,12 +522,18 @@ def ctl_group(a: A2) -> dict:
         a.call("POST", f"/security-groups/{g['id']}/rules", {"direction": "ingress", "protocol": proto,
                                                               "port_min": pmin, "port_max": pmax,
                                                               "remote_ip": remote, "ethertype": "IPv4"})
-        print(f"группа {CTL_GROUP}: правило ingress {proto} {pmin}–{pmax} {'от владельца' if remote != '0.0.0.0/0' else 'от всех'}")
+        print(f"группа {name}: правило ingress {proto} {pmin}–{pmax} {'от владельца' if remote != '0.0.0.0/0' else 'от всех'}")
     extra = [r for r in ingress if not any(ctl_rule_is(r, w) for w in wanted)]
     for r in extra:
         a.call("DELETE", f"/security-groups/{g['id']}/rules/{r['id']}")
-        print(f"группа {CTL_GROUP}: снято лишнее входящее правило")
+        print(f"группа {name}: снято лишнее входящее правило")
     return g
+
+
+def ctl_group(a: A2) -> dict:
+    """Группа безопасности lab-ctl с нужными правилами; лишние входящие снимает (как cmd_infra у e2e-ssh)."""
+    return ensure_group(a, CTL_GROUP, "lab-ctl: ssh только с адреса владельца, 8443–8452 от всех",
+                        [("tcp", 22, 22, ctl_ssh_from()), ("tcp", CTL_PORTS[0], CTL_PORTS[1], "0.0.0.0/0")])
 
 
 def cmd_ctl_infra(a: A2):
@@ -563,6 +577,106 @@ def cmd_ctl_delete(a: A2, state: Path):
     if len(vms) != 1:
         raise StandError(f"ВМ {name} в проекте: {len(vms)} — удаление по state/<id> или после сверки с владельцем")
     delete_server(a, vms[0]["id"], f"ВМ {name}")
+
+
+# --- постоянная ВМ Gitea (команды gitea-*): своя группа, публично только 443, без ttl/пульса
+def gitea_ssh_from() -> str:
+    """Адрес владельца для ssh — ровно один IPv4 /32 из GITEA_SSH_FROM (в вывод не печатается)."""
+    v = os.environ.get("GITEA_SSH_FROM", "").strip()
+    if not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}/32", v):
+        die("GITEA_SSH_FROM не задан или не адрес /32: нужен адрес владельца для ssh (inventory.env gitea)")
+    return v
+
+
+def gitea_group(a: A2) -> dict:
+    """Группа безопасности gitea: ingress tcp 22 только с адреса владельца (/32) и tcp 443 от всех; больше ничего.
+    Принадлежность — только по описанию (маркер GITEA_GROUP_DESC): группа с тем же именем без маркера или несколько
+    таких групп — STOP до мутаций, чужую группу не правим (в отличие от ctl/e2e-групп, здесь имя мог занять кто-то другой)."""
+    ssh_from = gitea_ssh_from()
+    found = [g for g in a.groups() if g.get("name") == GITEA_GROUP]
+    if len(found) > 1:
+        raise StandError(f"групп {GITEA_GROUP} в проекте: {len(found)} — неоднозначно, STOP (сверьтесь с владельцем)")
+    if found:
+        g = a.call("GET", f"/security-groups/{found[0]['id']}")
+        if str(g.get("description") or "") != GITEA_GROUP_DESC:
+            raise StandError(f"группа {GITEA_GROUP} существует без маркера neral-gitea — чужая, не трогаю; STOP")
+        print(f"группа {GITEA_GROUP}: есть")
+    else:
+        g = a.call("POST", "/security-groups", {"project_id": a.project, "name": GITEA_GROUP,
+                                                "description": GITEA_GROUP_DESC})
+        print(f"группа {GITEA_GROUP}: создана")
+    wanted = [("tcp", 22, 22, ssh_from), ("tcp", GITEA_HTTPS_PORT, GITEA_HTTPS_PORT, "0.0.0.0/0")]
+    ingress = [r for r in g.get("rules", []) if r.get("direction") == "ingress"]
+    for w in wanted:
+        proto, pmin, pmax, remote = w
+        if any(ctl_rule_is(r, w) for r in ingress):
+            continue
+        a.call("POST", f"/security-groups/{g['id']}/rules", {"direction": "ingress", "protocol": proto,
+                                                              "port_min": pmin, "port_max": pmax,
+                                                              "remote_ip": remote, "ethertype": "IPv4"})
+        print(f"группа {GITEA_GROUP}: правило ingress {proto} {pmin}–{pmax} {'от владельца' if remote != '0.0.0.0/0' else 'от всех'}")
+    for r in ingress:
+        if not any(ctl_rule_is(r, w) for w in wanted):
+            a.call("DELETE", f"/security-groups/{g['id']}/rules/{r['id']}")
+            print(f"группа {GITEA_GROUP}: снято лишнее входящее правило")
+    return g
+
+
+def cmd_gitea_infra(a: A2):
+    gitea_group(a)
+
+
+def cmd_gitea_create(a: A2, state: Path):
+    """Заказать ВМ gitea. Намерение (<state>/gitea-create.intent) пишется ДО запроса; после ответа — id сразу.
+    Повторный вызов с тем же state при отсутствии id (потерянный ответ/неизвестный результат) запрещён:
+    сверка с владельцем по `status`, intent снимает только оператор вручную — автоповтора нет."""
+    intent = state / GITEA_CREATE_INTENT
+    if intent.exists() and not (state / "id").exists():
+        raise StandError("create уже был начат с этим state, результат неизвестен (нет id) — повтор запрещён: "
+                         "сверьте ВМ через `status` с владельцем; intent снимает оператор")
+    if (state / "id").exists():
+        raise StandError("в state уже есть id ВМ gitea — повторное создание запрещено")
+    key_name = os.environ.get("GITEA_SSH_KEY", SSH_KEY_NAME)
+    net, _ = find_infra(a)                       # сеть e2e-net общая с тестовыми ВМ; группа — своя
+    if any(s.get("name") == GITEA_VM_NAME for s in a.servers()):
+        raise StandError(f"ВМ {GITEA_VM_NAME} уже есть в проекте — повторное создание запрещено (сверьтесь с владельцем)")
+    g = gitea_group(a)
+    disk = {"size_gb": GITEA_VM_DISK_GB}
+    vt = find_volume_type(a)
+    if vt is not None:
+        disk["volume_type_id"] = vt
+    body = {"project_id": a.project, "tariff_id": find_tariff(a, GITEA_VM_FLAVOR), "image_id": find_image(a),
+            "username": VM_USER, "hostname": GITEA_VM_NAME, "extra_disks": [disk],
+            "network_ids": [net["openstack_network_id"]], "security_group_ids": [g["id"]],
+            "assign_public_ip": True, "password_auth": False, "public_key_auth": True,
+            "ssh_key_ids": [find_ssh_key(a, key_name)]}
+    state.mkdir(parents=True, exist_ok=True)
+    intent.write_text("create requested; result unknown until id file appears\n")
+    srv = a.call("POST", "/servers", body)
+    (state / "id").write_text(str(srv["id"]))          # id — сразу: потерянный ответ создания не повторять
+    a.call("PATCH", f"/servers/{srv['id']}", {"name": GITEA_VM_NAME, "comment": GITEA_VM_COMMENT})
+    (state / "name").write_text(GITEA_VM_NAME)
+    intent.unlink()
+    print(f"ВМ {GITEA_VM_NAME}: заказана ({GITEA_VM_FLAVOR}, без срока; ключ — {key_name})")
+
+
+def cmd_gitea_wait(a: A2, state: Path, timeout: float):
+    cmd_wait(a, state, timeout)
+
+
+def cmd_gitea_delete(a: A2, state: Path):
+    """Удаление только по точному id из state, имени `gitea` и комментарию принадлежности; поиск по имени не делается."""
+    p = state / "id"
+    if not p.exists():
+        raise StandError("ВМ gitea в state нет — удаление только по state/<id> после сверки с владельцем")
+    sid = p.read_text().strip()
+    s = a.server(sid)
+    if not s:
+        raise StandError("ВМ из state не найдена — сверьтесь с владельцем, ничего не удалено")
+    if s.get("name") != GITEA_VM_NAME or str(s.get("comment") or "") != GITEA_VM_COMMENT:
+        raise StandError("ВМ из state не наша gitea (имя/комментарий не совпали) — ничего не удалено")
+    delete_server(a, sid, f"ВМ {GITEA_VM_NAME}")
+    p.unlink()
 
 
 def cmd_status(a: A2):
@@ -625,6 +739,17 @@ def main(argv: list[str]):
         elif cmd == "ctl-delete":
             try:
                 cmd_ctl_delete(a, Path(args[0]))
+            except StandError as e:
+                die(str(e), 3)
+        elif cmd == "gitea-infra":
+            cmd_gitea_infra(a)
+        elif cmd == "gitea-create":
+            cmd_gitea_create(a, Path(args[0]))
+        elif cmd == "gitea-wait":
+            cmd_gitea_wait(a, Path(args[0]), float(args[1]))
+        elif cmd == "gitea-delete":
+            try:
+                cmd_gitea_delete(a, Path(args[0]))
             except StandError as e:
                 die(str(e), 3)
         else:
