@@ -33,6 +33,11 @@ from pathlib import Path
 
 import pytest
 
+# фикстура решения шага 7c лежит рядом: обычный sibling-модуль при --import-mode=importlib сам по себе
+# не импортируется (каталог теста не в sys.path) — добавляем его явно, как в других e2e-тестах
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from solution_fixture import write_solution_api  # noqa: E402
+
 pytestmark = pytest.mark.cloud
 
 E2E = Path(os.environ.get("E2E_REPO", Path(__file__).resolve().parents[3]))
@@ -526,23 +531,21 @@ def _scenario(rt: "Runtime", tmp: Path):
     code, body = _http("http://127.0.0.1:8080/bi/api/ping", {"Authorization": rt._basic()})
     assert code == 200 and json.loads(body)["value"] == 1, f"BI после restart: HTTP {code}"
 
-    # 7c. поддержка решения bi/ (lab.sh bi-deploy): деплой ИЗМЕНЁННОГО СОБСТВЕННОГО нейтрального примера платформы
-    #     (копия lab/runtime/bi с маркером в src/App.tsx и доп. роутом в api/main.py; НЕ кандидатский код — он
-    #     готовится здесь же, на ВМ стенда, из файлов репозитория). Проверяется механизм, а не решение: allowlist,
-    #     offline-сборка в builder (--network none), согласованное переключение API+frontend, переживание restart,
-    #     отказ от package.json без повреждения работающего результата. Браузерная проверка — test_bi_browser.
+    # 7c. поддержка решения bi/ (lab.sh bi-deploy): деплой собственного технического решения — САМОСТОЯТЕЛЬНЫЙ
+    #     минимальный FastAPI API (реальный SELECT 1, маркер 7c; solution_7c_api.py — не копия платформенного
+    #     загрузчика) и собранный из изменённых исходников frontend (маркер в src/App.tsx). Не кандидатский
+    #     код: готовится здесь же, на ВМ стенда, из файлов репозитория. Проверяется механизм, а не решение:
+    #     allowlist, offline-сборка в builder (--network none), согласованное переключение API+frontend,
+    #     переживание restart, отказ от package.json без повреждения работающего результата. Браузерная
+    #     проверка — test_bi_browser.
     sol = tmp / "solution-bi"
     shutil.copytree(RUNTIME / "bi" / "frontend", sol / "frontend", ignore=shutil.ignore_patterns("node_modules", "dist"))
     for junk in ("package.json", "package-lock.json", "vite.config.ts", "tsconfig.json", ".gitignore"):
         (sol / "frontend" / junk).unlink()
-    shutil.copytree(RUNTIME / "bi" / "api", sol / "api", ignore=shutil.ignore_patterns("__pycache__"))
+    write_solution_api(sol / "api")
     app_tsx = sol / "frontend" / "src" / "App.tsx"
     app_tsx.write_text(app_tsx.read_text().replace('<h1>BI Lab — технический пример</h1>',
                                                      '<h1 data-testid="deployed">BI Lab — deployed 7c</h1>'))
-    api_main = sol / "api" / "main.py"
-    api_main.write_text(api_main.read_text().replace('app = build_app()',
-        'app = build_app()\n\n\n@app.get("/api/deployed", include_in_schema=False)\n'
-        'def deployed():\n    return {"deployed": "7c"}\n'))
     # лишний файл (package.json) — отказ ДО docker, работающий BI не тронут
     (sol / "frontend" / "package.json").write_text('{"scripts": {"build": "touch /tmp/pwned"}}')
     p = rt.run("bi-deploy", str(sol), check=False)

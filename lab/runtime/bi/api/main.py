@@ -104,39 +104,22 @@ if static_dir.exists():
 
 
 # --- решение bi/api (lab.sh bi-deploy) -----------------------------------------------------------------
-# Маркер «идёт импорт main.py решения» в sys.modules — общий для всех копий этого загрузчика в процессе:
-# main.py решения может быть копией загрузчика (технический пример сценария B2 — копия платформенного
-# примера с доп. роутом) и тогда сам вызывает build_app(). Без маркера получался бесконечный рекурсивный
-# импорт: RecursionError → приложение-заглушка отдаёт /healthz 503 → контейнер не становится healthy →
-# bi-deploy откатывает снимок, а логи неудачной версии уничтожаются пересозданием контейнера (живой run7:
-# Vite собрался, новая версия не стала healthy, причина при откате потеряна).
-_SOLUTION_IMPORT_MARK = "neral_bi.solution_importing"
-
-
+# Один фиксированный путь: $BI_SOLUTION_DIR/api/main.py (read-only том, layout bi-deploy). Он импортируется как модуль `solution_main`
+# с корнем /solution/api в sys.path (его собственные импорты — только соседние файлы решения и зависимости
+# платформы из requirements.txt). Платформа не исполняет на хосте ничего из решения.
 def load_solution() -> FastAPI | None:
-    """Решение из $BI_SOLUTION_DIR/api/main.py или None, если его нет (нейтральный пример платформы).
-    Импортируется как модуль `solution_main` с корнем /solution/api в sys.path (его собственные импорты —
-    только соседние файлы решения и зависимости платформы из requirements.txt). Платформа не исполняет на
-    хосте ничего из решения. Повторный (реентерабельный) импорт возвращает None: main.py решения — копия
-    этого загрузчика, она уже обслуживает нейтральное приложение копии."""
     main = SOLUTION / "api" / "main.py"
     if not main.is_file():
         return None
     import importlib.util
     import sys
-    if _SOLUTION_IMPORT_MARK in sys.modules:
-        return None
     api_dir = str(main.parent)
     if api_dir not in sys.path:
         sys.path.insert(0, api_dir)
     spec = importlib.util.spec_from_file_location("solution_main", main)
     module = importlib.util.module_from_spec(spec)
-    sys.modules[_SOLUTION_IMPORT_MARK] = module
-    try:
-        sys.modules["solution_main"] = module
-        spec.loader.exec_module(module)
-    finally:
-        sys.modules.pop(_SOLUTION_IMPORT_MARK, None)
+    sys.modules["solution_main"] = module
+    spec.loader.exec_module(module)
     solution_app = getattr(module, "app", None)
     if solution_app is None:
         raise RuntimeError("solution api/main.py has no `app`")

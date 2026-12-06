@@ -1263,13 +1263,13 @@ class BiImageTest(unittest.TestCase):
             self.assertNotIn("/api/ping", out["routes"], "сломанное решение молча подменено нейтральной страницей")
             self.assertNotIn("s3cret-token", json.dumps(out))
 
-    def test_solution_that_is_a_copy_of_loader_does_not_recurse(self):
-        """Живой run7: сценарий B2 деплоит «изменённый платформенный пример» — копию самого загрузчика с
-        доп. роутом. Её main.py на импорте сам зовёт build_app() → без защиты повторный load_solution уходил
-        в бесконечный рекурсивный импорт: RecursionError, приложение-заглушка отдаёт /healthz 503, контейнер
-        не становится healthy, bi-deploy откатывает снимок, а логи новой версии теряются при пересоздании
-        контейнера. Загрузчик обязан распознать повторный импорт и обслужить нейтральное приложение копии
-        (иначе развёрнутое решение никогда не станет healthy)."""
+    def test_solution_fixture_from_b2_scenario_is_served_by_loader(self):
+        """Шаг 7c сценария B2 деплоит самостоятельный API решения (`e2e/tests/lab/b2-runtime/
+        solution_7c_api.py`), а не копию платформенного загрузчика: живой run7 падал именно на
+        ошибочной фикстуре — копия загрузчика рекурсивно импортировала себя. Тест берёт ту же фикстуру
+        через её helper (не ручную копию в тесте) и проверяет, что реальный загрузчик обслуживает её
+        как есть: /healthz 200 добавляет платформа, /api/deployed отдаёт маркер 7c, /api/ping делает
+        настоящий SELECT 1 (fake-HTTP фиксирует запрос), а при отказе базы отвечает 503, не выдавая успех."""
         self.tmp = Path(tempfile.mkdtemp(prefix="lab-bi-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         stubs = self.tmp / "stubs" / "fastapi"
@@ -1289,33 +1289,75 @@ class BiImageTest(unittest.TestCase):
             "def JSONResponse(body, status_code=None): return (body, status_code)\n"
             "class FileResponse:\n    def __init__(self, *a, **k): pass\n")
         (stubs / "staticfiles.py").write_text("class StaticFiles:\n    def __init__(self, **k): pass\n")
+        fake_srv = self.tmp / "fake_urlopen.py"
+        # fake: фиксирует фактический запрос решения в FAKE_CAPTURE.<режим>; ok — ответ ClickHouse `1`, http — 401
+        fake_srv.write_text(
+            "import io, json, os, pathlib, urllib.error\n"
+            "def urlopen(req, timeout=None):\n"
+            "    m = os.environ['FAKE_MODE']\n"
+            "    h = {k.lower(): v for k, v in req.headers.items()}\n"
+            "    pathlib.Path(os.environ['FAKE_CAPTURE'] + '.' + m).write_text(json.dumps({'url': req.full_url,\n"
+            "        'method': req.method, 'user': h.get('x-clickhouse-user'), 'key': h.get('x-clickhouse-key'),\n"
+            "        'body': req.data.decode()}))\n"
+            "    if m == 'http':\n"
+            "        raise urllib.error.HTTPError(req.full_url, 401, 'err', {}, io.BytesIO(b'password rejected'))\n"
+            "    class R:\n"
+            "        def __init__(s, b): s.status = 200; s.b = b\n"
+            "        def read(s, n=-1): return s.b\n"
+            "        def __enter__(s): return s\n"
+            "        def __exit__(s, *a): return False\n"
+            "    return R(b'1\\n')\n")
+        # фикстура шага 7c — тот же файл и тот же helper, что у сценария на ВМ
+        fixture_dir = HERE.parents[1] / "e2e" / "tests" / "lab" / "b2-runtime"
+        sys.path.insert(0, str(fixture_dir))
+        try:
+            from solution_fixture import write_solution_api
+        finally:
+            sys.path.remove(str(fixture_dir))
         sol = self.tmp / "solution"
-        (sol / "api").mkdir(parents=True)
-        loader = (HERE / "bi" / "api" / "main.py").read_text(encoding="utf-8")
-        # ровно то, что готовит сценарий B2 (step 7c): копия платформенного примера + собственный роут
-        (sol / "api" / "main.py").write_text(loader.replace(
-            "app = build_app()",
-            'app = build_app()\n\n\n@app.get("/api/deployed", include_in_schema=False)\n'
-            'def deployed():\n    return {"deployed": "7c"}\n'))
-        runner = self.tmp / "run_loader.py"
+        write_solution_api(sol / "api")
+        captured = self.tmp / "cap.json"
+        out_path = self.tmp / "out.json"
+        runner = self.tmp / "run_fixture.py"
         runner.write_text(
-            "import json, runpy, sys\n"
+            "import json, os, pathlib, runpy, sys, urllib.request\n"
             "sys.path.insert(0, " + repr(str(stubs.parent)) + ")\n"
+            "sys.path.insert(0, " + repr(str(fake_srv.parent)) + ")\n"
+            "import fake_urlopen\n"
+            "urllib.request.urlopen = fake_urlopen.urlopen\n"
             "ns = runpy.run_path(" + repr(str(HERE / 'bi' / 'api' / 'main.py')) + ", run_name='bi_main')\n"
-            "app = ns['app']\n"
-            "routes = {r.path: r.fn for r in app.routes}\n"
-            "print(json.dumps({'title': app.title, 'healthz': routes['/healthz'](),\n"
-            "                  'deployed': routes['/api/deployed']()}))\n")
-        env = {"HOME": str(self.tmp), "BI_SOLUTION_DIR": str(sol), "BI_STATIC_DIR": str(sol / "static"),
-               "BI_FALLBACK_STATIC_DIR": str(self.tmp / "none")}
-        r = subprocess.run([sys.executable, "-I", str(runner)], capture_output=True, text=True, env=env, timeout=60)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        out = json.loads(r.stdout)
-        self.assertEqual(out["healthz"], {"ok": True},
-                         "копия загрузчика: /healthz не 200 — такое решение не станет healthy на ВМ")
-        self.assertEqual(out["deployed"], {"deployed": "7c"}, "роут решения не обслужен")
-        self.assertNotIn("solution failed", out["title"],
-                         "решение распознано как упавшее: рекурсивный импорт загрузчика")
+            "routes = {r.path: r.fn for r in ns['app'].routes}\n"
+            "out = {'title': ns['app'].title, 'healthz': routes['/healthz'](),\n"
+            "       'deployed': routes['/api/deployed']()}\n"
+            "for mode in ('ok', 'http'):\n"
+            "    os.environ['FAKE_MODE'] = mode\n"
+            "    out['ping_' + mode] = list(routes['/api/ping']())\n"
+            "pathlib.Path(os.environ['FAKE_OUT']).write_text(json.dumps(out, default=str))\n")
+        pwd = "s3cret-candidate"
+        env = {"HOME": str(self.tmp), "TMPDIR": str(self.tmp), "PATH": os.environ.get("PATH", ""),
+               "BI_SOLUTION_DIR": str(sol), "BI_STATIC_DIR": str(sol / "static"),
+               "BI_FALLBACK_STATIC_DIR": str(self.tmp / "none"),
+               # env сервиса bi: пароль candidate под тем же именем, что отдаёт compose
+               "CLICKHOUSE_CANDIDATE_PASSWORD": pwd, "BI_CLICKHOUSE_HOST": "clickhouse",
+               "BI_CLICKHOUSE_PORT": "8123", "FAKE_CAPTURE": str(captured), "FAKE_OUT": str(out_path)}
+        r = subprocess.run([sys.executable, "-I", str(runner)], capture_output=True, env=env, cwd=self.tmp, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
+        out = json.loads(out_path.read_text())
+        self.assertEqual(out["title"], "Neral BI Lab — решение 7c", "загружено не то решение")
+        self.assertEqual(out["healthz"], {"ok": True}, "фикстура без своего /healthz: платформенный не добавлен")
+        self.assertEqual(out["deployed"], {"deployed": "7c"}, "роут решения /api/deployed не обслужен")
+        self.assertEqual(out["ping_ok"], [{"ok": True, "value": 1, "error": None}, 200],
+                         "ping решения (SELECT 1) не отдал 200/value 1")
+        self.assertEqual(out["ping_http"], [{"ok": False, "value": None, "error": "HTTP401"}, 503],
+                         "отказ ClickHouse выдан за успех")
+        req = json.loads(Path(str(captured) + ".ok").read_text())
+        self.assertEqual(req["body"], "SELECT 1", "ping фикстуры не делает реальный SELECT 1")
+        self.assertEqual(req["method"], "POST")
+        self.assertEqual(req["user"], "candidate")
+        self.assertEqual(req["key"], pwd, "к ClickHouse ушёл не пароль из env сервиса")
+        self.assertNotIn(pwd, req["url"], "пароль в URL")
+        for text in (r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace"), out_path.read_text()):
+            self.assertNotIn(pwd, text, "пароль в выводе")
 
 
 class BiApiTest(unittest.TestCase):
