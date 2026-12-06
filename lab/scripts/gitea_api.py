@@ -247,9 +247,12 @@ class GiteaClient:
             "context": "lab/deploy",
         }
         doc = self._request("POST", path, payload=payload)
-        if not isinstance(doc, dict) or not isinstance(doc.get("id"), int):
-            raise GiteaError("gitea schema error: status response has no id")
-        return {"id": doc["id"], "state": doc.get("state")}
+        # Gitea v28.4.0 (подтверждено живьём, #12 blk14): в ответе POST statuses ключ статуса — `status`;
+        # ключа `state` в ответе нет, старое чтение давало ложный `state: null` в stdout.
+        if (not isinstance(doc, dict) or not isinstance(doc.get("id"), int)
+                or doc.get("status") not in STATES):
+            raise GiteaError("gitea schema error: status response has no id/status")
+        return {"id": doc["id"], "state": doc["status"]}
 
     # ---- создание задания ----
 

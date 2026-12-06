@@ -150,7 +150,7 @@ class RepoStatusTest(NoSocketCase):
 
 class SetStatusTest(NoSocketCase):
     def test_set_status_payload(self):
-        t = FakeTransport((200, {"id": 7, "state": "success"}))
+        t = FakeTransport((200, {"id": 7, "status": "success"}))
         doc = make_client(t).set_status("asg-1", SHA, "success", "deployed")
         self.assertEqual(doc, {"id": 7, "state": "success"})
         req = t.requests[0]
@@ -167,17 +167,28 @@ class SetStatusTest(NoSocketCase):
             "context": "lab/deploy",
         })
 
+    def test_set_status_real_gitea_null_state_is_schema_error(self):
+        # Живой ответ Gitea 28.4.0 до исправления читался как {"id": N, "state": null}: ключа `state` нет.
+        # Теперь отсутствие/некорректность `status` — явная ошибка схемы, ложный null наружу не отдаётся.
+        t = FakeTransport((200, {"id": 9}))
+        with self.assertRaises(gitea_api.GiteaError) as ctx:
+            make_client(t).set_status("asg-1", SHA, "success", "deployed")
+        self.assertIn("status response has no id/status", str(ctx.exception))
+        t = FakeTransport((200, {"id": 9, "state": "success"}))
+        with self.assertRaises(gitea_api.GiteaError):
+            make_client(t).set_status("asg-1", SHA, "success", "deployed")
+
     def test_set_status_repeat_appends_history(self):
         # Gitea хранит историю статусов: каждый POST добавляет запись с новым id,
         # итоговое состояние коммита — последний статус.
-        t = FakeTransport((200, {"id": 1, "state": "success"}), (200, {"id": 2, "state": "error"}))
+        t = FakeTransport((200, {"id": 1, "status": "success"}), (200, {"id": 2, "status": "error"}))
         client = make_client(t)
         self.assertEqual(client.set_status("asg-1", SHA, "success", "ok")["id"], 1)
         self.assertEqual(client.set_status("asg-1", SHA, "error", "deploy failed")["id"], 2)
         self.assertEqual(len(t.requests), 2)
 
     def test_cli_set_status(self):
-        t = FakeTransport((200, {"id": 3, "state": "pending"}))
+        t = FakeTransport((200, {"id": 3, "status": "pending"}))
         code, out, err = run_cli(["set-status", "asg-1", SHA, "pending", "deploying"], t)
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out), {"id": 3, "state": "pending"})
