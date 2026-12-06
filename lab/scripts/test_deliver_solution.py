@@ -5,7 +5,10 @@ Python на stdin и временном каталоге. Содержимое �
 SSH, host key, ВМ и `/srv/lab/solutions` этими тестами не проверяются.
 """
 
+import contextlib
+import errno
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -250,6 +253,34 @@ class DeliveryTests(Fixture):
         result = self.deliver(ssh_binary=self.fake_ssh(ack_status="reused"))
         self.assertEqual(result["status"], "reused")
 
+    def test_snapshot_header_over_old_limit_is_delivered(self):
+        for index in range(610):
+            self.repo.write("dbt/models/extra_%03d.sql" % index,
+                            ("select %d\n" % index).encode("utf-8"))
+        self.sha = self.repo.commit("many files")
+        snapshot, _ = self.snapshot_entries()
+        entries = sorted((item["path"], item["size"], item["sha256"])
+                         for item in snapshot["manifest"]["files"])
+        total = sum(item["size"] for item in snapshot["manifest"]["files"])
+        header = deliver_solution._payload_header(ASSIGNMENT, self.sha, entries, total)
+        self.assertGreater(len(header), 64 * 1024, "регрессия не воспроизведена")
+        self.assertLessEqual(len(header), deliver_solution.MAX_WIRE_HEADER_BYTES)
+        release_root = self.tmp / "solutions"
+        release_root.mkdir(mode=0o700)
+        result = self.deliver(ssh_binary=self.fake_receiver_ssh(release_root))
+        self.assertEqual(result["status"], "delivered")
+        self.assertEqual(result["files"], 613)
+        release = release_root / ASSIGNMENT / self.sha
+        self.assertEqual((release / "dbt/models/extra_609.sql").read_text(), "select 609\n")
+
+    def test_oversized_wire_header_is_refused_before_ssh(self):
+        header = b"x" * (deliver_solution.MAX_WIRE_HEADER_BYTES + 1)
+        with mock.patch.object(deliver_solution, "_payload_header", return_value=header):
+            with self.assertRaises(deliver_solution.DeliveryError) as caught:
+                self.deliver()
+        self.assertIn("заголовок payload больше предела", str(caught.exception))
+        self.assertFalse((self.tmp / "argv.json").exists(), "ssh запущен с чрезмерным заголовком")
+
     def test_payload_is_accepted_by_real_receiver_end_to_end(self):
         release_root = self.tmp / "solutions"
         release_root.mkdir(mode=0o700)
@@ -356,6 +387,16 @@ class DeliveryTests(Fixture):
                 self.assertIn("состояние неизвестно", str(caught.exception))
                 self.assertNotIn("SECRET-STDERR", str(caught.exception))
 
+    def test_ssh_255_is_honest_unknown_state(self):
+        fake = self.fake_ssh(mode="lost", exit_code=255)
+        with self.assertRaises(deliver_solution.DeliveryError) as caught:
+            self.deliver(ssh_binary=fake)
+        text = str(caught.exception)
+        self.assertIn("код 255", text)
+        self.assertIn("состояние неизвестно", text)
+        self.assertIn("повтор безопасен", text)
+        self.assertNotIn("SECRET-STDERR", text)
+
     def test_ack_must_match_assignment_sha_and_counts(self):
         wrong = json.dumps({"status": "delivered", "assignment_id": ASSIGNMENT,
                             "sha": "0" * 40, "files": 3, "bytes": 100})
@@ -430,6 +471,21 @@ class ReceiverTests(unittest.TestCase):
         return subprocess.run([sys.executable, str(self.script), "--release-root",
                                str(root or self.root)], input=payload, capture_output=True,
                               timeout=timeout)
+
+    def start_receiver(self, deadline):
+        """Настоящий receiver CLI с внутренним малым deadline и удерживаемым stdin."""
+        code = ("import sys; sys.path.insert(0, %r); import receive_solution; "
+                "sys.exit(receive_solution.main(['--release-root', %r], timeout=%r))"
+                % (str(Path(receive_solution.__file__).parent), str(self.root), deadline))
+        return subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def wait_held_stdin(self, proc, timeout=10):
+        try:
+            proc.wait(timeout=timeout)
+        finally:
+            out, err = proc.communicate(timeout=5)
+        return out, err
 
     def release(self, assignment=ASSIGNMENT, sha=None):
         return self.root / assignment / (sha or self.sha)
@@ -577,6 +633,143 @@ class ReceiverTests(unittest.TestCase):
         proc = self.run_receiver(build_payload(sha="c" * 40))
         self.assertEqual(proc.returncode, 2)
         self.assertIn("корень release небезопасен", proc.stderr.decode("utf-8", "replace"))
+
+    def test_header_limit_matches_two_thousand_file_snapshot(self):
+        files = {"dbt/models/m%04d.sql" % index: b"x" for index in range(2000)}
+        payload = build_payload(sha=self.sha, files=files)
+        header_length = len(payload.split(b"\n", 1)[0])
+        self.assertGreater(header_length, 64 * 1024, "старый предел не превышен")
+        self.assertLessEqual(header_length, receive_solution.MAX_HEADER_BYTES)
+        proc = self.run_receiver(payload)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        ack = json.loads(proc.stdout)
+        self.assertEqual(ack["status"], "delivered")
+        self.assertEqual(ack["files"], 2000)
+        self.assertTrue((self.release() / "dbt/models/m1999.sql").is_file())
+        too_many = {"dbt/models/m%04d.sql" % index: b"x" for index in range(2001)}
+        proc = self.run_receiver(build_payload(sha="d" * 40, files=too_many))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("файлов в payload больше предела", proc.stderr.decode("utf-8", "replace"))
+        self.assertFalse(self.release(sha="d" * 40).exists())
+
+    def test_deadline_interrupts_header_stall(self):
+        proc = self.start_receiver(0.5)
+        proc.stdin.write(b'{"assignment_id":"retail-demo","commit":')
+        proc.stdin.flush()
+        out, err = self.wait_held_stdin(proc)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(out.strip(), b"")
+        self.assertIn("приём не завершился за", err.decode("utf-8", "replace"))
+        self.assertEqual(list(self.root.rglob("*")), [])
+
+    def test_deadline_interrupts_body_stall_and_removes_staging(self):
+        header = json.loads(build_payload(sha=self.sha).split(b"\n", 1)[0])
+        header["files"][0]["size"] = 1024 * 1024
+        header["total_bytes"] = 1024 * 1024
+        proc = self.start_receiver(0.5)
+        proc.stdin.write(json.dumps(header).encode() + b"\n" + b"partial")
+        proc.stdin.flush()
+        out, err = self.wait_held_stdin(proc)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(out.strip(), b"")
+        self.assertIn("приём не завершился за", err.decode("utf-8", "replace"))
+        self.assertFalse(self.release().exists())
+        assignment_dir = self.root / ASSIGNMENT
+        self.assertEqual(list(assignment_dir.iterdir()), [])
+
+    def test_deadline_interrupts_eof_stall_and_removes_staging(self):
+        proc = self.start_receiver(0.5)
+        proc.stdin.write(build_payload(sha=self.sha))
+        proc.stdin.flush()
+        out, err = self.wait_held_stdin(proc)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(out.strip(), b"")
+        self.assertIn("приём не завершился за", err.decode("utf-8", "replace"))
+        self.assertFalse(self.release().exists())
+        self.assertEqual(list((self.root / ASSIGNMENT).iterdir()), [])
+
+    def test_error_with_failed_cleanup_keeps_both_messages(self):
+        header = json.loads(build_payload(sha=self.sha).split(b"\n", 1)[0])
+        header["files"][0]["sha256"] = "0" * 64
+        payload = json.dumps(header).encode() + b"\n" + b"select 1\n"
+        with mock.patch.object(receive_solution, "_remove_staging",
+                               return_value="не удалось удалить собственный staging .staging-dead"):
+            with self.assertRaises(receive_solution.ReceiveError) as caught:
+                receive_solution.receive_stream(io.BytesIO(payload), str(self.root))
+        text = str(caught.exception)
+        self.assertIn("sha256 файла не совпал", text)
+        self.assertIn(".staging-dead", text)
+        self.assertNotIn(str(self.root), text)
+        self.assertFalse(self.release().exists())
+
+    def test_cancel_with_failed_cleanup_preserves_cancel_and_reports(self):
+        header = build_payload(sha=self.sha).split(b"\n", 1)[0] + b"\n"
+        stderr = io.StringIO()
+        with mock.patch.object(receive_solution, "_remove_staging",
+                               return_value="не удалось удалить собственный staging .staging-cancel"), \
+                contextlib.redirect_stderr(stderr):
+            with self.assertRaises(KeyboardInterrupt):
+                receive_solution.receive_stream(_CancelAfterHeader(header), str(self.root))
+        self.assertIn("предупреждение", stderr.getvalue())
+        self.assertIn(".staging-cancel", stderr.getvalue())
+        self.assertFalse(self.release().exists())
+
+    def test_reused_race_with_failed_cleanup_is_not_acknowledged(self):
+        payload = build_payload(sha=self.sha)
+        release = self.release()
+        real_lexists = os.path.lexists
+        skipped = []
+
+        def lexists(path):
+            if os.fspath(path) == str(release) and not skipped:
+                skipped.append(path)
+                return False
+            return real_lexists(path)
+
+        def racy_publish(staging, destination):
+            shutil.copytree(staging, destination)
+            raise FileExistsError(errno.EEXIST, "exists", destination)
+
+        with mock.patch.object(receive_solution.os.path, "lexists", side_effect=lexists), \
+                mock.patch.object(receive_solution, "_publish_noreplace", racy_publish), \
+                mock.patch.object(receive_solution, "_remove_staging",
+                                  return_value="не удалось удалить собственный staging .staging-race"):
+            with self.assertRaises(receive_solution.ReceiveError) as caught:
+                receive_solution.receive_stream(io.BytesIO(payload), str(self.root))
+        self.assertIn(".staging-race", str(caught.exception))
+        self.assertTrue(release.is_dir())
+        self.assertEqual((release / "dbt/models/m.sql").read_text(), "select 1\n")
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0,
+                     "root игнорирует права каталога")
+    def test_remove_staging_reports_failure_without_absolute_path(self):
+        staging = self.root / ASSIGNMENT / (receive_solution.STAGING_PREFIX + "fail")
+        staging.mkdir(parents=True)
+        (staging / "file").write_text("x")
+        os.chmod(staging, 0o500)
+        self.addCleanup(os.chmod, staging, 0o700)
+        error = receive_solution._remove_staging(str(staging))
+        self.assertIsNotNone(error)
+        self.assertIn(".staging-fail", error)
+        self.assertNotIn(str(self.tmp), error)
+
+    def test_receiver_deadline_is_shorter_than_ssh_and_header_limits_match(self):
+        self.assertLess(receive_solution.RECEIVE_TIMEOUT, deliver_solution.SSH_TIMEOUT)
+        self.assertEqual(receive_solution.MAX_HEADER_BYTES,
+                         deliver_solution.MAX_WIRE_HEADER_BYTES)
+
+
+class _CancelAfterHeader:
+    """Поток, который отдаёт заголовок, а на чтении тела отменяет приём."""
+
+    def __init__(self, header):
+        self._header = io.BytesIO(header)
+
+    def readline(self, *args):
+        return self._header.readline(*args)
+
+    def read(self, *args):
+        raise KeyboardInterrupt
 
 
 if __name__ == "__main__":

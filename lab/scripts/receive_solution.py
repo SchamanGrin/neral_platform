@@ -7,16 +7,23 @@
 
 Формат payload — внутренний, без версии/совместимости: одна строка JSON-заголовка
 (`assignment_id`, `commit`, `files[{path,size,sha256}]`, `total_bytes`, `total_files`) и сразу за
-ней содержимое файлов в порядке заголовка. Заголовок ограничен по размеру, число/размер файлов —
-пределами снимка. Пути проверяются как относительные пути allowlist (`airflow/dags`, `dbt`, `bi`),
-traversal, symlink-имена, `.git`, дубли и регистровые коллизии отвергаются до записи.
+ней содержимое файлов в порядке заголовка. Заголовок ограничен 4 МиБ — как список дерева снимка,
+поэтому 2000 коротких путей помещаются; число/размер файлов — пределами снимка. Пути проверяются
+как относительные пути allowlist (`airflow/dags`, `dbt`, `bi`), traversal, symlink-имена, `.git`,
+дубли и регистровые коллизии отвергаются до записи.
+
+Весь приём ограничен собственным deadline (`RECEIVE_TIMEOUT`, 240 с для CLI): он прерывает и
+ожидание заголовка, и чтение тела, и ожидание EOF, поэтому оборванный канал не удерживает процесс
+и staging. Deadline меньше SSH-таймаута доставки (300 с) и задаётся только платформенной опцией
+`main`, payload его не передаёт.
 
 Публикация: staging-каталог 0700 внутри `<release-root>/<assignment_id>/`, файлы 0600, затем
 `renameat2(RENAME_NOREPLACE)` на `<release-root>/<assignment_id>/<sha>`. Существующий release не
 перезаписывается и не удаляется: совпавший с заголовком принимается как `reused`, иной — отказ.
-Ошибка убирает только собственный staging; чужой каталог остаётся. Успех подтверждается одной
-строкой JSON в stdout (`status`, `assignment_id`, `sha`, `files`, `bytes`); сырые документы
-гостя наружу не печатаются.
+Ошибка убирает только собственный staging; чужой каталог остаётся. Сбой уборки своего staging не
+глотается: при отказе он добавляется в сообщение, при отмене печатается предупреждение, а успешный
+ack не выдаётся, если staging не удалён. Успех подтверждается одной строкой JSON в stdout
+(`status`, `assignment_id`, `sha`, `files`, `bytes`); сырые документы гостя наружу не печатаются.
 
 Корень release создаёт bootstrap платформы (0700, владелец сервисного пользователя); сам receiver
 его не создаёт. `--release-root` нужен только установке/локальным тестам: протокол доставки
@@ -46,8 +53,9 @@ RELEASE_ROOT = "/srv/lab/solutions"
 MAX_FILES = 2000
 MAX_FILE_BYTES = 1 * 1024 * 1024
 MAX_TOTAL_BYTES = 20 * 1024 * 1024
-MAX_HEADER_BYTES = 64 * 1024
+MAX_HEADER_BYTES = 4 * 1024 * 1024
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+RECEIVE_TIMEOUT = 240
 READ_CHUNK = 64 * 1024
 PRIVATE_MODE = 0o700
 FILE_MODE = 0o600
@@ -58,6 +66,10 @@ _LIBC = None
 
 class ReceiveError(Exception):
     """Отказ приёма; текст безопасен для печати (без абсолютных путей окружения)."""
+
+
+class _ReceiveTimeout(ReceiveError):
+    """Истёк собственный deadline receiver-а."""
 
 
 class Limits:
@@ -363,47 +375,114 @@ def _ack(status, header):
     }
 
 
-def receive_stream(stream, release_root=RELEASE_ROOT, limits=None):
-    """Принять payload и опубликовать release; вернуть словарь structured ack."""
-    limits = limits or DEFAULT_LIMITS
-    _require_release_root(release_root)
+def _remove_staging(path):
+    """Удалить только собственный staging; сбой очистки возвращается текстом, а не глотается.
+
+    Наружу отдаётся только относительное имя staging-каталога и `strerror`: абсолютный путь
+    содержит данные окружения и не печатается.
+    """
+    name = os.path.basename(path)
+    try:
+        shutil.rmtree(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return "не удалось удалить собственный staging %s (%s)" % (
+            name, exc.strerror or exc.__class__.__name__)
+    return None
+
+
+def _warn_cleanup_failure(message):
+    """Сообщить о сбое очистки, когда исходное исключение уже уходит наружу, не подменяя его."""
+    try:
+        print("предупреждение: %s" % message, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        return
+
+
+def _receive_payload(stream, release_root, limits):
+    """Прочитать payload и опубликовать release; cleanup и его сбой не скрываются."""
     header = _read_header(stream, limits)
     expected = _expected(header)
     assignment_dir = os.path.join(release_root, header["assignment_id"])
     release = os.path.join(assignment_dir, header["commit"])
     staging = None
+    result = error = None
     try:
         _private_dir(assignment_dir)
         if os.path.lexists(release):
             _verify_release(release, header, expected)
             _receive_files(stream, None, header)
-            return _ack("reused", header)
-        staging = tempfile.mkdtemp(dir=assignment_dir, prefix=STAGING_PREFIX)
-        os.chmod(staging, PRIVATE_MODE)
-        _receive_files(stream, staging, header)
-        scanned = _scan_release(staging)
-        if scanned != expected:
-            raise ReceiveError("staging не совпал с payload: публикация отменена")
-        _write_private(os.path.join(staging, MANIFEST_NAME), _manifest_bytes(header))
-        try:
-            _publish_noreplace(staging, release)
-        except FileExistsError:
-            # Параллельный приём успел опубликовать release: чужой каталог не перетираем,
-            # принимаем только совпавший с этим payload.
-            _verify_release(release, header, expected)
-            return _ack("reused", header)
-        staging = None
-        return _ack("delivered", header)
+            result = _ack("reused", header)
+        else:
+            staging = tempfile.mkdtemp(dir=assignment_dir, prefix=STAGING_PREFIX)
+            os.chmod(staging, PRIVATE_MODE)
+            _receive_files(stream, staging, header)
+            scanned = _scan_release(staging)
+            if scanned != expected:
+                raise ReceiveError("staging не совпал с payload: публикация отменена")
+            _write_private(os.path.join(staging, MANIFEST_NAME), _manifest_bytes(header))
+            try:
+                _publish_noreplace(staging, release)
+            except FileExistsError:
+                # Параллельный приём успел опубликовать release: чужой каталог не перетираем,
+                # принимаем только совпавший с этим payload. Свой staging ещё нужно убрать.
+                _verify_release(release, header, expected)
+                result = _ack("reused", header)
+            else:
+                staging = None
+                result = _ack("delivered", header)
+    except ReceiveError as exc:
+        error = exc
+    except OSError as exc:
+        error = ReceiveError("сбой файловой системы приёма: %s"
+                             % (exc.strerror or exc.__class__.__name__))
     finally:
-        if staging is not None and os.path.lexists(staging):
-            shutil.rmtree(staging, ignore_errors=True)
+        cleanup_error = _remove_staging(staging) if staging is not None else None
+        if cleanup_error and error is None and result is None:
+            # Отмена (`KeyboardInterrupt`, `SystemExit`) уходит наружу как есть: сбой очистки
+            # добавляется предупреждением, иначе он пропал бы вместе с разворачиванием стека.
+            _warn_cleanup_failure(cleanup_error)
+    if error is not None:
+        if cleanup_error:
+            raise ReceiveError("%s; %s" % (error, cleanup_error)) from None
+        raise error
+    if cleanup_error:
+        # Release уже мог быть опубликован, но подтверждать успех без уборки своего staging нельзя.
+        raise ReceiveError(cleanup_error)
+    return result
+
+
+def receive_stream(stream, release_root=RELEASE_ROOT, limits=None, timeout=None):
+    """Принять payload и опубликовать release; вернуть словарь structured ack.
+
+    `timeout` — собственный deadline приёма (production CLI передаёт `RECEIVE_TIMEOUT`); он
+    прерывает ожидание заголовка, тела и EOF. Малые значения передают только внутренние тесты,
+    payload их не задаёт.
+    """
+    limits = limits or DEFAULT_LIMITS
+    _require_release_root(release_root)
+    if timeout is None:
+        return _receive_payload(stream, release_root, limits)
+
+    def expire(_signum, _frame):
+        raise _ReceiveTimeout("приём не завершился за %g с: release мог быть опубликован, "
+                              "повтор безопасен" % timeout)
+
+    previous = signal.signal(signal.SIGALRM, expire)
+    signal.setitimer(signal.ITIMER_REAL, timeout)
+    try:
+        return _receive_payload(stream, release_root, limits)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def _sigterm_to_exit(signum, _frame):
     raise SystemExit(128 + signum)
 
 
-def main(argv=None):
+def main(argv=None, timeout=RECEIVE_TIMEOUT):
     parser = argparse.ArgumentParser(
         prog="receive_solution.py",
         description="Приём снимка решения на ВМ задания из stdin и атомарная публикация release.")
@@ -412,7 +491,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     previous = signal.signal(signal.SIGTERM, _sigterm_to_exit)
     try:
-        result = receive_stream(sys.stdin.buffer, args.release_root)
+        result = receive_stream(sys.stdin.buffer, args.release_root, timeout=timeout)
     except ReceiveError as exc:
         print("ошибка: %s" % exc, file=sys.stderr)
         return 2

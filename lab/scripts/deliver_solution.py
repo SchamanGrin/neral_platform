@@ -18,9 +18,11 @@ cloud-конфиг в него не добавляются, дочернее о�
 
 Успех требует корректного structured ack receiver (`status`, assignment, SHA, число файлов, байты):
 одного `exit 0` недостаточно. Сырой stdout/stderr гостя недоверенны и наружу не печатаются, только
-безопасная классификация. Потерянный/испорченный ответ — явный отказ «состояние неизвестно»:
-release мог быть доставлен, повтор безопасен. Весь SSH-вызов ограничен deadline и завершает свою
-process group; stdout/stderr читаются с пределом.
+безопасная классификация. Потерянный/испорченный ответ, обрыв соединения (код 255), timeout и
+ненулевой код — явный отказ «состояние неизвестно»: release мог быть доставлен, повтор безопасен.
+Весь SSH-вызов ограничен deadline и завершает свою process group; stdout/stderr читаются с пределом.
+Удалённый receiver ограничен собственным deadline и убирает свой staging сам: остановка локального
+ssh не доказывает удалённую очистку.
 """
 
 import argparse
@@ -63,6 +65,8 @@ MAX_STATE_BYTES = 64 * 1024
 MAX_KNOWN_HOSTS_BYTES = 1024 * 1024
 SSH_TIMEOUT = 300
 CONNECT_TIMEOUT = 10
+# Тот же предел, что MAX_HEADER_BYTES receiver-а: 2000 коротких путей снимка обязаны помещаться.
+MAX_WIRE_HEADER_BYTES = 4 * 1024 * 1024
 READ_CHUNK = 64 * 1024
 MAX_ACK_BYTES = 64 * 1024
 MAX_STDERR_BYTES = 64 * 1024
@@ -558,8 +562,9 @@ def _run_ssh(command, payload, assignment_id, sha, file_count, total_bytes, time
                 pass
     if returncode != 0:
         if returncode == 255:
+            # 255 — ошибка самого ssh, но release мог быть уже опубликован до обрыва связи.
             raise DeliveryError("SSH: соединение, аутентификация или host key не подтверждены "
-                                "(код 255); доставка не подтверждена")
+                                "(код 255); " + UNKNOWN_STATE)
         raise DeliveryError("удалённый приём завершился с кодом %d; %s" % (returncode, UNKNOWN_STATE))
     doc = _parse_ack(bytes(out), assignment_id, sha, file_count, total_bytes)
     return doc["status"]
@@ -587,6 +592,8 @@ def deliver_snapshot(repo, assignment_id, sha, snapshot_parent, state_path, ssh_
         raise DeliveryError("сбой подготовки снимка: %s" % (exc.strerror or exc.__class__.__name__))
     snapshot_dir, entries, total = _verified_snapshot(result, assignment_id, sha)
     header = _payload_header(assignment_id, sha, entries, total)
+    if len(header) > MAX_WIRE_HEADER_BYTES:
+        raise DeliveryError("заголовок payload больше предела receiver-а: доставка отменена до SSH")
     command = build_ssh_command(ssh_binary, endpoint, login, ssh_key, known_hosts)
     status = _run_ssh(command, _snapshot_payload(snapshot_dir, header, entries), assignment_id, sha,
                       len(entries), total, timeout)
