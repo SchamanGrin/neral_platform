@@ -110,7 +110,7 @@ class Chrome:
 
     # --- страница -------------------------------------------------------------------------------------------
 
-    def open(self, url: str, width: int = 1200, height: int = 1600, wait_ready: float = 60) -> None:
+    def open(self, url: str, width: int = 1200, height: int = 1600, wait_ready: float | None = 60) -> None:
         target = self.call("Target.createTarget", {"url": "about:blank"}, session=False)["targetId"]
         self.session = self.call("Target.attachToTarget", {"targetId": target, "flatten": True},
                                  session=False)["sessionId"]
@@ -119,6 +119,9 @@ class Chrome:
         self.call("Emulation.setDeviceMetricsOverride",
                   {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
         self.call("Page.navigate", {"url": url})
+        if wait_ready is None:   # страница без контракта reportReady (страница BI Lab): готовность ждёт сам тест
+            self.ready_state = ""
+            return
         end = time.monotonic() + wait_ready
         while time.monotonic() < end:
             try:

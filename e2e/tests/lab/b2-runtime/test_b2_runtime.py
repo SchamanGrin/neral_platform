@@ -627,7 +627,9 @@ def _browser_check(rt: "Runtime"):
         # basic-auth страницы — в URL не передаём (пароль не должен попадать в историю/журнал браузера): CDP Fetch
         # проще заменить одноразовым cookie невозможным для basic-auth, поэтому авторизация через заголовок
         # через Network.setExtraHTTPHeaders
-        c.open("about:blank")
+        # страница BI не ставит dataset.reportReady (это контракт страниц отчётов) — ждать её не надо: готовность
+        # React-рендера ниже проверяет сам тест по тексту страницы
+        c.open("about:blank", wait_ready=None)
         c.call("Network.setExtraHTTPHeaders", {"headers": {"Authorization": rt._basic()}})
         c.call("Page.navigate", {"url": "http://127.0.0.1:8080/bi/"})
         end = time.time() + 60
