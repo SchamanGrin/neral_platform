@@ -125,15 +125,20 @@ def _no_duplicates(pairs):
     return doc
 
 
-def _read_private_file(path, label, max_bytes):
-    """Прочитать защищённый обычный файл 0600 нашего uid без symlink; иначе явный отказ."""
+def _read_private_file(path, label, max_bytes, owner_uid=None):
+    """Прочитать защищённый обычный файл 0600 без symlink; иначе явный отказ.
+
+    `owner_uid` — владелец, которому разрешено читать state (по умолчанию текущий uid). Отдельный
+    uid нужен установщику входа на `lab_ctl`: он идёт от root, а state принадлежит пользователю
+    `lab`, от которого работают юниты.
+    """
     try:
         info = os.lstat(path)
     except OSError:
         raise DeliveryError("%s не найден" % label)
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         raise DeliveryError("%s должен быть обычным файлом, не symlink" % label)
-    if info.st_uid != os.geteuid():
+    if info.st_uid != (os.geteuid() if owner_uid is None else owner_uid):
         raise DeliveryError("%s принадлежит другому пользователю" % label)
     if stat.S_IMODE(info.st_mode) != 0o600:
         raise DeliveryError("%s должен иметь права 0600" % label)
@@ -199,9 +204,9 @@ def _validate_endpoint(value):
     return str(address)
 
 
-def load_assignment_endpoint(state_path, assignment_id):
+def load_assignment_endpoint(state_path, assignment_id, owner_uid=None):
     """Проверенный кэш A3 из защищённого JSON state: assignment/status/vm_id/public_ip."""
-    raw = _read_private_file(state_path, "assignment-state", MAX_STATE_BYTES)
+    raw = _read_private_file(state_path, "assignment-state", MAX_STATE_BYTES, owner_uid)
     try:
         doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates)
     except (UnicodeDecodeError, ValueError):
@@ -219,9 +224,9 @@ def load_assignment_endpoint(state_path, assignment_id):
     return endpoint
 
 
-def require_pinned_host_key(known_hosts_path, endpoint):
+def require_pinned_host_key(known_hosts_path, endpoint, owner_uid=None):
     """Host key должен быть закреплён bootstrap; нет pin — отказ до запуска ssh."""
-    raw = _read_private_file(known_hosts_path, "known_hosts", MAX_KNOWN_HOSTS_BYTES)
+    raw = _read_private_file(known_hosts_path, "known_hosts", MAX_KNOWN_HOSTS_BYTES, owner_uid)
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:

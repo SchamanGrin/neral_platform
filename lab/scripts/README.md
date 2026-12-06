@@ -12,6 +12,7 @@
 | `render_page.py` | статическая страница задания `state/page/index.html`: только реквизиты кандидата из allowlist (FR-12, ADR-029; #37 блок 2a) |
 | `deploy_assignment.py` | автодеплой на `lab_ctl`: точный SHA → снимок → доставка → активация на ВМ → commit status; `poll-once` для таймера 30 с (#37 блок 2b) |
 | `lab_dispatch.py` | entrypoint ВМ задания (узкий sudo): активация release и обновление страницы задания (#37 блок 2b) |
+| `install_entry.py` | внешний HTTPS-вход задания на `lab_ctl`: рендер ssh/Caddy конфигурации и установка юнитов ([`lab/deploy/entry.md`](../deploy/entry.md); #37 блок 2c) |
 
 ## Снимок решения: `solution_snapshot.py`
 
