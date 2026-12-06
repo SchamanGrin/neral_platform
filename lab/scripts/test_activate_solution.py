@@ -404,6 +404,205 @@ class BiTransitionTest(Fixture):
         self.assertNotIn("bi-deploy", [call["cmd"] for call in self.lab_calls()])
 
 
+class PartialTrackingTest(Fixture):
+    """После failed/unknown/deploying старый код не выдаётся за содержимое новой версии."""
+
+    def test_failed_partial_copy_is_not_claimed_ready_by_next_empty_release(self):
+        self.make_release(SHA, self.full_files())
+        self.configure_docker({"bi": 0, "airflow-scheduler": 1})
+        with self.assertRaises(activate_solution.ActivationError) as caught:
+            self.activate(components="dags")
+        self.assertEqual(caught.exception.step, "dag_check")
+        # копия DAG уже сделана, но активация не подтверждена
+        self.assertTrue((self.dags_dir / "etl.py").exists())
+        doc = self.state_doc()
+        self.assertEqual(doc["status"], "deploy_failed")
+        self.assertEqual(doc["touched"], ["dags"])
+        self.assertIsNone(doc["deployed_sha"])
+        self.configure_docker({"bi": 0, "airflow-scheduler": 0})
+        self.make_release(SHA2, {})
+        self.clear_calls()
+
+        result = self.activate(sha=SHA2, components="")
+
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(os.listdir(self.dags_dir), [])
+        self.assertEqual(result["components"],
+                         {"dags": "absent", "dbt": "skipped", "bi": "neutral"})
+        self.assertEqual([call["cmd"] for call in self.lab_calls()],
+                         ["stop", "start", "health"])
+
+    def test_previous_ready_then_failed_other_component_then_next_without(self):
+        self.make_release(SHA, {"airflow/dags/etl.py": "print(1)\n"})
+        self.activate(components="dags")
+        self.make_release(SHA2, {"airflow/dags/etl.py": "print(2)\n",
+                                 "dbt/dbt_project.yml": "name: two\n"})
+        self.configure_lab({"dbt": {"exit": 1}})
+        with self.assertRaises(activate_solution.ActivationError) as caught:
+            self.activate(sha=SHA2, components="dbt")
+        self.assertEqual(caught.exception.step, "dbt_check")
+        doc = self.state_doc()
+        self.assertEqual(doc["status"], "deploy_failed")
+        self.assertEqual(doc["deployed_sha"], SHA)
+        self.assertEqual(doc["touched"], ["dags", "dbt"])
+        self.assertTrue((self.dbt_dir / "dbt_project.yml").exists())
+        self.configure_lab({})
+        self.make_release(SHA3, {})
+        self.clear_calls()
+
+        result = self.activate(sha=SHA3, components="")
+
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["components"],
+                         {"dags": "absent", "dbt": "absent", "bi": "neutral"})
+        self.assertEqual(os.listdir(self.dags_dir), [])
+        self.assertEqual(os.listdir(self.dbt_dir), [])
+
+    def test_cancelled_attempt_tracks_component_and_repeat_recovers(self):
+        self.make_release(SHA, self.full_files())
+        original = activate_solution._run_lab
+
+        def cancel(lab_sh, lab_state, args, timeout, step):
+            if args and args[0] == "health":
+                raise KeyboardInterrupt()
+            return original(lab_sh, lab_state, args, timeout, step)
+
+        with mock.patch.object(activate_solution, "_run_lab", side_effect=cancel):
+            with self.assertRaises(KeyboardInterrupt):
+                self.activate(components="dags")
+        doc = self.state_doc()
+        self.assertEqual(doc["status"], "unknown")
+        self.assertEqual(doc["touched"], ["dags"])
+        self.assertTrue((self.dags_dir / "etl.py").exists())
+        self.clear_calls()
+
+        result = self.activate(components="dags")
+
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(self.state_doc()["deployed_sha"], SHA)
+        self.assertIn("stop", [call["cmd"] for call in self.lab_calls()])
+
+    def test_code_reappeared_in_absent_component_is_removed(self):
+        self.make_release(SHA, {"airflow/dags/etl.py": "print(1)\n"})
+        self.activate(components="dags")
+        self.activate(components="")
+        self.assertEqual(self.state_doc()["components"]["dags"], "absent")
+        _write(self.dags_dir / "stale.py", b"print('stale')\n", 0o644)
+
+        result = self.activate(components="")
+
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(os.listdir(self.dags_dir), [])
+        self.assertEqual(result["components"]["dags"], "absent")
+
+    def test_leftover_deploying_state_is_reconciled_before_ready(self):
+        self.make_release(SHA, {"airflow/dags/etl.py": "print(1)\n"})
+        self.activate(components="dags")
+        state_path = self.state / ASSIGNMENT / "deploy.json"
+        doc = json.loads(state_path.read_text(encoding="utf-8"))
+        # так выглядит state после SIGKILL: активация не завершилась, `deployed_sha` прежний
+        doc["status"] = "deploying"
+        doc["step"] = "copy_dags"
+        doc["touched"] = ["dags"]
+        doc["partial"] = True
+        _write(state_path, json.dumps(doc).encode(), 0o600)
+        self.make_release(SHA2, {})
+        self.clear_calls()
+
+        result = self.activate(sha=SHA2, components="")
+
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(os.listdir(self.dags_dir), [])
+        self.assertEqual(result["components"],
+                         {"dags": "absent", "dbt": "skipped", "bi": "neutral"})
+
+
+class RepeatVerificationTest(Fixture):
+    """Повтор того же SHA не выдаётся за ready, если рабочий код разошёлся с release."""
+
+    def test_repeat_repairs_modified_missing_and_extra_working_files(self):
+        self.make_release(SHA, self.full_files())
+        self.activate(components="dags,dbt,bi")
+        _write(self.dags_dir / "etl.py", b"changed inert data\n", 0o644)
+        os.unlink(self.dbt_dir / "models" / "orders.sql")
+        _write(self.dbt_dir / "models" / "extra.sql", b"select 1\n", 0o644)
+        self.clear_calls()
+
+        result = self.activate(components="dags,dbt,bi")
+
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual((self.dags_dir / "etl.py").read_text(), "print('dags one')\n")
+        self.assertTrue((self.dbt_dir / "models" / "orders.sql").exists())
+        self.assertFalse((self.dbt_dir / "models" / "extra.sql").exists())
+        self.assertEqual([call["cmd"] for call in self.lab_calls()],
+                         ["stop", "start", "health", "dbt", "bi-deploy", "health"])
+
+    def test_repeat_redeploys_same_bi_release_and_ignores_generated_entries(self):
+        self.make_release(SHA, self.full_files())
+        self.activate(components="dags,dbt,bi")
+        _mkdir(self.dags_dir / "__pycache__", 0o755)
+        _write(self.dags_dir / "__pycache__" / "etl.pyc", b"cache\n", 0o644)
+        _mkdir(self.dbt_dir / "target", 0o755)
+        _write(self.dbt_dir / "target" / "run.txt", b"generated\n", 0o644)
+        self.clear_calls()
+
+        result = self.activate(components="dags,dbt,bi")
+
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual([call["cmd"] for call in self.lab_calls()],
+                         ["health", "dbt", "bi-deploy", "health"])
+        bi_call = [call for call in self.lab_calls() if call["cmd"] == "bi-deploy"][0]
+        self.assertTrue(bi_call["argv"][1].endswith("/" + SHA + "/bi"))
+        self.assertTrue((self.dbt_dir / "target" / "run.txt").exists())
+
+
+class ReservedEntryTest(Fixture):
+    """Сгенерированные каталоги и symlink не пропускают запись за пределы bind-каталога."""
+
+    def test_release_path_inside_generated_dir_refused_without_outside_write(self):
+        outside = self.tmp / "outside"
+        _mkdir(outside, 0o700)
+        _write(outside / "marker.txt", b"marker\n", 0o600)
+        _mkdir(self.dbt_dir / "target", 0o755)
+        # вложенная ссылка в сохраняемом target указывает наружу; путь release глубже ссылки
+        os.symlink(outside, self.dbt_dir / "target" / "models")
+        self.make_release(SHA, {"dbt/target/models/deep/x.sql": "select 1\n"})
+
+        with self.assertRaises(activate_solution.ActivationError) as caught:
+            self.activate(components="dbt")
+
+        self.assertEqual(caught.exception.step, "precheck")
+        self.assertEqual(sorted(os.listdir(outside)), ["marker.txt"])
+        self.assertEqual(self.lab_calls(), [])
+
+    def test_generated_dir_replaced_by_symlink_refused(self):
+        outside = self.tmp / "outside"
+        _mkdir(outside, 0o700)
+        _write(outside / "marker.txt", b"marker\n", 0o600)
+        os.symlink(outside, self.dbt_dir / "target")
+        self.make_release(SHA, {"dbt/dbt_project.yml": "name: x\n"})
+
+        with self.assertRaises(activate_solution.ActivationError) as caught:
+            self.activate(components="dbt")
+
+        self.assertEqual(caught.exception.step, "copy_dbt")
+        self.assertEqual(sorted(os.listdir(outside)), ["marker.txt"])
+        self.assertEqual(self.state_doc()["status"], "deploy_failed")
+
+    def test_symlinked_subdirectory_in_bind_dir_is_not_followed(self):
+        outside = self.tmp / "outside"
+        _mkdir(outside, 0o700)
+        _write(outside / "marker.txt", b"marker\n", 0o600)
+        os.symlink(outside, self.dbt_dir / "models")
+        self.make_release(SHA, {"dbt/models/orders.sql": "select 1\n"})
+
+        result = self.activate(components="dbt")
+
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(sorted(os.listdir(outside)), ["marker.txt"])
+        self.assertEqual((self.dbt_dir / "models" / "orders.sql").read_text(), "select 1\n")
+
+
 class StateAndBoundaryTest(Fixture):
     def test_parallel_activation_is_locked(self):
         self.make_release(SHA, {"airflow/dags/etl.py": "print(1)\n"})

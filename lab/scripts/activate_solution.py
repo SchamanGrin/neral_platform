@@ -18,12 +18,26 @@ runtime B2 (`LAB_SOLUTION_DAGS`, `LAB_SOLUTION_DBT` из `state/base.env`). Ко
 Никакой предметной оценки (формулы, качество ROMI), никаких `reset-raw`/`down -v`/`destroy`:
 данные ClickHouse/Postgres и секреты не затрагиваются.
 
+Повтор того же подтверждённого SHA и того же выбора не выдаётся за готовый по одному health:
+рабочие source-файлы выбранных компонентов сверяются с release (сгенерированные контейнерами
+каталоги не считаются кодом решения), и при подменённом, лишнем или удалённом файле компонент
+применяется заново; развёрнутый BI подтверждается повторным штатным `bi-deploy` того же release,
+потому что identity работающего BI runtime не отдаёт.
+
 State активации (`--state-dir/<assignment_id>/deploy.json`, каталог 0700, файл 0600, атомарная
 запись, flock на задание) честно различает `attempted_sha`, `deployed_sha`, `status`
 (`deploying`/`ready`/`deploy_failed`/`unknown`), шаг, признак `partial` (runtime мог частично
-обновиться) и `blocked`. `deployed_sha` пишется только после успешных технических проверок;
-при отказе прежний `deployed_sha` сохраняется, при отмене/неожиданном исключении состояние
-становится `unknown`, а не ложно `ready`.
+обновиться) и `blocked`. Отдельное поле `touched` перечисляет компоненты, рабочий код которых
+попытка могла изменить; оно пишется ДО мутации, поэтому `deploy_failed`/`unknown`/`deploying`
+(отмена, неожиданное исключение, SIGKILL) не считаются чистым состоянием: следующий запуск либо
+заменяет такой компонент содержимым нового release, либо убирает его из bind-каталога, но не
+оставляет старый код как часть новой версии. `deployed_sha` пишется только после успешных
+технических проверок; при отказе прежний `deployed_sha` сохраняется, при отмене/неожиданном
+исключении состояние становится `unknown`, а не ложно `ready`.
+
+Сгенерированные контейнерами каталоги (`dags/__pycache__`, `dbt/target`) сохраняются, поэтому пути
+release внутри них отвергаются до мутаций, а рабочие каталоги создаются по шагам без следования
+symlink: подменённый entry — явный отказ, а не запись наружу за пределы bind-каталога.
 
 Границы контракта B2 (важные ограничения этого блока):
 - Отсутствие BI в новом release/выборе после ранее развёрнутого BI — точный контрактный блокер
@@ -341,6 +355,33 @@ def _has_bi_api(entries):
     return any(path == "bi/api/main.py" for path, _size, _digest in entries)
 
 
+def _stale_components(previous):
+    """Компоненты, рабочий код которых мог измениться и не подтверждён успешной проверкой.
+
+    `components` описывает только последнее УСПЕШНОЕ состояние, поэтому после
+    `deploy_failed`/`unknown`/`deploying` (отказ, отмена, SIGKILL) отдельно учитывается `touched` —
+    компоненты, которые неудачная попытка успела затронуть. Без этого старый код в bind-каталоге
+    выдавался бы за содержимое новой версии. Компонент, уже убранный ранее (`absent`), тоже
+    сверяется повторно: код мог появиться в его bind-каталоге заново.
+    """
+    stale = set()
+    if not previous:
+        return stale
+    components = previous.get("components")
+    if isinstance(components, dict):
+        for component in ("dags", "dbt"):
+            if components.get(component) in ("updated", "absent"):
+                stale.add(component)
+    if previous.get("status") != "ready":
+        touched = previous.get("touched")
+        if isinstance(touched, list):
+            stale.update(item for item in touched if item in ("dags", "dbt"))
+        elif previous.get("partial"):
+            # state прежнего формата без `touched`: точный список затронутых компонентов неизвестен
+            stale.update(("dags", "dbt"))
+    return stale
+
+
 def _previous_bi(previous):
     if not previous:
         return "neutral"
@@ -414,6 +455,11 @@ def _load_state(path, assignment_id):
     components = doc.get("components")
     if components is not None and not isinstance(components, dict):
         raise ActivationError("state активации повреждён: components")
+    touched = doc.get("touched")
+    if touched is not None and (not isinstance(touched, list) or
+                                len(set(touched)) != len(touched) or
+                                any(item not in COMPONENTS for item in touched)):
+        raise ActivationError("state активации повреждён: touched")
     selected = doc.get("selected")
     if selected is not None and (not isinstance(selected, list) or
                                  any(item not in COMPONENTS for item in selected)):
@@ -444,7 +490,8 @@ def _write_state(path, doc):
         raise ActivationError("не удалось записать state активации")
 
 
-def _base_state(previous, assignment_id, sha, selected, status, step, partial, blocked=None):
+def _base_state(previous, assignment_id, sha, selected, status, step, partial, blocked=None,
+                touched=None):
     doc = {
         "assignment_id": assignment_id,
         "attempted_sha": sha,
@@ -457,6 +504,7 @@ def _base_state(previous, assignment_id, sha, selected, status, step, partial, b
         "deployed_at": (previous or {}).get("deployed_at"),
         "components": (previous or {}).get("components"),
         "selected": list(selected),
+        "touched": list(touched or ()),
     }
     return doc
 
@@ -599,14 +647,63 @@ def _remove_entry(path):
         os.unlink(path)
 
 
-def _clean_component_dir(bind_dir, component):
+def _clean_component_dir(bind_dir, component, step):
+    """Убрать прежний код компонента, сохранив сгенерированные контейнерами каталоги.
+
+    Сохраняемый entry обязан остаться настоящим каталогом: symlink/спецфайл на его месте — отказ
+    до записи, иначе копирование прошло бы через подменённый entry наружу bind-каталога.
+    """
     for name in os.listdir(bind_dir):
+        path = os.path.join(bind_dir, name)
         if name in RESERVED_ENTRIES[component]:
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise ActivationError(
+                    "шаг %s: сгенерированный каталог %s подменён symlink/спецфайлом"
+                    % (step, name), step)
             continue
-        _remove_entry(os.path.join(bind_dir, name))
+        _remove_entry(path)
 
 
-def _copy_file(source, target, size, digest, uid, gid, step):
+def _open_work_dir(bind_dir, rel_dir, uid, gid, step):
+    """Открыть/создать рабочий подкаталог по шагам, не следуя symlink ни на одном шаге."""
+    try:
+        fd = os.open(bind_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError as exc:
+        raise ActivationError("шаг %s: рабочий каталог не открывается (%s)"
+                              % (step, exc.strerror or exc.__class__.__name__), step)
+    try:
+        for part in [item for item in rel_dir.split("/") if item]:
+            try:
+                os.mkdir(part, WORK_DIR_MODE, dir_fd=fd)
+            except FileExistsError:
+                pass
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW |
+                                os.O_CLOEXEC, dir_fd=fd)
+            except OSError as exc:
+                raise ActivationError(
+                    "шаг %s: рабочий каталог подменён symlink/спецфайлом (%s)"
+                    % (step, exc.strerror or exc.__class__.__name__), step)
+            try:
+                os.fchmod(child, WORK_DIR_MODE)
+                os.fchown(child, uid, gid)
+            except OSError as exc:
+                os.close(child)
+                raise ActivationError("шаг %s: не удалось выставить права/владельца каталога (%s)"
+                                      % (step, exc.strerror or exc.__class__.__name__), step)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _copy_file(source, parent_fd, name, size, digest, uid, gid, step):
     try:
         src_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as exc:
@@ -617,8 +714,8 @@ def _copy_file(source, target, size, digest, uid, gid, step):
         if not stat.S_ISREG(info.st_mode) or info.st_size != size:
             raise ActivationError("шаг %s: release изменился во время активации" % step, step)
         try:
-            dst_fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW |
-                             os.O_CLOEXEC, WORK_FILE_MODE)
+            dst_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW |
+                             os.O_CLOEXEC, WORK_FILE_MODE, dir_fd=parent_fd)
         except OSError as exc:
             raise ActivationError("шаг %s: рабочий файл не создаётся (%s)"
                                   % (step, exc.strerror or exc.__class__.__name__), step)
@@ -650,35 +747,36 @@ def _copy_file(source, target, size, digest, uid, gid, step):
         os.close(src_fd)
 
 
+def _close_dirs(dirs):
+    for fd in dirs:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def _apply_component(release_dir, entries, component, bind_dir, owner, step):
     """Скопировать компонент внутрь существующего bind-каталога, не переименовывая его."""
     prefix = COMPONENT_PATHS[component] + "/"
     items = [(path[len(prefix):], size, digest)
              for path, size, digest in _component_paths(entries, component)]
     uid, gid = owner
+    parents = {}
     try:
-        _clean_component_dir(bind_dir, component)
-        directories = set()
-        for rel, _size, _digest in items:
-            parts = rel.split("/")[:-1]
-            for index in range(1, len(parts) + 1):
-                directories.add("/".join(parts[:index]))
-        for rel_dir in sorted(directories):
-            target = os.path.join(bind_dir, rel_dir)
-            os.makedirs(target, mode=WORK_DIR_MODE, exist_ok=True)
-            info = os.lstat(target)
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-                raise ActivationError("шаг %s: рабочий каталог подменён" % step, step)
-            os.chmod(target, WORK_DIR_MODE)
-            os.chown(target, uid, gid)
+        _clean_component_dir(bind_dir, component, step)
         for rel, size, digest in items:
-            _copy_file(os.path.join(release_dir, prefix + rel), os.path.join(bind_dir, rel),
+            rel_dir, _sep, name = rel.rpartition("/")
+            if rel_dir not in parents:
+                parents[rel_dir] = _open_work_dir(bind_dir, rel_dir, uid, gid, step)
+            _copy_file(os.path.join(release_dir, prefix + rel), parents[rel_dir], name,
                        size, digest, uid, gid, step)
     except ActivationError:
         raise
     except OSError as exc:
         raise ActivationError("шаг %s: сбой файловой системы (%s)"
                               % (step, exc.strerror or exc.__class__.__name__), step)
+    finally:
+        _close_dirs(parents.values())
 
 
 def _is_repeat(previous, sha, selected):
@@ -687,24 +785,92 @@ def _is_repeat(previous, sha, selected):
         list(previous.get("selected") or []) == list(selected)
 
 
-def _previous_updated(previous, component):
-    components = (previous or {}).get("components")
-    return isinstance(components, dict) and components.get(component) == "updated"
-
-
 def _clear_component(bind_dir, component, step):
     """Убрать прежний код компонента из bind-каталога; сгенерированное контейнерами сохраняется."""
     try:
-        _clean_component_dir(bind_dir, component)
+        _clean_component_dir(bind_dir, component, step)
+    except ActivationError:
+        raise
     except OSError as exc:
         raise ActivationError("шаг %s: сбой файловой системы (%s)"
                               % (step, exc.strerror or exc.__class__.__name__), step)
 
 
+def _file_sha256(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        hasher = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, READ_CHUNK)
+            if not chunk:
+                return hasher.hexdigest()
+            hasher.update(chunk)
+    finally:
+        os.close(fd)
+
+
+def _source_tree(bind_dir, component):
+    """Рабочий source-код компонента: относительный путь → (size, sha256).
+
+    Сгенерированные контейнерами каталоги не считаются кодом решения и не обходятся; symlink/
+    спецфайл в рабочем дереве — None (нужен ремонт), а не «всё совпало».
+    """
+    tree = {}
+    stack = [("", bind_dir)]
+    try:
+        while stack:
+            rel_dir, path = stack.pop()
+            with os.scandir(path) as scan:
+                for entry in scan:
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        if entry.name in RESERVED_ENTRIES[component]:
+                            continue
+                        stack.append((rel_dir + entry.name + "/", entry.path))
+                    elif stat.S_ISREG(info.st_mode):
+                        tree[rel_dir + entry.name] = (info.st_size, _file_sha256(entry.path))
+                    else:
+                        return None
+    except OSError:
+        return None
+    return tree
+
+
+def _expected_sources(entries, component):
+    prefix = COMPONENT_PATHS[component] + "/"
+    return {path[len(prefix):]: (size, digest)
+            for path, size, digest in _component_paths(entries, component)}
+
+
+def _working_code_changed(entries, binds, selected):
+    """Рабочий код разошёлся с release: выбранный не совпал, у невыбранного остались файлы."""
+    for component, bind_dir in binds.items():
+        tree = _source_tree(bind_dir, component)
+        if component in selected:
+            if tree != _expected_sources(entries, component):
+                return True
+        elif tree:
+            return True
+    return False
+
+
+def _reserved_release_paths(entries):
+    """Пути release внутри сгенерированных контейнерами каталогов: в bind-каталог не пишутся."""
+    problems = []
+    for path, _size, _digest in entries:
+        for component in ("dags", "dbt"):
+            prefix = COMPONENT_PATHS[component] + "/"
+            if path.startswith(prefix) and \
+                    not RESERVED_ENTRIES[component].isdisjoint(path[len(prefix):].split("/")):
+                problems.append(path)
+                break
+    return problems
+
+
 def _refuse(state_path, previous, assignment_id, sha, selected, message, step,
-            blocked=None, partial=False):
+            blocked=None, partial=False, touched=None):
     doc = _base_state(previous, assignment_id, sha, selected, "deploy_failed", step, partial,
-                      blocked)
+                      blocked, touched)
     try:
         _write_state(state_path, doc)
     except ActivationError as exc:
@@ -749,11 +915,19 @@ def activate_release(assignment_id, sha, release_root, runtime_dir, lab_state, s
             _refuse(state_path, previous, assignment_id, sha, selected,
                     "состояние компонентов прежнего деплоя неизвестно: нельзя доказать, что старый "
                     "код компонента заменён или убран", "precheck")
+        reserved_paths = _reserved_release_paths(entries)
+        if reserved_paths:
+            _refuse(state_path, previous, assignment_id, sha, selected,
+                    "release содержит пути сгенерированных контейнерами каталогов (%s): "
+                    "активация их не перезаписывает" % ", ".join(sorted(reserved_paths)[:3]),
+                    "precheck")
         base_env = _read_base_env(lab_state)
-        # компонент, не выбранный в новом release, но развёрнутый ранее, обязан быть убран из
-        # bind-каталога: старый код не должен остаться как часть новой версии
+        # компонент, не выбранный в новом release, но чей рабочий код мог остаться от прежней
+        # успешной или неудачной попытки, обязан быть убран из bind-каталога: старый код не должен
+        # остаться как часть новой версии
+        stale = _stale_components(previous)
         clears = tuple(component for component in ("dags", "dbt")
-                       if component not in selected and _previous_updated(previous, component))
+                       if component not in selected and component in stale)
         binds = {}
         for component in ("dags", "dbt"):
             if component in selected or component in clears:
@@ -771,10 +945,23 @@ def activate_release(assignment_id, sha, release_root, runtime_dir, lab_state, s
                     "есть прежний /solution/current): B2 не умеет безопасно отключать BI",
                     "bi_neutral_check", blocked=BLOCKED_MISSING_BI_RESET)
 
-        recheck = _is_repeat(previous, sha, selected)
-        _write_state(state_path, _base_state(previous, assignment_id, sha, selected, "deploying",
-                                             "recheck" if recheck else "apply", True))
+        # повтор того же SHA выдаётся за готовый только если рабочий код совпадает с release
+        recheck = _is_repeat(previous, sha, selected) and \
+            not _working_code_changed(entries, binds, selected)
         current_step = "recheck" if recheck else "apply"
+        _write_state(state_path, _base_state(previous, assignment_id, sha, selected, "deploying",
+                                             current_step, True))
+        touched = []
+
+        def _mark(component):
+            """Записать затронутый компонент ДО мутации: SIGKILL не оставит state «чистым»."""
+            if component in touched:
+                return
+            touched.append(component)
+            _write_state(state_path, _base_state(previous, assignment_id, sha, selected,
+                                                 "deploying", current_step, True,
+                                                 touched=touched))
+
         try:
             if recheck:
                 _run_lab(lab_sh, lab_state, ["health"], timeouts["health"], "health")
@@ -787,6 +974,14 @@ def activate_release(assignment_id, sha, release_root, runtime_dir, lab_state, s
                 if "dags" in selected:
                     _dag_check(docker, runtime_dir, lab_state, timeouts["dag"])
                 component_state = dict(previous.get("components") or {})
+                # BI не отдаёт identity работающего release: подтверждаем его штатным bi-deploy
+                current_step = "bi_deploy"
+                if deploy_bi:
+                    _run_lab(lab_sh, lab_state, ["bi-deploy", os.path.join(release_dir, "bi")],
+                             timeouts["bi"], "bi_deploy")
+                    current_step = "final_health"
+                    _run_lab(lab_sh, lab_state, ["health"], timeouts["health"], "final_health")
+                    component_state["bi"] = "deployed"
             else:
                 dags_touched = "dags" in selected or "dags" in clears
                 if dags_touched:
@@ -794,17 +989,21 @@ def activate_release(assignment_id, sha, release_root, runtime_dir, lab_state, s
                     _run_lab(lab_sh, lab_state, ["stop"], timeouts["stop"], "stop")
                 if "dags" in selected:
                     current_step = "copy_dags"
+                    _mark("dags")
                     _apply_component(release_dir, entries, "dags", binds["dags"],
                                      owners["dags"], "copy_dags")
                 elif "dags" in clears:
                     current_step = "clear_dags"
+                    _mark("dags")
                     _clear_component(binds["dags"], "dags", "clear_dags")
                 if "dbt" in selected:
                     current_step = "copy_dbt"
+                    _mark("dbt")
                     _apply_component(release_dir, entries, "dbt", binds["dbt"],
                                      owners["dbt"], "copy_dbt")
                 elif "dbt" in clears:
                     current_step = "clear_dbt"
+                    _mark("dbt")
                     _clear_component(binds["dbt"], "dbt", "clear_dbt")
                 if dags_touched:
                     current_step = "start"
@@ -837,7 +1036,8 @@ def activate_release(assignment_id, sha, release_root, runtime_dir, lab_state, s
                         component_state[component] = "skipped"
         except ActivationError as exc:
             doc = _base_state(previous, assignment_id, sha, selected, "deploy_failed",
-                              exc.step or current_step, not recheck)
+                              exc.step or current_step, (not recheck) or bool(touched),
+                              touched=touched)
             try:
                 _write_state(state_path, doc)
             except ActivationError as write_exc:
@@ -845,7 +1045,7 @@ def activate_release(assignment_id, sha, release_root, runtime_dir, lab_state, s
             raise
         except BaseException:
             doc = _base_state(previous, assignment_id, sha, selected, "unknown",
-                              current_step, not recheck)
+                              current_step, (not recheck) or bool(touched), touched=touched)
             try:
                 _write_state(state_path, doc)
             except ActivationError:
