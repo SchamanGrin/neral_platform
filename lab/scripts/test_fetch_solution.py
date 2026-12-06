@@ -109,6 +109,12 @@ if "fetch" in args:
                 handle.write(b"y" * BULK_BYTES)
             os.write(2, b"e" * 65536)
         time.sleep(30)
+    if MODE == "closed_spread":
+        # Оба pipe закрыты сразу, а процесс продолжает писать: EOF не значит конец работы.
+        os.close(1)
+        os.close(2)
+        spread(BULK_FILES)
+        time.sleep(30)
     if MODE == "orphan_writer":
         # Лидер выходит, а его потомок продолжает писать в workdir и держит pipe.
         code = ("import os, time\\n"
@@ -837,6 +843,108 @@ class FetchTestCase(unittest.TestCase):
         with self.assertRaises(fetch_solution._WorkdirLimit) as caught:
             fetch_solution._check_workdir_limits(str(workdir), limits)
         self.assertIn("soft-лимит числа файлов", str(caught.exception))
+
+    def test_limit_check_refuses_on_walk_error(self):
+        """PermissionError/EIO при обходе — явный отказ, а не успешный «0 байт»."""
+        workdir = self.tmp / "walk"
+        workdir.mkdir(mode=0o700)
+        (workdir / "a.bin").write_bytes(b"x")
+        limits = self.small_limits()
+        real_scandir = os.scandir
+
+        class UnreadableEntry:
+            path = str(workdir / "a.bin")
+
+            def stat(self, follow_symlinks=False):
+                raise PermissionError(errno.EACCES, "Permission denied")
+
+        cases = (
+            ("scandir EACCES", PermissionError(errno.EACCES, "Permission denied")),
+            ("scandir EIO", OSError(errno.EIO, "I/O error")),
+            ("stat EACCES", UnreadableEntry()),
+        )
+        for name, failure in cases:
+            with self.subTest(name=name):
+                def scandir(path=".", _failure=failure):
+                    if str(path) != str(workdir):
+                        return real_scandir(path)
+                    if isinstance(_failure, OSError):
+                        raise _failure
+                    return contextlib.nullcontext([_failure])
+
+                with mock.patch.object(fetch_solution.os, "scandir", scandir):
+                    with self.assertRaises(fetch_solution._LimitCheckFailed) as caught:
+                        fetch_solution._check_workdir_limits(str(workdir), limits)
+                text = str(caught.exception)
+                self.assertIn("не удалась", text)
+                self.assertNotIn("Permission denied", text)
+                self.assertNotIn("I/O error", text)
+                self.assertNotIn(str(workdir), text)
+
+    def test_limit_check_refuses_when_workdir_is_gone_or_replaced(self):
+        """Исчез/подменён сам workdir — не успешная проверка: подтверждённого размера нет."""
+        gone = self.tmp / "gone"
+        self.assertFalse(gone.exists())
+        with self.assertRaises(fetch_solution._LimitCheckFailed) as caught:
+            fetch_solution._check_workdir_limits(str(gone), self.small_limits())
+        self.assertIn("исчез или подменён", str(caught.exception))
+        self.assertNotIn(str(gone), str(caught.exception))
+
+        replaced = self.tmp / "replaced"
+        replaced.write_bytes(b"not a directory")
+        with self.assertRaises(fetch_solution._LimitCheckFailed):
+            fetch_solution._check_workdir_limits(str(replaced), self.small_limits())
+
+    def test_limit_check_skips_child_entry_removed_by_git(self):
+        """Удалённый дочерний entry — ожидаемая гонка с git, а не отказ."""
+        workdir = self.tmp / "race"
+        workdir.mkdir(mode=0o700)
+        target = workdir / "tmp_pack_race"
+        target.write_bytes(b"x" * 16)
+        with os.scandir(workdir) as scan:
+            entries = list(scan)
+        target.unlink()
+        real_scandir = os.scandir
+
+        def scandir(path="."):
+            if str(path) == str(workdir):
+                return contextlib.nullcontext(list(entries))
+            return real_scandir(path)
+
+        with mock.patch.object(fetch_solution.os, "scandir", scandir):
+            self.assertEqual(fetch_solution._check_workdir_limits(str(workdir), self.small_limits()),
+                             (0, 0))
+
+    def test_walk_error_refuses_fetch_and_cleans_up(self):
+        """Ошибка обхода workdir во время git — отказ, а не загрузка «вслепую»."""
+        bindir, _ = self.fake_git("spread", bulk_bytes=8192, bulk_files=8)
+        real_scandir = os.scandir
+        prefix = str(Path(tempfile.gettempdir()) / fetch_solution.WORKDIR_PREFIX)
+
+        def scandir(path="."):
+            if str(path).startswith(prefix):
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return real_scandir(path)
+
+        with self.fake_env(bindir), mock.patch.object(fetch_solution.os, "scandir", scandir):
+            started = time.monotonic()
+            error = self.assert_refused("0" * 40, "проверка границ",
+                                        self.local_transport(self.tmp), limits=self.small_limits())
+            self.assertLess(time.monotonic() - started, 15)
+        self.assertNotIn("не завершился", str(error))
+        self.assertNotIn("Permission denied", str(error))
+        self.assertNotIn(prefix, str(error))
+
+    def test_limit_check_continues_after_pipes_are_closed(self):
+        """Оба pipe закрыты, а процесс пишет: отказ по лимиту раньше timeout, а не по нему."""
+        bindir, _ = self.fake_git("closed_spread", bulk_bytes=8192, bulk_files=64)
+        limits = self.small_limits(total_bytes=64 * 1024)
+        with self.fake_env(bindir):
+            started = time.monotonic()
+            error = self.assert_refused("0" * 40, "soft-лимит объёма",
+                                        self.local_transport(self.tmp), limits=limits, timeout=30)
+            self.assertLess(time.monotonic() - started, 15)
+        self.assertNotIn("не завершился", str(error))
 
     def test_limit_check_works_without_stdout_and_under_stderr_flood(self):
         """Молчащий stdout и постоянный поток stderr не мешают проверке границ."""

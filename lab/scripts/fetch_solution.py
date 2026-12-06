@@ -20,7 +20,8 @@ TLS проверяется, lazy fetch запрещён. Наружу отдаё
 (`fetch.unpackLimit`/`transfer.unpackLimit` = 1: 0 этот Git не применяет и распаковывает объекты),
 каждый дочерний git запускается под `prlimit` с hard-лимитом файла 64 МиБ (RLIMIT_FSIZE
 наследуется всей группой, включая index-pack), а свой временный каталог ограничен soft-границами
-128 МиБ и 4096 файлов, которые опрашиваются во время работы git и перед снимком. Это граница R&D,
+128 МиБ и 4096 файлов, которые опрашиваются в течение всей работы git (включая время после
+закрытия pipe) и перед снимком; ошибка обхода каталога — отказ, а не «размер 0». Это граница R&D,
 не квота ФС: между опросами возможен overshoot, жёстко ограничен только отдельный файл.
 
 Реальная Gitea и TLS — отдельная живая приёмка: локальные тесты подменяют только слой сети
@@ -113,8 +114,16 @@ class _Timeout(Exception):
     """Истёк общий deadline дочернего git."""
 
 
-class _WorkdirLimit(Exception):
+class _LimitStop(Exception):
+    """Получение останавливается границами своего workdir: превышение или невозможность проверки."""
+
+
+class _WorkdirLimit(_LimitStop):
     """Свой временный каталог вышел за soft-границы: получение останавливается и убирается."""
+
+
+class _LimitCheckFailed(_LimitStop):
+    """Проверка soft-границ не удалась: получение без проверки не продолжается (fail-closed)."""
 
 
 def _positive_int(name, value):
@@ -404,28 +413,46 @@ def _fsize_limit_applied(text, limits):
     return False
 
 
+def _scan_failed(root):
+    """Отказ проверки без пути и текста OSError: в окружении бывают имена, наружу они не идут."""
+    if root:
+        return _LimitCheckFailed("временный каталог загрузки исчез или подменён при проверке "
+                                 "границ: получение без проверки не выполняется")
+    return _LimitCheckFailed("проверка границ временного каталога загрузки не удалась: "
+                             "получение без проверки не выполняется")
+
+
 def _check_workdir_limits(workdir, limits):
-    """(байты, файлов) своего каталога или `_WorkdirLimit`.
+    """(байты, файлов) своего каталога или `_LimitStop`.
 
     Обход не открывает файлы и не следует symlink, поэтому спецфайл в каталоге проверку
-    не подвешивает; обычные файлы считаются по lstat-размеру. Гонка с удалением файла
-    (запись уже убрана) пропускается, а не превращается в отказ.
+    не подвешивает; обычные файлы считаются по lstat-размеру. Гонка с удалением уже
+    перечисленного дочернего entry (git убрал свою запись) пропускается, а не превращается
+    в отказ; любая другая ошибка обхода — явный отказ: непроверенный каталог не считается
+    пустым. Исчезновение или подмена самого workdir тоже не успешная проверка.
     """
     total = files = 0
-    stack = [workdir]
+    stack = [(workdir, True)]
     while stack:
+        path, root = stack.pop()
         try:
-            with os.scandir(stack.pop()) as scan:
+            with os.scandir(path) as scan:
                 entries = list(scan)
-        except OSError:
+        except FileNotFoundError:
+            if root:
+                raise _scan_failed(True) from None
             continue
+        except OSError:
+            raise _scan_failed(False) from None
         for entry in entries:
             try:
                 info = entry.stat(follow_symlinks=False)
-            except OSError:
+            except FileNotFoundError:
                 continue
+            except OSError:
+                raise _scan_failed(False) from None
             if stat.S_ISDIR(info.st_mode):
-                stack.append(entry.path)
+                stack.append((entry.path, False))
             elif stat.S_ISREG(info.st_mode):
                 files += 1
                 total += info.st_size
@@ -463,18 +490,27 @@ def _terminate(proc):
 
     Лидер мог уже выйти, но его потомки (git-remote-https, index-pack, askpass) держат pipe и
     продолжают работу: группа добивается до сбора лидера, пока его pid ещё не переиспользован.
+    Собранный (уже переиспользуемый) pid не сигналится: чужая группа не должна пострадать.
     """
-    _kill_group(proc)
+    if proc.returncode is None:
+        _kill_group(proc)
     _close_streams(proc)
     proc.wait()
+
+
+def _wait_slice(deadline, next_check):
+    """Ожидание процесса не длиннее интервала опроса и не выходит за общий deadline."""
+    return max(min(_remaining(deadline), next_check - time.monotonic()), 0.0)
 
 
 def _run_bounded(command, env, timeout, workdir, limits=None):
     """git в отдельной сессии с общим deadline под hard-лимитом файла и опросом soft-границ.
 
-    Ожидание pipe никогда не дольше `poll_interval`, поэтому рост своего временного каталога
-    проверяется и при молчащем stdout, и при постоянном потоке stderr. Превышение границ
-    завершает всю свою process group и убирает своё так же, как timeout и ошибка.
+    Ожидание pipe никогда не дольше `poll_interval`, а после EOF обоих pipe процесс ждётся
+    такими же короткими шагами с проверкой каталога, поэтому рост своего временного каталога
+    проверяется всю работу subprocess: и при молчащем stdout, и при постоянном потоке stderr,
+    и после закрытия pipe. Финальная проверка идёт и перед возвратом. Превышение границ или
+    невозможность проверки завершает всю свою process group и убирает своё, как timeout и ошибка.
     """
     limits = limits or DEFAULT_LIMITS
     deadline = time.monotonic() + timeout
@@ -506,10 +542,16 @@ def _run_bounded(command, env, timeout, workdir, limits=None):
                     tail += chunk
                     if len(tail) > MAX_STDERR_TAIL:
                         tail[:] = tail[-MAX_STDERR_TAIL:]
-        try:
-            returncode = proc.wait(timeout=_remaining(deadline))
-        except subprocess.TimeoutExpired:
-            raise _Timeout() from None
+        while True:
+            try:
+                returncode = proc.wait(timeout=_wait_slice(deadline, next_check))
+            except subprocess.TimeoutExpired:
+                _check_workdir_limits(workdir, limits)
+                next_check = time.monotonic() + limits.poll_interval
+                continue
+            break
+        # Финальная проверка: последний опрос мог быть до последних записей git.
+        _check_workdir_limits(workdir, limits)
     except BaseException:
         # Timeout, ошибка чтения или отмена: убрать всю свою группу, а не только лидера.
         _terminate(proc)
@@ -525,7 +567,7 @@ def _run_git(label, command, env, timeout, workdir, limits=None):
         return _run_bounded(command, env, timeout, workdir, limits)
     except _Timeout:
         raise FetchError("%s не завершился за %g с" % (label, timeout)) from None
-    except _WorkdirLimit as exc:
+    except _LimitStop as exc:
         raise FetchError(str(exc)) from None
     except OSError as exc:
         raise FetchError("%s не запустился: %s" % (label, exc.strerror)) from None
@@ -543,7 +585,7 @@ def _verify_hard_file_limit(env, workdir, limits):
     except _Timeout:
         raise FetchError("проверка hard-лимита файла (prlimit) не завершилась за %g с"
                          % FSIZE_CHECK_TIMEOUT) from None
-    except _WorkdirLimit as exc:
+    except _LimitStop as exc:
         raise FetchError(str(exc)) from None
     except OSError as exc:
         raise FetchError("prlimit не запустился: %s" % exc.strerror) from None
@@ -627,7 +669,7 @@ def _fetch_and_snapshot(source, transport, assignment_id, sha, output_parent, wo
     # Soft-границы проверяются и перед снимком: после последнего опроса каталог мог вырасти.
     try:
         _check_workdir_limits(workdir, limits)
-    except _WorkdirLimit as exc:
+    except _LimitStop as exc:
         raise FetchError(str(exc)) from None
     try:
         result = solution_snapshot.create_snapshot(mirror, assignment_id, sha, output_parent,
