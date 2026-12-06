@@ -249,6 +249,18 @@ class DeliveryTests(Fixture):
         self.assertNotIn("SSH_AUTH_SOCK", env)
         self.assertNotIn("synthetic-key-material", json.dumps(result))
 
+    def test_remote_command_is_exact_sudo_receiver_without_release_root(self):
+        # receiver пишет release root 0700 root: запуск через sudo -n с точными аргументами;
+        # drop-in install_runtime.py не даёт wildcard/SETENV/--release-root.
+        self.assertEqual(deliver_solution.REMOTE_COMMAND,
+                         "/usr/bin/sudo -n /usr/bin/python3 -I "
+                         "/usr/local/lib/neral/receive_solution.py")
+        self.assertNotIn("--release-root", deliver_solution.REMOTE_COMMAND)
+        self.assertNotRegex(deliver_solution.REMOTE_COMMAND, r"[*?\[\]{}()'\"]")
+        argv = deliver_solution.build_ssh_command(
+            "ssh", ENDPOINT, "ubuntu", str(self.key_path), str(self.known_hosts))
+        self.assertEqual(argv[-1], deliver_solution.REMOTE_COMMAND)
+
     def test_reused_ack_is_accepted(self):
         result = self.deliver(ssh_binary=self.fake_ssh(ack_status="reused"))
         self.assertEqual(result["status"], "reused")

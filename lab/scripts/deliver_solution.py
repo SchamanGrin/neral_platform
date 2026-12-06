@@ -13,8 +13,10 @@ known_hosts 0600; host key обязан быть заранее закреплё
 `ssh` идёт с `-F /dev/null`, `BatchMode=yes`, `StrictHostKeyChecking=yes`, `IdentitiesOnly=yes`,
 `ForwardAgent=no`, своим `UserKnownHostsFile`/`GlobalKnownHostsFile` и без пользовательского
 config; логин — фиксированный `ubuntu` или явно проверенный config. Удалённая команда — фиксированный
-путь receiver без интерполяции данных задания. Payload уходит только в stdin; ключи, токены и
-cloud-конфиг в него не добавляются, дочернее окружение чистое.
+путь receiver без интерполяции данных задания; receiver запускается через `sudo -n`, потому что
+release root принадлежит root (drop-in ставит `install_runtime.py`; точная строка без wildcard/лишних
+аргументов, поэтому нестандартный `--ssh-user` без такого правила доставку не выполнит). Payload
+уходит только в stdin; ключи, токены и cloud-конфиг в него не добавляются, дочернее окружение чистое.
 
 Успех требует корректного structured ack receiver (`status`, assignment, SHA, число файлов, байты):
 одного `exit 0` недостаточно. Сырой stdout/stderr гостя недоверенны и наружу не печатаются, только
@@ -72,7 +74,12 @@ MAX_ACK_BYTES = 64 * 1024
 MAX_STDERR_BYTES = 64 * 1024
 REMOTE_PYTHON = "/usr/bin/python3"
 REMOTE_RECEIVER = "/usr/local/lib/neral/receive_solution.py"
-REMOTE_COMMAND = "%s -I %s" % (REMOTE_PYTHON, REMOTE_RECEIVER)
+# receiver пишет release root 0700 root, поэтому запускается через sudo -n: drop-in
+# install_runtime.py разрешает ровно эту команду с этими аргументами (без wildcard/SETENV,
+# --release-root через sudo не разрешён). Это ограничение пути, а не снижение прав: A3 уже
+# даёт логину ubuntu NOPASSWD: ALL.
+REMOTE_SUDO = "/usr/bin/sudo"
+REMOTE_COMMAND = "%s -n %s -I %s" % (REMOTE_SUDO, REMOTE_PYTHON, REMOTE_RECEIVER)
 HOST_KEY_TYPES = ("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384",
                   "ecdsa-sha2-nistp521", "ssh-rsa")
 UNKNOWN_STATE = ("release мог быть доставлен — состояние неизвестно, повтор безопасен, "

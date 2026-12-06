@@ -8,6 +8,7 @@
 | `deliver_solution.py` | SSH-доставка проверенного снимка на подготовленную ВМ задания (C1, блок 3a) |
 | `receive_solution.py` | доверенный приём payload из stdin и атомарная публикация release на ВМ (C1, блок 3a) |
 | `activate_solution.py` | активация доставленного release в рабочем runtime ВМ и честный state деплоя (C1, блок 3b) |
+| `install_runtime.py` | идемпотентная установка платформенных файлов и каталогов на уже подготовленной ВМ (C1, блок 4a) |
 
 ## Снимок решения: `solution_snapshot.py`
 
@@ -218,8 +219,12 @@ python3 lab/scripts/deliver_solution.py \
   `UserKnownHostsFile`, без ControlMaster и ProxyCommand, `ConnectTimeout=10`, `LogLevel=ERROR`.
   Логин по умолчанию — платформенный `ubuntu`; другой только через `--ssh-user` и проверку простого
   имени. Порт не настраивается (22). Удалённая команда — фиксированная
-  `/usr/bin/python3 -I /usr/local/lib/neral/receive_solution.py`, без подстановки assignment/SHA и
-  без shell-текста кандидата. Payload уходит только в stdin; ключи, токены, cloud-конфиг и
+  `/usr/bin/sudo -n /usr/bin/python3 -I /usr/local/lib/neral/receive_solution.py`, без подстановки
+  assignment/SHA и без shell-текста кандидата. `sudo -n` нужен потому, что release root принадлежит
+  root; drop-in `/etc/sudoers.d/neral-receiver` ставит `install_runtime.py` — ровно эта команда с
+  этими аргументами, без wildcard/SETENV и без `--release-root` (нестандартный `--ssh-user` такого
+  правила не получит). Это ограничение пути доставки, а не снижение прав: A3 уже даёт логину
+  `ubuntu` `NOPASSWD: ALL`. Payload уходит только в stdin; ключи, токены, cloud-конфиг и
   пользовательское SSH-окружение в него и в дочерний env не добавляются.
 - Весь ssh-вызов ограничен deadline (300 с; внутренний API принимает меньшее значение для тестов),
   запускается лидером отдельной POSIX-сессии и при timeout/ошибке завершает **всю свою** process
@@ -245,11 +250,12 @@ python3 lab/scripts/deliver_solution.py \
 
 ## Приём snapshot на ВМ: `receive_solution.py`
 
-Это платформенный доверенный код ВМ задания, устанавливаемый bootstrap (следующий блок C1) в
+Это платформенный доверенный код ВМ задания, устанавливаемый `install_runtime.py` (блок 4a) в
 `/usr/local/lib/neral/receive_solution.py`; доставка не передаёт ни путь, ни параметры receiver-а.
-Корень release — фиксированный `/srv/lab/solutions` (0700, владелец сервисного пользователя),
-создаёт его bootstrap; receiver корень не создаёт и на настоящей ВМ в этом блоке не запускался.
-`--release-root` предусмотрен только установке/локальным тестам, кандидат его не задаёт.
+Корень release — фиксированный `/srv/lab/solutions` (0700, владелец root), его создаёт bootstrap;
+receiver запускается через `sudo -n` и сам корень не создаёт; на настоящей ВМ в этом блоке он не
+запускался. `--release-root` предусмотрен только установке/локальным тестам, кандидат его не задаёт,
+и через sudo этот аргумент не разрешён.
 
 - Вход — один payload на stdin: строка JSON-заголовка (`assignment_id`, `commit`, `files[]` с
   `path/size/sha256`, `total_bytes`, `total_files`) и сразу за ней содержимое файлов в порядке
@@ -282,10 +288,12 @@ python3 lab/scripts/deliver_solution.py \
 
 ## Активация release: `activate_solution.py`
 
-Платформенная доверенная команда ВМ задания. Устанавливается bootstrap рядом с receiver-ом
-(`/usr/local/lib/neral/`), запускается как root платформы; `lab.sh`, `compose.yml` и `state/base.env`
-к этому моменту разложены runtime B2. Полная orchestration fetch→A3 refresh→delivery→activate —
-следующий блок C1; здесь только activation path уже доставленного release.
+Платформенная доверенная команда ВМ задания. Устанавливается bootstrap в `/opt/neral/lab/scripts`
+рядом с копией receiver-а (для импорта; фиксированный путь receiver-а для доставки —
+`/usr/local/lib/neral/receive_solution.py`), запускается как root платформы; `lab.sh`, `compose.yml`
+и `state/base.env` к этому моменту разложены runtime B2. Полная orchestration fetch→A3
+refresh→delivery→activate — следующий блок C1; здесь только activation path уже доставленного
+release.
 
 ~~~bash
 python3 lab/scripts/activate_solution.py \
@@ -392,3 +400,55 @@ python3 lab/scripts/activate_solution.py \
   (переход BI→без BI) остаётся блокером до `bi-reset` в B2. `partial` не обещает отката всех
   сервисов; `SIGKILL` процесса оставляет state `deploying` (сверка такого state проверена локально
   подменённым файлом, а не настоящим SIGKILL).
+
+## Установка платформенных файлов: `install_runtime.py`
+
+Шаг bootstrap блока 4a C1 на **уже подготовленной** ВМ (Ubuntu с Python и Docker): раскладывает
+только платформенные файлы этого checkout в фиксированные пути и создаёт пустые каталоги состояния.
+Пакеты, образы, `docker`, генерация секретов, `lab.sh init/start`, облако/TLS/прокси и код
+кандидата не затрагиваются — это следующие блоки C1; команда не является готовым provision.
+
+~~~bash
+python3 lab/scripts/install_runtime.py --source-root /path/to/platform-checkout
+~~~
+
+Требуется root (`/opt`, `/usr/local/lib`, `/srv`, `/etc/sudoers.d`); результат — JSON
+`{"status": "installed|unchanged", "changed", "unchanged", "created_dirs", "sudoers"}` с
+платформенными путями и без секретов/адресов. Отказ — код 2 и безопасное сообщение в stderr.
+
+- Layout фиксирован и совпадает с ожиданиями принятых модулей: `lab/runtime` → `runtime/`,
+  `lab/gen` → `gen/` рядом (это ищет `lab.sh`), `lab/scripts/*.py` → `scripts/`; библиотека
+  receiver-а дублируется в `/usr/local/lib/neral/receive_solution.py` — точный путь из
+  `deliver_solution.REMOTE_RECEIVER`. Плоско файлы не копируются, весь репозиторий не копируется.
+- Manifest — явный список исходных файлов (runtime/gen/скрипты, `.env.example` как безопасный
+  шаблон), без рекурсивных glob. В список не входят `.env`, `state/`, `secret.env`, inventory,
+  тесты и fixtures; отсутствие или symlink вместо обязательного файла — отказ **до** первой
+  мутации, поэтому недописанная установка не появляется.
+- Права: платформенные каталоги `/opt/neral/lab/{runtime,gen,scripts}` и `/usr/local/lib/neral` —
+  0700 root, скрипты 0755, конфиги/библиотеки 0644 root; собранные контейнерами `target/`,
+  `__pycache__` в установку не входят. Родительские каталоги назначения обязаны принадлежать
+  платформенному uid и быть недоступны на запись группе/другим (иначе sudo grant не ставится).
+- State/release/bind создаются **только при отсутствии**: `/srv/lab/solutions` 0700 root (release
+  root receiver-а), `/srv/lab/deploy-state` 0700 root (state активации), `/srv/lab/work/{dags,dbt}`
+  0755 владельцев контейнеров 50000:50000 / 10001:10001. Существующие данные, владелец/права
+  чужих объектов и volume'ы не меняются: symlink/спецфайл/чужой владелец/неверный режим — отказ,
+  а не `chmod`/`chown` чужого. `base.env` создаёт `lab.sh init` в следующем блоке — installer
+  state не трогает и `LAB_SOLUTION_*` не пишет.
+- Sudoers drop-in `/etc/sudoers.d/neral-receiver` (root:root 0440) содержит ровно
+  `ubuntu ALL=(root) NOPASSWD: /usr/bin/python3 -I /usr/local/lib/neral/receive_solution.py`:
+  без wildcard, SETENV, дополнительных аргументов и без `--release-root`. Перед публикацией
+  выполняется `visudo -cf` временного файла 0600, затем атомарная замена; ошибка visudo/записи —
+  явный отказ, grant не появляется. Ограничение угроз названо прямо: A3 уже даёт входу `ubuntu`
+  `NOPASSWD: ALL`, поэтому drop-in не сужает существующие права и не является снижением
+  привилегий — он фиксирует штатный путь доставки; кандидатского SSH-доступа новых прав это не
+  даёт, receiver валидирует недоверенный payload.
+- Идемпотентность: файлы сравниваются по содержимому и правам, совпавший файл не перезаписывается
+  (mtime/inode сохраняются), изменённый заменяется атомарно (temp 0600 в том же каталоге, `fsync`,
+  права/владелец, `rename`); sudoers при отсутствии изменений `visudo` повторно не вызывает.
+- Не проверено этим блоком: настоящая Ubuntu/VM, настоящий `/etc/sudoers.d` и `visudo`, `chown`
+  50000/10001, docker/образы, `lab.sh init/start`, SSH/облако. Локальные тесты
+  (`python3 -m unittest lab.scripts.test_install_runtime`) идут на временном корне (`prefix`),
+  владельцы — текущий euid/egid, `visudo` — инертный fake; настоящие системные пути не
+  затрагиваются. Проверены первый install/repeat без перезаписи/изменение файла/сохранение state и
+  bind-данных/symlink источника и назначения/чужой владелец bind/неверный режим/отсутствие файла/
+  ошибка visudo до публикации/точная строка sudoers и manifest без секретов.
