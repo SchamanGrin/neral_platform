@@ -324,7 +324,11 @@ def ensure_checks_passed(checks: list[dict]) -> None:
 
 
 def dataframe_records(df, columns: list[str]) -> list[list]:
-    """DataFrame модели → строки Python-значений в порядке колонок контракта."""
+    """DataFrame модели → строки Python-значений в порядке колонок контракта.
+
+    columns — именно имена колонок (TABLES), а не пары имя/тип из COLUMN_TYPES:
+    DataFrame выбирает колонки по строковому имени, tuple-ключ даёт KeyError.
+    """
     import pandas as pd
 
     frame = df[list(columns)]  # нет колонки — KeyError: контракт и модель разошлись
@@ -356,7 +360,7 @@ def prepare(seed: int, log=None) -> tuple[dict, dict]:
     ds, scale, iterations = model.calibrate(cfg, seed, log=log or (lambda msg: None))
     checks = model.checks(ds, cfg)
     ensure_checks_passed(checks)
-    records = {name: dataframe_records(ds.tables[name], cols) for name, cols in COLUMN_TYPES.items()}
+    records = {name: dataframe_records(ds.tables[name], TABLES[name]) for name in TABLES}
     provenance = {
         "source": str(SOURCE),
         "source_revision": source_revision(scenario_dir()),

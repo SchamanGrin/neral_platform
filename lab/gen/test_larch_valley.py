@@ -1,21 +1,27 @@
 """Тесты подключения raw Larch Valley (demo) к ClickHouse: контракт, экспорт, загрузка.
 
 Проверяется без docker и без demo-зависимостей (pandas/numpy/PyYAML): контракт
-lab/gen/larch_valley.py, запись CSV/manifest с provenance, roundtrip null/date/
-decimal/bool через schema.parse_column и загрузка в ClickHouse на fake-клиенте —
-тем же loader.load_dataset, что вызывается из runtime (`lab.sh reset-raw`).
-Штатная калибровка модели (prepare) требует зависимостей demo и проверяется на
-стенде отдельной командой (lab/docs/larch-dataset.md) — локальный тест помечен skip.
+lab/gen/larch_valley.py, сверка с demo sql/raw.sql, вызов prepare → dataframe_records
+с подменёнными yaml/pandas/DataFrame-моделью, запись CSV/manifest с provenance,
+roundtrip null/date/decimal/bool через schema.parse_column и загрузка в ClickHouse на
+fake-клиенте — тем же loader.load_dataset, что вызывается из runtime (`lab.sh reset-raw`).
+Штатная калибровка настоящей demo-модели требует зависимостей demo и проверяется на
+стенде отдельной командой (lab/docs/larch-dataset.md) — живой тест помечен skip.
 Запуск: cd lab/gen && python3 -m unittest -v test_larch_valley
 """
 
 import csv
 import json
+import re
+import sys
 import tempfile
+import types
 import unittest
+from contextlib import contextmanager
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 
 import larch_valley
 import loader
@@ -84,6 +90,164 @@ def write_minimal_dataset(out: Path) -> dict:
     return larch_valley.write_dataset(ROWS, out, PROVENANCE)
 
 
+RAW_SQL = Path(larch_valley.__file__).resolve().parents[2] / larch_valley.SOURCE / "sql" / "raw.sql"
+
+# Источник объявления типов: PostgreSQL demo raw.sql → ClickHouse. Разбор узкий: только
+# строки колонок CREATE TABLE, без выражений, индексов и прочего SQL.
+RAW_TYPE_MAP = {"date": "Date", "smallint": "Int16", "integer": "Int32", "bigint": "Int64",
+                "boolean": "Bool", "text": "String"}
+
+
+def clickhouse_type(sql_type: str, nullable: bool) -> str:
+    """Тип колонки demo raw.sql → тип колонки контракта ClickHouse."""
+    numeric = re.fullmatch(r"numeric\(\s*(\d+)\s*,\s*(\d+)\s*\)", sql_type)
+    base = f"Decimal({numeric.group(1)}, {numeric.group(2)})" if numeric else RAW_TYPE_MAP[sql_type]
+    return f"Nullable({base})" if nullable else base
+
+
+def parse_raw_sql(path: Path) -> dict[str, dict]:
+    """Таблицы demo raw.sql: колонки в объявленном порядке (имя, тип) и PRIMARY KEY."""
+    tables = {}
+    current = None
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.split("--")[0].rstrip()
+        header = re.fullmatch(r"CREATE TABLE \{schema\}\.(\w+) \(", line.strip())
+        if header:
+            current = tables[header.group(1)] = {"columns": [], "primary_key": []}
+            continue
+        if current is None:
+            continue
+        if line.strip() == ");":
+            current = None
+            continue
+        column = re.fullmatch(r"\s+(\w+)\s+([a-z]+(?:\(\s*\d+\s*,\s*\d+\s*\))?)(.*)", line)
+        if column is None:
+            continue
+        name, sql_type, rest = column.groups()
+        # PRIMARY KEY в PostgreSQL подразумевает NOT NULL: в demo raw.sql NOT NULL у таких
+        # колонок не написан, а контракт держит их не-null.
+        nullable = "NOT NULL" not in rest and "PRIMARY KEY" not in rest
+        current["columns"].append((name, clickhouse_type(sql_type, nullable)))
+        if "PRIMARY KEY" in rest:
+            current["primary_key"].append(name)
+    return tables
+
+
+class _SelectedFrame:
+    """Результат выбора колонок: строки Python-значений в запрошенном порядке."""
+
+    def __init__(self, rows: list[tuple]):
+        self._rows = rows
+
+    def itertuples(self, index: bool = True, name=None):
+        if index or name is not None:
+            raise AssertionError("dataframe_records ожидает itertuples(index=False, name=None)")
+        return iter(self._rows)
+
+
+class DataFrameDouble:
+    """Замена pd.DataFrame модели: выбор колонок только по строковым именам.
+
+    Как и pandas, tuple-ключ (пара имя/тип из COLUMN_TYPES) колонкой не является —
+    именно на этом падал prepare; тест такую ошибку не маскирует.
+    """
+
+    def __init__(self, columns: list[str], rows: list[list]):
+        self.columns = list(columns)
+        self._rows = [list(row) for row in rows]
+
+    def __getitem__(self, keys):
+        if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+            raise KeyError(f"колонки DataFrame выбираются по именам, получено {keys!r}")
+        position = {col: i for i, col in enumerate(self.columns)}
+        missing = [k for k in keys if k not in position]
+        if missing:
+            raise KeyError(missing)
+        return _SelectedFrame([tuple(row[position[k]] for k in keys) for row in self._rows])
+
+
+def fake_model(tables: dict[str, DataFrameDouble]):
+    """Двойник model: calibrate возвращает таблицы, checks — успешные проверки."""
+
+    class Dataset:
+        def __init__(self, tables):
+            self.tables = tables
+
+    class Model:
+        @staticmethod
+        def calibrate(cfg, seed, log=None):
+            if seed != 42:
+                raise AssertionError(f"prepare передал seed={seed}")
+            return Dataset(tables), {(date(2026, 5, 1), "golf"): 1.02}, 3
+
+        @staticmethod
+        def checks(ds, cfg):
+            return PROVENANCE["model_checks"]
+
+    return Model
+
+
+@contextmanager
+def demo_doubles(model):
+    """Подмена demo-зависимостей prepare: yaml, pandas и импорт модуля модели."""
+    yaml_double = types.ModuleType("yaml")
+
+    def load_config(text):
+        """Значения подменены, но prepare обязан прочитать demo config.yaml."""
+        if "seed: 42" not in text or "start:" not in text:
+            raise AssertionError(f"prepare прочитал не demo config.yaml: {text[:40]!r}")
+        return {"start": date(2024, 5, 1), "end": date(2026, 6, 14)}
+
+    yaml_double.safe_load = load_config
+    pandas_double = types.ModuleType("pandas")
+    pandas_double.isna = lambda v: isinstance(v, float) and v != v
+    importlib_double = types.SimpleNamespace(import_module=lambda name: model)
+    with mock.patch.dict(sys.modules, {"yaml": yaml_double, "pandas": pandas_double}), \
+            mock.patch.object(larch_valley, "importlib", importlib_double), \
+            mock.patch.object(sys, "path", list(sys.path)):
+        yield
+
+
+class PrepareTest(unittest.TestCase):
+    """prepare → dataframe_records без demo-зависимостей: выбор колонок по именам."""
+
+    def test_prepare_exports_tables_by_column_names(self):
+        """Каждая таблица модели выгружена в порядке контракта и со своими значениями."""
+        tables = {name: DataFrameDouble(TABLES[name], ROWS[name]) for name in TABLES}
+        with demo_doubles(fake_model(tables)):
+            records, provenance = larch_valley.prepare(42)
+        self.assertEqual(set(records), set(TABLES))
+        for name in TABLES:
+            with self.subTest(table=name):
+                self.assertEqual(records[name], ROWS[name], f"{name}: строки/порядок колонок")
+        self.assertEqual(records["fact_sale"][0][7], Decimal("4500.0"))
+        self.assertIsNone(records["fact_trial"][0][2])
+        self.assertEqual(provenance["seed"], 42)
+        self.assertEqual(provenance["period"],
+                         {"first_day": "2024-05-01", "last_day": "2026-06-14"})
+        self.assertEqual(provenance["calibration_iterations"], 3)
+        self.assertEqual(provenance["calibration_scale"], {"2026-05-01|golf": 1.02})
+        self.assertTrue(all(c["passed"] for c in provenance["model_checks"]))
+
+    def test_prepare_refuses_model_table_without_contract_column(self):
+        """Нет колонки контракта в таблице модели — явный KeyError, а не пропуск колонки."""
+        tables = {name: DataFrameDouble(TABLES[name], ROWS[name]) for name in TABLES}
+        tables["fact_sale"] = DataFrameDouble(TABLES["fact_sale"][:-1], [ROWS["fact_sale"][0][:-1]])
+        with demo_doubles(fake_model(tables)):
+            with self.assertRaises(KeyError):
+                larch_valley.prepare(42)
+
+    def test_prepare_stops_when_model_check_failed(self):
+        """Провал model.checks останавливает экспорт до выгрузки таблиц."""
+        tables = {name: DataFrameDouble(TABLES[name], ROWS[name]) for name in TABLES}
+        model = fake_model(tables)
+        model.checks = lambda ds, cfg: [{"check_id": "MODEL_positive", "check_name": "Суммы",
+                                        "expected": "> 0", "actual": "мин. -5", "passed": False}]
+        with demo_doubles(model):
+            with self.assertRaises(RuntimeError):
+                larch_valley.prepare(42)
+
+
 class ContractTest(unittest.TestCase):
     """Mapping raw Larch Valley (PostgreSQL, demo sql/raw.sql) → ClickHouse."""
 
@@ -123,6 +287,17 @@ class ContractTest(unittest.TestCase):
             self.assertIn(name, TABLES)
             for col in cols:
                 self.assertIn(col, TABLES[name], f"грейн {name}.{col} отсутствует в контракте")
+
+    def test_contract_matches_demo_raw_sql(self):
+        """Полный состав таблиц, колонок, типов и грейна сверяется с demo sql/raw.sql."""
+        raw = parse_raw_sql(RAW_SQL)
+        self.assertEqual(set(raw), set(COLUMN_TYPES), "состав таблиц разошёлся с demo raw.sql")
+        for name, table in raw.items():
+            with self.subTest(table=name):
+                self.assertEqual(COLUMN_TYPES[name], table["columns"],
+                                 f"{name}: колонки/типы/порядок разошлись с demo raw.sql")
+                self.assertEqual(GRAIN.get(name, []), table["primary_key"],
+                                 f"{name}: грейн разошёлся с PRIMARY KEY demo raw.sql")
 
     def test_csv_name(self):
         self.assertEqual(larch_valley.csv_name("fact_sale"), "fact_sale.csv")
@@ -373,7 +548,8 @@ class ModelChecksTest(unittest.TestCase):
         self.assertEqual(set(records), set(TABLES))
         self.assertTrue(all(provenance["model_checks"][i]["passed"]
                             for i in range(len(provenance["model_checks"]))))
-        self.assertEqual(provenance["period"], {"first_day": "2024-05-01", "last_day": "2026-06-14"})
+        self.assertEqual(provenance["period"],
+                         {"first_day": "2024-05-01", "last_day": "2026-06-14"})
 
 
 if __name__ == "__main__":

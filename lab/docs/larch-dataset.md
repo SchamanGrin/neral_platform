@@ -73,7 +73,10 @@ lab/runtime/lab.sh sql "SELECT count() FROM larch_valley.fact_sale"
 
 ## Проверено / не проверено
 
-Проверено локально (без docker/БД/сети): mapping типов и DDL, roundtrip
+Проверено локально (без docker/БД/сети): полный состав таблиц, колонок, типов и
+грейна сверен с demo `sql/raw.sql`; `prepare` → `dataframe_records` проходит на
+подменённых зависимостях demo (yaml/pandas/DataFrame-двойник) и выбирает колонки
+модели строковыми именами; mapping типов и DDL, roundtrip
 null/date/decimal/bool через CSV (`schema.format_value` → `schema.read_row`), проверки
 набора по контракту, загрузка на fake-клиенте ClickHouse (`loader.load_dataset`),
 выбор контракта по manifest, отказ на провале `model.checks`, выбор набора и базы в
