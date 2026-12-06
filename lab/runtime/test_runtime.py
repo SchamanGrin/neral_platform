@@ -397,8 +397,25 @@ esac
         m_ch = re.search(r"handle_path /clickhouse/\* \{\n\s*reverse_proxy clickhouse:8123 \{\n\s*header_up -Authorization\n\s*\}\n\s*\}",
                          caddyfile)
         self.assertTrue(m_ch, "Caddyfile: /clickhouse/* → clickhouse:8123 без header_up -Authorization")
-        # :8081 — только Airflow, без BI
-        self.assertNotIn("bi:8090", caddyfile.split(":8081")[1], "BI не должен публиковаться на 8081")
+        # :8081 — только Airflow, без BI (делим по началу блока :8081, а не по первому упоминанию порта:
+        # порт называется и в шапке Caddyfile)
+        self.assertIn("\n:8081 {", caddyfile, "Caddyfile: нет блока :8081")
+        self.assertNotIn("bi:8090", caddyfile.split("\n:8081 {")[1], "BI не должен публиковаться на 8081")
+
+    def test_airflow_base_url_carries_public_prefix_and_caddy_does_not_strip_it(self):
+        """Живой run7 на A2: при base_url без пути Airflow отвечал на снятый Caddy `/login`
+        редиректом `308 http://127.0.0.1:8080/login/` — без префикса, и клиент получал 404 корня Caddy.
+        Поэтому base_url включает /airflow, а маршрут Caddy — `handle` без снятия префикса; healthcheck
+        webserver проверяет тот же базовый путь (иначе healthy не значит «UI отвечает»)."""
+        ws = COMPOSE["services"]["airflow-webserver"]
+        self.assertEqual(ws["environment"]["AIRFLOW__WEBSERVER__BASE_URL"],
+                         "${AIRFLOW_BASE_URL:-http://127.0.0.1:8080/airflow}")
+        self.assertIn("/airflow/health", " ".join(ws["healthcheck"]["test"]),
+                      "healthcheck webserver должен идти по base_url-пути Airflow")
+        caddyfile = (HERE / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+        self.assertIn("handle /airflow/* {", caddyfile, "Caddy не снимает префикс /airflow")
+        self.assertNotIn("handle_path /airflow/*", caddyfile,
+                         "handle_path снимает /airflow — редиректы Airflow уйдут за пределы префикса")
 
     def test_env_example_has_no_secret_values(self):
         for line in (HERE / ".env.example").read_text(encoding="utf-8").splitlines():
@@ -696,7 +713,7 @@ class LabShTest(unittest.TestCase):
         test = COMPOSE["services"]["caddy"]["healthcheck"]["test"]
         self.assertEqual(test[0], "CMD-SHELL")
         cmd = test[1]
-        for port, path in (("8080", "/airflow/health"), ("8081", "/health")):
+        for port, path in (("8080", "/airflow/health"), ("8081", "/airflow/health")):
             self.assertIn(f"http://127.0.0.1:{port}{path}", cmd, f"порт {port} не проверяется")
         self.assertIn("&&", cmd, "оба порта обязаны пройти (И), иначе частично сломанный прокси — healthy")
 

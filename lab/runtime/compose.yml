@@ -59,9 +59,14 @@ x-airflow-env: &airflow-env
   AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "2"
   AIRFLOW__WEBSERVER__WORKERS: "2"
   AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
-  AIRFLOW__CORE__BASE_URL: http://127.0.0.1:8080
+  # base_url ОБЯЗАН включать публичный префикс /airflow (живой run7): Airflow строит абсолютные
+  # редиректы от base_url, поэтому при base_url без пути 308 на /login уводил на
+  # http://127.0.0.1:8080/login/, то есть за пределы префикса, и клиент получал 404 корня Caddy.
+  # Фактическое значение читается `airflow config get-value webserver base_url` — это
+  # AIRFLOW__WEBSERVER__BASE_URL; core-ключ держится тем же, чтобы конфигурация не расходилась.
+  AIRFLOW__CORE__BASE_URL: ${AIRFLOW_BASE_URL:-http://127.0.0.1:8080/airflow}
   AIRFLOW__WEBSERVER__WEB_SERVER_PORT: "8080"
-  AIRFLOW__WEBSERVER__BASE_URL: ${AIRFLOW_BASE_URL:-http://127.0.0.1:8080}
+  AIRFLOW__WEBSERVER__BASE_URL: ${AIRFLOW_BASE_URL:-http://127.0.0.1:8080/airflow}
 
 x-solution-env: &solution-env
   CLICKHOUSE_CANDIDATE_PASSWORD: ${CLICKHOUSE_CANDIDATE_PASSWORD}
@@ -152,7 +157,8 @@ services:
       - ${LAB_SOLUTION_DAGS:-solution-dags}:/opt/airflow/dags:ro
       - airflow-logs:/opt/airflow/logs
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health | grep -q healthy"]
+      # health лежит по тому же base_url-пути: внутри контейнера без префикса его нет (run7)
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/airflow/health | grep -q healthy"]
       interval: 15s
       timeout: 5s
       retries: 20
@@ -221,15 +227,16 @@ services:
     depends_on:
       bi:
         condition: service_healthy
-    # готовность Caddy — ОБА слушающих порта проксируют Airflow (/airflow/health на 8080 за префиксом,
-    # /health на 8081 без префикса): техническая готовность Airflow-прокси, 401 от basic-auth — норма.
+    # готовность Caddy — ОБА слушающих порта проксируют Airflow по одному пути /airflow/health
+    # (base_url включает префикс, Caddy его не снимает): техническая готовность Airflow-прокси, 401 от
+    # basic-auth — норма.
     # caddy:2.8 основан на alpine без curl — busybox wget (один вызов на порт: `-S` пишется в stderr)
     healthcheck:
       test:
         - CMD-SHELL
         - >-
           wget -q -S -O /dev/null http://127.0.0.1:8080/airflow/health 2>&1 | grep -qE ' +HTTP/[0-9.]+ +(200|401|302)'
-          && wget -q -S -O /dev/null http://127.0.0.1:8081/health 2>&1 | grep -qE ' +HTTP/[0-9.]+ +(200|401|302)'
+          && wget -q -S -O /dev/null http://127.0.0.1:8081/airflow/health 2>&1 | grep -qE ' +HTTP/[0-9.]+ +(200|401|302)'
       interval: 15s
       timeout: 5s
       retries: 10

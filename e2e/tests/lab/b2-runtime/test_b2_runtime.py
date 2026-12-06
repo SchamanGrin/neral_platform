@@ -231,6 +231,33 @@ def _probe_airflow(rt: "Runtime"):
     _diag_emit(rt, "\n".join(lines) + "\n")
 
 
+def _check_airflow_login(rt: "Runtime", base: str):
+    """Страница входа Airflow по публичному адресу `base`/airflow/login — реальный UI, не 200 любой страницы.
+
+    run6 на A2 получил 404 именно здесь: при base_url без пути Airflow отвечал `308 Location:
+    http://127.0.0.1:8080/login/` (без префикса), клиент уходил на /login/ корня Caddy и получал 404
+    страницы задания. Контракт (run7): редирект остаётся внутри /airflow, вход отдаётся 200 с формой
+    Airflow, а static-assets страницы входа — по тому же префиксу (иначе вход 200, а UI нерабочий)."""
+    auth = {"Authorization": rt._basic()}
+    url = f"{base}/airflow/login"
+    code, loc, _ = _http_no_redirect(url, auth)
+    if code in (301, 302, 303, 307, 308):
+        if not ("/airflow/" in loc or not loc.startswith("/")):
+            _probe_airflow(rt)
+            raise AssertionError(f"{url}: {code} уводит за пределы префикса /airflow: Location={loc!r}")
+    code, _, body = _http_full(url, auth)
+    assert code == 200, f"{url}: HTTP {code} (итог цепочки редиректов, first Response={loc!r})"
+    page = body.decode("utf-8", "replace")
+    assert 'name="username"' in page and 'name="password"' in page, \
+        f"{base}: по /airflow/login отдана не форма входа Airflow:\n{page[:400]}"
+    assert re.search(r"(?i)airflow", page), f"{base}: на странице входа нет Airflow"
+    assets = sorted(set(re.findall(r'(?:src|href)="(/airflow/static/[^"]+)"', page)))
+    assert assets, f"{base}: страница входа не ссылается на /airflow/static/* (UI за префиксом нерабочий?)"
+    for asset in assets[:3]:  # несколько первых: префикс доходит до static раздачи
+        acode, _ = _http(f"{base}{asset}", auth)
+        assert acode == 200, f"{base}{asset}: HTTP {acode}"
+
+
 def test_runtime_scenario_on_vm():
     # нет Docker — ошибка, а не skip: пропуск нельзя принять за пройденную проверку
     assert shutil.which("docker"), "нет docker: интеграционная проверка выполняется только на ВМ стенда (stand.sh)"
@@ -423,12 +450,12 @@ def _scenario(rt: "Runtime"):
     # 6. предлагаемые инструменты: dbt подключается по профилю платформы; Airflow за basic-auth
     p = rt.run("dbt", "debug")
     assert _dbt_connection_ok(p.stdout), p.stdout
-    _probe_airflow(rt)
+    # Airflow: UI по одному адресу на обоих портах Caddy — /airflow/... (префикс входит в base_url Airflow,
+    # run7); без basic-auth — 401, с ним — реальная страница входа и её assets
     for base in ("http://127.0.0.1:8080", "http://127.0.0.1:8081"):
         code, _ = _http(f"{base}/airflow/login")
         assert code == 401, f"{base}: Airflow без basic-auth: HTTP {code}"
-        code, body = _http(f"{base}/airflow/login", {"Authorization": rt._basic()})
-        assert code == 200 and b"Airflow" in body, f"{base}: Airflow с basic-auth: HTTP {code}"
+        _check_airflow_login(rt, base)
     code, _ = _http("http://127.0.0.1:8080/")
     assert code == 401, f"корень Caddy без basic-auth: HTTP {code}"
     code, _ = _http("http://127.0.0.1:8080/", {"Authorization": rt._basic()})
