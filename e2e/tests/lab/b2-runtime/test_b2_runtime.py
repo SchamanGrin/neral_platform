@@ -546,7 +546,8 @@ def _scenario(rt: "Runtime", tmp: Path):
     # лишний файл (package.json) — отказ ДО docker, работающий BI не тронут
     (sol / "frontend" / "package.json").write_text('{"scripts": {"build": "touch /tmp/pwned"}}')
     p = rt.run("bi-deploy", str(sol), check=False)
-    assert p.returncode == 1 and "allowlist" in p.stderr and "package.json" in p.stderr, f"{p.stdout}{p.stderr}"
+    # причина отказа — в stdout (перечень нарушений), на stderr только итог «решение не прошло allowlist»
+    assert p.returncode == 1 and "package.json" in p.stdout and "allowlist" in p.stderr, f"{p.stdout}{p.stderr}"
     code, body = _http("http://127.0.0.1:8080/bi/", {"Authorization": rt._basic()})
     assert code == 200 and b"deployed 7c" not in body, "BI изменился несмотря на отказ allowlist"
     # бандл ДО деплоя — нейтральный пример образа (его маркер есть в JS)
