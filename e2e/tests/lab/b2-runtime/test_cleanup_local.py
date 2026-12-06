@@ -304,6 +304,17 @@ class CleanupLocalTest(unittest.TestCase):
                  for c in (self.fake / "calls").read_text().splitlines()]
         self.assertEqual(steps, ["compose", "compose", "compose", "destroy: 0"])
 
+    def test_scalar_value_normalizes_quoted_64bit_integers(self):
+        """Живой run6 на A2: после успешной загрузки raw сверка счётчиков падала `'3000' == 3000` —
+        ClickHouse в JSONCompact отдаёт 64-битные целые (count() — UInt64) строкой
+        (output_format_json_quote_64bit_integers=1 по умолчанию). Хелпер сверки приводит числовые
+        строки к int, остальные значения не меняет."""
+        mod = _load_scenario(self.fake)
+        self.assertEqual(mod._scalar_value("3000"), 3000)
+        self.assertEqual(mod._scalar_value(2), 2)
+        self.assertIsNone(mod._scalar_value(None))
+        self.assertEqual(mod._scalar_value("7c"), "7c", "нечисловая строка не должна превращаться в число")
+
     def test_destroy_failure_is_reported_not_swallowed(self):
         os.environ["DESTROY_RC"] = "3"
         try:

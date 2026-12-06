@@ -118,7 +118,16 @@ class Runtime:
     def scalar(self, sql: str):
         rc, body = self.ch_http(sql)
         assert rc == 200, f"{sql}: HTTP {rc}\n{body}"
-        return json.loads(body)["data"][0][0]
+        return _scalar_value(json.loads(body)["data"][0][0])
+
+
+def _scalar_value(value):
+    """Значение из JSONCompact в тип для сверки: ClickHouse отдаёт 64-битные целые (count() — UInt64)
+    строкой (output_format_json_quote_64bit_integers=1 по умолчанию) — живой run6 на A2: raw загружен,
+    а сверка падала `'3000' == 3000`. Числовые строки приводим к int, остальное (NULL и т. п.) — как есть."""
+    if isinstance(value, str) and re.fullmatch(r"-?\d+", value):
+        return int(value)
+    return value
 
 
 def _http(url: str, headers: dict | None = None):
