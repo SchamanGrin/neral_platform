@@ -7,6 +7,7 @@
 | `fetch_solution.py` | получение точного commit задания из Gitea в закрытый временный mirror и снимок (C1) |
 | `deliver_solution.py` | SSH-доставка проверенного снимка на подготовленную ВМ задания (C1, блок 3a) |
 | `receive_solution.py` | доверенный приём payload из stdin и атомарная публикация release на ВМ (C1, блок 3a) |
+| `activate_solution.py` | активация доставленного release в рабочем runtime ВМ и честный state деплоя (C1, блок 3b) |
 
 ## Снимок решения: `solution_snapshot.py`
 
@@ -278,3 +279,78 @@ python3 lab/scripts/deliver_solution.py \
   заголовке, теле и ожидании EOF с последующей уборкой staging), содержимое решения инертное;
   сбой уборки staging проверяется и прямым вызовом, и через подмену `_remove_staging` (включая
   успешную гонку за `reused`, где успешный ack не выдаётся).
+
+## Активация release: `activate_solution.py`
+
+Платформенная доверенная команда ВМ задания. Устанавливается bootstrap рядом с receiver-ом
+(`/usr/local/lib/neral/`), запускается как root платформы; `lab.sh`, `compose.yml` и `state/base.env`
+к этому моменту разложены runtime B2. Полная orchestration fetch→A3 refresh→delivery→activate —
+следующий блок C1; здесь только activation path уже доставленного release.
+
+~~~bash
+python3 lab/scripts/activate_solution.py \
+  --assignment-id retail-demo \
+  --sha 2dc320d07d6c545895e0b70f68f2ea479d775859 \
+  --release-root /srv/lab/solutions \
+  --runtime-dir /opt/neral/lab/runtime \
+  --state-dir /var/lib/neral/state/deploy \
+  --components dags,dbt,bi
+~~~
+
+Успех — JSON `{"assignment_id", "status": "ready", "attempted_sha", "deployed_sha", "step",
+"partial", "blocked", "selected", "components"}` без путей окружения; отказ — код 2 и безопасное
+сообщение в stderr. Команда не делает предметной оценки (формул/качества ROMI) и не является
+бизнес-проверкой задания.
+
+- Вход — assignment id, полный 40-hex SHA, платформенные пути (runtime/state/release-root) и
+  **явный** `--components` (`dags,dbt,bi`; пустой выбор допустим). Release уже опубликован
+  receiver-ом; команда заново сверяет manifest/файлы/размеры/хеши/права 0700/0600/allowlist и
+  отсутствие symlink принятыми `receive_solution._verify_release/_scan_release`. Независимого
+  набора хешей от commit на ВМ нет (delivery сверяет снимок на lab-ctl), поэтому проверяется
+  согласованность release и его файлов; host-подмена файла вместе с manifest вне границы доверия
+  этой команды. Ничего из release не импортируется и не исполняется на хосте.
+- Рабочие bind-каталоги заданы платформой в `state/base.env` (`LAB_SOLUTION_DAGS`,
+  `LAB_SOLUTION_DBT`). Команда проверяет абсолютный реальный путь, отсутствие symlink, владельца
+  контейнера (DAG 50000:50000, dbt 10001:10001) и права без записи группе/другим; сами каталоги
+  создаёт bootstrap, команда их не переименовывает. Код копируется **внутрь** существующего
+  каталога (bind mount видит новые файлы), файлы 0644/каталоги 0755 с владельцем контейнера;
+  прежний код компонента убирается, сгенерированное контейнерами (`__pycache__` у DAG, `target/`
+  у dbt) сохраняется. Недоверенные symlink не создаются.
+- Порядок: при изменении DAG — `lab.sh stop`, копирование DAG/dbt, `lab.sh start`; затем
+  `lab.sh health`; выбранный dbt — `lab.sh dbt -- parse --project-dir /solution` в контейнере;
+  выбранный DAG — фиксированный DagBag-чек внутри `airflow-scheduler` через
+  `docker compose … exec -T … python3 -c '<константа>'` (exit 1 при import errors; ни кандидатская
+  строка, ни путь не подставляются в команду); выбранный BI — штатный `lab.sh bi-deploy
+  <release>/bi` и финальный `lab.sh health`. Все подпроцессы ограничены deadline, своей process
+  group (SIGKILL по группе при timeout/ошибке) и не печатают сырой stdout/stderr (там бывает
+  кандидатский текст). `reset-raw`, `destroy`, `down -v` не вызываются: данные ClickHouse/Postgres
+  и секреты не затрагиваются.
+- BI отсутствует в новом release/выборе, а прежний BI был развёрнут — точный контрактный блокер
+  `blocked_missing_bi_reset`: команда ОТКАЗЫВАЕТ до мутаций, сохраняет `deployed_sha` и не выдаёт
+  старый BI за новую версию (B2 не умеет безопасно отключать BI; `bi-reset` — отдельное
+  согласованное расширение B2). Первый деплой без BI допустим только при **подтверждённой**
+  нейтральной среде: в запущенном контейнере `bi` нет `/solution/current` (фиксированный
+  read-only чек). Нет запущенного `bi`/прежний `current` — тот же отказ; предположение
+  нейтральности не принимается.
+- State активации — `<state-dir>/<assignment_id>/deploy.json` (каталог 0700, файл 0600, атомарная
+  запись через временный файл и `rename`, flock на задание; отдельно от A3/C2). Поля:
+  `attempted_sha`, `deployed_sha`, `status` (`deploying`/`ready`/`deploy_failed`/`unknown`), `step`,
+  `partial` (runtime мог частично обновиться), `blocked`, `components`, `selected`, метки времени.
+  `deploying` пишется до мутаций, `deployed_sha` — только после успешных технических проверок; при
+  отказе прежний `deployed_sha` сохраняется, статус `deploy_failed` с кодом шага; отмена
+  (`KeyboardInterrupt`/`SIGTERM`) и неожиданное исключение дают `unknown`, а не ложный `ready`.
+  Повтор того же подтверждённого SHA и того же выбора — только health + технические проверки без
+  повторного копирования; повреждённый release при повторе отвергается.
+- Локальные тесты: `python3 -m unittest lab.scripts.test_activate_solution` (инертные fake
+  `lab.sh`/`docker`, настоящая временная ФС, uid текущего euid). Проверены: основной сценарий
+  DAG+dbt+BI (копирование в bind, права/владелец, удаление прежнего кода, сохранение
+  `target/`/`__pycache__`, порядок платформенных команд, фиксированный DagBag-чек), повтор SHA,
+  новый SHA, уборка компонента, которого нет в новом release, отказ выбранного компонента →
+  `deploy_failed` → исправленный SHA, manifest/хеш/права release, lock, права state, symlink и
+  чужой владелец bind-каталога, timeout с убийством process group, отмена → `unknown`,
+  `blocked_missing_bi_reset` до мутаций, подтверждение нейтрального BI, безопасный вывод CLI.
+- Не проверено (этот блок): настоящие Docker/compose/Airflow/DagBag/dbt/bi-deploy, реальный
+  `chown` 50000/10001, bootstrap bind-каталогов и установка файлов на ВМ, ВМ/SSH/облако. Fake
+  Docker/lab.sh не доказывают работу настоящего runtime; критерий «отсутствие BI допустимо»
+  (переход BI→без BI) остаётся блокером до `bi-reset` в B2. `partial` не обещает отката всех
+  сервисов; `SIGKILL` процесса оставляет state `deploying`.
