@@ -708,6 +708,20 @@ class LabShTest(unittest.TestCase):
         self.assertNotIn("abc'defghij", r.stdout + r.stderr, "значение с апострофом напечатано")
         self.assertFalse((self.state / "secret.env").exists(), "отказ должен быть до записи secret.env (атомарность)")
 
+    def test_bi_builder_prepares_writable_vite_temp_dir_for_uid_10001(self):
+        """Живой run7 на A2: bi-deploy падал на сборке frontend — `EACCES ... open
+        '/platform/node_modules/.vite-temp/vite.config.mjs.timestamp-….mjs'`: vite бандлит ESM-конфиг во
+        временный файл рядом с конфигом сборки, а node_modules в образе root-овый, сборка идёт от uid 10001
+        без CAP_DAC_OVERRIDE. Каталог `.vite-temp` обязан принадлежать bi в образе builder (сами зависимости
+        при этом остаются root-овыми — сборка решения их только читает)."""
+        df = (BI / "Dockerfile").read_text(encoding="utf-8")
+        builder = df.split("FROM python:3.12-slim AS runtime")[0]
+        self.assertIn("/platform/node_modules/.vite-temp", builder, "builder не готовит каталог .vite-temp vite")
+        self.assertRegex(builder, r"chown bi:bi [^\n]*/platform/node_modules/\.vite-temp",
+                         "каталог .vite-temp vite не принадлежит bi — uid 10001 получит EACCES")
+        self.assertNotRegex(builder, r"chown -R [^\n]*/platform/node_modules\b",
+                            "зависимости образа не должны принадлежать сборке решения")
+
     def test_caddy_healthcheck_probes_both_published_ports(self):
         """Ревью круга 3, п.2: комментарий обещал готовность двух портов, проверялся один."""
         test = COMPOSE["services"]["caddy"]["healthcheck"]["test"]
