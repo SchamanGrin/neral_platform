@@ -265,7 +265,7 @@ def test_runtime_scenario_on_vm():
     tmp = Path(tempfile.mkdtemp(prefix="b2-runtime-"))
     rt = Runtime(tmp / "state", tmp / "lab.log")
     try:
-        _scenario(rt)
+        _scenario(rt, tmp)
     finally:
         # cleanup НЕ маскирует исходную ошибку: отказ destroy добавляется отдельной ошибкой (pytest
         # покажет обе), state и журнал сохраняются для разбора — в журнале секретов нет.
@@ -400,7 +400,7 @@ def _diagnose_services(rt: "Runtime"):
         _diag_emit(rt, f"$ diagnose clickhouse: исключение {type(e).__name__}\n")
 
 
-def _scenario(rt: "Runtime"):
+def _scenario(rt: "Runtime", tmp: Path):
     # 1. init → start → health: state вне git (0600), датасет seed 42, сервисы работают
     rt.run("init")
     rt.read_env()
