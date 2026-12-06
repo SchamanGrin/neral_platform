@@ -1263,6 +1263,60 @@ class BiImageTest(unittest.TestCase):
             self.assertNotIn("/api/ping", out["routes"], "сломанное решение молча подменено нейтральной страницей")
             self.assertNotIn("s3cret-token", json.dumps(out))
 
+    def test_solution_that_is_a_copy_of_loader_does_not_recurse(self):
+        """Живой run7: сценарий B2 деплоит «изменённый платформенный пример» — копию самого загрузчика с
+        доп. роутом. Её main.py на импорте сам зовёт build_app() → без защиты повторный load_solution уходил
+        в бесконечный рекурсивный импорт: RecursionError, приложение-заглушка отдаёт /healthz 503, контейнер
+        не становится healthy, bi-deploy откатывает снимок, а логи новой версии теряются при пересоздании
+        контейнера. Загрузчик обязан распознать повторный импорт и обслужить нейтральное приложение копии
+        (иначе развёрнутое решение никогда не станет healthy)."""
+        self.tmp = Path(tempfile.mkdtemp(prefix="lab-bi-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        stubs = self.tmp / "stubs" / "fastapi"
+        stubs.mkdir(parents=True)
+        # роут — объект с .path, как в реальном FastAPI: по нему загрузчик решает, добавлять ли /healthz
+        (stubs / "__init__.py").write_text(
+            "class _Route:\n"
+            "    def __init__(self, path, fn): self.path = path; self.fn = fn\n"
+            "class FastAPI:\n"
+            "    def __init__(self, **kw): self.routes = []; self.title = kw.get('title', '')\n"
+            "    def get(self, path, **k):\n"
+            "        def deco(f): self.routes.append(_Route(path, f)); return f\n"
+            "        return deco\n"
+            "    def add_api_route(self, path, f, **k): self.routes.append(_Route(path, f))\n"
+            "    def mount(self, *a, **k): pass\n")
+        (stubs / "responses.py").write_text(
+            "def JSONResponse(body, status_code=None): return (body, status_code)\n"
+            "class FileResponse:\n    def __init__(self, *a, **k): pass\n")
+        (stubs / "staticfiles.py").write_text("class StaticFiles:\n    def __init__(self, **k): pass\n")
+        sol = self.tmp / "solution"
+        (sol / "api").mkdir(parents=True)
+        loader = (HERE / "bi" / "api" / "main.py").read_text(encoding="utf-8")
+        # ровно то, что готовит сценарий B2 (step 7c): копия платформенного примера + собственный роут
+        (sol / "api" / "main.py").write_text(loader.replace(
+            "app = build_app()",
+            'app = build_app()\n\n\n@app.get("/api/deployed", include_in_schema=False)\n'
+            'def deployed():\n    return {"deployed": "7c"}\n'))
+        runner = self.tmp / "run_loader.py"
+        runner.write_text(
+            "import json, runpy, sys\n"
+            "sys.path.insert(0, " + repr(str(stubs.parent)) + ")\n"
+            "ns = runpy.run_path(" + repr(str(HERE / 'bi' / 'api' / 'main.py')) + ", run_name='bi_main')\n"
+            "app = ns['app']\n"
+            "routes = {r.path: r.fn for r in app.routes}\n"
+            "print(json.dumps({'title': app.title, 'healthz': routes['/healthz'](),\n"
+            "                  'deployed': routes['/api/deployed']()}))\n")
+        env = {"HOME": str(self.tmp), "BI_SOLUTION_DIR": str(sol), "BI_STATIC_DIR": str(sol / "static"),
+               "BI_FALLBACK_STATIC_DIR": str(self.tmp / "none")}
+        r = subprocess.run([sys.executable, "-I", str(runner)], capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertEqual(out["healthz"], {"ok": True},
+                         "копия загрузчика: /healthz не 200 — такое решение не станет healthy на ВМ")
+        self.assertEqual(out["deployed"], {"deployed": "7c"}, "роут решения не обслужен")
+        self.assertNotIn("solution failed", out["title"],
+                         "решение распознано как упавшее: рекурсивный импорт загрузчика")
+
 
 class BiApiTest(unittest.TestCase):
     """API BI без установки FastAPI: модуль загружается со stub-модулем fastapi в sys.modules (роутинг
