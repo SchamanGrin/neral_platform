@@ -475,6 +475,34 @@ class ClickhouseUsersTest(unittest.TestCase):
         self.assertLess(int(pool.text), limit, f"пул {pool.text} потоков не меньше pids_limit {limit}")
 
 
+class AssignmentPageTest(unittest.TestCase):
+    """Статическая страница задания (#37 блок 2a, FR-12/ADR-029): корень :8080 отдаёт index.html из
+    каталога state, который init создаёт и compose монтирует read-only; фиксированного 404 больше нет."""
+
+    def test_caddy_serves_page_from_state_under_basic_auth(self):
+        caddyfile = (HERE / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+        root_block = caddyfile.split("\n:8080 {", 1)[1].split("handle_path /clickhouse/*", 1)[0]
+        self.assertIn("import lab_auth", root_block, "страница задания не под basic-auth")
+        self.assertIn("root * /srv/page", root_block, "корень Caddy не смотрит в каталог страницы")
+        self.assertIn("file_server", root_block, "корень Caddy не отдаёт файл страницы")
+        self.assertNotIn("respond 404", caddyfile, "корень :8080 всё ещё отвечает фиксированным 404")
+
+    def test_compose_mounts_page_directory_read_only(self):
+        caddy = COMPOSE["services"]["caddy"]
+        mounts = [v for v in caddy["volumes"] if str(v).endswith(":/srv/page:ro")]
+        self.assertEqual(len(mounts), 1, caddy["volumes"])
+        self.assertIn("${LAB_PAGE_DIR:-./state/page}", mounts[0],
+                      "страница монтируется из каталога state (LAB_PAGE_DIR) с тем же default")
+        # новых портов страница не добавляет
+        self.assertEqual(sorted(caddy["ports"]), ["127.0.0.1:8080:8080", "127.0.0.1:8081:8081"])
+
+    def test_lab_sh_passes_page_dir_to_compose(self):
+        lab = LAB_SH.read_text(encoding="utf-8")
+        self.assertIn("export LAB_PAGE_DIR=${LAB_PAGE_DIR:-$STATE/page}", lab,
+                      "lab.sh должен выставлять путь страницы для compose (default верен только для ./state)")
+        self.assertIn('mkdir -p "$LAB_PAGE_DIR"', lab, "init не создаёт каталог страницы")
+
+
 class LabShTest(unittest.TestCase):
     """lab.sh с fake docker в PATH: argv процессов хоста пишутся в журнал."""
 
@@ -513,7 +541,8 @@ class LabShTest(unittest.TestCase):
 
     def test_refuses_without_state(self):
         for cmd in (["start"], ["health"], ["reset-raw", "--yes"], ["stop"], ["dbt", "debug"],
-                    ["sql", "SELECT 1"], ["destroy"], ["status"]):
+                    ["sql", "SELECT 1"], ["destroy"], ["status"],
+                    ["render-page", "--task", "t", "--gitea-state", "g", "--gitea-url", "u"]):
             with self.subTest(cmd=cmd):
                 r = self.run_lab(*cmd)
                 self.assertEqual(r.returncode, 1, r.stderr)
@@ -895,6 +924,54 @@ class LabShTest(unittest.TestCase):
         r2 = self.run_lab("init")
         self.assertEqual(r2.returncode, 0)
         self.assertEqual((self.state / "secret.env").read_text(), secret)
+
+    def test_init_creates_empty_assignment_page_directory(self):
+        """#37 блок 2a: init создаёт каталог страницы, который compose монтирует в Caddy (:ro). Самой страницы
+        до render-page нет — корень отвечает 404, и это явное состояние, а не заглушка."""
+        fake = self.bindir / "docker"
+        fake.write_text(FAKE_DOCKER.replace(
+            "exit 0", '[[ " ${*} " == *" hash-password "* ]] && cat >/dev/null && printf %s "$FAKE_BCRYPT"; exit 0'))
+        self.env["FAKE_BCRYPT"] = "$2y$05$aBcDeFgHiJkLmNoPqRsTuKeXvWz1Yz2X3Y4Z5W6a7b8c9d0e1f"
+        r = self.run_lab("init")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        page = self.state / "page"
+        self.assertTrue(page.is_dir(), "init не создал каталог страницы для монтирования")
+        self.assertEqual(stat.S_IMODE(page.stat().st_mode), 0o700)
+        self.assertEqual(list(page.iterdir()), [], "init не рисует страницу заранее")
+
+    def test_render_page_writes_page_from_state_without_platform_secrets(self):
+        """Страница задания собирается командой runtime из синтетического state: реквизиты кандидата есть,
+        паролей загрузчика/Postgres/ключей Airflow и пароля самой страницы — нет; docker не вызывается."""
+        import json
+
+        self._make_state()
+        (self.state / "page").mkdir()
+        (self.state / "page-password").write_text("page-pw-synthetic\n")
+        (self.state / "page-password").chmod(0o600)
+        task = self.tmp / "README.md"
+        task.write_text("# Задание\n\nБизнес-запрос заказчика.\n", encoding="utf-8")
+        gitea = self.tmp / "gitea"
+        gitea.mkdir()
+        (gitea / "larch-01.json").write_text(json.dumps({
+            "assignment": "larch-01", "user": "cand-larch-01", "password": "gw-synthetic",
+            "phase": "ready", "template": {}}), encoding="utf-8")
+        (gitea / "larch-01.json").chmod(0o600)
+        # без обязательных аргументов — явный отказ, не пишется ничего
+        r = self.run_lab("render-page", "--task", str(task))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("нужны --task", r.stderr)
+        r = self.run_lab("render-page", "--task", str(task), "--gitea-state", str(gitea / "larch-01.json"),
+                         "--gitea-url", "https://gitea.example.test")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        page = (self.state / "page" / "index.html").read_text(encoding="utf-8")
+        for value in ("s3cret-candidate", "ap-s3cret", "cand-larch-01", "gw-synthetic", "larch_valley"):
+            self.assertIn(value, page, "реквизит кандидата не попал на страницу")
+        for secret in ("s3cret-loader", "pw-postgres-s3cret", "fk-s3cret", "JDJh$12$h8xYz",
+                       "page-pw-synthetic"):
+            self.assertNotIn(secret, page, "платформенный секрет на странице кандидата")
+            self.assertNotIn(secret, r.stdout + r.stderr, "секрет напечатан")
+        self.assertEqual(stat.S_IMODE((self.state / "page" / "index.html").stat().st_mode), 0o600)
+        self.assertEqual(self.argv_calls(), [], "рендерер страницы не должен вызывать docker")
 
     def test_init_dataset_is_readable_by_loader_uid_without_publishing_state(self):
         """Живой прогон run5 (05f6e22): `reset-raw --yes` падал на `PermissionError: /dataset/manifest.json` —

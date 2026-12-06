@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import sys
@@ -1394,3 +1395,48 @@ class AssignmentStatusTest(StateDirCase):
         self.assertEqual((st["blocked"], st["active"], st["is_admin"]), (True, False, False))
         self.assertEqual(st["state"], "revoked")
         self.assertNotIn(TOKEN, json.dumps(st))
+
+
+class LarchValleyTemplateTest(NoSocketCase):
+    """Кандидатский комплект задания #37 (блок 2a) загружается СУЩЕСТВУЮЩИМ API шаблонов: тот же
+    allowlist путей и лимиты, что у любого другого шаблона, без правок C2. Сеть и Gitea не нужны."""
+
+    TEMPLATE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "template", "larch_valley")
+
+    def test_template_loads_with_existing_api(self):
+        files = gitea_api.load_template_files(self.TEMPLATE)
+        names = sorted(rel for rel, _ in files)
+        for required in ("README.md", "AGENTS.md", "docs/raw.md", "bi/api/main.py",
+                         "bi/frontend/index.html", "bi/frontend/src/main.tsx"):
+            self.assertIn(required, names, "в комплекте нет %s" % required)
+        self.assertLess(sum(len(content) for _, content in files),
+                        gitea_api.MAX_TEMPLATE_TOTAL_BYTES)
+        self.assertTrue(all(len(content) <= gitea_api.MAX_TEMPLATE_FILE_BYTES for _, content in files))
+
+    def test_bi_starter_fits_deploy_allowlist(self):
+        """bi/ starter проходит allowlist `lab.sh bi-deploy`: только api/*.py, index.html, src/** разрешённых
+        расширений — иначе кандидат получит комплект, который платформа не задеплоит."""
+        files = gitea_api.load_template_files(self.TEMPLATE)
+        allowed_src = re.compile(r"frontend/src/[A-Za-z0-9_./-]+"
+                                 r"\.(ts|tsx|css|json|svg|png|jpg|webp|woff|woff2|txt|md)$")
+        for rel, _content in files:
+            if not rel.startswith("bi/"):
+                continue
+            inner = rel[len("bi/"):]
+            ok = (inner == "api/main.py" or (inner.startswith("api/") and inner.endswith(".py"))
+                  or inner == "frontend/index.html" or allowed_src.fullmatch(inner))
+            self.assertTrue(ok, "bi/ вне allowlist bi-deploy: %s" % rel)
+        self.assertEqual([rel for rel, _ in files
+                          if rel.endswith(("package.json", "Dockerfile")) or "/.env" in rel], [])
+
+    def test_template_has_no_secrets_or_reference_solution(self):
+        """В шаблоне нет секретов и эталонного решения demo (витрины, дашборда, готовых результатов)."""
+        files = dict(gitea_api.load_template_files(self.TEMPLATE))
+        self.assertEqual([rel for rel in files
+                          if rel.endswith(("marts.sql", "dashboard.yaml", "api_marketing.sql"))], [])
+        text = b"\n".join(files.values()).decode("utf-8")
+        self.assertNotIn("$2a$", text, "bcrypt-хеш страницы в шаблоне")
+        self.assertNotIn("$2y$", text)
+        self.assertNotIn("GITEA_ADMIN_TOKEN", text)
+        self.assertNotIn("CLICKHOUSE_LOADER_PASSWORD", text, "пароль загрузчика не должен упоминаться как поле")

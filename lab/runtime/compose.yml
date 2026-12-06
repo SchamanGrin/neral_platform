@@ -2,7 +2,7 @@
 #
 # Это инфраструктура платформы, не решение кейса: здесь нет витрин, DAG решения и дашборда.
 # Кандидат не видит этот файл, Docker и compose; сервисы доступны ему только через Caddy
-# (/airflow и ClickHouse HTTP) по реквизитам со страницы задания.
+# (страница задания, /airflow, /bi и ClickHouse HTTP) по реквизитам со страницы задания.
 #
 # Правила: образы закреплены по тегу — defaults в `image:` совпадают с .env.example (проверяет тест),
 # digest можно закрепить в .env, который создаёт `lab.sh init` в state вне git; ни у одного контейнера нет
@@ -224,6 +224,11 @@ services:
       - "127.0.0.1:8081:8081"
     volumes:
       - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # страница задания: статический index.html из state ВМ (lab.sh init создаёт каталог, lab.sh render-page
+      # пишет файл 0600). Путь передаётся переменной LAB_PAGE_DIR (lab.sh экспортирует $LAB_STATE/page);
+      # default — тот же каталог при штатном state relative project directory, чтобы прямые вызовы compose
+      # (диагностика e2e, ручная проверка) не падали; state вне git, каталог создаёт init.
+      - ${LAB_PAGE_DIR:-./state/page}:/srv/page:ro
     depends_on:
       bi:
         condition: service_healthy
@@ -250,7 +255,8 @@ services:
     # и собранный offline frontend (/app/static) — оба READ-ONLY для runtime; получил ТОЛЬКО пароль ClickHouse
     # candidate (solution-env), никаких loader/admin/Airflow секретов. Образ — платформенный, non-root uid bi
     # (10001), зависимости фиксированы (bi/Dockerfile), при деплое/рантайме установок и сети нет (ADR-026).
-    # Публикация — только через Caddy по префиксу /bi/ (внешний origin BI — отдельный контракт, C1).
+    # Публикация — только через Caddy по префиксу /bi/ (тем же origin, что страница задания в этой ВМ;
+    # граница между заданиями — отдельная ВМ и отдельный порт lab-ctl, см. lab/docs/sandbox.md).
     image: ${BI_IMAGE:-neral-lab/bi:1}
     restart: unless-stopped
     environment:

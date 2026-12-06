@@ -9,6 +9,7 @@
 | `receive_solution.py` | доверенный приём payload из stdin и атомарная публикация release на ВМ (C1, блок 3a) |
 | `activate_solution.py` | активация доставленного release в рабочем runtime ВМ и честный state деплоя (C1, блок 3b) |
 | `install_runtime.py` | идемпотентная установка платформенных файлов и каталогов на уже подготовленной ВМ (C1, блок 4a) |
+| `render_page.py` | статическая страница задания `state/page/index.html`: только реквизиты кандидата из allowlist (FR-12, ADR-029; #37 блок 2a) |
 
 ## Снимок решения: `solution_snapshot.py`
 
@@ -574,3 +575,32 @@ python3 /opt/neral/lab/scripts/initialize_runtime.py --reload-raw  # тольк�
   Защищённый перенос секретов на `lab-ctl` не обещается: пока секреты только на ВМ, это отдельный
   блок orchestration C1. Запуск — от root (state и `lab.sh` наследуют root), поэтому последующие
   платформенные команды runtime тоже должны идти от root.
+
+## Статическая страница задания: `render_page.py`
+
+Страница задания (FR-12, ADR-029; #37 блок 2a) — один файл `state/page/index.html`, который Caddy ВМ
+отдаёт по корню `:8080` под basic-auth (каталог монтируется read-only как `/srv/page`). Рендерер
+запускается после создания задания в Gitea:
+
+~~~bash
+lab/runtime/lab.sh render-page \
+  --task lab/template/larch_valley/README.md \
+  --gitea-state <GITEA_STATE_DIR>/<assignment>.json \
+  --gitea-url https://<gitea-host> \
+  [--deploy-status <deploy.json>]
+~~~
+
+- Вход — только явные пути и только allowlist полей: из `state/secret.env` берутся пароль ClickHouse
+  candidate, логин и пароль Airflow; из state задания Gitea (`gitea_api create-assignment`) — логин и
+  пароль кандидата и `assignments/<id>`; `--task` — текст задания (README кандидатского комплекта);
+  `--deploy-status` (необязательно) — JSON `attempted`/`deployed`/`status`/`detail`/`updated`.
+  Пароли загрузчика, Postgres, ключи Airflow, bcrypt-хеш и пароль самой страницы на страницу не
+  попадают; кандидатский код не импортируется и не исполняется.
+- Выход — файл 0600 (атомарная замена) и строка статуса в stdout: значения секретов не печатаются.
+  Коды: 0 — страница записана, 2 — отказ (нет/небезопасный вход, нет каталога страницы — его создаёт
+  `lab.sh init`). Ссылки на сервисы на странице относительные (`/clickhouse/`, `/airflow/`, `/bi/`):
+  реквизиты в URL не попадают, адрес прокси `lab-ctl` не зашит.
+- Без файла `--deploy-status` страница честно сообщает, что автодеплой ещё не включён (опрос Gitea —
+  следующий блок, 2b), а не выдаёт деплой за выполненный.
+- Тесты — `python3 -m unittest discover -s lab/scripts -p 'test_*.py'` (синтетические фикстуры, без
+  сети, Docker, БД и настоящих реквизитов).

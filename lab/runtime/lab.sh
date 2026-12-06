@@ -15,6 +15,9 @@
 #                               копируются по allowlist (без package.json/конфигов/symlink), frontend собирается
 #                               OFFLINE в контейнере neral-lab/bi-builder (--network none, uid 10001, лимиты),
 #                               успешный билд атомарно переключает API+frontend; ошибка — прежний результат работает
+#   lab.sh render-page --task <файл> --gitea-state <state.json> --gitea-url <url> [--deploy-status <файл>]
+#                               собрать статическую страницу задания (state/page/index.html): только реквизиты
+#                               кандидата из allowlist; страницу отдаёт Caddy (:8080) под basic-auth
 #   lab.sh status               состояние сервисов без секретов
 #   lab.sh stop | restart       остановить / перезапустить стек (данные в томах сохраняются)
 #   lab.sh destroy --yes        удалить контейнеры, тома и state — необратимо, только с --yes
@@ -36,6 +39,10 @@ BASE_ENV=$STATE/base.env
 SECRET_ENV=$STATE/secret.env
 DATASET_DIR=$STATE/dataset
 DATASET_DIR_LARCH=$STATE/dataset-larch-valley
+# каталог статической страницы задания (FR-12): его создаёт init, заполняет render-page, compose
+# монтирует read-only в Caddy как /srv/page. Экспорт, а не запись в base.env: путь зависит от LAB_STATE;
+# compose default (./state/page) верен только для штатного state relative project directory.
+export LAB_PAGE_DIR=${LAB_PAGE_DIR:-$STATE/page}
 LOG=$STATE/lab.log
 GEN=$HERE/../gen
 
@@ -198,6 +205,9 @@ cmd_init() {
     } | write_atomic "$SECRET_ENV"
     say "state создан: $STATE; пароль страницы задания — $STATE/page-password (передаёт кандидату владелец, ADR-029)"
   fi
+  # каталог страницы задания (содержимое пишет render-page после создания задания в Gitea); 0700 —
+  # в контейнер Caddy он уходит bind'ом read-only, а Caddy в образе работает от root и читает каталог
+  mkdir -p "$LAB_PAGE_DIR" && chmod 700 "$LAB_PAGE_DIR"
   # фиксированный исходный набор (seed 42) — детерминированно, в state, вне git
   if [[ ! -f $DATASET_DIR/manifest.json ]]; then
     mkdir -p "$DATASET_DIR"
@@ -534,6 +544,41 @@ bi_rollback() {
   return 0
 }
 
+# --- render-page: статическая страница задания (FR-12, ADR-029) ---
+# Сборку делает доверенный рендерер lab/scripts/render_page.py; здесь только пути state и явные
+# аргументы. Рендерер читает из state/secret.env ТОЛЬКО allowlist кандидатских полей (пароль ClickHouse
+# candidate, логин/пароль Airflow) и state задания Gitea (создаёт gitea_api create-assignment) —
+# admin/cloud/loader-пароли и bcrypt-хеш страницы на страницу не попадают. stdout — путь и статус без
+# значений секретов; сам файл — state/page/index.html, 0600 (Caddy читает его от root в контейнере).
+cmd_render_page() {
+  need_state
+  local task='' gitea_state='' gitea_url='' deploy=''
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --task) shift; task=${1:-} ;;
+      --task=*) task=${1#--task=} ;;
+      --gitea-state) shift; gitea_state=${1:-} ;;
+      --gitea-state=*) gitea_state=${1#--gitea-state=} ;;
+      --gitea-url) shift; gitea_url=${1:-} ;;
+      --gitea-url=*) gitea_url=${1#--gitea-url=} ;;
+      --deploy-status) shift; deploy=${1:-} ;;
+      --deploy-status=*) deploy=${1#--deploy-status=} ;;
+      *) die "render-page: неизвестный аргумент $1 (ожидается --task, --gitea-state, --gitea-url, --deploy-status)" ;;
+    esac
+    shift
+  done
+  [[ -n $task && -n $gitea_state && -n $gitea_url ]] \
+    || die "render-page: нужны --task <файл текста задания>, --gitea-state <state.json задания>, --gitea-url <адрес Gitea>"
+  [[ -d $LAB_PAGE_DIR ]] || die "нет каталога страницы $LAB_PAGE_DIR — выполните 'lab.sh init'"
+  local args=(--state "$STATE" --out "$LAB_PAGE_DIR" --task "$task" --gitea-state "$gitea_state"
+              --gitea-url "$gitea_url")
+  [[ -z $deploy ]] || args+=(--deploy-status "$deploy")
+  local rc=0
+  python3 "$HERE/../scripts/render_page.py" "${args[@]}" || rc=$?
+  ((rc == 0)) || die "страница не собрана (код $rc); значения секретов не печатаются"
+  log "render-page: ok"
+}
+
 # --- destroy ---
 cmd_destroy() {
   need_state
@@ -552,10 +597,11 @@ case "${1:-}" in
   dbt) shift; cmd_dbt "$@" ;;
   sql) shift; cmd_sql "$@" ;;
   bi-deploy) cmd_bi_deploy "${2:-}" ;;
+  render-page) shift; cmd_render_page "$@" ;;
   stop) cmd_stop ;;
   restart) cmd_restart ;;
   destroy) cmd_destroy "${2:-}" ;;
-  -h|--help) sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
+  -h|--help) sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
   "") die "не задана команда; справка: lab.sh --help" ;;
   *) die "неизвестная команда: $1; справка: lab.sh --help" ;;
 esac

@@ -127,7 +127,7 @@ RUNTIME_FILES = (
 GEN_FILES = tuple(("lab/gen/%s.py" % name, GEN_ROOT + "/%s.py" % name, CONFIG_MODE)
                   for name in ("generator", "loader", "schema", "verify"))
 SCRIPT_NAMES = ("activate_solution", "deliver_solution", "fetch_solution", "gitea_api",
-                "initialize_runtime", "install_runtime", "receive_solution",
+                "initialize_runtime", "install_runtime", "receive_solution", "render_page",
                 "solution_snapshot")
 SCRIPT_FILES = tuple(("lab/scripts/%s.py" % name, SCRIPTS_ROOT + "/%s.py" % name, SCRIPT_MODE)
                      for name in SCRIPT_NAMES)
