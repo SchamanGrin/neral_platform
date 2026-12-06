@@ -5,6 +5,8 @@
 | `gitea_api.py` | клиент admin API Gitea: head, статусы, создание/отзыв задания (C2) |
 | `solution_snapshot.py` | подготовка снимка каталогов решения на точном SHA для доставки на ВМ задания (C1) |
 | `fetch_solution.py` | получение точного commit задания из Gitea в закрытый временный mirror и снимок (C1) |
+| `deliver_solution.py` | SSH-доставка проверенного снимка на подготовленную ВМ задания (C1, блок 3a) |
+| `receive_solution.py` | доверенный приём payload из stdin и атомарная публикация release на ВМ (C1, блок 3a) |
 
 ## Снимок решения: `solution_snapshot.py`
 
@@ -176,3 +178,86 @@ python3 lab/scripts/fetch_solution.py --assignment-id retail-demo \
   а трафик (сетевой объём) этими лимитами не ограничивается. Снимок имеет собственные лимиты
   (2000 файлов / 20 МиБ / 1 МиБ на файл), но распаковку объектов в память/CPU не ограничивает;
   изоляция недоверенного исполнения — отдельный блок C6.
+
+## SSH-доставка снимка: `deliver_solution.py`
+
+~~~bash
+python3 lab/scripts/deliver_solution.py \
+  --repo /var/lib/neral/mirror/retail-demo.git \
+  --assignment-id retail-demo \
+  --sha 2dc320d07d6c545895e0b70f68f2ea479d775859 \
+  --snapshot-parent ~/.local/state/neral/deploy \
+  --assignment-state /var/lib/neral/state/yc-vm/retail-demo.json \
+  --ssh-key /var/lib/neral/state/ssh/lab-task-vm_ed25519 \
+  --known-hosts /var/lib/neral/state/ssh/lab-task-vm_known_hosts
+~~~
+
+Результат — JSON `{"assignment_id", "commit", "files", "bytes", "status", "snapshot_reused"}`,
+где `status` — `delivered` или `reused` от receiver; отказ — код 2 и безопасное сообщение в stderr
+без адреса ВМ, путей конфигурации, ключей и сырого вывода гостя. Команда **не** переключает runtime,
+не пишет `deployed_sha` и не является готовым деплоем задания: runtime, страница и прокси —
+следующие блоки C1.
+
+- Вход — локальный Git mirror, assignment id и полный 40-hex SHA. Снимок готовится принятым
+  `solution_snapshot.create_snapshot`; затем CLI независимо читает `manifest.json` снимка, сверяет
+  каждый файл (размер, sha256, права 0600, каталоги 0700, отсутствие symlink/лишних файлов и путей
+  вне allowlist) и ещё раз сверяет размер/хеш при потоковой отправке. Подменённый снимок не
+  передаётся.
+- `--assignment-state` — защищённый JSON 0600 нашего uid: `vm_id` (непустая строка), `public_ip`
+  (literal IPv4/IPv6, не hostname и не ssh-опция), необязательный `assignment_id` (при наличии
+  обязан совпасть), необязательный `status` (при наличии обязан быть `ready`). Это **кэш** A3:
+  живое перечитывание адреса перед каждым ssh добавляет orchestration-блок; здесь cached IP не
+  выдаётся за реализацию refresh.
+- `--ssh-key` и `--known-hosts` — отдельные обычные файлы ровно 0600 нашего uid, не symlink.
+  Host key обязан быть заранее закреплён bootstrap в отдельном known_hosts; при отсутствии pin для
+  канонического literal-адреса — явный отказ **до** запуска ssh. Hashed known_hosts-записи не
+  поддерживаются; bootstrap пишет обычную строку.
+- SSH: `-F /dev/null`, `BatchMode=yes`, `IdentitiesOnly=yes`, `ForwardAgent=no`, `ForwardX11=no`,
+  `StrictHostKeyChecking=yes`, `UpdateHostKeys=no`, `GlobalKnownHostsFile=/dev/null`, собственный
+  `UserKnownHostsFile`, без ControlMaster и ProxyCommand, `ConnectTimeout=10`, `LogLevel=ERROR`.
+  Логин по умолчанию — платформенный `ubuntu`; другой только через `--ssh-user` и проверку простого
+  имени. Порт не настраивается (22). Удалённая команда — фиксированная
+  `/usr/bin/python3 -I /usr/local/lib/neral/receive_solution.py`, без подстановки assignment/SHA и
+  без shell-текста кандидата. Payload уходит только в stdin; ключи, токены, cloud-конфиг и
+  пользовательское SSH-окружение в него и в дочерний env не добавляются.
+- Весь ssh-вызов ограничен deadline (300 с; внутренний API принимает меньшее значение для тестов),
+  запускается лидером отдельной POSIX-сессии и при timeout/ошибке завершает **всю свою** process
+  group (`SIGKILL` по группе) и собирает процесс. stdout ограничен 64 КиБ, stderr не накапливается
+  и не печатается. Payload пишется в stdin и ответ читается одновременно, без deadlock.
+- Успех требует structured ack receiver: ровно один JSON
+  `{"status": delivered|reused, "assignment_id", "sha", "files", "bytes"}` с совпавшими
+  assignment/SHA/числом файлов/объёмом. `exit 0` без корректного ack недостаточен. Потерянный,
+  оборванный или несовпавший ack, timeout и ненулевой код — явный отказ «состояние неизвестно»:
+  release мог быть доставлен, повтор безопасен, `deployed_sha` не записывается.
+- Повтор того же SHA безопасен на обоих концах: снимок переиспользуется после сверки с объектами
+  commit, receiver принимает только совпавший release как `reused`. Другой SHA — отдельный каталог.
+  Подмена или чужой каталог на ВМ не перезаписываются.
+- Требуется системный `ssh`; сторонних пакетов нет. Тесты:
+  `python3 -m unittest lab.scripts.test_deliver_solution`.
+
+## Приём snapshot на ВМ: `receive_solution.py`
+
+Это платформенный доверенный код ВМ задания, устанавливаемый bootstrap (следующий блок C1) в
+`/usr/local/lib/neral/receive_solution.py`; доставка не передаёт ни путь, ни параметры receiver-а.
+Корень release — фиксированный `/srv/lab/solutions` (0700, владелец сервисного пользователя),
+создаёт его bootstrap; receiver корень не создаёт и на настоящей ВМ в этом блоке не запускался.
+`--release-root` предусмотрен только установке/локальным тестам, кандидат его не задаёт.
+
+- Вход — один payload на stdin: строка JSON-заголовка (`assignment_id`, `commit`, `files[]` с
+  `path/size/sha256`, `total_bytes`, `total_files`) и сразу за ней содержимое файлов в порядке
+  заголовка. Формат внутренний, без версии и совместимости; заголовок ≤64 КиБ. Заголовок, число
+  файлов (≤2000), размер файла (≤1 МиБ), сумма (≤20 МиБ), SHA, пути и дубли проверяются до записи.
+  Разрешены только относительные пути `airflow/dags/`, `dbt/`, `bi/` без traversal, `.git`,
+  управляющих/неоднозначных имён и регистровых коллизий. Лишние байты после объявленных файлов —
+  отказ.
+- Публикация: staging 0700 внутри `/srv/lab/solutions/<assignment_id>/`, каталоги 0700, файлы и
+  `manifest.json` 0600, затем `renameat2(RENAME_NOREPLACE)` на `<assignment_id>/<sha>`. Существующий
+  release не удаляется и не перезаписывается: совпавший с заголовком и своими хешами принимается
+  как `reused`, пустой/чужой/подменённый — отказ. Ошибка убирает только свой staging; система без
+  `renameat2` — явный отказ. Настоящий runtime не переключается: release — только каталог данных.
+- Payload не импортируется и не исполняется: receiver только пишет байты и сверяет хеши; формулы,
+  обязательность DAG/dbt/BI и качество решения не проверяются, пустые компоненты допустимы.
+- Успех — одна строка structured ack в stdout; отказ — код 2 и безопасное сообщение в stderr без
+  абсолютных путей окружения. Настоящие SSH/host key/TLS/ВМ и `/srv/lab/solutions` локальными
+  тестами не проверяются: тесты подменяют SSH инертным fake-процессом, receiver запускают настоящим
+  Python на временном каталоге и stdin, содержимое решения инертное.
