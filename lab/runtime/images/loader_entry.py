@@ -66,8 +66,8 @@ def run_load() -> int:
         print(f"loader: загрузка не удалась: {type(e).__name__}: {msg}", file=sys.stderr)
         return 1
     m = summary["manifest"]
-    print(f"загружено: база {db}, seed {m['seed']}, генератор {m['generator_version']}, "
-          f"строк {sum(summary['counts'].values())}")
+    print(f"загружено: база {db}, набор {m['case']}, seed {m['seed']}, "
+          f"генератор {m['generator_version']}, строк {sum(summary['counts'].values())}")
     return 0
 
 

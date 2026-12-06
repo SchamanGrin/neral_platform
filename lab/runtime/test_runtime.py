@@ -528,6 +528,55 @@ class LabShTest(unittest.TestCase):
             self.assertIn(t, r.stdout)
         self.assertEqual(self.argv_calls(), [])
 
+    def test_reset_raw_larch_case_uses_prepared_dataset_and_own_db(self):
+        """#37 блок 1: raw demo-сценария Larch Valley грузится штатной командой runtime. `--case
+        larch_valley` выбирает подготовленный набор state/dataset-larch-valley и базу larch_valley;
+        без --case остаётся прежний retail_small (state/dataset, база retail). Набор retail не
+        трогается, права набора Larch Valley нормализуются как у основного."""
+        import json
+
+        self._make_state()
+        self._fake_ps_healthy()
+        larch = self.state / "dataset-larch-valley"
+        larch.mkdir()
+        (larch / "manifest.json").write_text(json.dumps(
+            {"case": "larch_valley", "tables": {"dim_date": {"rows": 1}, "fact_sale": {"rows": 1}}}))
+        # предупреждение без --yes: имена таблиц берутся из manifest набора, docker не вызывается
+        r = self.run_lab("reset-raw", "--case", "larch_valley")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("базы larch_valley", r.stdout)
+        self.assertIn("dim_date fact_sale", r.stdout)
+        self.assertEqual(self.argv_calls(), [])
+        # загрузка: выбранный набор и база, retail-набор не перегенерируется
+        r = self.run_lab("reset-raw", "--yes", "--case=larch_valley")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        run = [c for c in self.argv_calls() if c and c[0] == "run"]
+        self.assertEqual(len(run), 1, run)
+        self.assertIn("CLICKHOUSE_DB=larch_valley", run[0])
+        self.assertIn("CLICKHOUSE_USER=lab_loader", run[0])
+        self.assertIn(f"{larch}:/dataset:ro", run[0])
+        self.assertNotIn(f"{self.state / 'dataset'}:/dataset:ro", run[0], "смонтирован набор retail")
+        self.assertNotIn("s3cret-loader", "\0".join(run[0]), "пароль загрузчика в argv хоста")
+        self.assertEqual((self.state / "dataset" / "manifest.json").read_text(), "{}")
+
+    def test_reset_raw_refuses_larch_case_without_prepared_dataset(self):
+        """Нет подготовленного набора Larch Valley — явный отказ с указанием, откуда взять команду
+        подготовки (генерация требует зависимостей demo и в runtime не выполняется)."""
+        self._make_state()
+        self._fake_ps_healthy()
+        r = self.run_lab("reset-raw", "--yes", "--case", "larch_valley")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("dataset-larch-valley", r.stderr)
+        self.assertIn("lab/docs/larch-dataset.md", r.stderr)
+        self.assertEqual(self.argv_calls(), [])
+
+    def test_reset_raw_refuses_unknown_case(self):
+        self._make_state()
+        r = self.run_lab("reset-raw", "--yes", "--case", "mystery")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("неизвестный набор", r.stderr)
+        self.assertEqual(self.argv_calls(), [])
+
     def test_unknown_command_and_help(self):
         self.assertEqual(self.run_lab("bogus").returncode, 1)
         self.assertEqual(self.run_lab().returncode, 1)
@@ -669,7 +718,8 @@ class LabShTest(unittest.TestCase):
             "    return object()\n"
             "def load_dataset(client, dataset, db):\n"
             "    _save(db=db, dataset=str(dataset))\n"
-            "    return {'manifest': {'seed': 42, 'generator_version': 'test'}, 'counts': {'raw_order': 3}}\n")
+            "    return {'manifest': {'case': 'retail_small', 'seed': 42, 'generator_version': 'test'},\n"
+            "            'counts': {'raw_order': 3}}\n")
         runner = self.tmp / "run-load.py"
         # fake loader важнее lab/gen в sys.path (путь /app/gen из образа здесь не существует)
         runner.write_text(

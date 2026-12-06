@@ -31,7 +31,7 @@ Sandbox (Untrusted Runtime) — профиль общего инфраструк
 
 GitHub — хостинг исходного кода самой платформы; Gitea — сервис для репозиториев кандидатов.
 
-Проверки `lab/gen/`: локальный unit-check — `cd lab/gen && python3 -m unittest test_retail_small`
+Проверки `lab/gen/`: локальный unit-check — `cd lab/gen && python3 -m unittest test_retail_small test_larch_valley`
 (без docker и сети). Живой ClickHouse проверялся ранее отдельным прогоном на временной ВМ стенда
 (загрузчик, замена seed1→seed2 без остатков, типизация native-INSERT); новой облачной приёмки у
 задачи нет, при необходимости живая проверка — отдельным согласованным запуском на стенде
@@ -44,6 +44,7 @@ GitHub — хостинг исходного кода самой платфор�
 - [Требования](docs/requirements.md)
 - [Кейс B1: открытый кейс ROMI — бизнес-запрос, данные, заменяемый raw](docs/case.md)
 - [Набор данных retail_small: платформенная инструкция](docs/dataset.md)
+- [Raw-набор Larch Valley (demo) для Lab: подготовка и загрузка](docs/larch-dataset.md)
 - [Платформенный runtime ВМ задания (B2): compose, версии, команды](runtime/README.md)
 - [Sandbox: границы доверия и контракт](docs/sandbox.md)
 - [Архитектура и стек](docs/architecture.md)

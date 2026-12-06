@@ -4,8 +4,10 @@
 #   lab.sh init                 создать state вне git: .env со случайными секретами (0600), page-password, датасет seed 42
 #   lab.sh start                docker compose up -d (идемпотентно: повторный up сохраняет данные в томах)
 #   lab.sh health               дождаться готовности ClickHouse/Postgres/Airflow(scheduler)/BI/Caddy; состояние без секретов
-#   lab.sh reset-raw --yes      ЯВНО восстановить исходный raw: уничтожаются только 7 raw-таблиц базы retail,
-#                               рабочие таблицы/базы кандидата сохраняются; без --yes — только предупреждение (код 2)
+#   lab.sh reset-raw --yes      ЯВНО восстановить исходный raw: уничтожаются только raw-таблицы базы выбранного
+#                               набора, рабочие таблицы/базы кандидата сохраняются; без --yes — предупреждение (код 2).
+#                               --case larch_valley — raw demo-сценария Larch Valley (база larch_valley, набор
+#                               state/dataset-larch-valley, lab/docs/larch-dataset.md); по умолчанию retail_small
 #   lab.sh dbt -- <args>        запустить dbt в контейнере платформы (профиль /platform)
 #   lab.sh sql "<SQL>"          выполнить SQL через HTTP ClickHouse от пользователя candidate (технический пример;
 #                               одноразовый контейнер образа загрузчика, SQL по stdin, пароль только из env)
@@ -33,6 +35,7 @@ STATE=${LAB_STATE:-"$HERE/state"}
 BASE_ENV=$STATE/base.env
 SECRET_ENV=$STATE/secret.env
 DATASET_DIR=$STATE/dataset
+DATASET_DIR_LARCH=$STATE/dataset-larch-valley
 LOG=$STATE/lab.log
 GEN=$HERE/../gen
 
@@ -46,8 +49,38 @@ LOADER_IMAGE=${LAB_LOADER_IMAGE:-$(sed -n 's/^LOADER_IMAGE=//p' "$HERE/.env.exam
 BI_BUILDER_IMAGE=${LAB_BI_BUILDER_IMAGE:-$(sed -n 's/^BI_BUILDER_IMAGE=//p' "$HERE/.env.example")}
 BI_UID=10001  # фиксированный uid пользователя bi в образах bi/bi-builder (Dockerfile); с ним согласованы права томов
 
-# 7 raw-таблиц контракта (единый источник — lab/gen/schema.py; здесь только для предупреждения)
+# 7 raw-таблиц контракта retail_small (единый источник — lab/gen/schema.py; здесь только для предупреждения)
 RAW_TABLES="raw_customer raw_product raw_order raw_order_item raw_payment raw_refund raw_ad_spend"
+
+# --- выбор набора raw: retail_small (по умолчанию) или larch_valley (#37) ---
+# Набор выбирается явно при reset-raw; загрузчик один и тот же (lab/gen/loader.py), контракт
+# raw (таблицы, типы, DDL) берётся из manifest набора: lab/gen/schema.py или lab/gen/larch_valley.py.
+# База и каталог подготовленного набора у наборов разные, чтобы raw одного не затирал другой.
+RAW_CASE_DEFAULT=retail_small
+raw_case_dataset() {
+  case $1 in
+    retail_small) printf '%s' "$DATASET_DIR" ;;
+    larch_valley) printf '%s' "$DATASET_DIR_LARCH" ;;
+    *) die "неизвестный набор: $1 (ожидается retail_small или larch_valley)" ;;
+  esac
+}
+raw_case_db() {
+  case $1 in
+    retail_small) printf '%s' retail ;;
+    larch_valley) printf '%s' larch_valley ;;
+    *) die "неизвестный набор: $1 (ожидается retail_small или larch_valley)" ;;
+  esac
+}
+# имена таблиц набора для предупреждения: retail — константа выше; larch_valley — из manifest
+# набора (единственный источник имён — lab/gen/larch_valley.py). Нет manifest — подсказка.
+raw_case_tables() {
+  if [[ $1 == retail_small ]]; then printf '%s' "$RAW_TABLES"; return 0; fi
+  local names
+  names=$(python3 -c 'import json, sys
+print(" ".join(json.load(open(sys.argv[1], encoding="utf-8")).get("tables", {})))' \
+    "$(raw_case_dataset "$1")/manifest.json" 2>/dev/null) || names=''
+  printf '%s' "${names:-имена таблиц — в manifest.json набора}"
+}
 
 say() { printf '%s\n' "$*"; }
 log() { [[ -d $STATE ]] && printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$LOG"; }
@@ -111,11 +144,13 @@ write_atomic() { local f=$1; cat >"$f.tmp" && mv -f "$f.tmp" "$f"; }
 # 0700: секреты не публикуются, bind монтирует только $DATASET_DIR как /dataset (родителя загрузчик не
 # видит). chmod -R по state не делается — права меняются только внутри набора. find вызывается без -L:
 # симлинки не разворачиваются, цель ссылки прав не получает и за пределы набора нормализация не выходит.
-normalize_dataset_modes() {
-  [[ -d $DATASET_DIR ]] || return 0
-  find "$DATASET_DIR" -type d -exec chmod 755 {} + \
-    && find "$DATASET_DIR" -type f -exec chmod 644 {} + \
-    || die "не удалось выставить права чтения набора $DATASET_DIR (нужен владелец state)"
+normalize_dataset_modes() {  # $1 — каталог набора (по умолчанию state/dataset)
+  local dir="$DATASET_DIR"
+  [[ $# -eq 0 ]] || dir=$1
+  [[ -d $dir ]] || return 0
+  find "$dir" -type d -exec chmod 755 {} + \
+    && find "$dir" -type f -exec chmod 644 {} + \
+    || die "не удалось выставить права чтения набора $dir (нужен владелец state)"
 }
 
 # --- init ---
@@ -209,18 +244,32 @@ cmd_health() {
 # --- reset-raw (и начальная загрузка) ---
 cmd_reset_raw() {
   need_state
-  local arg=${1:-}
-  if [[ $arg != --yes ]]; then
-    say "ВНИМАНИЕ: восстановление исходного набора ПОЛНОСТЬЮ ЗАМЕНЯЕТ raw-таблицы базы retail:"
-    say "  $RAW_TABLES"
-    say "Рабочие таблицы и базы кандидата не затрагиваются. Подтверждение: lab.sh reset-raw --yes"
+  local case_name=$RAW_CASE_DEFAULT confirmed=0 arg dataset db hint
+  while [[ $# -gt 0 ]]; do
+    arg=$1
+    case $arg in
+      --yes) confirmed=1 ;;
+      --case) shift; case_name=${1:-} ;;
+      --case=*) case_name=${arg#--case=} ;;
+      *) die "reset-raw: неизвестный аргумент $arg (ожидается --yes и/или --case <набор>)" ;;
+    esac
+    shift
+  done
+  dataset=$(raw_case_dataset "$case_name") || exit 1
+  db=$(raw_case_db "$case_name")
+  if ((!confirmed)); then
+    say "ВНИМАНИЕ: восстановление исходного набора ПОЛНОСТЬЮ ЗАМЕНЯЕТ raw-таблицы базы $db (набор $case_name):"
+    say "  $(raw_case_tables "$case_name")"
+    say "Рабочие таблицы и базы кандидата не затрагиваются. Подтверждение: lab.sh reset-raw --yes --case $case_name"
     log "reset-raw: предупреждение показано, загрузка не запущена"
     return 2
   fi
-  [[ -f $DATASET_DIR/manifest.json ]] || die "нет датасета в $DATASET_DIR — выполните lab.sh init"
+  hint="lab.sh init"
+  [[ $case_name == retail_small ]] || hint="подготовьте набор командой из lab/docs/larch-dataset.md"
+  [[ -f $dataset/manifest.json ]] || die "нет датасета в $dataset — $hint"
   # state, созданный до исправления (или копией), уже содержит набор 0700/0600 — права чинятся здесь,
   # перед загрузкой; набор при этом не перегенерируется
-  normalize_dataset_modes
+  normalize_dataset_modes "$dataset"
   [[ $(health_of clickhouse) == healthy ]] || die "ClickHouse не healthy — выполните lab.sh start && lab.sh health"
   # Контейнеру загрузчика — ТОЛЬКО пароль lab_loader (однострочный файл на лету из secret.env; в argv
   # хоста его нет). `docker run --env-file` не понимает кавычек — значение берётся без quotes (dotenv_value).
@@ -229,11 +278,16 @@ cmd_reset_raw() {
   local rc=0
   docker run --rm -i --network "neral-lab_default" \
     --env-file <(loader_env_value CLICKHOUSE_LOADER_PASSWORD) \
-    -e CLICKHOUSE_HOST=clickhouse -e CLICKHOUSE_DB=retail -e CLICKHOUSE_USER=lab_loader \
-    -v "$DATASET_DIR:/dataset:ro" "$LOADER_IMAGE" \
+    -e CLICKHOUSE_HOST=clickhouse -e CLICKHOUSE_DB="$db" -e CLICKHOUSE_USER=lab_loader \
+    -v "$dataset:/dataset:ro" "$LOADER_IMAGE" \
     >"$STATE/reset-raw.out" 2>&1 || rc=$?
   mask <"$STATE/reset-raw.out" | tail -n 40 | tee -a "$LOG"
-  ((rc == 0)) && log "reset-raw: ok" || { log "reset-raw: failed rc=$rc"; die "загрузка raw не удалась (код $rc), вывод выше"; }
+  if ((rc == 0)); then
+    log "reset-raw: ok (набор $case_name)"
+  else
+    log "reset-raw: failed rc=$rc (набор $case_name)"
+    die "загрузка raw не удалась (код $rc), вывод выше"
+  fi
 }
 
 # --- dbt / sql: технические примеры, не решение кейса ---
@@ -494,7 +548,7 @@ case "${1:-}" in
   start) cmd_start ;;
   health) cmd_health ;;
   status) cmd_status ;;
-  reset-raw) cmd_reset_raw "${2:-}" ;;
+  reset-raw) shift; cmd_reset_raw "$@" ;;
   dbt) shift; cmd_dbt "$@" ;;
   sql) shift; cmd_sql "$@" ;;
   bi-deploy) cmd_bi_deploy "${2:-}" ;;

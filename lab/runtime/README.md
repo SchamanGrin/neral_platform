@@ -33,6 +33,8 @@ cd lab/runtime
 ./lab.sh start           # docker compose up -d; повторный up сохраняет данные (именованные тома)
 ./lab.sh health          # ждать ClickHouse/Postgres/Airflow webserver+scheduler/BI/Caddy (до 5 мин), состояние без секретов
 ./lab.sh reset-raw       # только предупреждение (код 2); reset-raw --yes — восстановить исходный raw
+./lab.sh reset-raw --yes --case larch_valley   # raw demo-сценария Larch Valley (база larch_valley,
+                                               # набор state/dataset-larch-valley, lab/docs/larch-dataset.md)
 ./lab.sh dbt -- debug    # dbt -- debug в контейнере платформы (профиль /platform) — технический пример; `--` снимается
 ./lab.sh sql 'SELECT 1'  # SQL через HTTP от пользователя candidate — технический пример (одноразовый контейнер, SQL по stdin)
 ./lab.sh bi-deploy <dir> # деплой решения BI из подготовленного каталога: allowlist → offline builder (--network none,
