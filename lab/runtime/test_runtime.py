@@ -417,6 +417,26 @@ esac
         self.assertNotIn("handle_path /airflow/*", caddyfile,
                          "handle_path снимает /airflow — редиректы Airflow уйдут за пределы префикса")
 
+    def test_airflow_takes_forwarded_scheme_from_the_https_entry(self):
+        """Внешний вход терминирует TLS, а соединение до Caddy ВМ — plain HTTP: без ProxyFix Airflow
+        строит абсолютные 308 по схеме соединения (http), и HTTPS-вход уводит браузер на http://.
+        Проверяется только конфигурация (какие заголовки дойдут до Airflow) — реальные редиректы и
+        вход проверяются браузером на стенде (lab/deploy/entry.md)."""
+        ws = COMPOSE["services"]["airflow-webserver"]
+        self.assertEqual(ws["environment"]["AIRFLOW__WEBSERVER__ENABLE_PROXY_FIX"], "True",
+                         "Airflow должен читать forwarded-схему (ProxyFix), иначе 308 уйдут на http")
+        caddyfile = (HERE / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+        entry_route = re.search(
+            r"@airflow_via_entry \{\n\s*remote_ip 127\.0\.0\.1/32\n\s*path /airflow/\*\n"
+            r"\s*header X-Forwarded-Proto https\n\s*\}\n\s*handle @airflow_via_entry \{\n"
+            r"\s*reverse_proxy airflow-webserver:8080 \{\n\s*header_up -Authorization\n"
+            r"\s*header_up X-Forwarded-Proto https\n", caddyfile)
+        self.assertTrue(entry_route, "Caddyfile: схема https от входа не передаётся Airflow явно")
+        fallback = re.search(r"handle /airflow/\* \{\n(.*?)\n\t\}", caddyfile, re.S)
+        self.assertTrue(fallback, "Caddyfile: нет маршрута /airflow/* для прямых запросов")
+        self.assertNotIn("X-Forwarded-Proto", fallback.group(1),
+                         "прямой http-запрос на 127.0.0.1:8080 не должен получать схему https")
+
     def test_env_example_has_no_secret_values(self):
         for line in (HERE / ".env.example").read_text(encoding="utf-8").splitlines():
             if line and not line.startswith("#") and "=" in line:

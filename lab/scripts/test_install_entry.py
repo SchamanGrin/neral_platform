@@ -11,6 +11,7 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,7 +22,10 @@ sys.path.insert(0, __file__.rsplit("/", 1)[0])
 import install_entry  # noqa: E402
 
 ASSIGNMENT = "larch-01"
+# Адрес ВМ задания (гость) и публичный host `lab_ctl` — разные значения: ссылка входа и SAN
+# сертификата строятся от controller host, а гостевой адрес идёт только в HostName туннеля.
 ENDPOINT = "203.0.113.42"
+CONTROLLER_HOST = "lab-ctl.example.test"
 CONFIG_LOGICAL = "/var/lib/neral-lab/entry/%s/entry.json" % ASSIGNMENT
 STATE_LOGICAL = "/var/lib/neral-lab/a3/%s.json" % ASSIGNMENT
 KEY_LOGICAL = "/var/lib/neral-lab/ssh/%s" % ASSIGNMENT
@@ -66,6 +70,7 @@ class EntryFixture(unittest.TestCase):
     def config_document(self, **overrides):
         document = {
             "assignment_id": ASSIGNMENT,
+            "entry_host": CONTROLLER_HOST,
             "entry_port": 8443,
             "assignment_state": STATE_LOGICAL,
             "ssh_key": KEY_LOGICAL,
@@ -156,11 +161,20 @@ class CaddyfileTest(EntryFixture):
 
     def test_entry_url_and_certificate_fingerprint_are_public_values(self):
         result = self.install()
-        self.assertEqual(result["entry_url"], "https://%s:8443/" % ENDPOINT)
+        self.assertEqual(result["entry_url"], "https://%s:8443/" % CONTROLLER_HOST)
         self.assertEqual(result["certificate"], "sha256:%s" % hashlib.sha256(TEST_DER).hexdigest())
         dumped = json.dumps(result)
         self.assertNotIn("synthetic-key-material", dumped)
         self.assertNotIn("PRIVATE KEY", dumped)
+
+    def test_entry_url_uses_controller_host_and_tunnel_keeps_guest_endpoint(self):
+        result = self.install()
+        # Ссылка входа — публичный host lab_ctl, а не адрес гостевой ВМ: сервис слушает на lab_ctl,
+        # ссылка на гостя неработоспособна и раскрывает его адрес.
+        self.assertEqual(result["entry_url"], "https://%s:8443/" % CONTROLLER_HOST)
+        self.assertNotIn(ENDPOINT, result["entry_url"])
+        self.assertIn("HostName %s" % ENDPOINT, self.rendered("ssh_config"))
+        self.assertNotIn("HostName %s" % CONTROLLER_HOST, self.rendered("ssh_config"))
 
 
 class UnitsTest(EntryFixture):
@@ -227,10 +241,76 @@ class RefusalTest(EntryFixture):
                                service_gid=self.gid)
         self.assertIn("принадлежать пользователю %s" % install_entry.SERVICE_USER, message)
 
+    def test_ipv4_controller_host_is_accepted(self):
+        self.write_private(CONFIG_LOGICAL, self.config_document(entry_host="198.51.100.10"))
+        self.assertEqual(self.install()["entry_url"], "https://198.51.100.10:8443/")
+
+    def test_controller_host_must_be_host_without_scheme_port_or_credentials(self):
+        for bad in ("https://lab-ctl.example.test", "lab-ctl.example.test:8443",
+                    "lab-ctl.example.test/entry", "user:pass@lab-ctl.example.test", "lab ctl",
+                    "-lab.example.test", "lab..example.test", "198.51.100.300", ""):
+            self.write_private(CONFIG_LOGICAL, self.config_document(entry_host=bad))
+            self.assertIn("публичный host входа", self.refusal(self.install), bad)
+
+    def test_controller_host_must_not_repeat_the_guest_endpoint(self):
+        # Ровно исходный дефект: в entry_host попадает адрес ВМ задания — установка обязана отказать.
+        self.write_private(CONFIG_LOGICAL, self.config_document(entry_host=ENDPOINT))
+        self.assertIn("совпадает с адресом ВМ задания", self.refusal(self.install))
+        self.assertFalse(os.path.exists(self.dest("%s/%s/ssh_config"
+                                                  % (install_entry.ENTRY_ROOT, ASSIGNMENT))))
+
     def test_start_requires_real_systemd(self):
         self.install()
         self.assertIn("только для настоящего systemd", self.refusal(
             install_entry.start, CONFIG_LOGICAL, prefix=self.prefix, service_uid=self.uid))
+
+
+class StartUnitsTest(EntryFixture):
+    """Запуск юнитов перечитывает конфигурацию systemd: без `daemon-reload` только что записанные
+    unit-файлы не видны, и `enable --now` сработает по старому описанию (или откажет).
+
+    `subprocess.run` подменён: настоящий systemd/Docker не запускаются.
+    """
+
+    def config(self):
+        return install_entry.load_entry_config(self.dest(CONFIG_LOGICAL), self.uid)
+
+    def test_daemon_reload_runs_before_enable_and_start(self):
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append(list(command))
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+
+        with mock.patch.object(install_entry.subprocess, "run", fake_run):
+            result = install_entry.start_units(self.config())
+        self.assertEqual(result, {"status": "started", "assignment_id": ASSIGNMENT})
+        self.assertEqual(calls, [
+            [install_entry.SYSTEMCTL, "daemon-reload"],
+            [install_entry.SYSTEMCTL, "enable", "--now",
+             "neral-lab-tunnel@%s.service" % ASSIGNMENT,
+             "neral-lab-entry@%s.service" % ASSIGNMENT],
+        ])
+
+    def test_failed_daemon_reload_stops_before_enable(self):
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append(list(command))
+            return subprocess.CompletedProcess(command, 1, b"", b"secret stderr text")
+
+        with mock.patch.object(install_entry.subprocess, "run", fake_run):
+            with self.assertRaises(install_entry.EntryError) as raised:
+                install_entry.start_units(self.config())
+        message = str(raised.exception)
+        self.assertIn("daemon-reload", message)
+        self.assertIn("с кодом 1", message)
+        self.assertNotIn("secret stderr", message, "сырой stderr systemctl на верхнем уровне не показываем")
+        self.assertEqual(len(calls), 1, "после отказа daemon-reload юниты не запускаются")
+
+    def test_missing_systemctl_is_reported_without_traceback(self):
+        with mock.patch.object(install_entry.subprocess, "run", side_effect=OSError("no systemctl")):
+            self.assertIn("не выполнен", self.refusal(install_entry.start_units, self.config()))
 
 
 class CliTest(EntryFixture):

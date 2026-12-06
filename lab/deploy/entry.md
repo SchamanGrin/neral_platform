@@ -36,12 +36,13 @@ sudo install -d -m 0700 -o lab -g lab /var/lib/neral-lab/entry/larch-01/tls
 sudo -u lab install -m 0600 /dev/null /var/lib/neral-lab/entry/larch-01/entry.json
 ~~~
 
-Конфигурация входа `/var/lib/neral-lab/entry/larch-01/entry.json` (0600, ровно эти четыре поля —
+Конфигурация входа `/var/lib/neral-lab/entry/larch-01/entry.json` (0600, ровно эти шесть полей —
 остальные пути выводятся из них, чтобы юниты и конфигурация не разошлись):
 
 ~~~json
 {
   "assignment_id": "larch-01",
+  "entry_host": "lab-ctl.example.internal",
   "entry_port": 8443,
   "assignment_state": "/var/lib/neral-lab/a3/larch-01.json",
   "ssh_key": "/var/lib/neral-lab/ssh/larch-01",
@@ -49,20 +50,30 @@ sudo -u lab install -m 0600 /dev/null /var/lib/neral-lab/entry/larch-01/entry.js
 }
 ~~~
 
+`entry_host` — **публичный host `lab_ctl`** (имя или IPv4, без схемы, порта, пути и credentials): из
+него строится `entry_url` и SAN сертификата. Адрес ВМ задания берётся только из `assignment_state`
+и идёт в `HostName` туннеля: в `entry_host` он не годится (сервис слушает на `lab_ctl`, а не в
+госте), и установка отказывает, если значения совпали.
 `assignment_state` и `ssh_key`/`known_hosts` — те же, что у автодеплоя (`lab/deploy/README.md`);
 `known_hosts` обязан содержать закреплённый host key этой ВМ, иначе установка отказывает до рендера.
-Порт — только из диапазона `8443–8452`; порт туннеля на loopback = порт входа + 10000 (`18443`),
-поэтому две ВМ на одном порту входа не столкнутся и наружу второй порт не открывается.
+Порт — только из диапазона `8443–8452`. **Один внешний порт — одно задание**: два задания на одном
+порту входа на одном `lab_ctl` столкнутся (второй Caddy не займёт порт). Порт туннеля на loopback =
+порт входа + 10000 (`18443`) — это производное значение, чтобы forward не совпал с портом входа на
+том же хосте; наружу туннельный порт не открывается.
 
 Сертификат TLS тестового этапа (ADR-032) создаёт оператор на `lab_ctl`; ключ остаётся 0600 `lab`, в
-чат и логи не попадает:
+чат и логи не попадает. SAN обязан содержать `entry_host`, иначе клиент с проверкой CA не дойдёт до
+страницы (`DNS:` для имени, `IP:` для IPv4):
 
 ~~~bash
 sudo -u lab openssl req -x509 -newkey rsa:2048 -sha256 -days 30 -nodes \
   -subj "/CN=lab-candidate-entry" \
+  -addext "subjectAltName=DNS:lab-ctl.example.internal" \
   -keyout /var/lib/neral-lab/entry/larch-01/tls/key.pem \
   -out /var/lib/neral-lab/entry/larch-01/tls/cert.pem
 sudo chmod 0600 /var/lib/neral-lab/entry/larch-01/tls/key.pem
+openssl x509 -in /var/lib/neral-lab/entry/larch-01/tls/cert.pem -noout \
+  -checkhost lab-ctl.example.internal     # ожидается "does match certificate"
 ~~~
 
 Установка и запуск (на `lab_ctl`, от root; из checkout платформы):
@@ -70,7 +81,9 @@ sudo chmod 0600 /var/lib/neral-lab/entry/larch-01/tls/key.pem
 ~~~bash
 sudo python3 -I lab/scripts/install_entry.py install \
   --config /var/lib/neral-lab/entry/larch-01/entry.json
-# stdout: entry_url, отпечаток сертификата, пути; ключи/пароли не печатаются
+# stdout: entry_url (публичный host lab_ctl), отпечаток сертификата, пути; ключи/пароли не печатаются
+# --start: сначала `systemctl daemon-reload` (иначе только что записанные юниты не видны systemd),
+# затем `enable --now` обоих юнитов; отказ любой из команд — код 2 без запуска
 sudo python3 -I lab/scripts/install_entry.py install \
   --config /var/lib/neral-lab/entry/larch-01/entry.json --start
 systemctl status neral-lab-tunnel@larch-01.service neral-lab-entry@larch-01.service
@@ -79,8 +92,13 @@ ss -ltnp | grep -E ':(8443|18443)\b'    # 8443 — все интерфейсы, 
 ~~~
 
 Отпечаток сертификата (`sha256:…` в stdout установки) — открытое значение: его можно сверить при
-первом открытии страницы. Браузер покажет предупреждение самоподписанного сертификата — это
-ожидаемое состояние тестового этапа (ADR-032), а не обход.
+первом открытии страницы. Сертификат самоподписанный (ADR-032): браузер без него покажет
+предупреждение — это ожидаемое состояние тестового этапа, а не обход. Для `curl` нужен именно
+`--cacert` с этим сертификатом (`-k` не используется): установка не проверяет SAN — она показывает
+отпечаток, а соответствие SAN проверяют `openssl x509 -checkhost` (выше) и сам `curl`.
+
+Публичная часть (`cert.pem`) — не секрет: её копируют на машину клиента штатной доставкой
+(`scp` по ключу владельца; передача сертификата кандидату — вне этой задачи).
 
 Адрес ВМ в `assignment_state` фиксированный на время прогона. После прерывания/смены адреса ВМ
 нужен обновлённый адрес (живой refresh A3 — следующий блок) и повторная установка входа: туннель
@@ -103,19 +121,25 @@ Caddy входа, туннель, TLS, браузер и CH вживую не з
    `lab/runtime/lab.sh reset-raw --yes --case larch_valley` (детали — `lab/docs/larch-dataset.md`).
 3. **Исходный деплой до выдачи ссылки.** `deploy --sha <main SHA репозитория задания>` — страница и
    starter развёрнуты, `deploy.json` содержит `deployed_sha`.
-4. **Вход.** `install_entry.py install … --start`; с машины владельца:
-   `curl -sS -o /dev/null -w '%{http_code}\n' https://<адрес>:8443/` → **401** (страница под
-   паролем); `curl -sS -o /dev/null -w '%{http_code}\n' -u <пользователь страницы> https://<адрес>:8443/`
-   → **200** (curl спрашивает пароль интерактивно, в argv его нет).
-5. **ClickHouse.** Через вход `https://<адрес>:8443/clickhouse/play` открывается (200 после
+4. **Вход.** `install_entry.py install … --start` (он сам делает `daemon-reload` перед стартом); с
+   машины владельца — с публичным `cert.pem` в проверке CA (без `-k`):
+   `curl --cacert cert.pem -sS -o /dev/null -w '%{http_code}\n' https://<entry_host>:8443/` → **401**
+   (страница под паролем); тот же запрос с `-u <пользователь страницы>` → **200** (curl спрашивает
+   пароль интерактивно, в argv его нет).
+5. **ClickHouse.** Через вход `https://<entry_host>:8443/clickhouse/play` открывается (200 после
    basic-auth); `SELECT count() FROM larch_valley.fact_sale` и список таблиц проверяются штатным
    способом из `lab/runtime/README.md` («Доступ к ClickHouse через прокси», пароль из state, только
    в заголовках). Кандидат делает то же в Play по инструкции страницы.
-6. **Airflow.** `https://<адрес>:8443/airflow/` → форма входа Airflow, вход реквизитами кандидата.
-   Проверять именно `/airflow/`: на `/airflow/login` Airflow ВМ отвечает абсолютным `308` со схемой
-   `http` (redirect trailing slash строит Werkzeug из Host/схемы запроса), поэтому через HTTPS-вход
-   можно получить `http://…:8443` в `Location`. Если форма не достигается, это дефект входа,
-   который исправляется (ProxyFix в env Airflow или гостевой TLS C1), а не ручным обходом.
+6. **Airflow.** `https://<entry_host>:8443/airflow/` → форма входа Airflow, вход реквизитами кандидата.
+   Проверять именно `/airflow/`: на `/airflow/login` Airflow ВМ отвечает абсолютным `308`
+   (redirect trailing slash строит Werkzeug из схемы и Host запроса). Для этого в блоке 2c включён
+   штатный ProxyFix Airflow (`AIRFLOW__WEBSERVER__ENABLE_PROXY_FIX=True`, хоп схемы один — значение в
+   заголовке одно) и **оба** Caddy передают схему: вход — `X-Forwarded-Proto: https` в туннель, Caddy
+   ВМ — тот же заголовок в Airflow для запросов от входа (Caddyfile, `@airflow_via_entry`); прямой
+   запрос на `127.0.0.1:8080` (e2e, отладка) остаётся http. Заголовки и флаг проверены локально
+   только текстом конфигурации: **живые редиректы и вход этим не доказаны** — проверяет браузер на
+   стенде (`Location` 308 обязан вести на тот же `https://<entry_host>:8443/airflow/…`). Если `Location`
+   останется `http://`, вход неисправен и это блокер приёмки, а не повод для обхода через другой URL.
 7. **BI.** Одноразовая ВМ без привилегированных учётных данных, существующий chrome/CDP
    (`e2e/lib/chrome.py`): `https://<адрес>:8443/bi/` показывает нейтральный marker стартера.
 8. **Кандидат.** `git clone https://<gitea>/assignments/larch-01`, правка видимого marker в
@@ -124,9 +148,30 @@ Caddy входа, туннель, TLS, браузер и CH вживую не з
    neral-lab-poll@larch-01` показывает цикл; commit status в Gitea `pending` → `success`; страница
    показывает `deployed_sha` = pushed SHA; в браузере новый marker. Отказ деплоя — `failure`, не
    `success`.
-10. **Уборка.** Только свои временные ресурсы: остановить оба юнита входа и таймер
-    (`systemctl disable --now …`), удалить временный браузерный стенд; ВМ задания удаляется по
-    расписанию платформы, не вручную «на всякий случай».
+10. **Уборка.** Только свои временные ресурсы и явными командами, без расчёта на расписание
+    (подтверждённого reaper/TTL на стенде нет):
+
+    ~~~bash
+    # 1. автодеплой и вход этого задания
+    sudo systemctl disable --now neral-lab-poll@larch-01.timer
+    sudo systemctl disable --now neral-lab-entry@larch-01.service neral-lab-tunnel@larch-01.service
+    sudo rm -f /etc/systemd/system/neral-lab-entry@.service /etc/systemd/system/neral-lab-tunnel@.service
+    sudo systemctl daemon-reload
+    # 2. private state входа (конфиг, ssh_config, Caddyfile, TLS) — после остановки юнитов
+    sudo rm -rf /var/lib/neral-lab/entry/larch-01
+    # 3. временное задание в Gitea: блокировка аккаунта, PAT и SSH-ключи (текущий механизм C2)
+    sudo bash -c 'set -a; . /etc/neral-lab/gitea.env; set +a; exec sudo -u lab --preserve-env \
+      /usr/bin/python3 -I /opt/neral/lab/scripts/gitea_api.py revoke larch-01'
+    # 4. платная ВМ приёмки — удалить и ПОДТВЕРДИТЬ удаление
+    python3 e2e/stand/yc/yc_vm.py destroy larch-01
+    python3 e2e/stand/yc/yc_vm.py list            # ВМ task-larch-01 в списке быть не должно
+    ~~~
+
+    `destroy` сам проверяет, что ВМ исчезла (диски удаляются вместе с ней); отказ `destroy` — остаток,
+    который нельзя закрыть обещанием расписания: повторить или удалить вручную и назвать ведущему.
+    Остаток, который этот рецепт не убирает: репозиторий задания в Gitea — механизма удаления в
+    `gitea_api` нет (есть только `revoke`: аккаунт блокируется, PAT и SSH-ключи удаляются). Удаление
+    репозитория — отдельное решение владельца, а не скрытая часть уборки.
 
 ## Границы
 
@@ -134,6 +179,9 @@ Caddy входа, туннель, TLS, браузер и CH вживую не з
   браузер, ClickHouse/Airflow/BI через вход — это шаг 4–9 живого прогона.
 - Локально проверяется `lab/scripts/test_install_entry.py`: рендер ssh/Caddy конфигурации на
   синтетическом private state (loopback-only forward, pin host key, отсутствие agent forwarding),
-  порты из диапазона `8443–8452`, отказ на незакреплённый host key/неприватный TLS-ключ, установка
-  юнитов с фиксированными путями и закреплённым тегом Caddy.
+  порты из диапазона `8443–8452`, `entry_url` от публичного host `lab_ctl` (не от адреса ВМ задания),
+  `daemon-reload` перед `enable --now` (с подменой `subprocess`), отказ на незакреплённый host
+  key/неприватный TLS-ключ, установка юнитов с фиксированными путями и закреплённым тегом Caddy.
+  Флаг ProxyFix и передача схемы через оба Caddy — текстовые проверки `lab/runtime/test_runtime.py`
+  (Caddy `validate` без Docker не запускается).
 - Не входит: живой refresh A3/адреса, reaper, оценка решения, production TLS/DNS (C1, ADR-032).

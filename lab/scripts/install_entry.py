@@ -15,16 +15,22 @@
 сертификата, пути. Ключи, токены и пароли не печатаются. Запуск (`--start`) — отдельное живое
 действие стенда.
 
-Конфигурация задания — private JSON вне git (`0600`) с четырьмя полями; остальные пути выводятся из
+Конфигурация задания — private JSON вне git (`0600`) с шестью полями; остальные пути выводятся из
 них, чтобы юниты и конфигурация не разошлись:
 
     {
       "assignment_id": "larch-01",
+      "entry_host": "lab-ctl.example.internal",
       "entry_port": 8443,
       "assignment_state": "/var/lib/neral-lab/a3/larch-01.json",
       "ssh_key": "/var/lib/neral-lab/ssh/larch-01",
       "known_hosts": "/var/lib/neral-lab/ssh/known_hosts"
     }
+
+`entry_host` — публичный host `lab_ctl` (имя или IPv4 без схемы, порта, пути и credentials): именно
+он попадает в `entry_url` и должен совпадать с SAN сертификата, иначе ссылка покажет адрес ВМ
+задания, а curl не пройдёт проверку TLS. Адрес ВМ задания берётся только из `assignment_state` и
+идёт в `HostName` туннеля; установка отказывает, если `entry_host` совпал с ним.
 
 Сертификат и ключ TLS лежат в `/var/lib/neral-lab/entry/<assignment_id>/tls/` (`cert.pem` и `key.pem`
 0600) — их создаёт оператор стенда командой из `lab/deploy/entry.md`; установка только проверяет и
@@ -42,6 +48,7 @@ import hashlib
 import json
 import os
 import pwd
+import re
 import stat
 import subprocess
 import sys
@@ -53,8 +60,8 @@ if _SCRIPT_DIR not in sys.path:
 import deliver_solution  # noqa: E402  — проверенный endpoint A3 и закреплённый host key
 import gitea_api  # noqa: E402  — единый шаблон assignment id
 
-CONFIG_FIELDS = frozenset({"assignment_id", "entry_port", "assignment_state", "ssh_key",
-                           "known_hosts"})
+CONFIG_FIELDS = frozenset({"assignment_id", "entry_host", "entry_port", "assignment_state",
+                           "ssh_key", "known_hosts"})
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_CERT_BYTES = 64 * 1024
 PRIVATE_DIR_MODE = 0o700
@@ -81,6 +88,9 @@ SYSTEMCTL = "/usr/bin/systemctl"
 TIMEOUTS = {"systemctl": 120}
 PEM_BEGIN = b"-----BEGIN CERTIFICATE-----"
 PEM_END = b"-----END CERTIFICATE-----"
+# Символы публичного host: буквы, цифры, точка и дефис. Отсекает схему, порт, путь и credentials,
+# которые в ссылке и SAN недопустимы.
+_HOST_CHARS_RE = re.compile(r"[A-Za-z0-9.-]+")
 
 
 class EntryError(Exception):
@@ -96,6 +106,7 @@ class EntryConfig:
 
     def __init__(self, document):
         self.assignment_id = document["assignment_id"]
+        self.entry_host = document["entry_host"]
         self.entry_port = document["entry_port"]
         self.assignment_state = document["assignment_state"]
         self.ssh_key = document["ssh_key"]
@@ -108,6 +119,10 @@ class EntryConfig:
     @property
     def tunnel_port(self):
         return self.entry_port + TUNNEL_PORT_OFFSET
+
+    @property
+    def entry_url(self):
+        return "https://%s:%d/" % (self.entry_host, self.entry_port)
 
     def __repr__(self):
         return "EntryConfig(%r)" % self.assignment_id
@@ -158,6 +173,7 @@ def load_entry_config(path, uid):
     assignment_id = document["assignment_id"]
     if not isinstance(assignment_id, str) or not gitea_api.ASSIGNMENT_RE.fullmatch(assignment_id):
         raise EntryError("неверный assignment id в конфигурации входа", step="config")
+    validate_entry_host(document["entry_host"])
     entry_port = document["entry_port"]
     if isinstance(entry_port, bool) or not isinstance(entry_port, int) or \
             entry_port not in ENTRY_PORTS:
@@ -169,6 +185,30 @@ def load_entry_config(path, uid):
         if not isinstance(value, str) or not value.startswith("/") or "\x00" in value:
             raise EntryError("недопустимый путь в конфигурации: %s" % field, step="config")
     return EntryConfig(document)
+
+
+def validate_entry_host(value):
+    """Публичный host `lab_ctl`: имя хоста или IPv4 без схемы, порта, пути и credentials.
+
+    IPv6 не поддерживается (в URL и SAN его пришлось бы оборачивать в скобки): стенд `lab_ctl`
+    адресуется именем или IPv4. Значение проверяется по символам, а не только по шаблону: `@`, `/`
+    и `:` отсекают credentials, путь и порт, которые в ссылке недопустимы.
+    """
+    if not isinstance(value, str) or not value or len(value) > 253:
+        raise EntryError("неверный публичный host входа (пусто или длиннее 253 символов)",
+                         step="config")
+    if not _HOST_CHARS_RE.fullmatch(value):
+        raise EntryError("публичный host входа должен быть именем хоста или IPv4 без схемы, "
+                         "порта, пути и credentials", step="config")
+    labels = value.split(".")
+    if len(labels) > 4 and all(label.isdigit() for label in labels):
+        raise EntryError("публичный host входа: слишком много числовых меток для IPv4", step="config")
+    for label in labels:
+        if not label or len(label) > 63 or label[0] == "-" or label[-1] == "-":
+            raise EntryError("публичный host входа: недопустимая метка имени", step="config")
+    if all(label.isdigit() for label in labels):
+        if len(labels) != 4 or any(int(label) > 255 for label in labels):
+            raise EntryError("публичный host входа: неверный IPv4", step="config")
 
 
 def _dest(prefix, absolute):
@@ -359,6 +399,11 @@ def install(config_path, source_root, prefix="/", service_uid=None, service_gid=
                                                  owner_uid=uid)
     except deliver_solution.DeliveryError as exc:
         raise EntryError(str(exc), step="assignment")
+    if config.entry_host.lower() == endpoint.lower():
+        # Адрес ВМ задания — не вход: ссылка на него не работает (сервис слушает на lab_ctl) и
+        # раскрывает адрес гостя. Проверка ловит именно эту подмену.
+        raise EntryError("публичный host входа совпадает с адресом ВМ задания: вход ссылается "
+                         "на lab_ctl, а адрес гостя остаётся только в туннеле", step="assignment")
     _read_private_file(_dest(prefix, config.ssh_key), "ssh-ключ входа", uid)
     fingerprint = _load_tls_material(config, prefix, uid)
 
@@ -384,7 +429,7 @@ def install(config_path, source_root, prefix="/", service_uid=None, service_gid=
     return {
         "status": "installed",
         "assignment_id": config.assignment_id,
-        "entry_url": "https://%s:%d/" % (endpoint, config.entry_port),
+        "entry_url": config.entry_url,
         "certificate": fingerprint,
         "rendered": [ssh_config_path, caddyfile_path],
         "units": [os.path.join(systemd_dir, name) for name in UNIT_NAMES],
@@ -395,24 +440,40 @@ def install(config_path, source_root, prefix="/", service_uid=None, service_gid=
     }
 
 
+def _systemctl(arguments):
+    """Один вызов `systemctl` с безопасным текстом отказа (аргумент и код, без stderr в вывод)."""
+    command = [SYSTEMCTL] + list(arguments)
+    try:
+        result = subprocess.run(command, capture_output=True, timeout=TIMEOUTS["systemctl"],
+                                check=False)
+    except (OSError, subprocess.SubprocessError):
+        raise EntryError("systemctl %s не выполнен" % arguments[0], step="start")
+    if result.returncode != 0:
+        raise EntryError("systemctl %s завершился с кодом %d" % (arguments[0], result.returncode),
+                         step="start")
+    return result
+
+
+def start_units(config):
+    """`daemon-reload` (юниты только что записаны), затем включение и запуск обоих юнитов задания.
+
+    Без `daemon-reload` systemd не видит свежеустановленные unit-файлы и `enable --now` работает по
+    старому описанию: сначала перечитываем юниты, потом запускаем.
+    """
+    _systemctl(["daemon-reload"])
+    _systemctl(["enable", "--now",
+                "%s@%s.service" % (TUNNEL_UNIT.split("@")[0], config.assignment_id),
+                "%s@%s.service" % (ENTRY_UNIT.split("@")[0], config.assignment_id)])
+    return {"status": "started", "assignment_id": config.assignment_id}
+
+
 def start(config_path, prefix="/", service_uid=None):
     """Включить и запустить юниты входа (живое действие стенда: настоящие systemd, Docker и сеть)."""
     uid = os.geteuid() if service_uid is None else service_uid
     config = load_entry_config(_dest(prefix, config_path), uid)
     if prefix != "/":
         raise EntryError("запуск юнитов допустим только для настоящего systemd", step="start")
-    command = [SYSTEMCTL, "enable", "--now",
-               "%s@%s.service" % (TUNNEL_UNIT.split("@")[0], config.assignment_id),
-               "%s@%s.service" % (ENTRY_UNIT.split("@")[0], config.assignment_id)]
-    try:
-        result = subprocess.run(command, capture_output=True, timeout=TIMEOUTS["systemctl"],
-                                check=False)
-    except (OSError, subprocess.SubprocessError):
-        raise EntryError("systemctl не выполнен", step="start")
-    if result.returncode != 0:
-        raise EntryError("юниты входа не запущены (systemctl код %d)" % result.returncode,
-                         step="start")
-    return {"status": "started", "assignment_id": config.assignment_id}
+    return start_units(config)
 
 
 def _service_ids():

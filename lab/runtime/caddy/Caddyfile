@@ -57,6 +57,23 @@
 	}
 	# Airflow UI за префиксом /airflow: префикс НЕ снимается — он входит в base_url Airflow (см. выше),
 	# иначе редирект /login → /login/ уводит клиента за пределы префикса.
+	#
+	# Схема внешнего входа: TLS терминирует Caddy на lab_ctl и присылает X-Forwarded-Proto: https через
+	# SSH-туннель (lab/scripts/install_entry.py), а соединение до этой Caddy — простой HTTP, поэтому
+	# без явной передачи схемы Airflow (ENABLE_PROXY_FIX) строил бы абсолютные 308 на http://.
+	# Схема https ставится только запросу от входа (loopback-пир + входной X-Forwarded-Proto: https):
+	# прямой запрос на 127.0.0.1:8080 (проверки e2e, отладка) остаётся http и получает свой http-редирект.
+	@airflow_via_entry {
+		remote_ip 127.0.0.1/32
+		path /airflow/*
+		header X-Forwarded-Proto https
+	}
+	handle @airflow_via_entry {
+		reverse_proxy airflow-webserver:8080 {
+			header_up -Authorization
+			header_up X-Forwarded-Proto https
+		}
+	}
 	handle /airflow/* {
 		reverse_proxy airflow-webserver:8080 {
 			header_up -Authorization
