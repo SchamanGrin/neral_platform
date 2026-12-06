@@ -825,11 +825,15 @@ class RevokeTest(StateDirCase):
         client = self._created(fake)
         out = client.revoke("hw-01", state_dir=self.state_dir)
         self.assertTrue(out["blocked"])
+        self.assertFalse(out["active"])
         self.assertEqual((out["tokens_deleted"], out["keys_deleted"]), (2, 1))
         user = fake.users["cand-hw-01"]
         self.assertTrue(user["prohibit_login"])
+        self.assertFalse(user["active"])
         self.assertEqual((user["tokens"], user["keys"]), ([], []))
-        self.assertEqual(out["cookie"], "blocked_by_prohibit_login (session record is not deleted)")
+        self.assertEqual(out["cookie"], gitea_api.COOKIE_UNVERIFIED)
+        self.assertNotIn("blocked", out["cookie"])
+        self.assertEqual(self._read_state("hw-01")["phase"], "revoked")
         # Токены удаляются только по Basic, остальное — только по admin token.
         for method, path, body, auth in fake.requests:
             if path.startswith("/users/cand-hw-01/tokens"):
@@ -845,7 +849,90 @@ class RevokeTest(StateDirCase):
         out = client.revoke("hw-01", state_dir=self.state_dir)
         self.assertEqual((out["tokens_deleted"], out["keys_deleted"]), (0, 0))
         self.assertTrue(out["blocked"])
+        self.assertFalse(out["active"])
+        # Повтор уже деактивированного аккаунта: PATCH идёт (идемпотентен), удалений нет.
         self.assertEqual([w[0] for w in writes(fake, first)], ["PATCH"])
+        self.assertEqual(self._read_state("hw-01")["phase"], "revoked")
+
+    def test_revoke_deactivates_in_single_patch_and_reads_back(self):
+        # Имена полей — из исходников v28.4.0: EditUserOption `active`/`prohibit_login`, ответ `active`.
+        fake = FakeGitea()
+        client = self._created(fake)
+        client.revoke("hw-01", state_dir=self.state_dir)
+        patches = [b for m, p, b, _ in fake.requests if m == "PATCH"]
+        self.assertEqual(patches, [{"prohibit_login": True, "active": False}])
+
+    def test_revoke_state_revoking_precedes_every_mutation(self):
+        # Необратимый маркер начала отзыва записан ДО PATCH; revoked — только после всех шагов.
+        fake = FakeGitea()
+        client = self._created(fake)
+        seen = []
+        real = fake._handle
+
+        def spy(req, method, path, query, body):
+            if method in ("PATCH", "DELETE"):
+                seen.append(self._read_state("hw-01")["phase"])
+            return real(req, method, path, query, body)
+
+        fake._handle = spy
+        client.revoke("hw-01", state_dir=self.state_dir)
+        self.assertEqual(seen, ["revoking"] * 4)  # 1 PATCH + 2 токена + 1 ключ
+        self.assertEqual(self._read_state("hw-01")["phase"], "revoked")
+
+    def test_revoke_deactivation_not_confirmed_is_partial_not_revoked(self):
+        # Сервер не подтвердил active=false строгим bool (или вернул не то поле):
+        # завершённый отзыв не сообщается, PAT/ключи не удаляются, phase остаётся revoking.
+        for bad in (True, None, "false", 0):
+            with self.subTest(active=bad):
+                fake = FakeGitea()
+                self.state_dir = make_state_dir(self)  # изолированный state на вариант
+                client = self._created(fake)
+                real = fake._handle
+
+                def no_confirm(req, method, path, query, body, bad=bad):
+                    status, doc = real(req, method, path, query, body)
+                    if method == "GET" and path == "/users/cand-hw-01":
+                        doc = dict(doc, active=bad)
+                    return status, doc
+
+                fake._handle = no_confirm
+                with self.assertRaises(gitea_api.PartialRevokeError) as cm:
+                    client.revoke("hw-01", state_dir=self.state_dir)
+                res = cm.exception.result
+                self.assertFalse(res["blocked"])
+                self.assertIsNone(res["active"])
+                self.assertNotIn("cookie", res)
+                self.assertEqual(self._read_state("hw-01")["phase"], "revoking")
+                self.assertEqual(len(fake.users["cand-hw-01"]["tokens"]), 2)
+                self.assertEqual(len(fake.users["cand-hw-01"]["keys"]), 1)
+
+    def test_revoke_partial_then_create_refused_then_repeat_completes(self):
+        # Partial (нет Basic) → phase=revoking → create отказан без мутаций (и после ручного unblock)
+        # → повтор revoke завершает до revoked; cookie остаётся unverified.
+        fake = FakeGitea()
+        client = make_client(fake, ENV)  # без GITEA_ADMIN_USERNAME/PASSWORD
+        client.create_assignment("hw-01", make_template_dir(self), state_dir=self.state_dir)
+        fake.add_token("cand-hw-01")
+        with self.assertRaises(gitea_api.PartialRevokeError) as cm:
+            client.revoke("hw-01", state_dir=self.state_dir)
+        self.assertTrue(cm.exception.result["blocked"])
+        self.assertEqual(self._read_state("hw-01")["phase"], "revoking")
+        first = len(fake.requests)
+        with self.assertRaises(gitea_api.GiteaError) as cm2:
+            client.create_assignment("hw-01", make_template_dir(self), state_dir=self.state_dir)
+        self.assertEqual(cm2.exception.code, 409)
+        # Ручное снятие block администратором не оживляет доступ: маркер необратим.
+        fake.users["cand-hw-01"]["prohibit_login"] = False
+        fake.users["cand-hw-01"]["active"] = True
+        with self.assertRaises(gitea_api.GiteaError) as cm3:
+            client.create_assignment("hw-01", make_template_dir(self), state_dir=self.state_dir)
+        self.assertEqual(cm3.exception.code, 409)
+        self.assertEqual(writes(fake, first), [])
+        self.assertEqual(self._read_state("hw-01")["phase"], "revoking")
+        out = make_client(fake, ENV_BASIC).revoke("hw-01", state_dir=self.state_dir)
+        self.assertEqual((out["tokens_deleted"], out["keys_deleted"]), (1, 0))
+        self.assertEqual(self._read_state("hw-01")["phase"], "revoked")
+        self.assertEqual(out["cookie"], gitea_api.COOKIE_UNVERIFIED)
 
     def test_revoke_without_basic_is_partial_and_blocks_first(self):
         fake = FakeGitea()
@@ -929,9 +1016,13 @@ class RevokeTest(StateDirCase):
             return status, doc
 
         fake._handle = no_confirm
-        with self.assertRaises(gitea_api.GiteaError) as cm:
+        # Блок 15: не подтверждённая дезактивация — partial (не полный отзыв) с необратимым маркером
+        # revoking: PAT/ключи не тронуты, полный отзыв не сообщается, create больше не восстановит доступ.
+        with self.assertRaises(gitea_api.PartialRevokeError) as cm:
             client.revoke("hw-01", state_dir=self.state_dir)
-        self.assertNotIsInstance(cm.exception, gitea_api.PartialRevokeError)
+        self.assertFalse(cm.exception.result["blocked"])
+        self.assertNotIn("cookie", cm.exception.result)
+        self.assertEqual(self._read_state("hw-01")["phase"], "revoking")
         self.assertEqual(len(fake.users["cand-hw-01"]["tokens"]), 2)
 
     def test_cli_revoke_partial_rc1_prints_result(self):
@@ -946,7 +1037,9 @@ class RevokeTest(StateDirCase):
         self.assertEqual(code, 1)
         doc = json.loads(out.getvalue())
         self.assertTrue(doc["blocked"])
+        self.assertFalse(doc["active"])
         self.assertFalse(doc.get("tokens_deleted"))
+        self.assertNotIn("cookie", doc)  # неполный отзыв ничего не сообщает о cookie
         self.assertIn("revoke is incomplete", err.getvalue())
         self.assertNotIn(TOKEN, out.getvalue() + err.getvalue())
 
@@ -1218,7 +1311,9 @@ class ReadyRepeatTest(StateDirCase):
     def test_revoked_phase_stays_revoked_after_manual_unblock(self):
         fake, client = self._ready()
         client.revoke("hw-01", state_dir=self.state_dir)
-        fake.users["cand-hw-01"]["prohibit_login"] = False  # ручное снятие block администратором
+        # ручное снятие обеих блокировок администратором
+        fake.users["cand-hw-01"]["prohibit_login"] = False
+        fake.users["cand-hw-01"]["active"] = True
         first = len(fake.requests)
         with self.assertRaises(gitea_api.GiteaError) as cm:
             client.create_assignment("hw-01", make_template_dir(self), state_dir=self.state_dir)
@@ -1240,7 +1335,8 @@ class ReadyRepeatTest(StateDirCase):
         with self.assertRaises(gitea_api.GiteaError):
             client.create_assignment("hw-01", template, state_dir=self.state_dir)
         self.assertEqual(writes(fake, first), [])
-        self.assertEqual(self._read_state("hw-01")["phase"], "revoked")
+        # Отзыв начат извне, но не завершён этим клиентом (PAT/ключи не удалены): не «revoked».
+        self.assertEqual(self._read_state("hw-01")["phase"], "revoking")
 
 
 class AssignmentStatusTest(StateDirCase):
@@ -1295,5 +1391,6 @@ class AssignmentStatusTest(StateDirCase):
         self.assertTrue(st["repo"]["private"])
         client.revoke("hw-01", state_dir=self.state_dir)
         st = client.assignment_status("hw-01", state_dir=self.state_dir)
-        self.assertEqual((st["blocked"], st["is_admin"]), (True, False))
+        self.assertEqual((st["blocked"], st["active"], st["is_admin"]), (True, False, False))
+        self.assertEqual(st["state"], "revoked")
         self.assertNotIn(TOKEN, json.dumps(st))

@@ -51,8 +51,10 @@ ready-повтор — отказ при удалённом/заменённом
 пароля, потерянный ответ create repo → `OwnershipError`; совпадающие имена без state → отказ до мутаций;
 `revoke` без state / с другим user_id / для admin → отказ до запроса; блокировка
 → удаление PAT через Basic → удаление SSH-ключей, повтор, пагинация, fail-closed при отсутствии/ошибке
-Basic, отказ трогать admin/чужого; secret-и не попадают в URL/stdout/stderr; cookie-сессия честно
-описана как «заблокирована», а не «удалена».
+Basic, отказ трогать admin/чужого; secret-и не попадают в URL/stdout/stderr; revoke ставит
+`prohibit_login`+`active=false` одним PATCH со строгим read-back, `phase=revoking` предшествует каждой мутации,
+`revoked` — только после пустых PAT/key списков, частичный отказ → create `409` без мутаций, повтор завершает;
+`cookie` в результате — `unverified`, не «заблокирована».
 
 **Не проверено:** отказ redirect реальным обработчиком urllib (в тестах — только статус 3xx от fake-транспорта); совместимость с реальным Gitea REST API (версия API, точные поля ответов
 `/branches/{branch}` и `/statuses/{sha}`), TLS с самоподписанным сертификатом, реальный
@@ -320,7 +322,7 @@ python3 -B lab/scripts/gitea_api.py assignment-status <assignment_id>
 
 Реквизиты кандидата (login `cand-<id>` и пароль) **сохраняются** в `GITEA_STATE_DIR/<assignment_id>.json`
 и выдаются кандидату штатной защищённой выдачей lab-ctl — CLI их не печатает, в argv и выводе их нет.
-Файл содержит: `phase` (`planned` → `ready` / `revoked`), `password`, `template` (sha256 каждого файла
+Файл содержит: `phase` (`planned` → `ready` → `revoking` → `revoked`; `revoking` — начатый, но не завершённый отзыв), `password`, `template` (sha256 каждого файла
 исходного шаблона), `user_id`, `repo_id`.
 
 Порядок `create-assignment`:
@@ -385,7 +387,7 @@ Gitea хранит **историю** статусов коммита: кажд�
 | приватный repo | `POST /api/v1/orgs/assignments/repos` (`private:true`, `auto_init:false`, `default_branch:main`; пустой repo — `services/repository/files/update.go` разрешает отсутствующую ветку при `repo.IsEmpty`) | `routers/api/v1/org/org.go`, `modules/structs/repo.go` `CreateRepoOption` |
 | шаблон → main | `GET/POST/PUT /api/v1/repos/assignments/<id>/contents/<path>` (base64, `sha` при update) | `routers/api/v1/repo/file.go` `CreateFile`/`UpdateFile` |
 | write только свой repo | `PUT /repos/assignments/<id>/collaborators/<user>` (`{"permission":"write"}`) + подтверждение `GET …/permission` | `routers/api/v1/repo/collaborators.go` `AddOrUpdateCollaborator` |
-| блокировка | `PATCH /api/v1/admin/users/<u>` `{"prohibit_login": true}` + подтверждение `GET /api/v1/users/<u>` | `admin/user.go` `EditUser`, `routers/common/auth.go` `CheckSignedInUser` |
+| дезактивация | `PATCH /api/v1/admin/users/<u>` `{"prohibit_login": true, "active": false}` (одним запросом) + подтверждение `GET /api/v1/users/<u>`: оба флага строгими bool | `modules/structs/admin_user.go` `EditUserOption` (`Active *bool json:"active"`, `ProhibitLogin`), `admin/user.go` `EditUser` (`IsActive: optional.FromPtr(form.Active)`), `modules/structs/user.go` `User.IsActive json:"active"`, `routers/common/auth.go` `CheckSignedInUser` |
 | PAT | `GET /api/v1/users/<u>/tokens?page=&limit=` → `DELETE /api/v1/users/<u>/tokens/{id}` — **только Basic admin** | `api.go` (`reqSelfOrAdmin(), reqBasicOrRevProxyAuth()`), `user/app.go` `DeleteAccessToken` |
 | SSH-ключи | `GET /api/v1/users/<u>/keys` → `DELETE /api/v1/admin/users/<u>/keys/{id}` (admin token) | `admin/user.go` `DeleteUserPublicKey` |
 
@@ -395,14 +397,23 @@ repo `assignments/<assignment_id>`. Но имя — **не доказатель�
 
 ### Что такое «revoke» и чем он не является
 
-- **Известный дефект (найден живьём, #12 блок 14, Gitea v28.4.0): после `prohibit_login` ранее выданная
-  web cookie-сессия продолжает работать.** API-запросы заблокированного пользователя (пароль, PAT) и git
-  clone/push запрещаются (401/denied), но по старой cookie web открывает `/user/settings`,
+- **Отзыв web cookie-сессии пока НЕ доказан (критерий C2 не выполнен, #12 блоки 14–15).** Живая проверка
+  блока 14 (Gitea v28.4.0): после `prohibit_login` по старой cookie web открывает `/user/settings`,
   `/notifications`, **приватный repo назначения и raw-файлы в нём** (HTTP 200), стабильно как минимум
-  45 с после revoke и после повторного revoke. Прежнее утверждение этого раздела («`prohibit_login`
-  заставляет Gitea отвергать каждый запрос, старая cookie перестаёт работать») было выведено только по
-  исходникам и **отвергнуто живой проверкой** — оно удалено. Требование задачи (после revoke cookie-сессия
-  не даёт доступа) **не меняется** и пока **не выполнено**: исправление отзыва web-сессий — отдельный блок.
+  45 с после revoke и после повторного revoke. API-запросы (пароль, PAT) и git clone/push при этом
+  запрещаются. Прежнее утверждение («`prohibit_login` отвергает каждый запрос, старая cookie перестаёт
+  работать») было выведено только по исходникам, **отвергнуто живьём и удалено**.
+- **Блок 15 — кандидат исправления (реализован, живьём не проверен): `active=false` штатным admin edit.**
+  По исходникам v28.4.0 (`routers/common/auth.go:69`, `CheckSignedInUser`):
+  `LoginIsProhibited = !doer.IsActive || doer.ProhibitLogin` — применяется в web (`routers/web/web.go:189`)
+  и API (`routers/api/v1/api.go:953`). `PATCH /admin/users/{u}` принимает `active` (`EditUserOption.Active`,
+  точное имя поля — `active`, `is_active` в API нет), ответ `User.active`. **Важное ограничение:** оба флага
+  стоят в одном выражении через `||` — по исходникам `active=false` ведёт себя **не иначе**, чем уже
+  опровергнутый живьём `prohibit_login`; код не объясняет наблюдение блока 14 (вероятные причины не
+  проверены: маршрутные middleware не применяются к этим запросам, кэш пользователя, различие сборки).
+  Поэтому клиент ставит оба флага, но **сообщает `cookie: "unverified (live check pending)"`** —
+  ложного «cookie заблокирована» больше нет. Полным отзывом C2 это не считается, пока один живой
+  эксперимент не покажет, что старая cookie после revoke получает отказ (а не страницу с содержимым).
   Не путать с SSH-транспортом: SSH-сервер Gitea выключен (`DISABLE_SSH`), ключ кандидата отзывается
   как запись API (список ключей пуст), живого входа по SSH нет по построению.
 - **Cookie-сессия физически не удаляется** из session store (провайдер `file`) — записи остаются, пока
@@ -411,10 +422,15 @@ repo `assignments/<assignment_id>`. Но имя — **не доказатель�
   вне этого контракта.
 - Personal access tokens и SSH-ключи **удаляются реально** (списки после удаления перепроверяются
   пустыми). Пароль кандидата не меняется.
-- Порядок и fail-closed: сначала `prohibit_login` (подтверждается повторным GET), затем PAT, затем ключи.
-  Если после блокировки любой шаг не удался — `PartialRevokeError`: в stdout печатается фактически
-  достигнутое (`blocked`, счётчики), в stderr — ошибка, rc 1. **Полный успех не сообщается**, пока все
-  шаги не подтверждены. Повторный `revoke` безопасен.
+- **Порядок и fail-closed:** `phase=revoking` (необратимый маркер начала отзыва — **до** первой мутации)
+  → `PATCH {prohibit_login: true, active: false}` → read-back `GET`: оба флага строгими bool, иначе
+  `PartialRevokeError` без удаления PAT/ключей → PAT → SSH-ключи → подтверждение пустых списков →
+  только теперь `phase=revoked`. При любом незавершённом шаге — `PartialRevokeError`: в stdout
+  печатается фактически достигнутое (`blocked`, `active`, счётчики), в stderr — ошибка, rc 1; поле
+  `cookie` в частичном результате отсутствует. **Полный успех не сообщается**, пока все серверные шаги
+  не подтверждены. Повторный `revoke` безопасен и завершает начатый отзыв. `create-assignment` для
+  `revoking`/`revoked` — `409` без запросов на мутацию, в том числе после ручного снятия обеих
+  блокировок администратором.
 - Клиент не ретраит запросы сам.
 
 ## Границы TLS и секретов
@@ -448,7 +464,9 @@ repo `assignments/<assignment_id>`. Но имя — **не доказатель�
 
 - Basic auth на сервере должен быть включён (`ENABLE_BASIC_AUTHENTICATION`, по умолчанию `true`).
   Если он выключен, `revoke` сообщает partial.
-- Совпадение fake с реальным Gitea проверено только по исходникам; живой приёмки не было.
+- Совпадение fake с реальным Gitea проверено только по исходникам; живая приёмка (блок 14) подтвердила
+  create/clone/push/PAT/ключи, но **опровергла** отзыв cookie через `prohibit_login`; `active=false`
+  (блок 15) — кандидат, живьём не проверен.
 - Compose, provisioning и облако в блоке 2 не затрагивались; блок 3 (установка/backup/restore/`gitea-*`) —
   выше, «Блок 3».
 

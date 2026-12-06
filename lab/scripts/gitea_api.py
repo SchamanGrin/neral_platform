@@ -40,6 +40,10 @@ PAGE_SIZE = 50
 MAX_PAGES = 400
 USERNAME_MAX = 40
 TEMPLATE_COMMIT_MESSAGE = "lab: assignment template"
+# Отзыв ранее выданной web cookie-сессии клиентом не доказан: живая проверка #12 блок 14 показала, что
+# cookie переживает prohibit_login. Пока живой эксперимент не подтвердит эффект active=false, полный
+# отзыв web-сессии не заявляется — это единственное честное значение поля `cookie` в результате revoke.
+COOKIE_UNVERIFIED = "unverified (live check pending)"
 
 
 class GiteaError(Exception):
@@ -347,7 +351,8 @@ class GiteaClient:
             self._save_state(state, state_dir)
         elif state["user_id"] != uid:
             raise OwnershipError("gitea user %s id mismatch: state has another account" % username)
-        return {"created": created, "prohibit_login": bool(doc.get("prohibit_login"))}
+        return {"created": created, "prohibit_login": bool(doc.get("prohibit_login")),
+                "active": doc.get("active") if isinstance(doc.get("active"), bool) else None}
 
     def _ensure_repo(self, assignment_id, state, state_dir=None):
         path = self._repo_path(assignment_id)
@@ -428,7 +433,7 @@ class GiteaClient:
             raise OwnershipError("assignment state does not match gitea user %s" % username)
         if user.get("is_admin"):
             raise GiteaError("gitea user %s became a site admin; refusing" % username, code=409)
-        if user.get("prohibit_login"):
+        if user.get("prohibit_login") or user.get("active") is False:
             raise GiteaError("assignment %s is revoked; create is not allowed" % assignment_id, code=409)
         repo = self._check_owned_repo(assignment_id, state)
         path = self._repo_path(assignment_id) + "/collaborators/" + urllib.parse.quote(username, safe="")
@@ -487,8 +492,10 @@ class GiteaClient:
             # Локальный шаблон изменён: уже запланированное намерение не переписываем.
             raise GiteaError("template changed since the assignment was planned; create is not repeated "
                              "with another template", code=409)
-        if state.get("phase") == "revoked":
-            # Отзыв необратим этим клиентом: даже при ручном снятии prohibit_login доступ не восстанавливаем.
+        if state.get("phase") in ("revoking", "revoked"):
+            # Отзыв необратим этим клиентом: даже при ручном снятии prohibit_login/active доступ не
+            # восстанавливаем. `revoking` — начатый, но не завершённый отзыв (частичный отказ):
+            # права и логин не восстанавливаем, завершает его повторный revoke.
             raise GiteaError("assignment %s is revoked; create is not allowed" % assignment_id, code=409)
         if state.get("phase") == "ready":
             self._verify_ready(assignment_id, state)
@@ -519,8 +526,9 @@ class GiteaClient:
                                  "if its creation response was lost, resolve it manually" % assignment_id)
         self._ensure_org()
         user = self._ensure_user(username, state, state_dir)
-        if user["prohibit_login"]:
-            state["phase"] = "revoked"
+        if user["prohibit_login"] or user["active"] is False:
+            # Запрещён/деактивирован извне: доступ не восстанавливаем, отзыв считаем начатым.
+            state["phase"] = "revoking"
             self._save_state(state, state_dir)
             raise GiteaError("assignment %s is revoked; create is not allowed" % assignment_id, code=409)
         self._ensure_repo(assignment_id, state, state_dir)
@@ -542,9 +550,29 @@ class GiteaClient:
 
     # ---- отзыв ----
 
+    # Отзыв web-сессии: оба флага стоят в одном выражении запрета входа Gitea v28.4.0
+    # (routers/common/auth.go CheckSignedInUser: LoginIsProhibited = !IsActive || ProhibitLogin).
+    # Имена полей — `active` (modules/structs/admin_user.go EditUserOption.Active,
+    # modules/structs/user.go User.IsActive json:"active") и `prohibit_login`; `is_active` нет.
+
+    def _deactivate_user(self, username):
+        """Штатный admin edit: prohibit_login=true и active=false одним PATCH, затем read-back.
+        Возвращает True, только если повторный GET подтвердил ОБА флага строгими bool.
+        False — сервер не подтвердил дезактивацию (schema/чужое поле): полное завершение невозможно."""
+        self._request("PATCH", "/api/v1/admin/users/" + urllib.parse.quote(username, safe=""),
+                      payload={"prohibit_login": True, "active": False})
+        doc = self._get_user(username)
+        if not isinstance(doc, dict) or doc.get("is_admin"):
+            return False
+        return doc.get("prohibit_login") is True and doc.get("active") is False
+
     def revoke(self, assignment_id, state_dir=None):
-        """Fail-closed: сверка владения → prohibit_login → удаление PAT (Basic admin) → SSH-ключи.
-        Чужой аккаунт без записи владения не блокируется. Повтор безопасен."""
+        """Fail-closed: сверка владения → phase=revoking (до PATCH) → prohibit_login+active=false
+        с read-back → удаление PAT (Basic admin) и SSH-ключей с подтверждением пустых списков →
+        phase=revoked. Чужой аккаунт без записи владения не блокируется. Повтор безопасен и
+        завершает начатый отзыв. Отзыв ранее выданной web cookie-сессии этим клиентом НЕ доказан
+        (живая проверка #12 блок 14 опровергла запрет только по prohibit_login): результат
+        сообщает cookie=unverified, полный отзыв C2 не заявляется."""
         _validate_assignment(assignment_id)
         username = candidate_username(assignment_id)
         state = self._load_state(assignment_id, state_dir)
@@ -552,21 +580,23 @@ class GiteaClient:
             raise OwnershipError("no assignment state for %s: refusing to revoke an unowned account" % assignment_id)
         if state.get("user") != username or state.get("user_id") is None:
             raise OwnershipError("assignment state does not prove ownership of user %s" % username)
-        result = {"assignment": assignment_id, "user": username, "blocked": False,
+        result = {"assignment": assignment_id, "user": username, "blocked": False, "active": None,
                   "tokens_deleted": 0, "keys_deleted": 0}
         doc = self._get_user(username)
         if doc is None:
             raise GiteaError("assignment user not found: " + username)
         if doc.get("is_admin") or self._int_id(doc, "user") != state["user_id"]:
             raise OwnershipError("gitea user %s does not match assignment state" % username)
-        self._request("PATCH", "/api/v1/admin/users/" + urllib.parse.quote(username, safe=""),
-                      payload={"prohibit_login": True})
-        doc = self._get_user(username)
-        if not isinstance(doc, dict) or doc.get("prohibit_login") is not True or doc.get("is_admin"):
-            raise GiteaError("gitea did not confirm prohibit_login for " + username)
+        # Необратимый маркер начала отзыва — ДО первой мутации: после него create/повтор не
+        # восстанавливает права и логин, даже если отзыв остался частичным.
+        if state.get("phase") != "revoking":
+            state["phase"] = "revoking"
+            self._save_state(state, state_dir)
+        if not self._deactivate_user(username):
+            raise PartialRevokeError("assignment %s: gitea did not confirm deactivate (prohibit_login=true, "
+                                     "active=false) for %s" % (assignment_id, username), result)
         result["blocked"] = True
-        state["phase"] = "revoked"
-        self._save_state(state, state_dir)
+        result["active"] = False
         user_path = "/api/v1/users/" + urllib.parse.quote(username, safe="")
         try:
             if self._basic is None:
@@ -585,7 +615,11 @@ class GiteaClient:
         except GiteaError as exc:
             raise PartialRevokeError("assignment %s is blocked, but revoke is incomplete: %s"
                                      % (assignment_id, exc), result) from None
-        result["cookie"] = "blocked_by_prohibit_login (session record is not deleted)"
+        # Все серверные шаги подтверждены read-back — только теперь отзыв завершён.
+        # Это НЕ доказательство отзыва web cookie: см. cookie ниже.
+        state["phase"] = "revoked"
+        self._save_state(state, state_dir)
+        result["cookie"] = COOKIE_UNVERIFIED
         return result
 
     def assignment_status(self, assignment_id, state_dir=None):
@@ -605,6 +639,8 @@ class GiteaClient:
         status["user_exists"] = True
         status["is_admin"] = bool(doc.get("is_admin"))
         status["blocked"] = bool(doc.get("prohibit_login"))
+        # `active` — строгий bool из read-back; всё остальное — неизвестно (None), не True.
+        status["active"] = doc.get("active") if isinstance(doc.get("active"), bool) else None
         status["owned"] = status["owned"] and self._int_id(doc, "user") == state["user_id"]
         status["repo"] = self.repo_status(assignment_id)
         path = self._repo_path(assignment_id) + "/collaborators/" + urllib.parse.quote(username, safe="")
