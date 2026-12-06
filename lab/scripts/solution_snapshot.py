@@ -4,12 +4,15 @@
 Команда формирования закрытого каталога из поддерживаемых путей решения (`airflow/dags/`, `dbt/`,
 `bi/`) для последующей доставки на ВМ задания. Mirror — недоверенный источник: код, hooks,
 фильтры, submodules и checkout дерева не исполняются. Чтение только объектов Git (`ls-tree`
-+ `cat-file --batch`), поэтому кандидатский `.gitattributes`/конфиг не влияет на байты снимка.
-Сеть, Gitea и credentials — вне этой команды (блок интеграции деплоя).
++ `cat-file --batch`), поэтому кандидатский `.gitattributes`/фильтры не влияют на байты снимка,
+а repo-local config mirror не получает внешних эффектов: неявная загрузка отсутствующих объектов
+(promisor/partial clone) и любой транспорт запрещены окружением git. Сеть, Gitea и credentials —
+вне этой команды (блок интеграции деплоя).
 
-Снимок: каталог `<output-parent>/<assignment_id>/<sha>/`, каталоги 0700, файлы 0600,
+Снимок: каталог `<output-parent>/<assignment_id>/<sha>/`, каталоги ровно 0700, файлы 0600,
 `manifest.json` с commit и относительными путями/размерами/sha256. Публикация — атомарное
-переименование staging-каталога после полной проверки; ошибка не оставляет готовый снимок.
+переименование staging-каталога после сверки с объектами commit; повтором того же SHA принимается
+только снимок, совпавший с этими объектами. Ошибка не оставляет готовый снимок.
 """
 
 import argparse
@@ -17,11 +20,13 @@ import hashlib
 import json
 import os
 import re
+import select
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 ASSIGNMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -37,11 +42,19 @@ MAX_FILES = 2000
 MAX_FILE_BYTES = 1 * 1024 * 1024
 MAX_TOTAL_BYTES = 20 * 1024 * 1024
 MAX_TREE_LIST_BYTES = 4 * 1024 * 1024
+PRIVATE_MODE = 0o700
+FILE_MODE = 0o600
 GIT_TIMEOUT = 120
+READ_CHUNK = 64 * 1024
+MAX_HEADER_BYTES = 256
 
 
 class SnapshotError(Exception):
     """Отказ подготовки; текст безопасен для печати (без содержимого файлов и адресов)."""
+
+
+class _PipeTimeout(Exception):
+    """Истёк общий deadline работы с pipe дочернего git."""
 
 
 class Limits:
@@ -55,7 +68,13 @@ class Limits:
 
 
 def _git_env(tmp_home):
-    """Окружение git без пользовательского/системного конфига и без GIT_DIR/фильтров извне."""
+    """Окружение git без пользовательского/системного конфига и без внешних эффектов.
+
+    Repo-local config этим не отключается (git читает его всегда), поэтому его внешние действия
+    исключаются отдельно: `GIT_NO_LAZY_FETCH` запрещает неявную загрузку отсутствующих объектов
+    из promisor-remote (partial clone/lazy fetch), `GIT_ALLOW_PROTOCOL` без значений запрещает
+    любой транспорт, если он всё же будет затребован. Недостающий объект — отказ, не загрузка.
+    """
     return {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": tmp_home,
@@ -66,6 +85,8 @@ def _git_env(tmp_home):
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_OPTIONAL_LOCKS": "0",
         "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_ALLOW_PROTOCOL": "",
     }
 
 
@@ -77,12 +98,65 @@ def _git_cmd(repo, args):
     return [git, "--no-replace-objects", "-C", repo] + list(args)
 
 
-def _run_git(repo, args, env):
+def _remaining(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise _PipeTimeout()
+    return left
+
+
+def _read_pipe_bounded(fd, limit, deadline):
+    """Чтение pipe git с общим deadline; читается не больше limit+1 байт."""
+    chunks = []
+    total = 0
+    while total <= limit:
+        ready, _, _ = select.select([fd], [], [], _remaining(deadline))
+        if not ready:
+            raise _PipeTimeout()
+        chunk = os.read(fd, min(READ_CHUNK, limit + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
+def _drain_pipe(fd, deadline):
+    """Опустошение pipe с тем же deadline: процесс не встаёт на заполненном pipe, память не растёт."""
+    while True:
+        ready, _, _ = select.select([fd], [], [], _remaining(deadline))
+        if not ready:
+            raise _PipeTimeout()
+        if not os.read(fd, READ_CHUNK):
+            return
+
+
+def _wait_git(proc, deadline):
+    try:
+        return proc.wait(timeout=_remaining(deadline))
+    except subprocess.TimeoutExpired:
+        raise _PipeTimeout()
+
+
+def _terminate_git(proc):
+    """Гарантированное завершение и сбор дочернего процесса, в том числе после ошибки."""
+    if proc.poll() is None:
+        proc.kill()
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    proc.wait()
+
+
+def _run_git(repo, args, env, timeout):
     try:
         proc = subprocess.run(_git_cmd(repo, args), stdin=subprocess.DEVNULL,
-                              capture_output=True, timeout=GIT_TIMEOUT, env=env)
+                              capture_output=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
-        raise SnapshotError("git %s не завершился за %s с" % (args[0], GIT_TIMEOUT))
+        raise SnapshotError("git %s не завершился за %g с" % (args[0], timeout))
     except OSError as exc:
         raise SnapshotError("git %s не запустился: %s" % (args[0], exc.strerror))
     if proc.returncode != 0:
@@ -90,29 +164,28 @@ def _run_git(repo, args, env):
     return proc.stdout
 
 
-def _run_git_bounded(repo, args, env, limit):
-    """stdout git с жёстким пределом: большое дерево не читается целиком."""
+def _run_git_bounded(repo, args, env, limit, timeout):
+    """stdout git с жёстким пределом и deadline: большое дерево и зависший git не держат процесс."""
+    deadline = time.monotonic() + timeout
     try:
         proc = subprocess.Popen(_git_cmd(repo, args), stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                                bufsize=0)
     except OSError as exc:
         raise SnapshotError("git %s не запустился: %s" % (args[0], exc.strerror))
     try:
-        out = proc.stdout.read(limit + 1)
-        if len(out) > limit:
-            raise SnapshotError("дерево решения больше предела списка (%d байт)" % limit)
-        proc.stdout.close()
-        proc.stderr.read()
-        proc.stderr.close()
-        returncode = proc.wait(timeout=GIT_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-        raise SnapshotError("git %s не завершился за %s с" % (args[0], GIT_TIMEOUT))
+        try:
+            out = _read_pipe_bounded(proc.stdout.fileno(), limit, deadline)
+            if len(out) > limit:
+                raise SnapshotError("дерево решения больше предела списка (%d байт)" % limit)
+            _drain_pipe(proc.stderr.fileno(), deadline)
+            returncode = _wait_git(proc, deadline)
+        except _PipeTimeout:
+            raise SnapshotError("git %s не завершился за %g с" % (args[0], timeout))
+        except OSError as exc:
+            raise SnapshotError("git %s прервался: %s" % (args[0], exc.__class__.__name__))
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+        _terminate_git(proc)
     if returncode != 0:
         raise SnapshotError("git %s завершился с кодом %d" % (args[0], returncode))
     return out
@@ -139,17 +212,22 @@ def _is_within(path, parent):
 
 
 def _private_dir(path):
-    """Существующий/созданный каталог 0700 нашего uid, не symlink; чужие права — отказ."""
+    """Существующий/созданный каталог ровно 0700 нашего uid, не symlink; иначе — отказ.
+
+    Существующий каталог с другими правами не переводится в 0700 молча: структуру создаёт
+    lab-ctl, и несовпадение прав означает чужую/испорченную структуру.
+    """
     if os.path.lexists(path):
         info = os.lstat(path)
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             raise SnapshotError("ожидался каталог, найден другой объект: %s" % path)
         if info.st_uid != os.geteuid():
             raise SnapshotError("каталог принадлежит другому пользователю: %s" % path)
-        if stat.S_IMODE(info.st_mode) & 0o022:
-            raise SnapshotError("каталог доступен на запись группе/другим: %s" % path)
+        if stat.S_IMODE(info.st_mode) != PRIVATE_MODE:
+            raise SnapshotError("каталог должен иметь права %04o, найдено %04o: %s"
+                                % (PRIVATE_MODE, stat.S_IMODE(info.st_mode), path))
         return
-    os.mkdir(path, 0o700)
+    os.mkdir(path, PRIVATE_MODE)
 
 
 def _resolve_output_parent(output_parent, repo_real):
@@ -160,11 +238,12 @@ def _resolve_output_parent(output_parent, repo_real):
         raise SnapshotError("output-parent — symlink, не принимается: %s" % output_parent)
     if _is_within(parent, repo_real):
         raise SnapshotError("output-parent внутри репозитория: %s" % parent)
-    info = os.stat(parent)
+    info = os.lstat(parent)
     if info.st_uid != os.geteuid():
         raise SnapshotError("output-parent принадлежит другому пользователю: %s" % parent)
-    if stat.S_IMODE(info.st_mode) & 0o022:
-        raise SnapshotError("output-parent доступен на запись группе/другим: %s" % parent)
+    if stat.S_IMODE(info.st_mode) != PRIVATE_MODE:
+        raise SnapshotError("output-parent должен иметь права %04o, найдено %04o: %s"
+                            % (PRIVATE_MODE, stat.S_IMODE(info.st_mode), parent))
     return parent
 
 
@@ -180,18 +259,18 @@ def _validate_args(repo, assignment_id, sha, output_parent):
     return repo_real, parent
 
 
-def _commit_object_id(repo, sha, env):
+def _commit_object_id(repo, sha, env, timeout):
     """Один объект — commit; ветка/тег/дерево/блоб отказом."""
-    kind = _run_git(repo, ["cat-file", "-t", sha], env).decode("ascii", "replace").strip()
+    kind = _run_git(repo, ["cat-file", "-t", sha], env, timeout).decode("ascii", "replace").strip()
     if kind != "commit":
         raise SnapshotError("объект %s не является commit (тип: %s)" % (sha, kind or "нет"))
     return sha
 
 
-def _list_entries(repo, sha, env, limits):
+def _list_entries(repo, sha, env, limits, timeout):
     """Записи дерева решений: только blob 100644/100755; symlink и gitlink — отказ."""
     raw = _run_git_bounded(repo, ["ls-tree", "-r", "-z", sha, "--"] + list(SOLUTION_PATHS),
-                           env, MAX_TREE_LIST_BYTES)
+                           env, MAX_TREE_LIST_BYTES, timeout)
     entries = []
     seen = {}
     for record in raw.split(b"\0"):
@@ -230,48 +309,91 @@ def _list_entries(repo, sha, env, limits):
 
 
 class _BlobReader:
-    """Потоковое чтение блобов из одного процесса `git cat-file --batch` (без checkout)."""
+    """Потоковое чтение блобов из одного процесса `git cat-file --batch` (без checkout).
 
-    def __init__(self, repo, env):
-        self._proc = subprocess.Popen(
-            _git_cmd(repo, ["cat-file", "--batch"]), stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+    Запись запроса и чтение ответа идут через select с общим deadline: зависший git или
+    отсутствующий объект не держат доверенный процесс. stderr не читается, поэтому pipe для него
+    не создаётся (нет скрытого deadlock). POSIX/Linux — среда Trusted-хоста.
+    """
+
+    def __init__(self, repo, env, timeout):
+        try:
+            self._proc = subprocess.Popen(
+                _git_cmd(repo, ["cat-file", "--batch"]), stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, bufsize=0)
+        except OSError as exc:
+            raise SnapshotError("git cat-file не запустился: %s" % exc.strerror)
+        self._timeout = timeout
+        self._deadline = time.monotonic() + timeout
+        self._stdin = self._proc.stdin.fileno()
+        self._stdout = self._proc.stdout.fileno()
+        self._buffer = b""
+        self._eof = False
         self._closed = False
 
     def read(self, oid, max_bytes):
         try:
-            self._proc.stdin.write(oid.encode("ascii") + b"\n")
-            self._proc.stdin.flush()
-            header = self._proc.stdout.readline()
-        except (BrokenPipeError, OSError) as exc:
+            self._send(oid.encode("ascii") + b"\n")
+            header = self._read_line()
+            if header is None:
+                raise SnapshotError("объект отсутствует или не читается: отказ")
+            parts = header.rstrip(b"\n").split(b" ")
+            if len(parts) != 3:
+                raise SnapshotError("объект отсутствует или не читается: отказ")
+            kind, size_raw = parts[1], parts[2]
+            if kind != b"blob":
+                raise SnapshotError("объект дерева не blob: %s" % kind.decode("ascii", "replace"))
+            try:
+                size = int(size_raw)
+            except ValueError:
+                raise SnapshotError("непредвиденный размер объекта в git cat-file")
+            if size < 0 or size > max_bytes:
+                raise SnapshotError("файл больше предела (%d байт)" % max_bytes)
+            data = self._read_exact(size)
+            if self._read_exact(1) != b"\n":
+                raise SnapshotError("повреждён поток git cat-file")
+            return data
+        except _PipeTimeout:
+            raise SnapshotError("git cat-file не завершился за %g с" % self._timeout)
+        except OSError as exc:
             raise SnapshotError("git cat-file прервался: %s" % exc.__class__.__name__)
-        parts = header.rstrip(b"\n").split(b" ")
-        if len(parts) != 3:
-            raise SnapshotError("объект отсутствует или не читается: отказ")
-        kind, size_raw = parts[1], parts[2]
-        if kind != b"blob":
-            raise SnapshotError("объект дерева не blob: %s" % kind.decode("ascii", "replace"))
-        try:
-            size = int(size_raw)
-        except ValueError:
-            raise SnapshotError("непредвиденный размер объекта в git cat-file")
-        if size < 0 or size > max_bytes:
-            raise SnapshotError("файл больше предела (%d байт)" % max_bytes)
-        data = self._read_exact(size)
-        if self._proc.stdout.read(1) != b"\n":
-            raise SnapshotError("повреждён поток git cat-file")
-        return data
+
+    def _send(self, payload):
+        view = memoryview(payload)
+        while view:
+            _, ready, _ = select.select([], [self._stdin], [], _remaining(self._deadline))
+            if not ready:
+                raise _PipeTimeout()
+            view = view[os.write(self._stdin, view):]
+
+    def _read_line(self):
+        while b"\n" not in self._buffer:
+            if len(self._buffer) > MAX_HEADER_BYTES:
+                raise SnapshotError("непредвиденный ответ git cat-file")
+            if not self._fill():
+                return None
+        line, self._buffer = self._buffer.split(b"\n", 1)
+        return line + b"\n"
 
     def _read_exact(self, size):
-        chunks = []
-        remaining = size
-        while remaining > 0:
-            chunk = self._proc.stdout.read(remaining)
-            if not chunk:
+        while len(self._buffer) < size:
+            if not self._fill():
                 raise SnapshotError("git cat-file вернул меньше данных, чем размер объекта")
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        return b"".join(chunks)
+        data, self._buffer = self._buffer[:size], self._buffer[size:]
+        return data
+
+    def _fill(self):
+        if self._eof:
+            return False
+        ready, _, _ = select.select([self._stdout], [], [], _remaining(self._deadline))
+        if not ready:
+            raise _PipeTimeout()
+        chunk = os.read(self._stdout, READ_CHUNK)
+        if not chunk:
+            self._eof = True
+            return False
+        self._buffer += chunk
+        return True
 
     def close(self):
         if self._closed:
@@ -281,13 +403,7 @@ class _BlobReader:
             self._proc.stdin.close()
         except OSError:
             pass
-        try:
-            self._proc.wait(timeout=GIT_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            self._proc.kill()
-            self._proc.wait()
-        if self._proc.stdout is not None:
-            self._proc.stdout.close()
+        _terminate_git(self._proc)
 
     def __enter__(self):
         return self
@@ -298,7 +414,7 @@ class _BlobReader:
 
 def _write_private(path, data):
     """Запись нового обычного файла 0600 без следования symlink и без перезаписи."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, FILE_MODE)
     try:
         view = memoryview(data)
         while view:
@@ -306,8 +422,9 @@ def _write_private(path, data):
             view = view[written:]
     finally:
         os.close(fd)
-    if stat.S_IMODE(os.lstat(path).st_mode) != 0o600:
-        raise SnapshotError("не удалось выставить права 0600: %s" % os.path.basename(path))
+    if stat.S_IMODE(os.lstat(path).st_mode) != FILE_MODE:
+        raise SnapshotError("не удалось выставить права %04o: %s"
+                            % (FILE_MODE, os.path.basename(path)))
 
 
 def _staging_dir(staging, directory):
@@ -316,7 +433,7 @@ def _staging_dir(staging, directory):
     for part in directory.split("/"):
         current = os.path.join(current, part)
         if not os.path.lexists(current):
-            os.mkdir(current, 0o700)
+            os.mkdir(current, PRIVATE_MODE)
             continue
         info = os.lstat(current)
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
@@ -324,22 +441,28 @@ def _staging_dir(staging, directory):
     return current
 
 
-def _build_staging(repo, staging, entries, limits, env):
-    """Материализация блобов в staging; возвращает файлы манифеста и итоговые размеры."""
-    files = []
+def _git_contents(repo, entries, limits, env, timeout):
+    """Содержимое снимка по объектам commit: независимо от manifest и файлов на диске."""
+    contents = []
     total = 0
-    with _BlobReader(repo, env) as blobs:
+    with _BlobReader(repo, env, timeout) as blobs:
         for path, oid in entries:
-            _staging_dir(staging, os.path.dirname(path))
             data = blobs.read(oid, limits.max_file_bytes)
             total += len(data)
             if total > limits.max_total_bytes:
                 raise SnapshotError("суммарный размер решения больше предела (%d байт)"
                                     % limits.max_total_bytes)
-            _write_private(os.path.join(staging, path), data)
-            files.append({"path": path, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
-    files.sort(key=lambda item: item["path"])
-    return files, total
+            contents.append((path, data))
+    files = [{"path": path, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+             for path, data in contents]
+    return contents, files, total
+
+
+def _write_staging(staging, contents):
+    """Материализация содержимого решения в staging; пути уже проверены по дереву."""
+    for path, data in contents:
+        _staging_dir(staging, os.path.dirname(path))
+        _write_private(os.path.join(staging, path), data)
 
 
 def _scan_snapshot(root):
@@ -349,7 +472,7 @@ def _scan_snapshot(root):
         info = os.lstat(dirpath)
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             raise SnapshotError("каталог снимка подменён: %s" % dirpath)
-        if stat.S_IMODE(info.st_mode) != 0o700:
+        if stat.S_IMODE(info.st_mode) != PRIVATE_MODE:
             raise SnapshotError("каталог снимка с неверными правами: %s" % dirpath)
         for name in dirnames:
             if os.path.islink(os.path.join(dirpath, name)):
@@ -359,7 +482,7 @@ def _scan_snapshot(root):
             file_info = os.lstat(full)
             if stat.S_ISLNK(file_info.st_mode) or not stat.S_ISREG(file_info.st_mode):
                 raise SnapshotError("не обычный файл в снимке: %s" % name)
-            if stat.S_IMODE(file_info.st_mode) != 0o600:
+            if stat.S_IMODE(file_info.st_mode) != FILE_MODE:
                 raise SnapshotError("файл снимка с неверными правами: %s" % name)
             rel = os.path.relpath(full, root).replace(os.sep, "/")
             digest = hashlib.sha256()
@@ -405,39 +528,45 @@ def _load_manifest(snapshot):
     return doc
 
 
-def _verify_existing(snapshot, assignment_id, sha, limits):
-    """Существующий снимок принимается только при полном совпадении содержимого и прав."""
+def _verify_existing(snapshot, assignment_id, sha, files, total):
+    """Снимок принимается, только если manifest и файлы совпадают с объектами этого commit.
+
+    Независимая сверка идёт с блобами текущего commit (`files`/`total`), а не с самосогласованным
+    manifest: иначе согласованная подмена файла вместе с его записью в manifest выдала бы чужой
+    код за снимок старого SHA.
+    """
     info = os.lstat(snapshot)
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         raise SnapshotError("destination существует и не является каталогом снимка: %s" % snapshot)
     doc = _load_manifest(snapshot)
     if doc.get("assignment_id") != assignment_id or doc.get("commit") != sha:
         raise SnapshotError("destination занят снимком другого задания/SHA: %s" % snapshot)
-    expected = {}
-    total = 0
+    manifest = {}
     for item in doc["files"]:
         if not isinstance(item, dict):
             raise SnapshotError("manifest.json существующего снимка повреждён")
         path = _check_relative_path(item.get("path"))
         size = item.get("size")
         digest = item.get("sha256")
-        if not isinstance(size, int) or not isinstance(digest, str) or \
+        if not isinstance(size, int) or isinstance(size, bool) or not isinstance(digest, str) or \
                 not re.match(r"^[0-9a-f]{64}$", digest):
             raise SnapshotError("manifest.json существующего снимка повреждён")
-        expected[path] = (size, digest)
-        total += size
-    if len(expected) > limits.max_files or total > limits.max_total_bytes:
-        raise SnapshotError("существующий снимок превосходит текущие лимиты")
+        if path in manifest:
+            raise SnapshotError("manifest.json существующего снимка повреждён")
+        manifest[path] = (size, digest)
+    expected = {item["path"]: (item["size"], item["sha256"]) for item in files}
+    if manifest != expected:
+        raise SnapshotError("manifest.json существующего снимка не совпадает с объектами commit")
+    if doc.get("total_files") != len(files) or doc.get("total_bytes") != total:
+        raise SnapshotError("manifest.json существующего снимка несогласован")
     actual = _scan_snapshot(snapshot)
     actual.pop(MANIFEST_NAME, None)
     if actual != expected:
         raise SnapshotError("существующий снимок повреждён или подменён: не готов, не перезаписываю")
-    if doc.get("total_files") != len(expected) or doc.get("total_bytes") != total:
-        raise SnapshotError("manifest.json существующего снимка несогласован")
     return doc
 
 
-def create_snapshot(repo, assignment_id, sha, output_parent, limits=None):
+def create_snapshot(repo, assignment_id, sha, output_parent, limits=None, git_timeout=GIT_TIMEOUT):
     """Подготовить снимок; повтор того же задания/SHA безопасен, повреждённое не выдаётся готовым."""
     limits = limits or Limits()
     repo_real, parent = _validate_args(repo, assignment_id, sha, output_parent)
@@ -445,17 +574,18 @@ def create_snapshot(repo, assignment_id, sha, output_parent, limits=None):
     staging = None
     try:
         env = _git_env(tmp_home)
-        _commit_object_id(repo_real, sha, env)
-        entries = _list_entries(repo_real, sha, env, limits)
+        _commit_object_id(repo_real, sha, env, git_timeout)
+        entries = _list_entries(repo_real, sha, env, limits, git_timeout)
+        contents, files, total = _git_contents(repo_real, entries, limits, env, git_timeout)
         assignment_dir = os.path.join(parent, assignment_id)
         _private_dir(assignment_dir)
         snapshot = os.path.join(assignment_dir, sha)
         if os.path.lexists(snapshot):
-            doc = _verify_existing(snapshot, assignment_id, sha, limits)
+            doc = _verify_existing(snapshot, assignment_id, sha, files, total)
             return {"destination": snapshot, "manifest": doc, "reused": True}
         staging = tempfile.mkdtemp(dir=assignment_dir, prefix=STAGING_PREFIX)
-        os.chmod(staging, 0o700)
-        files, total = _build_staging(repo_real, staging, entries, limits, env)
+        os.chmod(staging, PRIVATE_MODE)
+        _write_staging(staging, contents)
         scanned = _scan_snapshot(staging)
         expected = {item["path"]: (item["size"], item["sha256"]) for item in files}
         if scanned != expected:
@@ -468,8 +598,8 @@ def create_snapshot(repo, assignment_id, sha, output_parent, limits=None):
         except OSError as exc:
             if not os.path.lexists(snapshot):
                 raise SnapshotError("не удалось опубликовать снимок: %s" % (exc.strerror or "ошибка"))
-            # Параллельная подготовка того же SHA: принимаем только полностью совпавший снимок.
-            doc = _verify_existing(snapshot, assignment_id, sha, limits)
+            # Параллельная подготовка того же SHA: принимаем только снимок, совпавший с commit.
+            doc = _verify_existing(snapshot, assignment_id, sha, files, total)
             return {"destination": snapshot, "manifest": doc, "reused": True}
         staging = None
         return {"destination": snapshot, "manifest": doc, "reused": False}

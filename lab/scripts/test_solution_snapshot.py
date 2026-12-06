@@ -15,8 +15,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 import solution_snapshot  # noqa: E402
@@ -48,6 +50,60 @@ def git(root, *args, input=None):
 
 def git_text(root, *args, input=None):
     return git(root, *args, input=input).decode("ascii").strip()
+
+
+FAKE_GIT = '''#!/usr/bin/env python3
+"""Инертный fake git: проверяет deadline чтения pipe, к реальному mirror не обращается."""
+import os
+import sys
+import time
+
+MODE = {mode!r}
+BLOB = b"a" * 40
+args = sys.argv[1:]
+
+
+def out(data):
+    os.write(1, data)
+
+
+if "cat-file" in args and "-t" in args:
+    out(b"commit\\n")
+elif "ls-tree" in args:
+    if MODE == "hang-before-stdout":
+        time.sleep(30)
+    elif MODE == "flood-stderr-and-hang":
+        for _ in range(8):
+            os.write(2, b"e" * 65536)
+        time.sleep(30)
+    else:
+        out(b"100644 blob " + BLOB + b"\\tdbt/m.sql\\x00")
+elif "cat-file" in args:
+    sys.stdin.readline()
+    out(BLOB + b" blob 100\\n" + b"x" * 10)
+    if MODE == "hang-mid-blob":
+        time.sleep(30)
+    out(b"x" * 90 + b"\\n")
+else:
+    sys.exit(4)
+'''
+
+
+def rewrite_manifest(manifest_path, dropped=()):
+    """Пересчёт manifest по фактическим файлам: воспроизводит согласованную подмену снимка."""
+    doc = json.loads(Path(manifest_path).read_text())
+    files = []
+    for item in doc["files"]:
+        if item["path"] in dropped:
+            continue
+        data = (Path(manifest_path).parent / item["path"]).read_bytes()
+        files.append({"path": item["path"], "size": len(data),
+                      "sha256": hashlib.sha256(data).hexdigest()})
+    doc["files"] = files
+    doc["total_files"] = len(files)
+    doc["total_bytes"] = sum(item["size"] for item in files)
+    Path(manifest_path).write_bytes(
+        (json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"))
 
 
 class Repo:
@@ -94,9 +150,10 @@ class SnapshotTestCase(unittest.TestCase):
         self.parent.mkdir(mode=0o700)
         self.repo = Repo(self.tmp / "mirror")
 
-    def snapshot(self, sha, assignment=ASSIGNMENT, repo=None, limits=None):
+    def snapshot(self, sha, assignment=ASSIGNMENT, repo=None, limits=None, git_timeout=None):
+        kwargs = {} if git_timeout is None else {"git_timeout": git_timeout}
         return solution_snapshot.create_snapshot(str(repo or self.repo.path), assignment, sha,
-                                                 str(self.parent), limits=limits)
+                                                 str(self.parent), limits=limits, **kwargs)
 
     def assert_refused(self, sha, pattern=None, assignment=ASSIGNMENT, repo=None, limits=None):
         with self.assertRaises(solution_snapshot.SnapshotError) as caught:
@@ -107,6 +164,15 @@ class SnapshotTestCase(unittest.TestCase):
         self.assertEqual(sorted(assignment_dir.glob(solution_snapshot.STAGING_PREFIX + "*")), [],
                          "отказ не должен оставлять staging")
         return caught.exception
+
+    def fake_git(self, mode):
+        """PATH с инертным fake git: проверка deadline без реального mirror."""
+        bindir = self.tmp / ("fake-bin-" + mode)
+        bindir.mkdir(mode=0o700)
+        script = bindir / "git"
+        script.write_text(FAKE_GIT.format(mode=mode))
+        script.chmod(0o700)
+        return bindir
 
     # --- содержимое и allowlist -------------------------------------------------
 
@@ -250,6 +316,48 @@ class SnapshotTestCase(unittest.TestCase):
                     self.snapshot(sha)
                 self.assertTrue(dest.exists(), "повреждённый снимок не удаляется и не выдаётся готовым")
 
+    def test_reused_snapshot_is_verified_against_commit_not_manifest(self):
+        self.repo.write("dbt/models/m.sql", "select 1\n")
+        sha = self.repo.commit()
+        dest = Path(self.snapshot(sha)["destination"])
+        model = dest / "dbt/models/m.sql"
+        manifest_path = dest / "manifest.json"
+
+        model.write_bytes(b"select 999\n")
+        rewrite_manifest(manifest_path)
+        with self.assertRaises(solution_snapshot.SnapshotError) as caught:
+            self.snapshot(sha)
+        self.assertIn("объектами commit", str(caught.exception))
+        self.assertTrue(dest.exists(), "подменённый снимок не удаляется и не выдаётся готовым")
+
+        shutil.rmtree(dest)
+        self.snapshot(sha)
+        model.unlink()
+        rewrite_manifest(manifest_path, dropped=("dbt/models/m.sql",))
+        with self.assertRaises(solution_snapshot.SnapshotError) as caught:
+            self.snapshot(sha)
+        self.assertIn("объектами commit", str(caught.exception))
+
+    def test_lost_race_publication_accepts_only_commit_matching_snapshot(self):
+        self.repo.write("dbt/models/m.sql", "select 1\n")
+        sha = self.repo.commit()
+        dest = Path(self.snapshot(sha)["destination"])
+        real_rename = os.rename
+
+        def lost_race(src, dst, *args, **kwargs):
+            if str(dst) == str(dest):
+                raise FileExistsError(17, "File exists")
+            return real_rename(src, dst, *args, **kwargs)
+
+        with mock.patch.object(solution_snapshot.os, "rename", side_effect=lost_race):
+            result = self.snapshot(sha)
+            self.assertTrue(result["reused"])
+            self.assertEqual(result["manifest"]["commit"], sha)
+            (dest / "dbt/models/m.sql").write_bytes(b"select 999\n")
+            with self.assertRaises(solution_snapshot.SnapshotError) as caught:
+                self.snapshot(sha)
+        self.assertIn("подменён", str(caught.exception))
+
     def test_foreign_destination_is_not_overwritten(self):
         self.repo.write("dbt/models/m.sql", "select 1\n")
         sha = self.repo.commit()
@@ -297,6 +405,65 @@ class SnapshotTestCase(unittest.TestCase):
         self.assertFalse(marker.exists(), "конфиг/hooks mirror не должны исполняться")
         delivered = (Path(result["destination"]) / "dbt/models/m.sql").read_text()
         self.assertEqual(delivered, "select 1\n")
+
+    def test_missing_object_is_not_lazy_fetched_from_repo_config(self):
+        """Promisor-remote в repo-local config не получает неявной загрузки отсутствующего объекта."""
+        self.repo.write("dbt/models/m.sql", "select 1\n")
+        sha = self.repo.commit()
+        oid = git_text(self.repo.path, "rev-parse", "HEAD:dbt/models/m.sql")
+        git(self.repo.path, "config", "uploadpack.allowFilter", "true")
+
+        # Контроль: без защиты lazy fetch из этого promisor-remote действительно читает объект
+        # (транспорт file:// локальный, сети нет).
+        control = self.tmp / "control-clone"
+        git(self.tmp, "clone", "-q", "--no-checkout", "--filter=blob:none",
+            "file://" + str(self.repo.path), str(control))
+        self.assertEqual(git_text(control, "cat-file", "-p", oid), "select 1")
+
+        mirror = self.tmp / "promisor-clone"
+        git(self.tmp, "clone", "-q", "--no-checkout", "--filter=blob:none",
+            "file://" + str(self.repo.path), str(mirror))
+        self.assert_refused(sha, "объект отсутствует", repo=mirror)
+        self.assertFalse((self.parent / ASSIGNMENT / sha).exists())
+        present = git_text(mirror, "cat-file", "--batch-check", "--batch-all-objects")
+        self.assertNotIn(oid, present, "отсутствующий объект не должен быть загружен")
+
+    # --- deadline подпроцессов git ------------------------------------------------
+
+    def test_hung_git_is_bounded_by_deadline(self):
+        self.repo.write("dbt/models/m.sql", "select 1\n")
+        sha = self.repo.commit()
+        cases = {
+            "hang-before-stdout": "ls-tree",
+            "flood-stderr-and-hang": "ls-tree",
+            "hang-mid-blob": "cat-file",
+        }
+        for mode, marker in cases.items():
+            with self.subTest(mode=mode):
+                bindir = self.fake_git(mode)
+                started = time.monotonic()
+                with mock.patch.dict(os.environ, {"PATH": str(bindir) + os.pathsep + os.environ["PATH"]}):
+                    with self.assertRaises(solution_snapshot.SnapshotError) as caught:
+                        self.snapshot(sha, git_timeout=0.3)
+                elapsed = time.monotonic() - started
+                self.assertIn("не завершился", str(caught.exception))
+                self.assertIn(marker, str(caught.exception))
+                self.assertLess(elapsed, 15, "зависший git должен быть оборван deadline")
+                self.assertFalse((self.parent / ASSIGNMENT / sha).exists())
+                self.assertEqual(list((self.parent / ASSIGNMENT).glob(".staging-*")), [])
+
+    def test_fake_git_control_reaches_publish(self):
+        """Контроль: тот же fake без зависания доводит подготовку до публикации."""
+        self.repo.write("dbt/models/m.sql", "select 1\n")
+        sha = self.repo.commit()
+        bindir = self.fake_git("ok")
+        with mock.patch.dict(os.environ, {"PATH": str(bindir) + os.pathsep + os.environ["PATH"]}):
+            result = self.snapshot(sha, git_timeout=5)
+        self.assertFalse(result["reused"])
+        self.assertEqual([item["path"] for item in result["manifest"]["files"]], ["dbt/m.sql"])
+        data = (Path(result["destination"]) / "dbt/m.sql").read_bytes()
+        self.assertEqual(data, b"x" * 100)
+        self.assertEqual(result["manifest"]["files"][0]["sha256"], hashlib.sha256(data).hexdigest())
 
     # --- лимиты ----------------------------------------------------------------
 
@@ -349,10 +516,36 @@ class SnapshotTestCase(unittest.TestCase):
         os.chmod(open_dir, 0o777)
         with self.assertRaises(solution_snapshot.SnapshotError) as caught:
             solution_snapshot.create_snapshot(str(self.repo.path), ASSIGNMENT, sha, str(open_dir))
-        self.assertIn("доступен на запись", str(caught.exception))
+        self.assertIn("права 0700", str(caught.exception))
 
         with self.assertRaises(solution_snapshot.SnapshotError):
             solution_snapshot.create_snapshot(str(self.repo.path), "bad/id", sha, str(self.parent))
+
+    def test_existing_directories_must_be_exactly_0700(self):
+        self.repo.write("dbt/models/m.sql", "select 1\n")
+        sha = self.repo.commit()
+
+        for mode in (0o755, 0o750):
+            with self.subTest(mode=oct(mode)):
+                loose = self.tmp / ("out-" + oct(mode)[2:])
+                loose.mkdir()
+                os.chmod(loose, mode)
+                with self.assertRaises(solution_snapshot.SnapshotError) as caught:
+                    solution_snapshot.create_snapshot(str(self.repo.path), ASSIGNMENT, sha,
+                                                      str(loose))
+                self.assertIn("права 0700", str(caught.exception))
+                self.assertEqual(stat.S_IMODE(loose.lstat().st_mode), mode,
+                                 "права существующего каталога не меняются молча")
+                self.assertEqual(list(loose.iterdir()), [])
+
+        assignment_dir = self.parent / ASSIGNMENT
+        assignment_dir.mkdir(mode=0o755)
+        os.chmod(assignment_dir, 0o755)
+        with self.assertRaises(solution_snapshot.SnapshotError) as caught:
+            self.snapshot(sha)
+        self.assertIn("права 0700", str(caught.exception))
+        self.assertEqual(stat.S_IMODE(assignment_dir.lstat().st_mode), 0o755)
+        self.assertEqual(list(assignment_dir.iterdir()), [])
 
     def test_cli_reports_refusal_without_publishing(self):
         self.repo.write("dbt/models/m.sql", "select 1\n")
