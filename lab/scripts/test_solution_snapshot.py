@@ -338,25 +338,110 @@ class SnapshotTestCase(unittest.TestCase):
             self.snapshot(sha)
         self.assertIn("объектами commit", str(caught.exception))
 
-    def test_lost_race_publication_accepts_only_commit_matching_snapshot(self):
+    def test_publish_never_replaces_existing_directory(self):
+        """renameat2(RENAME_NOREPLACE): существующий пустой каталог не заменяется (POSIX rename — заменял)."""
+        staging = self.parent / "staging"
+        staging.mkdir(mode=0o700)
+        (staging / "file.txt").write_text("ours\n")
+        dest = self.parent / "dest"
+        dest.mkdir(mode=0o700)
+
+        with self.assertRaises(FileExistsError):
+            solution_snapshot._publish_snapshot(str(staging), str(dest))
+        self.assertEqual(list(dest.iterdir()), [], "чужой пустой каталог не перетирается")
+        self.assertTrue((staging / "file.txt").is_file(), "staging отказом не тронут")
+
+        dest.rmdir()
+        solution_snapshot._publish_snapshot(str(staging), str(dest))
+        self.assertEqual((dest / "file.txt").read_text(), "ours\n")
+
+    def test_publish_without_renameat2_is_explicit_refusal(self):
+        staging = self.parent / "staging"
+        staging.mkdir(mode=0o700)
+        dest = self.parent / "dest"
+        with mock.patch.object(solution_snapshot, "_libc", return_value=object()):
+            with self.assertRaises(solution_snapshot.SnapshotError) as caught:
+                solution_snapshot._publish_snapshot(str(staging), str(dest))
+        self.assertIn("renameat2", str(caught.exception))
+        self.assertFalse(dest.exists(), "без атомарной публикации снимок не выдаётся")
+
+    def test_concurrent_publication_of_same_commit_is_reused(self):
+        """Destination появляется между проверкой существования и публикацией: принимается после сверки."""
         self.repo.write("dbt/models/m.sql", "select 1\n")
         sha = self.repo.commit()
-        dest = Path(self.snapshot(sha)["destination"])
-        real_rename = os.rename
+        dest = self.parent / ASSIGNMENT / sha
+        real_publish = solution_snapshot._publish_snapshot
+        published = []
 
-        def lost_race(src, dst, *args, **kwargs):
-            if str(dst) == str(dest):
-                raise FileExistsError(17, "File exists")
-            return real_rename(src, dst, *args, **kwargs)
+        def concurrent(src, dst):
+            published.append(str(dst))
+            real_publish(src, dst)
+            raise FileExistsError(17, "File exists", str(dst))
 
-        with mock.patch.object(solution_snapshot.os, "rename", side_effect=lost_race):
+        with mock.patch.object(solution_snapshot, "_publish_snapshot", side_effect=concurrent):
             result = self.snapshot(sha)
-            self.assertTrue(result["reused"])
-            self.assertEqual(result["manifest"]["commit"], sha)
-            (dest / "dbt/models/m.sql").write_bytes(b"select 999\n")
+
+        self.assertEqual(published, [str(dest)], "путь публикации должен быть вызван")
+        self.assertTrue(result["reused"])
+        self.assertEqual(result["manifest"]["commit"], sha)
+        self.assertEqual((dest / "dbt/models/m.sql").read_text(), "select 1\n")
+
+    def test_concurrent_substituted_snapshot_is_refused(self):
+        self.repo.write("dbt/models/m.sql", "select 1\n")
+        sha = self.repo.commit()
+        dest = self.parent / ASSIGNMENT / sha
+        real_publish = solution_snapshot._publish_snapshot
+        published = []
+
+        def concurrent(src, dst):
+            published.append(str(dst))
+            real_publish(src, dst)
+            (Path(dst) / "dbt/models/m.sql").write_bytes(b"select 999\n")
+            rewrite_manifest(Path(dst) / "manifest.json")
+            raise FileExistsError(17, "File exists", str(dst))
+
+        with mock.patch.object(solution_snapshot, "_publish_snapshot", side_effect=concurrent):
             with self.assertRaises(solution_snapshot.SnapshotError) as caught:
                 self.snapshot(sha)
-        self.assertIn("подменён", str(caught.exception))
+
+        self.assertEqual(published, [str(dest)], "путь публикации должен быть вызван")
+        self.assertIn("объектами commit", str(caught.exception))
+        self.assertTrue(dest.exists(), "подменённый destination не удаляется и не выдаётся готовым")
+
+    def test_concurrent_foreign_empty_directory_is_not_replaced(self):
+        self.repo.write("dbt/models/m.sql", "select 1\n")
+        sha = self.repo.commit()
+        dest = self.parent / ASSIGNMENT / sha
+        published = []
+
+        def concurrent(src, dst):
+            published.append(str(dst))
+            os.mkdir(dst, 0o700)
+            raise FileExistsError(17, "File exists", str(dst))
+
+        with mock.patch.object(solution_snapshot, "_publish_snapshot", side_effect=concurrent):
+            with self.assertRaises(solution_snapshot.SnapshotError) as caught:
+                self.snapshot(sha)
+
+        self.assertEqual(published, [str(dest)], "путь публикации должен быть вызван")
+        self.assertIn("manifest.json", str(caught.exception))
+        self.assertTrue(dest.is_dir(), "чужой каталог сохраняется")
+        self.assertEqual(list(dest.iterdir()), [], "чужой каталог не наполняется и не удаляется")
+        self.assertEqual(
+            sorted((self.parent / ASSIGNMENT).glob(solution_snapshot.STAGING_PREFIX + "*")), [],
+            "staging после отказа удалён")
+
+    def test_foreign_empty_directory_before_run_is_refused(self):
+        self.repo.write("dbt/models/m.sql", "select 1\n")
+        sha = self.repo.commit()
+        assignment_dir = self.parent / ASSIGNMENT
+        assignment_dir.mkdir(mode=0o700)
+        foreign = assignment_dir / sha
+        foreign.mkdir(mode=0o700)
+
+        self.assert_refused(sha, "manifest.json")
+        self.assertTrue(foreign.is_dir())
+        self.assertEqual(list(foreign.iterdir()), [])
 
     def test_foreign_destination_is_not_overwritten(self):
         self.repo.write("dbt/models/m.sql", "select 1\n")

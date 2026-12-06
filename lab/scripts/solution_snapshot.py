@@ -10,12 +10,16 @@
 вне этой команды (блок интеграции деплоя).
 
 Снимок: каталог `<output-parent>/<assignment_id>/<sha>/`, каталоги ровно 0700, файлы 0600,
-`manifest.json` с commit и относительными путями/размерами/sha256. Публикация — атомарное
-переименование staging-каталога после сверки с объектами commit; повтором того же SHA принимается
-только снимок, совпавший с этими объектами. Ошибка не оставляет готовый снимок.
+`manifest.json` с commit и относительными путями/размерами/sha256. Публикация — атомарный
+`renameat2(RENAME_NOREPLACE)` staging-каталога после сверки с объектами commit: существующий
+destination (в том числе чужой пустой каталог) не заменяется, а сверяется с объектами commit;
+повтором того же SHA принимается только снимок, совпавший с этими объектами. Ошибка не оставляет
+готовый снимок.
 """
 
 import argparse
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -47,6 +51,9 @@ FILE_MODE = 0o600
 GIT_TIMEOUT = 120
 READ_CHUNK = 64 * 1024
 MAX_HEADER_BYTES = 256
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
+_LIBC = None
 
 
 class SnapshotError(Exception):
@@ -535,7 +542,10 @@ def _verify_existing(snapshot, assignment_id, sha, files, total):
     manifest: иначе согласованная подмена файла вместе с его записью в manifest выдала бы чужой
     код за снимок старого SHA.
     """
-    info = os.lstat(snapshot)
+    try:
+        info = os.lstat(snapshot)
+    except OSError:
+        raise SnapshotError("destination исчез во время сверки: %s" % snapshot)
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         raise SnapshotError("destination существует и не является каталогом снимка: %s" % snapshot)
     doc = _load_manifest(snapshot)
@@ -566,6 +576,41 @@ def _verify_existing(snapshot, assignment_id, sha, files, total):
     return doc
 
 
+def _libc():
+    """libc текущего процесса: нужен `renameat2`, которого нет в stdlib."""
+    global _LIBC
+    if _LIBC is None:
+        _LIBC = ctypes.CDLL(None, use_errno=True)
+    return _LIBC
+
+
+def _publish_snapshot(staging, snapshot):
+    """Атомарно поставить готовый staging на место destination, не заменяя существующий каталог.
+
+    POSIX `rename(2)` заменяет существующий ПУСТОЙ каталог, поэтому предварительной проверки
+    `exists` недостаточно: отказ ядра даёт только `RENAME_NOREPLACE`. Существующий destination —
+    `FileExistsError`; он не удаляется и не перетирается, вызывающий сверяет его с объектами
+    commit. Система без `renameat2` — явный отказ, а не замена.
+    """
+    renameat2 = getattr(_libc(), "renameat2", None)
+    if renameat2 is None:
+        raise SnapshotError("публикация без перезаписи не поддерживается системой: нет renameat2")
+    renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p,
+                          ctypes.c_uint)
+    renameat2.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    if renameat2(_AT_FDCWD, os.fsencode(staging), _AT_FDCWD, os.fsencode(snapshot),
+                 _RENAME_NOREPLACE) == 0:
+        return
+    code = ctypes.get_errno()
+    if code in (errno.EEXIST, errno.ENOTEMPTY):
+        raise FileExistsError(code, os.strerror(code), snapshot)
+    if code in (errno.ENOSYS, errno.EINVAL):
+        raise SnapshotError("публикация без перезаписи не поддерживается системой: %s"
+                            % os.strerror(code))
+    raise SnapshotError("не удалось опубликовать снимок: %s" % os.strerror(code))
+
+
 def create_snapshot(repo, assignment_id, sha, output_parent, limits=None, git_timeout=GIT_TIMEOUT):
     """Подготовить снимок; повтор того же задания/SHA безопасен, повреждённое не выдаётся готовым."""
     limits = limits or Limits()
@@ -594,11 +639,10 @@ def create_snapshot(repo, assignment_id, sha, output_parent, limits=None, git_ti
         _write_private(os.path.join(staging, MANIFEST_NAME), manifest_raw)
         doc = json.loads(manifest_raw.decode("utf-8"))
         try:
-            os.rename(staging, snapshot)
-        except OSError as exc:
-            if not os.path.lexists(snapshot):
-                raise SnapshotError("не удалось опубликовать снимок: %s" % (exc.strerror or "ошибка"))
-            # Параллельная подготовка того же SHA: принимаем только снимок, совпавший с commit.
+            _publish_snapshot(staging, snapshot)
+        except FileExistsError:
+            # Параллельная подготовка успела занять destination: чужой каталог не перетираем и не
+            # удаляем, принимаем только снимок, совпавший с объектами commit.
             doc = _verify_existing(snapshot, assignment_id, sha, files, total)
             return {"destination": snapshot, "manifest": doc, "reused": True}
         staging = None
