@@ -569,6 +569,11 @@ def _scenario(rt: "Runtime", tmp: Path):
     assert code == 200 and json.loads(body) == {"deployed": "7c"}, f"API решения после deploy: HTTP {code} {body!r}"
     code, body = _http("http://127.0.0.1:8080/bi/api/ping", {"Authorization": rt._basic()})
     assert code == 200 and json.loads(body)["value"] == 1, f"ping после deploy: HTTP {code}"
+    # страница запрашивается заново: предыдущие значения `body` — ответы API, а JS-assets ищутся только в HTML
+    # страницы. Круг run10 на A2: без этого повторного запроса regex искал `<script src="/bi/assets/…">` в
+    # `{"ok":true,"value":1}` и падал на пустом списке при исправной странице решения.
+    code, body = _http("http://127.0.0.1:8080/bi/", {"Authorization": rt._basic()})
+    assert code == 200 and b'<div id="root"></div>' in body, f"BI страница после deploy: HTTP {code}"
     # JS после деплоя — новая сборка (маркер в исходнике попал в bundle), не старая статика образа
     assets = sorted(set(m.group(1).decode() for m in re.finditer(rb'<script[^>]+src="(/bi/assets/[^"]+\.js)"', body)))
     assert assets, f"после deploy в странице нет JS assets:\n{body[:400]!r}"
