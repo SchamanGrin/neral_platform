@@ -315,6 +315,23 @@ class CleanupLocalTest(unittest.TestCase):
         self.assertIsNone(mod._scalar_value(None))
         self.assertEqual(mod._scalar_value("7c"), "7c", "нечисловая строка не должна превращаться в число")
 
+    def test_dbt_debug_check_accepts_real_run6_output_and_rejects_failures(self):
+        """Живой run6 на A2: `dbt debug` вернул код 0 и `Connection test: [OK connection ok]` с ANSI-цветами,
+        а сверка сценария требовала ровно `[OK]` — падал только регексп, подключение было рабочим.
+        Хелпер снимает ANSI, требует маркер проверки подключения и отвергает ошибки в других проверках."""
+        mod = _load_scenario(self.fake)
+        ok = ("12:00:00  Running with dbt=1.8.4\n"
+              "12:00:00  Required dependencies: - git \x1b[32m[OK found]\x1b[0m\n"
+              "12:00:00  Connection test: [\x1b[32mOK connection ok\x1b[0m]\n"
+              "12:00:00  All checks passed!\n")
+        self.assertTrue(mod._dbt_connection_ok(ok), "фактический успешный вывод run6 отвергнут")
+        # нет маркера проверки подключения — мало `OK` от проверки зависимостей
+        self.assertFalse(mod._dbt_connection_ok("Required dependencies: - git \x1b[32m[OK found]\x1b[0m\n"))
+        self.assertFalse(mod._dbt_connection_ok(""))
+        # провал других проверок при уже напечатанном Connection test — не успех
+        self.assertFalse(mod._dbt_connection_ok(ok.replace("[OK found]", "\x1b[31m[ERROR]\x1b[0m")))
+        self.assertFalse(mod._dbt_connection_ok(ok.replace("OK connection ok", "ERROR connection failed")))
+
     def test_destroy_failure_is_reported_not_swallowed(self):
         os.environ["DESTROY_RC"] = "3"
         try:

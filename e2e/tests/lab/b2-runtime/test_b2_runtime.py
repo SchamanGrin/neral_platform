@@ -130,6 +130,23 @@ def _scalar_value(value):
     return value
 
 
+# dbt 1.8 печатает статусы с ANSI-цветами и текстом, а не голым `[OK]`: живой run6 на A2 дал
+# `Connection test: [\x1b[32mOK connection ok\x1b[0m]` и `Required dependencies: - git [OK found]`
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# маркер именно проверки подключения (произвольного `OK` в выводе мало — `[OK found]` есть и у зависимостей)
+DBT_CONNECTION_OK_RE = re.compile(r"Connection test:\s*\[\s*OK\b", re.I)
+DBT_FAILURE_RE = re.compile(r"\b(ERROR|FAIL|FAILED|FAILURE|Missing)\b", re.I)
+
+
+def _dbt_connection_ok(out: str) -> bool:
+    """`dbt debug` подключился к ClickHouse по профилю платформы.
+
+    Код команды проверяет `rt.run`; здесь — текст: после снятия ANSI нужен маркер
+    `Connection test: [OK …]` и отсутствие ошибок/провалов в остальных проверках."""
+    text = ANSI_RE.sub("", out or "")
+    return bool(DBT_CONNECTION_OK_RE.search(text)) and not DBT_FAILURE_RE.search(text)
+
+
 def _http(url: str, headers: dict | None = None):
     code, _, body = _http_full(url, headers)
     return code, body
@@ -336,7 +353,7 @@ def _scenario(rt: "Runtime"):
     assert rt.scalar(f"SELECT count() FROM {WORK_DB}.{WORK_TABLE}") == 5, "рабочая таблица потеряна"
     # 6. предлагаемые инструменты: dbt подключается по профилю платформы; Airflow за basic-auth
     p = rt.run("dbt", "debug")
-    assert re.search(r"Connection test:\s*\[OK\]", p.stdout, re.I), p.stdout
+    assert _dbt_connection_ok(p.stdout), p.stdout
     for base in ("http://127.0.0.1:8080", "http://127.0.0.1:8081"):
         code, _ = _http(f"{base}/airflow/login")
         assert code == 401, f"{base}: Airflow без basic-auth: HTTP {code}"
