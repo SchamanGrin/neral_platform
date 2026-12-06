@@ -71,9 +71,13 @@ sudo -u lab openssl req -x509 -newkey rsa:2048 -sha256 -days 30 -nodes \
   -addext "subjectAltName=DNS:lab-ctl.example.internal" \
   -keyout /var/lib/neral-lab/entry/larch-01/tls/key.pem \
   -out /var/lib/neral-lab/entry/larch-01/tls/cert.pem
+# entry_host — IPv4: в -addext и в проверке вместо DNS: указывается IP:203.0.113.10
 sudo chmod 0600 /var/lib/neral-lab/entry/larch-01/tls/key.pem
-openssl x509 -in /var/lib/neral-lab/entry/larch-01/tls/cert.pem -noout \
-  -checkhost lab-ctl.example.internal     # ожидается "does match certificate"
+# сертификат лежит в 0700-каталоге lab: читать его можно только от lab (владелец) или от root
+sudo -u lab openssl x509 -in /var/lib/neral-lab/entry/larch-01/tls/cert.pem -noout \
+  -checkhost lab-ctl.example.internal     # имя: "Hostname … does match certificate"
+sudo -u lab openssl x509 -in /var/lib/neral-lab/entry/larch-01/tls/cert.pem -noout \
+  -checkip 203.0.113.10                   # IPv4: "IP 203.0.113.10 does match certificate"
 ~~~
 
 Установка и запуск (на `lab_ctl`, от root; из checkout платформы):
@@ -95,7 +99,8 @@ ss -ltnp | grep -E ':(8443|18443)\b'    # 8443 — все интерфейсы, 
 первом открытии страницы. Сертификат самоподписанный (ADR-032): браузер без него покажет
 предупреждение — это ожидаемое состояние тестового этапа, а не обход. Для `curl` нужен именно
 `--cacert` с этим сертификатом (`-k` не используется): установка не проверяет SAN — она показывает
-отпечаток, а соответствие SAN проверяют `openssl x509 -checkhost` (выше) и сам `curl`.
+отпечаток, а соответствие SAN проверяют `openssl x509 -checkhost` (имя) / `-checkip` (IPv4) от `lab`
+или root (выше) и сам `curl`.
 
 Публичная часть (`cert.pem`) — не секрет: её копируют на машину клиента штатной доставкой
 (`scp` по ключу владельца; передача сертификата кандидату — вне этой задачи).
@@ -158,9 +163,11 @@ Caddy входа, туннель, TLS, браузер и CH вживую не з
    (redirect trailing slash строит Werkzeug из схемы и Host запроса). Для этого в блоке 2c включён
    штатный ProxyFix Airflow (`AIRFLOW__WEBSERVER__ENABLE_PROXY_FIX=True`, хоп схемы один — значение в
    заголовке одно) и **оба** Caddy передают схему: вход — `X-Forwarded-Proto: https` в туннель, Caddy
-   ВМ — тот же заголовок в Airflow для запросов от входа (Caddyfile, `@airflow_via_entry`); прямой
-   запрос на `127.0.0.1:8080` (e2e, отладка) остаётся http. Поддержка этого ключа Airflow 2.9.3 и
-   значения ProxyFix локально **не проверены** (образа нет): здесь проверяется браузером и `curl` на
+   ВМ — тот же заголовок в Airflow для запросов от входа (Caddyfile, `@airflow_via_entry`: выбор
+   маршрута по path + входному заголовку, без IP-матчера — в контейнере пир соединения это bridge
+   gateway, а не `127.0.0.1`); прямой запрос на `127.0.0.1:8080` (e2e, отладка) остаётся http.
+   Поддержка этого ключа Airflow 2.9.3 и значения ProxyFix локально **не проверены** (образа нет):
+   здесь проверяется браузером и `curl` на
    стенде — `Location` 308 обязан вести на тот же `https://<entry_host>:8443/airflow/…`. Если форма
    не достигается или `Location` уводит на `http://`/чужой адрес, вход неисправен и это блокер
    приёмки, а не повод для обхода через другой URL: снимается причина (заголовки/ProxyFix/base_url)
@@ -177,12 +184,10 @@ Caddy входа, туннель, TLS, браузер и CH вживую не з
     (подтверждённого reaper/TTL на стенде нет):
 
     ~~~bash
-    # 1. автодеплой и вход этого задания
+    # 1. автодеплой и вход этого задания — только его инстансы
     sudo systemctl disable --now neral-lab-poll@larch-01.timer
     sudo systemctl disable --now neral-lab-entry@larch-01.service neral-lab-tunnel@larch-01.service
-    sudo rm -f /etc/systemd/system/neral-lab-entry@.service /etc/systemd/system/neral-lab-tunnel@.service
-    sudo systemctl daemon-reload
-    # 2. private state входа (конфиг, ssh_config, Caddyfile, TLS) — после остановки юнитов
+    # 2. private state входа этого задания (конфиг, ssh_config, Caddyfile, TLS) — после остановки юнитов
     sudo rm -rf /var/lib/neral-lab/entry/larch-01
     # 3. временное задание в Gitea: блокировка аккаунта, PAT и SSH-ключи (текущий механизм C2)
     sudo bash -c 'set -a; . /etc/neral-lab/gitea.env; set +a; exec sudo -u lab --preserve-env \
@@ -192,6 +197,11 @@ Caddy входа, туннель, TLS, браузер и CH вживую не з
     python3 e2e/stand/yc/yc_vm.py list            # ВМ task-larch-01 в списке быть не должно
     ~~~
 
+    Шаблонные unit-файлы `/etc/systemd/system/neral-lab-entry@.service` и
+    `neral-lab-tunnel@.service` — **общие для всех заданий** на этом `lab_ctl` (`install_entry.py`
+    пишет их для каждого `install`): при уборке одного задания они не удаляются и `daemon-reload`
+    для их удаления не нужен — иначе сломаются работающие входы других заданий. Удаление шаблонов —
+    уборка всего стенда, отдельное решение ведущего, а не шаг уборки задания.
     `destroy` сам проверяет, что ВМ исчезла (диски удаляются вместе с ней); отказ `destroy` — остаток,
     который нельзя закрыть обещанием расписания: повторить или удалить вручную и назвать ведущему.
     Остаток, который этот рецепт не убирает: репозиторий задания в Gitea — механизма удаления в

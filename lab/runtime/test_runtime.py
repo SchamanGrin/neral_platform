@@ -426,12 +426,16 @@ esac
         self.assertEqual(ws["environment"]["AIRFLOW__WEBSERVER__ENABLE_PROXY_FIX"], "True",
                          "Airflow должен читать forwarded-схему (ProxyFix), иначе 308 уйдут на http")
         caddyfile = (HERE / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+        # Матчер — только path + входной X-Forwarded-Proto: IP-матчер в контейнере не сработал бы:
+        # туннель приходит на опубликованный 127.0.0.1:8080 хоста, а Caddy видит bridge gateway.
         entry_route = re.search(
-            r"@airflow_via_entry \{\n\s*remote_ip 127\.0\.0\.1/32\n\s*path /airflow/\*\n"
+            r"@airflow_via_entry \{\n\s*path /airflow/\*\n"
             r"\s*header X-Forwarded-Proto https\n\s*\}\n\s*handle @airflow_via_entry \{\n"
             r"\s*reverse_proxy airflow-webserver:8080 \{\n\s*header_up -Authorization\n"
             r"\s*header_up X-Forwarded-Proto https\n", caddyfile)
         self.assertTrue(entry_route, "Caddyfile: схема https от входа не передаётся Airflow явно")
+        self.assertNotRegex(caddyfile, r"(?m)^\s*remote_ip\s",
+                            "IP-матчер не соответствует Docker bridge: схема выбирается по path+заголовку")
         fallback = re.search(r"handle /airflow/\* \{\n(.*?)\n\t\}", caddyfile, re.S)
         self.assertTrue(fallback, "Caddyfile: нет маршрута /airflow/* для прямых запросов")
         self.assertNotIn("X-Forwarded-Proto", fallback.group(1),
