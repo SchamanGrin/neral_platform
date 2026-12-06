@@ -3,6 +3,31 @@
 Raw-слой лежит в ClickHouse, база `larch_valley`. Это исходные данные как есть: справочники (`dim_*`)
 и факты (`fact_*`), без витрин, агрегатов и готовых метрик. Что из них считать — решает ваш анализ.
 
+## Как выполнить запрос
+
+- **В браузере**: `/clickhouse/play` — встроенный интерфейс запросов ClickHouse (ссылка есть на странице
+  задания; адрес — тот же, что у страницы). Сначала basic-auth страницы задания, затем в полях
+  пользователя и пароля самого Play — реквизиты ClickHouse: `candidate` и пароль со страницы задания.
+  Прокси не передаёт basic-auth страницы в ClickHouse, без этих реквизитов Play получит отказ
+  авторизации. Проверка доступа: `SELECT count() FROM larch_valley.fact_sale` (больше нуля — raw
+  загружен).
+- **Из скрипта**: HTTP POST на `/clickhouse/` — SQL телом запроса, реквизиты в заголовках
+  `X-ClickHouse-User`/`X-ClickHouse-Key`, basic-auth страницы — в `Authorization`; пароль не в URL.
+  ~~~python
+  import os, urllib.request
+  from base64 import b64encode
+
+  page = "Basic " + b64encode(("candidate:" + os.environ["PAGE_PASSWORD"]).encode()).decode()
+  req = urllib.request.Request(
+      os.environ["CLICKHOUSE_URL"] + "?default_format=TSVRaw",
+      data=b"SELECT count() FROM larch_valley.fact_sale", method="POST",
+      headers={"Authorization": page, "X-ClickHouse-User": "candidate",
+               "X-ClickHouse-Key": os.environ["CLICKHOUSE_CANDIDATE_PASSWORD"]})
+  print(urllib.request.urlopen(req, timeout=60).read().decode())
+  ~~~
+  `CLICKHOUSE_URL` — адрес вида `<адрес задания>/clickhouse/` со страницы задания; реквизиты
+  берутся из env, в репозиторий и в URL они не попадают.
+
 ## Как читать
 
 - **Грейн** каждой таблицы указан в её назначении. Нет события — нет строки (не ноль): день без продаж

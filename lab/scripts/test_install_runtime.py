@@ -6,9 +6,11 @@
 symlink/чужих объектах и точная строка sudoers.
 """
 
+import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -71,7 +73,6 @@ class Fixture(unittest.TestCase):
     def visudo_call(self):
         if not os.path.exists(self.visudo_log):
             return None
-        import json
         with open(self.visudo_log, encoding="utf-8") as handle:
             return json.load(handle)
 
@@ -272,7 +273,9 @@ class Fixture(unittest.TestCase):
         root = install_runtime._default_source_root()
         listed = {rel for rel, _absolute, _mode in install_runtime.PLATFORM_FILES}
         runtime_found = set()
-        for dirpath, _dirnames, filenames in os.walk(os.path.join(root, "lab/runtime")):
+        for dirpath, dirnames, filenames in os.walk(os.path.join(root, "lab/runtime")):
+            # __pycache__ — след штатного запуска тестов из lab/runtime, а не файл платформы
+            dirnames[:] = [name for name in dirnames if name != "__pycache__"]
             for name in filenames:
                 rel = os.path.relpath(os.path.join(dirpath, name), root).replace(os.sep, "/")
                 runtime_found.add(rel)
@@ -366,6 +369,64 @@ class Fixture(unittest.TestCase):
         with open(target, encoding="utf-8") as handle:
             self.assertEqual(handle.read(), install_runtime.SUDOERS_LINE)
         self.assertIsNone(self.visudo_call())
+
+
+class InstalledLoaderImportTest(unittest.TestCase):
+    """Штатная установка раскладывает весь `lab/gen`, который нужен загрузчику.
+
+    `lab/gen/loader.py` импортирует `larch_valley` безусловно (выбор контракта по manifest.case),
+    поэтому после установки реальный `import loader` не должен зависеть от исходного checkout:
+    проверяется отдельным процессом без `lab/gen` исходников в `sys.path`. Установка идёт во
+    временный корень из настоящего checkout; Docker, ClickHouse и сеть не нужны — импорт к базе
+    не подключается.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="installed-loader-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.prefix = os.path.join(self.tmp, "root")
+        self.owner = (os.geteuid(), os.getegid())
+        for rel in SYSTEM_DIRS:
+            path = os.path.join(self.prefix, rel)
+            os.makedirs(path, exist_ok=True)
+            current = path
+            while current != self.prefix:
+                os.chmod(current, 0o755)
+                current = os.path.dirname(current)
+        os.chmod(self.prefix, 0o700)
+        self.visudo = os.path.join(self.tmp, "visudo")
+        with open(self.visudo, "w", encoding="utf-8") as handle:
+            handle.write(FAKE_VISUDO % {"log": os.path.join(self.tmp, "visudo.log"),
+                                        "exit_code": 0})
+        os.chmod(self.visudo, 0o700)
+
+    def test_installed_gen_imports_loader_for_both_datasets(self):
+        install_runtime.install(
+            source_root=install_runtime._default_source_root(), prefix=self.prefix,
+            platform_uid=self.owner[0], platform_gid=self.owner[1], visudo=self.visudo,
+            bind_owners={"dags": self.owner, "dbt": self.owner})
+        gen = os.path.join(self.prefix, install_runtime.GEN_ROOT.lstrip("/"))
+        script = "\n".join([
+            "import json, sys",
+            "sys.path.insert(0, %r)" % gen,
+            "import larch_valley, loader",
+            "print(json.dumps({",
+            "    'contracts': sorted(loader.CONTRACTS),",
+            "    'cases': [loader.contract_for('retail_small').CASE,",
+            "              loader.contract_for('larch_valley').CASE],",
+            "    'files': [loader.__file__, larch_valley.__file__]}))",
+        ])
+        # -I: ни cwd, ни PYTHONPATH, ни user site — в sys.path попадает только установленный каталог
+        proc = subprocess.run([sys.executable, "-I", "-c", script], cwd=self.tmp,
+                              env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True,
+                              timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout)
+        self.assertEqual(result["contracts"], ["larch_valley", "retail_small"])
+        self.assertEqual(result["cases"], ["retail_small", "larch_valley"])
+        for path in result["files"]:
+            self.assertTrue(path.startswith(gen + os.sep),
+                            "%s: загрузчик импортирован не из установки" % path)
 
 
 if __name__ == "__main__":

@@ -130,12 +130,54 @@ directory). `init` создаёт каталог страницы 0700 (Caddy в
   Admin-, облачные и loader-пароли, ключи Airflow, bcrypt-хеш и пароль самой страницы на страницу не
   попадают (проверяется тестом по фактическим значениям).
 - **Содержимое:** текст задания (README кандидатского комплекта, экранируется), что уже готово,
-  ссылки на сервисы (относительные `/clickhouse/`, `/airflow/`, `/bi/` — реквизиты не попадают в URL),
-  логины/пароли кандидата, клон/пуш и правила, база `larch_valley` с составом raw, attempted/deployed
-  SHA и статус деплоя. Файла статуса нет — страница честно пишет, что автодеплой ещё не включён
-  (опрос Gitea — следующий блок, 2b).
+  ссылки на сервисы (относительные `/clickhouse/play`, `/airflow/`, `/bi/` — реквизиты не попадают в
+  URL), логины/пароли кандидата, инструкция входа в ClickHouse (пользователь `candidate` в Play и
+  проверочный `SELECT count() FROM larch_valley.fact_sale`), клон/пуш и правила, база `larch_valley` с
+  составом raw, `attempted_sha`/`deployed_sha` и статус деплоя из state активации (`activate_solution`
+  пишет `<state-dir>/<assignment>/deploy.json`: `attempted_sha`, `deployed_sha`, `status`, `step`,
+  `attempted_at`, `deployed_at`; свободного текста/сырого stderr на странице нет). Файла статуса нет —
+  страница честно пишет, что автодеплой ещё не включён (опрос Gitea — следующий блок, 2b).
 - **Права и вывод:** файл 0600, атомарная замена; `stdout` — только путь и статус, значения секретов
   не печатаются; кандидатский код не импортируется и не исполняется.
+
+## Доступ к ClickHouse через прокси
+
+Наружу опубликован только Caddy (`127.0.0.1:8080`), поэтому ClickHouse доступен только через
+`/clickhouse/*`: `handle_path` снимает префикс, а basic-auth страницы задания до ClickHouse НЕ доходит
+(`header_up -Authorization`) — ClickHouse требует собственные `X-ClickHouse-User`/`X-ClickHouse-Key`.
+Клик по `/clickhouse/` в браузере поэтому не проверяет доступ: там нет ни формы, ни страницы, только
+HTTP-интерфейс. Смотреть так:
+
+- **Кандидат** работает во встроенном интерфейсе запросов ClickHouse `/clickhouse/play` (ClickHouse
+  отдаёт его по `/play` за тем же прокси): открывает страницу задания → Play, вводит пользователя
+  `candidate` и пароль со страницы, проверяет доступ запросом
+  `SELECT count() FROM larch_valley.fact_sale`. Из кода — HTTP POST на `/clickhouse/`: SQL телом,
+  реквизиты в заголовках (пример в `docs/raw.md` кандидатского комплекта).
+- **Проверка платформы** (на ВМ задания, без пароля в URL и argv): скрипт сам читает `state/secret.env`
+  и `state/page-password` и передаёт значения только в заголовки, SQL — телом POST, поэтому ни пароль,
+  ни SQL не видны в `ps`:
+
+~~~bash
+# из каталога lab/runtime ВМ задания; при нештатном state путь `state` заменить на LAB_STATE
+python3 - <<'PY'
+import base64, pathlib, urllib.request
+
+state = pathlib.Path("state")
+values = dict(line.split("=", 1) for line in (state / "secret.env").read_text().splitlines() if "=" in line)
+plain = lambda value: value[1:-1] if len(value) > 1 and value[0] == value[-1] == "'" else value
+basic = plain(values["LAB_BASIC_AUTH_USER"]) + ":" + (state / "page-password").read_text().strip()
+request = urllib.request.Request(
+    "http://127.0.0.1:8080/clickhouse/?default_format=TSVRaw",
+    data=b"SELECT count() FROM larch_valley.fact_sale", method="POST",
+    headers={"Authorization": "Basic " + base64.b64encode(basic.encode()).decode(),
+             "X-ClickHouse-User": "candidate",
+             "X-ClickHouse-Key": plain(values["CLICKHOUSE_CANDIDATE_PASSWORD"])})
+print(urllib.request.urlopen(request, timeout=60).read().decode().strip())
+PY
+~~~
+
+Живьём `/clickhouse/play` через прокси и этот запрос ещё не проверялись (локально проверяется только
+конфигурация Caddy и рендер страницы); живая проверка — на стенде A2.
 
 ## Границы и изоляция
 

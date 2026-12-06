@@ -20,6 +20,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
+import activate_solution  # noqa: E402
 import gitea_api  # noqa: E402
 import render_page  # noqa: E402
 
@@ -100,9 +101,15 @@ class RenderPageTest(unittest.TestCase):
         self.assertIn("larch_valley", page, "на странице нет базы данных задания")
         self.assertIn("git clone %s/assignments/%s.git" % (GITEA_URL, ASSIGNMENT), page)
         self.assertIn("git push origin main", page, "нет инструкции clone/push")
-        # ссылки на сервисы — относительные (не зависят от адреса прокси и без реквизитов в URL)
-        for href in ('href="/clickhouse/"', 'href="/airflow/"', 'href="/bi/"'):
+        # ссылки на сервисы — относительные (не зависят от адреса прокси и без реквизитов в URL);
+        # ClickHouse открывается встроенным Play, а не «голым» HTTP-префиксом
+        for href in ('href="/clickhouse/play"', 'href="/airflow/"', 'href="/bi/"'):
             self.assertIn(href, page)
+        self.assertNotIn('href="/clickhouse/"', page, "голый HTTP-префикс ClickHouse — не вход для клика")
+        # проверка доступа: где вводить реквизиты ClickHouse и какой запрос выполнить
+        self.assertIn("SELECT count() FROM larch_valley.fact_sale", page)
+        self.assertIn("candidate</code>", page, "на странице не сказано, какого пользователя вводить в Play")
+        self.assertIn("X-ClickHouse-User", page, "нет способа подключиться из кода/скрипта")
         self.assertIn("Бизнес-запрос заказчика.", page, "текст задания не попал на страницу")
         self.assertIn("<li>выручка</li>", page, "список задания не отрендерен")
         # файл страницы — 0600, атомарная замена (временных файлов не осталось)
@@ -148,21 +155,24 @@ class RenderPageTest(unittest.TestCase):
         self.assertIn("<pre>git push origin main</pre>", page)
         self.assertNotIn("~~~", page, "маркер блока кода попал на страницу")
 
-    def test_deploy_status_absent_says_not_deployed_and_present_shows_shas(self):
+    def test_deploy_status_uses_activation_state_fields(self):
+        """Поля статуса — те же, что пишет активация (`activate_solution._base_state`): иначе
+        реальный deploy.json давал бы на странице пустые SHA."""
         self.assertEqual(self.render(), 0)
-        page = self.page()
-        self.assertIn("Автоматический деплой ещё не включён", page,
+        self.assertIn("Автоматический деплой ещё не включён", self.page(),
                       "без файла статуса страница не должна выдавать деплой за выполненный")
+        previous = {"deployed_sha": DEPLOYED, "deployed_at": "2026-12-06T09:00:00Z"}
+        doc = activate_solution._base_state(previous, ASSIGNMENT, ATTEMPTED, ["bi"], "deploying",
+                                            "bi_apply", False)
+        self.assertEqual((doc["attempted_sha"], doc["deployed_sha"]), (ATTEMPTED, DEPLOYED))
+        # сырого текста ошибки в state активации нет — даже если такой ключ появится, на страницу он не идёт
+        doc["stderr"] = LOADER_PW
         deploy = self.tmp / "deploy.json"
-        deploy.write_text(json.dumps({
-            "attempted": ATTEMPTED, "deployed": DEPLOYED, "status": "success",
-            "detail": "развёрнут commit main", "updated": "2026-12-06T10:00:00Z",
-            "loader_password": LOADER_PW,
-        }), encoding="utf-8")
+        deploy.write_text(json.dumps(doc), encoding="utf-8")
         self.assertEqual(self.render("--deploy-status", str(deploy)), 0)
         page = self.page()
-        for value in (ATTEMPTED, DEPLOYED, "success", "развёрнут commit main"):
-            self.assertIn(value, page, "статус деплоя не показан")
+        for value in (ATTEMPTED, DEPLOYED, "deploying", "bi_apply"):
+            self.assertIn(value, page, "поле state активации не показано: %s" % value)
         self.assertNotIn(LOADER_PW, page, "ключ вне allowlist статуса попал на страницу")
         self.assertNotIn("Автоматический деплой ещё не включён", page)
 

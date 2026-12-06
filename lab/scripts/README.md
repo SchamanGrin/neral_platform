@@ -422,7 +422,9 @@ python3 lab/scripts/install_runtime.py --source-root /path/to/platform-checkout
   receiver-а дублируется в `/usr/local/lib/neral/receive_solution.py` — точный путь из
   `deliver_solution.REMOTE_RECEIVER`. Плоско файлы не копируются, весь репозиторий не копируется.
 - Manifest — явный список исходных файлов (runtime/gen/скрипты, `.env.example` как безопасный
-  шаблон), без рекурсивных glob. В список не входят `.env`, `state/`, `secret.env`, inventory,
+  шаблон), без рекурсивных glob. В `gen/` входит и `larch_valley.py`: `loader` импортирует его
+  безусловно (выбор контракта по `manifest.case`), поэтому без него установленный загрузчик не
+  импортируется даже для retail. В список не входят `.env`, `state/`, `secret.env`, inventory,
   тесты и fixtures; отсутствие или symlink вместо обязательного файла — отказ **до** первой
   мутации, поэтому недописанная установка не появляется. Проверяются все компоненты пути: каталоги
   открываются по шагам от открытого корня через `dir_fd`/`O_NOFOLLOW`, symlink в любом компоненте
@@ -593,13 +595,19 @@ lab/runtime/lab.sh render-page \
 - Вход — только явные пути и только allowlist полей: из `state/secret.env` берутся пароль ClickHouse
   candidate, логин и пароль Airflow; из state задания Gitea (`gitea_api create-assignment`) — логин и
   пароль кандидата и `assignments/<id>`; `--task` — текст задания (README кандидатского комплекта);
-  `--deploy-status` (необязательно) — JSON `attempted`/`deployed`/`status`/`detail`/`updated`.
+  `--deploy-status` (необязательно) — state активации (`activate_solution` пишет
+  `<state-dir>/<assignment>/deploy.json`): `attempted_sha`, `deployed_sha`, `status`, `step`,
+  `attempted_at`, `deployed_at`; ключи вне списка игнорируются, поэтому сырые тексты ошибок/секреты
+  на страницу не попадают.
   Пароли загрузчика, Postgres, ключи Airflow, bcrypt-хеш и пароль самой страницы на страницу не
   попадают; кандидатский код не импортируется и не исполняется.
 - Выход — файл 0600 (атомарная замена) и строка статуса в stdout: значения секретов не печатаются.
   Коды: 0 — страница записана, 2 — отказ (нет/небезопасный вход, нет каталога страницы — его создаёт
-  `lab.sh init`). Ссылки на сервисы на странице относительные (`/clickhouse/`, `/airflow/`, `/bi/`):
-  реквизиты в URL не попадают, адрес прокси `lab-ctl` не зашит.
+  `lab.sh init`). Ссылки на сервисы на странице относительные (`/clickhouse/play`, `/airflow/`,
+  `/bi/`): реквизиты в URL не попадают, адрес прокси `lab-ctl` не зашит. Вход в ClickHouse — через
+  встроенный интерфейс запросов `/clickhouse/play` (basic-auth страницы до ClickHouse не доходит; в
+  Play вводятся `candidate` и пароль) и проверочный `SELECT count() FROM larch_valley.fact_sale`;
+  из кода — HTTP POST с заголовками `X-ClickHouse-User`/`X-ClickHouse-Key`.
 - Без файла `--deploy-status` страница честно сообщает, что автодеплой ещё не включён (опрос Gitea —
   следующий блок, 2b), а не выдаёт деплой за выполненный.
 - Тесты — `python3 -m unittest discover -s lab/scripts -p 'test_*.py'` (синтетические фикстуры, без

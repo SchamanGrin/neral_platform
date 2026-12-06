@@ -124,8 +124,10 @@ RUNTIME_FILES = (
     ("lab/runtime/bi/frontend/src/main.tsx", RUNTIME_ROOT + "/bi/frontend/src/main.tsx",
      CONFIG_MODE),
 )
+# Все модули `lab/gen`, которые импортируются друг другом: `loader` импортирует `larch_valley`
+# безусловно (выбор контракта по manifest.case), поэтому адаптер обязан стоять рядом и для retail.
 GEN_FILES = tuple(("lab/gen/%s.py" % name, GEN_ROOT + "/%s.py" % name, CONFIG_MODE)
-                  for name in ("generator", "loader", "schema", "verify"))
+                  for name in ("generator", "larch_valley", "loader", "schema", "verify"))
 SCRIPT_NAMES = ("activate_solution", "deliver_solution", "fetch_solution", "gitea_api",
                 "initialize_runtime", "install_runtime", "receive_solution", "render_page",
                 "solution_snapshot")

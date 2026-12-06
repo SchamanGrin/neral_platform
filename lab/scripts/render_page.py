@@ -16,10 +16,12 @@
                                     (`assignment`, `user`, `password`, `phase`); repo =
                                     `assignments/<assignment>`;
   --task <файл>                     текст задания (README.md кандидатского комплекта);
-  --deploy-status <файл>            НЕОБЯЗАТЕЛЬНЫЙ JSON автодеплоя: `attempted`, `deployed`,
-                                    `status`, `detail`, `updated` (ключи вне списка игнорируются).
-                                    Файла нет — на странице честно сказано, что деплой ещё не
-                                    выполнялся (опрос Gitea — следующий блок платформы, 2b);
+  --deploy-status <файл>            НЕОБЯЗАТЕЛЬНЫЙ JSON state активации (`activate_solution` пишет
+                                    `<state-dir>/<assignment>/deploy.json`): `attempted_sha`,
+                                    `deployed_sha`, `status`, `step`, `attempted_at`, `deployed_at`
+                                    (ключи вне списка игнорируются). Файла нет — на странице честно
+                                    сказано, что деплой ещё не выполнялся (опрос Gitea — следующий
+                                    блок платформы, 2b);
   --out <каталог>                   каталог страницы (создаёт `lab.sh init`; рендерер требует
                                     существующий каталог и пишет `<каталог>/index.html`).
 
@@ -53,7 +55,9 @@ CLICKHOUSE_USER = "candidate"
 CLICKHOUSE_DB = "larch_valley"
 # Те же ключи, что пишет `gitea_api.create_assignment` в state задания.
 GITEA_FIELDS = ("assignment", "user", "password", "phase")
-DEPLOY_FIELDS = ("attempted", "deployed", "status", "detail", "updated")
+# Поля state активации: те же имена, что пишет `activate_solution` (сверяется тестом). Свободного
+# текста (`detail`, сырой stderr) в state нет и на страницу он не попадает: только статус и шаг.
+DEPLOY_FIELDS = ("attempted_sha", "deployed_sha", "status", "step", "attempted_at", "deployed_at")
 # Формат идентификатора задания — как gitea_api.ASSIGNMENT_RE (сверяется тестом).
 ASSIGNMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 GITEA_URL_RE = re.compile(r"^https?://[^\s/?#@]+(:\d+)?(/[^\s?#@]*)?$")
@@ -271,20 +275,23 @@ def _row(label, value, note=""):
 
 
 def deploy_section(deploy):
-    """Раздел статуса деплоя: без файла — честное «ещё не выполнялся» (опрос Gitea — блок 2b)."""
+    """Раздел статуса деплоя: поля state активации; без файла — честное «ещё не выполнялся»."""
     if deploy is None:
         return ("<p>Автоматический деплой ещё не включён: опрос Gitea — следующий блок платформы. "
                 "Пуш в <code>main</code> — целевой контракт: после включения опроса каждый новый "
                 "commit в <code>main</code> разворачивается без ваших действий.</p>")
     rows = "".join([
-        _row("Попытка (attempted)", deploy.get("attempted", "—"),
+        _row("Попытка (attempted_sha)", deploy.get("attempted_sha", "—"),
              "commit, который платформа пыталась развернуть"),
-        _row("Развёрнуто (deployed)", deploy.get("deployed", "—"), "commit, который работает сейчас"),
-        _row("Статус", deploy.get("status", "неизвестен"), deploy.get("detail", "")),
-        _row("Обновлено", deploy.get("updated", "—"), "UTC"),
+        _row("Развёрнуто (deployed_sha)", deploy.get("deployed_sha", "—"),
+             "commit, который работает сейчас"),
+        _row("Статус", deploy.get("status", "неизвестен"), deploy.get("step", "")),
+        _row("Время попытки", deploy.get("attempted_at", "—"), "UTC"),
+        _row("Время развёртывания", deploy.get("deployed_at", "—"), "UTC"),
     ])
     return ("<table class=\"grid\"><tbody>%s</tbody></table>"
-            "<p>Пустое «Развёрнуто» означает, что этот commit ещё не развернут.</p>" % rows)
+            "<p>Пустой <code>deployed_sha</code> означает, что эта попытка ещё не развёрнута: "
+            "на странице видны только статус и шаг, без служебных логов.</p>" % rows)
 
 
 def build_page(secret, gitea, repository, deploy, task_text):
@@ -360,9 +367,24 @@ AI-агентов), <code>docs/raw.md</code> (словарь raw-слоя), <cod
 <table class="grid"><tbody>
 %s
 </tbody></table>
-<p>Сервисы: <a href="/clickhouse/">ClickHouse HTTP (/clickhouse/)</a>,
+<p>Сервисы: <a href="/clickhouse/play">ClickHouse Play (/clickhouse/play)</a>,
 <a href="/airflow/">Airflow (/airflow/)</a>, <a href="/bi/">BI (/bi/)</a>. Пароль самой страницы
 задания владелец передаёт отдельно: на странице его нет.</p>
+
+<h2>Как подключиться к ClickHouse</h2>
+<ol>
+<li>Откройте <a href="/clickhouse/play">/clickhouse/play</a> — это встроенный интерфейс запросов
+ClickHouse за тем же прокси (адрес — тот же, что у этой страницы). Сначала браузер спросит логин и
+пароль страницы задания (basic-auth): это вход на страницу, а не в базу.</li>
+<li>В самом Play в полях пользователя и пароля укажите реквизиты ClickHouse из таблицы доступов:
+<code>candidate</code> и пароль. Прокси не передаёт basic-auth страницы в ClickHouse, поэтому без
+этих реквизитов запрос получит отказ авторизации.</li>
+<li>Выполните проверочный запрос <code>SELECT count() FROM larch_valley.fact_sale</code>: число
+строк больше нуля означает, что доступ к raw работает.</li>
+</ol>
+<p>Из своего кода и скриптов запросы идут HTTP POST на <code>/clickhouse/</code>: SQL — телом
+запроса, реквизиты — в заголовках <code>X-ClickHouse-User</code> и <code>X-ClickHouse-Key</code>
+(пароль не подставляйте в URL). Пример — в <code>docs/raw.md</code> вашего репозитория.</p>
 
 <h2>Репозиторий: clone и push</h2>
 <pre>%s
