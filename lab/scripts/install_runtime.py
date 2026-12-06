@@ -30,9 +30,12 @@ Drop-in `/etc/sudoers.d/neral-receiver` содержит ровно одну с�
 
 Идемпотентность: файлы сравниваются по содержимому и правам; совпавший файл не перезаписывается
 (mtime сохраняется), изменённый заменяется атомарно. Ошибочный тип/symlink/владелец/права
-назначения — явный отказ без chmod чужого объекта. Платформенные исходники проверяются до первой
-мутации: только перечисленные в manifest обычные файлы доверенного checkout, отсутствие или symlink —
-отказ. Настоящие Docker/SSH/облако/`/etc` здесь не требуются и не запускаются.
+назначения — явный отказ без chmod чужого объекта; верный владелец с неверным режимом (файл или
+sudoers) тоже отказ до замены, содержимое такого файла сохраняется. Платформенные исходники
+проверяются до первой мутации: только перечисленные в manifest обычные файлы доверенного checkout,
+и проверяются все компоненты пути (открытие через `dir_fd`/`O_NOFOLLOW`): symlink в любом
+компоненте, включая родительские каталоги самого `--source-root`, — отказ. Настоящие
+Docker/SSH/облако/`/etc` здесь не требуются и не запускаются.
 
 Запуск (root на уже подготовленной ВМ):
 `python3 lab/scripts/install_runtime.py --source-root <checkout>`
@@ -288,24 +291,82 @@ def _ensure_bind_dir(prefix, absolute, platform_uid, owner_uid, owner_gid, creat
     created.append(absolute)
 
 
+def _lstat_at(name, directory, label):
+    """lstat одного компонента пути относительно открытого каталога, без следования symlink."""
+    try:
+        return os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise InstallError("%s: компонент пути не проверяется" % label)
+
+
+def _open_dir_at(name, directory, label):
+    try:
+        return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                       dir_fd=directory)
+    except OSError:
+        raise InstallError("%s: каталог пути не открывается" % label)
+
+
+def _open_source_root(source_root):
+    """Открыть корень bundle по компонентам от `/`: symlink в любом компоненте — отказ."""
+    absolute = os.path.abspath(source_root)
+    label = "путь исходного каталога bundle"
+    directory = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in [item for item in absolute.split("/") if item]:
+            info = _lstat_at(part, directory, label)
+            if info is None:
+                raise InstallError("исходный каталог платформенного bundle не найден")
+            if stat.S_ISLNK(info.st_mode):
+                raise InstallError("%s содержит symlink" % label)
+            if not stat.S_ISDIR(info.st_mode):
+                raise InstallError("%s содержит не каталог" % label)
+            child = _open_dir_at(part, directory, label)
+            os.close(directory)
+            directory = child
+    except BaseException:
+        os.close(directory)
+        raise
+    return directory
+
+
 def _read_source(source_root, rel):
-    """Прочитать обычный файл доверенного checkout без symlink; ошибка — отказ до мутаций."""
+    """Прочитать обычный файл доверенного checkout; symlink в любом компоненте пути — отказ."""
     parts = rel.split("/")
     if not parts or any(not PART_RE.fullmatch(part) for part in parts):
         raise InstallError("недопустимый путь платформенного исходника: %s" % rel)
-    path = os.path.join(source_root, rel)
-    info = _lstat(path)
-    if info is None:
-        raise InstallError("в платформенном bundle нет обязательного файла %s" % rel)
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise InstallError("платформенный исходник %s должен быть обычным файлом, не symlink"
-                           % rel)
-    if info.st_size > MAX_SOURCE_BYTES:
-        raise InstallError("платформенный исходник %s больше предела" % rel)
+    directory = _open_source_root(source_root)
+    fd = None
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError:
-        raise InstallError("платформенный исходник %s не читается" % rel)
+        for part in parts[:-1]:
+            info = _lstat_at(part, directory, rel)
+            if info is None:
+                raise InstallError("в платформенном bundle нет обязательного файла %s" % rel)
+            if stat.S_ISLNK(info.st_mode):
+                raise InstallError("путь платформенного исходника %s проходит через symlink"
+                                   % rel)
+            if not stat.S_ISDIR(info.st_mode):
+                raise InstallError("путь платформенного исходника %s содержит не каталог" % rel)
+            child = _open_dir_at(part, directory, rel)
+            os.close(directory)
+            directory = child
+        name = parts[-1]
+        info = _lstat_at(name, directory, rel)
+        if info is None:
+            raise InstallError("в платформенном bundle нет обязательного файла %s" % rel)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise InstallError("платформенный исходник %s должен быть обычным файлом, не symlink"
+                               % rel)
+        if info.st_size > MAX_SOURCE_BYTES:
+            raise InstallError("платформенный исходник %s больше предела" % rel)
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+        except OSError:
+            raise InstallError("платформенный исходник %s не читается" % rel)
+    finally:
+        os.close(directory)
     try:
         opened = os.fstat(fd)
         if not stat.S_ISREG(opened.st_mode) or opened.st_uid != info.st_uid or \
@@ -376,8 +437,10 @@ def _install_file(prefix, absolute, content, mode, uid, gid, changed, unchanged)
         if info.st_uid != uid or info.st_gid != gid:
             raise InstallError("платформенный файл %s принадлежит другому пользователю"
                                % absolute)
-        if stat.S_IMODE(info.st_mode) == mode and \
-                _read_installed(resolved, uid, gid, absolute) == content:
+        if stat.S_IMODE(info.st_mode) != mode:
+            raise InstallError("платформенный файл %s имеет неверный режим (ожидается %04o)"
+                               % (absolute, mode))
+        if _read_installed(resolved, uid, gid, absolute) == content:
             unchanged.append(absolute)
             return
     _require_ancestors(prefix, resolved, uid)
@@ -427,8 +490,11 @@ def _install_sudoers(prefix, uid, gid, visudo, timeouts):
             raise InstallError("файл sudoers не является обычным файлом", step="sudoers")
         if info.st_uid != uid or info.st_gid != gid:
             raise InstallError("файл sudoers принадлежит другому пользователю", step="sudoers")
-        if stat.S_IMODE(info.st_mode) == SUDOERS_MODE and \
-                _read_installed(resolved, uid, gid, "файл sudoers") == \
+        if stat.S_IMODE(info.st_mode) != SUDOERS_MODE:
+            raise InstallError("файл sudoers имеет неверный режим (ожидается %04o)"
+                               % SUDOERS_MODE,
+                               step="sudoers")
+        if _read_installed(resolved, uid, gid, "файл sudoers") == \
                 SUDOERS_LINE.encode("ascii"):
             return "unchanged"
     _publish_sudoers(prefix, uid, gid, visudo, timeouts)
@@ -455,7 +521,7 @@ def install(source_root=None, prefix="/", platform_uid=0, platform_gid=0, bind_o
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         raise InstallError("исходный каталог bundle должен быть каталогом, не symlink")
 
-    # все исходники читаются до первой мутации: отсутствие/подмена — отказ без записи
+    # все исходники читаются до первой мутации: отсутствие/подмена/symlink в пути — отказ без записи
     payload = [(absolute, mode, _read_source(source_root, rel))
                for rel, absolute, mode in PLATFORM_FILES]
 

@@ -308,6 +308,65 @@ class Fixture(unittest.TestCase):
         with self.assertRaises(install_runtime.InstallError):
             self.install(source_root=link)
 
+    def test_symlink_of_intermediate_source_directory_is_refused_before_writes(self):
+        outside = os.path.join(self.tmp, "outside")
+        os.makedirs(outside, mode=0o700)
+        os.chmod(outside, 0o700)
+        shutil.move(os.path.join(self.source, "lab/runtime"),
+                    os.path.join(outside, "runtime"))
+        os.symlink(os.path.join(outside, "runtime"),
+                   os.path.join(self.source, "lab/runtime"))
+        with self.assertRaises(install_runtime.InstallError):
+            self.install()
+        self.assertFalse(os.path.lexists(self.dest("/opt/neral")))
+        self.assertFalse(os.path.lexists(self.dest(install_runtime.SUDOERS_PATH)))
+        self.assertIsNone(self.visudo_call())
+
+    def test_symlink_of_intermediate_scripts_directory_is_refused_before_writes(self):
+        outside = os.path.join(self.tmp, "outside-scripts")
+        os.makedirs(outside, mode=0o700)
+        os.chmod(outside, 0o700)
+        shutil.move(os.path.join(self.source, "lab/scripts"),
+                    os.path.join(outside, "scripts"))
+        os.symlink(os.path.join(outside, "scripts"),
+                   os.path.join(self.source, "lab/scripts"))
+        with self.assertRaises(install_runtime.InstallError):
+            self.install()
+        self.assertFalse(os.path.lexists(self.dest("/opt/neral")))
+        self.assertIsNone(self.visudo_call())
+
+    def test_source_root_through_symlinked_parent_is_refused(self):
+        alias = os.path.join(self.tmp, "alias")
+        os.symlink(self.tmp, alias)
+        with self.assertRaises(install_runtime.InstallError):
+            self.install(source_root=os.path.join(alias, "checkout"))
+        self.assertFalse(os.path.lexists(self.dest("/opt/neral")))
+        self.assertIsNone(self.visudo_call())
+
+    def test_wrong_mode_destination_file_is_refused_without_rewrite(self):
+        self.install()
+        target = self.dest("/opt/neral/lab/runtime/lab.sh")
+        os.chmod(target, 0o777)
+        self.write_source("lab/runtime/lab.sh", "#!/usr/bin/env bash\necho changed\n")
+        with self.assertRaises(install_runtime.InstallError):
+            self.install()
+        self.assertEqual(stat.S_IMODE(os.lstat(target).st_mode), 0o777)
+        with open(target, "rb") as handle:
+            self.assertEqual(handle.read(), b"inert platform file lab/runtime/lab.sh\n")
+
+    def test_wrong_mode_sudoers_is_refused_before_publication(self):
+        self.install()
+        target = self.dest(install_runtime.SUDOERS_PATH)
+        os.chmod(target, 0o644)
+        os.unlink(self.visudo_log)
+        with self.assertRaises(install_runtime.InstallError) as caught:
+            self.install()
+        self.assertEqual(caught.exception.step, "sudoers")
+        self.assertEqual(stat.S_IMODE(os.lstat(target).st_mode), 0o644)
+        with open(target, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), install_runtime.SUDOERS_LINE)
+        self.assertIsNone(self.visudo_call())
+
 
 if __name__ == "__main__":
     unittest.main()
