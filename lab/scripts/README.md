@@ -502,7 +502,11 @@ python3 /opt/neral/lab/scripts/initialize_runtime.py --reload-raw  # тольк�
   отсутствует — `init` вызывается ровно один раз. Неполный/испорченный state (нет файла, чужие
   права/владелец, symlink, потерянный ключ или пароль) — **отказ без пересоздания секретов**:
   `lab.sh init` при частичном state пересоздаёт `base.env`/`secret.env`, а это потеря доступа к
-  данным в томах. Права/владелец/содержимое чужого state не «лечатся» молча.
+  данным в томах. Права/владелец/содержимое чужого state не «лечатся» молча. Ошибка проверки
+  объекта — тоже отказ: отсутствием считается только `FileNotFoundError`, а `PermissionError`/
+  `EIO`/прочие ошибки `lstat` дают `blocked`/`state` до любых команд — недоступный state не
+  превращается в `absent` с новым `init`, а недоступный маркер raw — в `new` с повтором
+  `reset-raw`.
 - **Bind-каталоги решения.** После успешного `init` и до `start` в `state/base.env` дописываются
   `LAB_SOLUTION_DAGS=/srv/lab/work/dags` и `LAB_SOLUTION_DBT=/srv/lab/work/dbt` (те же пути и
   владельцы, что создаёт bootstrap; ключи совпадают с `activate_solution.BIND_ENV`). Значения env
@@ -561,7 +565,10 @@ python3 /opt/neral/lab/scripts/initialize_runtime.py --reload-raw  # тольк�
   совпадение проверенного и переданного образа загрузчика при расхождении `base.env`/`.env.example`,
   `SIGKILL` группы при неожиданном исключении, `SIGTERM` CLI в фазе raw (`unknown`, intent
   сохранён, потомок мёртв, повтор → `incomplete`), отказ на пустой/битый/неверного режима/symlink
-  маркер, отказ `--reload-raw` после подтверждённой загрузки.
+  маркер, отказ `--reload-raw` после подтверждённой загрузки. Круг исправлений 2 добавил: только
+  `FileNotFoundError` означает отсутствие, а `EACCES`/`EIO` на каталоге state, файле state и
+  маркерах `raw-intent`/`raw-loaded` — `blocked`/`state` до `init`/`reset-raw` (с `mock lstat`,
+  без настоящих прав).
 - Не проверено этим блоком: настоящие Docker/образы/`lab.sh init/start/health/reset-raw`/ClickHouse,
   реальные `/opt/neral`, `/srv/lab/work` и владельцы 50000/10001, ВМ/SSH/облако, `systemd`-перезапуск.
   Защищённый перенос секретов на `lab-ctl` не обещается: пока секреты только на ВМ, это отдельный

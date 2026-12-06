@@ -42,7 +42,9 @@ State подготовки — вне git, в `<state>/initialize/` (0700, фа�
 всю подготовку, чтобы два запуска не смешивались): `.lock`, `raw-intent`, `raw-loaded`,
 `state.json` (последний итог: статус, фаза, что сделано). Маркеры — это учёт шагов, а НЕ проверка
 базы: готовность доказывает только `lab.sh health` (healthcheck контейнеров), состояние raw в
-ClickHouse маркер не подтверждает.
+ClickHouse маркер не подтверждает. Отсутствием объекта считается ТОЛЬКО `FileNotFoundError`:
+`PermissionError`/`EIO`/прочие ошибки проверки — отказ `blocked` до любых команд, а не `absent`
+(новый `init`) и не `new` (повтор `reset-raw`).
 
 Секреты: команда не печатает и не возвращает значения `state/*.env` и `page-password`; значения
 читаются только для проверки полноты. Вывод подпроцессов не транслируется (сырые docker-логи не
@@ -153,11 +155,20 @@ class _Phase:
 # --- проверка установленного дерева ---
 
 
-def _lstat(path):
+def _lstat(path, label, phase):
+    """`lstat` объекта: `None` — объекта нет; любая иная ошибка проверки — отказ.
+
+    Отсутствием считается ТОЛЬКО `FileNotFoundError`. `PermissionError`/`EIO`/прочие ошибки не
+    должны выглядеть как «объекта нет»: иначе недоступный маркер raw читался бы как отсутствующий
+    (`new`) и запуск повторил бы `reset-raw`, а недоступный state — как `absent` с новым `init`.
+    Сообщение безопасно: ни `strerror`, ни путь не печатаются.
+    """
     try:
         return os.lstat(path)
-    except OSError:
+    except FileNotFoundError:
         return None
+    except OSError:
+        raise PrepareError("не удалось проверить %s" % label, phase=phase)
 
 
 def _installed(prefix, absolute):
@@ -168,7 +179,7 @@ def _installed(prefix, absolute):
 
 
 def _require_dir(path, uid, mode, label):
-    info = _lstat(path)
+    info = _lstat(path, label, "validate")
     if info is None:
         raise PrepareError("%s не найден" % label, phase="validate")
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
@@ -181,7 +192,7 @@ def _require_dir(path, uid, mode, label):
 
 
 def _require_regular(path, uid, mode, label):
-    info = _lstat(path)
+    info = _lstat(path, label, "validate")
     if info is None:
         raise PrepareError("%s не найден" % label, phase="validate")
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
@@ -245,7 +256,7 @@ def _read_regular_bytes(path, label, limit, phase):
 
 def _read_state_bytes(path, label, limit=MAX_STATE_BYTES):
     """Прочитать файл state: обычный файл 0600 нашего uid, не symlink, не больше предела."""
-    info = _lstat(path)
+    info = _lstat(path, label, "state")
     if info is None:
         raise PrepareError("%s отсутствует" % label, phase="state")
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
@@ -284,7 +295,7 @@ def _state_file_problems(state_dir):
     """Причины, по которым state нельзя считать полным (без значений: только имена и права)."""
     problems = []
     for name in STATE_FILES:
-        info = _lstat(os.path.join(state_dir, name))
+        info = _lstat(os.path.join(state_dir, name), "state/%s" % name, "state")
         if info is None:
             problems.append("нет %s" % name)
         elif stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
@@ -294,7 +305,7 @@ def _state_file_problems(state_dir):
         elif stat.S_IMODE(info.st_mode) != STATE_FILE_MODE:
             problems.append("у %s неверные права (ожидается %04o)" % (name, STATE_FILE_MODE))
     dataset = os.path.join(state_dir, DATASET_MANIFEST)
-    info = _lstat(dataset)
+    info = _lstat(dataset, "state/%s" % DATASET_MANIFEST, "state")
     if info is None:
         problems.append("нет датасета (dataset/manifest.json)")
     elif stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
@@ -320,7 +331,7 @@ def _state_file_problems(state_dir):
 
 def _classify_state(state_dir):
     """`absent` — state не создан; `full` — рабочий; `partial` — есть, но не работоспособен."""
-    info = _lstat(state_dir)
+    info = _lstat(state_dir, "каталог state", "state")
     if info is None:
         return "absent"
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
@@ -330,7 +341,7 @@ def _classify_state(state_dir):
     if stat.S_IMODE(info.st_mode) != install_runtime.PRIVATE_MODE:
         raise PrepareError("у каталога state должны быть права %04o"
                            % install_runtime.PRIVATE_MODE, phase="state")
-    if not any(os.path.lexists(os.path.join(state_dir, name))
+    if not any(_lstat(os.path.join(state_dir, name), "state/%s" % name, "state") is not None
                for name in STATE_FILES + (DATASET_MANIFEST,)):
         return "absent"
     if _state_file_problems(state_dir):
@@ -373,7 +384,7 @@ def _write_atomic(path, data):
 
 
 def _ensure_private_dir(path, label):
-    info = _lstat(path)
+    info = _lstat(path, label, "state")
     if info is not None:
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             raise PrepareError("%s должен быть каталогом, не symlink" % label, phase="state")
@@ -540,7 +551,7 @@ def _raw_state(work_dir):
     for name, label, pattern in ((RAW_LOADED, "raw-loaded", RAW_LOADED_RE),
                                  (RAW_INTENT, "raw-intent", RAW_INTENT_RE)):
         path = os.path.join(work_dir, name)
-        info = _lstat(path)
+        info = _lstat(path, "маркер %s" % label, "state")
         if info is None:
             continue
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):

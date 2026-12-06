@@ -9,6 +9,7 @@ docker фиксирует в журнале и завершает кодом 9, 
 """
 
 import contextlib
+import errno
 import fcntl
 import io
 import json
@@ -273,6 +274,19 @@ class Fixture(unittest.TestCase):
                      os.path.join(self.bin, "docker-calls.jsonl")):
             if os.path.exists(path):
                 os.unlink(path)
+
+    @contextlib.contextmanager
+    def failing_lstat(self, target, error):
+        """`os.lstat` падает заданной ошибкой только для `target` (без настоящих прав на temp-FS)."""
+        real_lstat = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if os.path.abspath(path) == target:
+                raise error
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch.object(initialize_runtime.os, "lstat", lstat):
+            yield
 
     def wait_for_file(self, path, timeout=20):
         deadline = time.monotonic() + timeout
@@ -727,6 +741,54 @@ class Fixture(unittest.TestCase):
         with open(os.path.join(self.work, initialize_runtime.STATE_RECORD),
                   encoding="utf-8") as handle:
             self.assertEqual(json.load(handle)["status"], "blocked")
+
+    # --- ошибки проверки объекта: только отсутствие означает absent ---
+    def test_lstat_only_missing_object_is_absence(self):
+        missing = os.path.join(self.tmp, "no-such-object")
+        self.assertIsNone(initialize_runtime._lstat(missing, "объект", "state"))
+        for name, error in (("EACCES", PermissionError(errno.EACCES, "synthetic")),
+                            ("EIO", OSError(errno.EIO, "synthetic"))):
+            with self.subTest(error=name):
+                with mock.patch.object(initialize_runtime.os, "lstat", side_effect=error):
+                    with self.assertRaises(initialize_runtime.PrepareError) as caught:
+                        initialize_runtime._lstat(missing, "объект", "state")
+                self.assertEqual((caught.exception.status, caught.exception.phase),
+                                 ("blocked", "state"))
+                self.assertEqual(str(caught.exception), "не удалось проверить объект")
+
+    def test_stat_error_blocks_before_init_and_reset(self):
+        targets = {
+            "state-dir": lambda: self.state,
+            "state-file": lambda: self.state_file("base.env"),
+            "raw-intent": lambda: os.path.join(self.work, initialize_runtime.RAW_INTENT),
+            "raw-loaded": lambda: os.path.join(self.work, initialize_runtime.RAW_LOADED),
+        }
+        for case, target_of in targets.items():
+            for name, make_error in (("EACCES", lambda: PermissionError(errno.EACCES,
+                                                                       "synthetic")),
+                                     ("EIO", lambda: OSError(errno.EIO, "synthetic"))):
+                with self.subTest(case=case, error=name):
+                    shutil.rmtree(self.state, ignore_errors=True)
+                    self.assertEqual(self.initialize()["status"], "ready")
+                    # недоступный маркер не должен выглядеть отсутствующим: intent без маркера
+                    # (иначе `new` и слепой `reset-raw`) и подтверждённая загрузка (иначе повтор).
+                    if case == "raw-intent":
+                        os.unlink(os.path.join(self.work, initialize_runtime.RAW_LOADED))
+                    elif case == "raw-loaded":
+                        os.unlink(os.path.join(self.work, initialize_runtime.RAW_INTENT))
+                    self.reset_journals()
+                    target = target_of()
+                    error = make_error()
+                    with self.failing_lstat(target, error):
+                        result = self.initialize()
+                    self.assertEqual((result["status"], result["phase"]),
+                                     ("blocked", "state"), result)
+                    self.assertIn("не удалось проверить", result["detail"])
+                    self.assertNotIn("synthetic", result["detail"])
+                    self.assertNotIn(target, result["detail"])
+                    self.assertEqual(self.lab_commands(), [], case)
+                    self.assertEqual(self.docker_calls(), [], case)
+                    self.assertTrue(os.path.lexists(target), "объект не удаляется при отказе")
 
     # --- секреты и вывод ------------------------------------------------
     def test_no_secret_values_or_subprocess_output_leak(self):
