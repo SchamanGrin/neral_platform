@@ -9,6 +9,11 @@ FROM python:3.12-slim
 # dbt-core и dbt-clickhouse закреплены (одна версия адаптера и ядра); ставятся при сборке образа, не в рантайме
 USER root
 RUN python -m pip install --no-cache-dir "dbt-core==1.8.4" "dbt-clickhouse==1.8.4" \
+    # git — обязательная зависимость `dbt debug` (проверка Required dependencies): без него команда
+    # завершается кодом 1, хотя подключение к ClickHouse в порядке (живой run6 на A2). Пакет ставится
+    # при сборке образа, до USER dbt; в рантайме установок нет (ADR-026).
+    && apt-get update && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/* \
     # непривилегированный пользователь образа: группа и пользователь создаются явно, как в Dockerfile.loader
     # (в python:3.12-slim пользователя dbt нет; без `|| … &&` — приоритет операторов не влияет на результат)
     && groupadd --system dbt \

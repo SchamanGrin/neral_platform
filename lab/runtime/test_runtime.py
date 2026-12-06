@@ -346,6 +346,19 @@ esac
         self.assertEqual(tag.group(1), "1.8.4", "тег образа соответствует dbt-core==1.8.4")
         self.assertIn("${DBT_IMAGE:-neral-lab/dbt:1.8.4}", COMPOSE["services"]["dbt"]["image"])
 
+    def test_dbt_image_installs_git_for_required_dependencies_check(self):
+        """Живой run6 на A2: `lab.sh dbt debug` завершался кодом 1 на проверке обязательных
+        зависимостей (`Required dependencies: - git [ERROR]`) при OK подключении к ClickHouse — в
+        образе не было git, хотя README предлагает кандидату `dbt debug`. git ставится apt при сборке
+        образа (до USER dbt), в рантайме установок нет."""
+        df = (HERE / "images" / "Dockerfile.dbt").read_text(encoding="utf-8")
+        code = "\n".join(l for l in df.splitlines() if not l.lstrip().startswith("#"))
+        self.assertRegex(code, r"apt-get install -y --no-install-recommends git",
+                         "Dockerfile.dbt: git не ставится — `dbt debug` падает на Required dependencies")
+        self.assertLess(code.index("install -y --no-install-recommends git"), code.index("USER dbt"),
+                        "git — при сборке образа, до непривилегированного пользователя")
+        self.assertIn("rm -rf /var/lib/apt/lists/*", code, "списки apt не остаются в образе")
+
     def test_dbt_image_user_creation_without_ambiguous_operators(self):
         """Задание круга 4: groupadd/useradd без двусмысленного `|| … &&` (приоритет && выше || — ветка читалась
         неоднозначно). Пользователь dbt создаётся явно: группа, затем пользователь в ней, домашний каталог."""
