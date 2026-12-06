@@ -371,6 +371,28 @@ class MainScenarioTest(Fixture):
 
 
 class BiTransitionTest(Fixture):
+    def test_bi_block_refusal_keeps_pending_components(self):
+        self.make_release(SHA, self.full_files())
+        self.activate(components="dags,bi")
+        self.make_release(SHA2, self.full_files("two"))
+        self.configure_docker({"bi": 0, "airflow-scheduler": 1})
+        with self.assertRaises(activate_solution.ActivationError) as caught:
+            self.activate(sha=SHA2, components="dags,bi")
+        self.assertEqual(caught.exception.step, "dag_check")
+        self.assertEqual(self.state_doc()["touched"], ["dags"])
+        self.configure_docker({"bi": 0, "airflow-scheduler": 0})
+        self.clear_calls()
+        self.make_release(SHA3, {"airflow/dags/etl.py": "print(3)\n"})
+
+        with self.assertRaises(activate_solution.ActivationError) as caught:
+            self.activate(sha=SHA3, components="dags")
+
+        self.assertEqual(caught.exception.step, "precheck")
+        doc = self.state_doc()
+        self.assertEqual(doc["blocked"], activate_solution.BLOCKED_MISSING_BI_RESET)
+        self.assertEqual(doc["touched"], ["dags"])
+        self.assertEqual(self.lab_calls(), [])
+
     def test_previous_bi_blocks_release_without_bi_before_mutations(self):
         self.make_release(SHA, self.full_files())
         self.activate(components="dags,dbt,bi")
@@ -406,6 +428,100 @@ class BiTransitionTest(Fixture):
 
 class PartialTrackingTest(Fixture):
     """После failed/unknown/deploying старый код не выдаётся за содержимое новой версии."""
+
+    def test_pending_touched_survives_intermediate_precheck_refusals(self):
+        self.make_release(SHA, self.full_files())
+        self.configure_docker({"bi": 0, "airflow-scheduler": 1})
+        with self.assertRaises(activate_solution.ActivationError) as caught:
+            self.activate(components="dags")
+        self.assertEqual(caught.exception.step, "dag_check")
+        self.assertEqual(self.state_doc()["touched"], ["dags"])
+        self.configure_docker({"bi": 0, "airflow-scheduler": 0})
+        self.clear_calls()
+        # отказ release_verify (release не доставлен) до мутаций
+        with self.assertRaises(activate_solution.ActivationError) as caught:
+            self.activate(sha=SHA3, components="")
+        self.assertEqual(caught.exception.step, "release_verify")
+        self.assertEqual(self.state_doc()["touched"], ["dags"])
+        # отказ precheck (выбранный компонент отсутствует в release) до мутаций
+        self.make_release(SHA3, {"airflow/dags/etl.py": "print('c')\n"})
+        with self.assertRaises(activate_solution.ActivationError) as caught:
+            self.activate(sha=SHA3, components="dbt")
+        self.assertEqual(caught.exception.step, "precheck")
+        doc = self.state_doc()
+        self.assertEqual(doc["status"], "deploy_failed")
+        self.assertEqual(doc["touched"], ["dags"])
+        self.assertTrue(doc["partial"])
+        self.assertIsNone(doc["deployed_sha"])
+        self.assertEqual(self.lab_calls(), [])
+        self.assertEqual(self.docker_calls(), [])
+        # новая версия без компонентов обязана убрать нереконсилированный код DAG
+        self.make_release(SHA2, {})
+
+        result = self.activate(sha=SHA2, components="")
+
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(os.listdir(self.dags_dir), [])
+        self.assertEqual(result["components"]["dags"], "absent")
+        self.assertEqual(self.state_doc()["touched"], [])
+        self.assertEqual([call["cmd"] for call in self.lab_calls()],
+                         ["stop", "start", "health"])
+
+    def test_cancel_before_first_mutation_keeps_pending_components(self):
+        self.make_release(SHA, self.full_files())
+        self.configure_docker({"bi": 0, "airflow-scheduler": 1})
+        with self.assertRaises(activate_solution.ActivationError):
+            self.activate(components="dags")
+        self.assertEqual(self.state_doc()["touched"], ["dags"])
+        self.configure_docker({"bi": 0, "airflow-scheduler": 0})
+        self.make_release(SHA2, self.full_files("two"))
+        state_path = self.state / ASSIGNMENT / "deploy.json"
+        seen = []
+        original = activate_solution._run_lab
+
+        def cancel(lab_sh, lab_state, args, timeout, step):
+            if args and args[0] == "stop":
+                # так выглядит state в момент SIGKILL: до первой мутации, `deploying`
+                seen.append(json.loads(state_path.read_text(encoding="utf-8")))
+                raise KeyboardInterrupt()
+            return original(lab_sh, lab_state, args, timeout, step)
+
+        with mock.patch.object(activate_solution, "_run_lab", side_effect=cancel):
+            with self.assertRaises(KeyboardInterrupt):
+                self.activate(sha=SHA2, components="dags")
+
+        doc = self.state_doc()
+        self.assertEqual(doc["status"], "unknown")
+        self.assertEqual(doc["attempted_sha"], SHA2)
+        self.assertEqual(doc["touched"], ["dags"])
+        self.assertEqual(seen[0]["status"], "deploying")
+        self.assertEqual(seen[0]["touched"], ["dags"])
+        self.clear_calls()
+        self.make_release(SHA3, {})
+
+        result = self.activate(sha=SHA3, components="")
+
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(os.listdir(self.dags_dir), [])
+
+
+class StateWriteErrorTest(Fixture):
+    def test_state_write_error_keeps_previous_pending_on_disk(self):
+        self.make_release(SHA, self.full_files())
+        self.configure_docker({"bi": 0, "airflow-scheduler": 1})
+        with self.assertRaises(activate_solution.ActivationError):
+            self.activate(components="dags")
+        self.assertEqual(self.state_doc()["touched"], ["dags"])
+        self.configure_docker({"bi": 0, "airflow-scheduler": 0})
+        # отказ precheck пишет state: если запись не удалась, неопределённость остаётся на диске
+        with mock.patch.object(activate_solution, "_write_state",
+                               side_effect=activate_solution.ActivationError("нет записи state")):
+            with self.assertRaises(activate_solution.ActivationError) as caught:
+                self.activate(sha=SHA3, components="")
+        self.assertIn("нет записи state", str(caught.exception))
+        doc = self.state_doc()
+        self.assertEqual(doc["status"], "deploy_failed")
+        self.assertEqual(doc["touched"], ["dags"])
 
     def test_failed_partial_copy_is_not_claimed_ready_by_next_empty_release(self):
         self.make_release(SHA, self.full_files())
@@ -519,6 +635,27 @@ class PartialTrackingTest(Fixture):
 
 class RepeatVerificationTest(Fixture):
     """Повтор того же SHA не выдаётся за ready, если рабочий код разошёлся с release."""
+
+    def test_repeat_does_not_accept_symlink_in_absent_component(self):
+        outside = self.tmp / "outside"
+        _mkdir(outside, 0o700)
+        _write(outside / "marker.txt", b"marker\n", 0o600)
+        self.make_release(SHA, {"airflow/dags/etl.py": "print(1)\n"})
+        self.activate(components="dags")
+        self.activate(components="")
+        self.assertEqual(self.state_doc()["components"]["dags"], "absent")
+        # в убранном компоненте появился symlink: дерево не подтверждается — это не пустой каталог
+        os.symlink(outside, self.dags_dir / "link")
+        self.clear_calls()
+
+        result = self.activate(components="")
+
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["components"]["dags"], "absent")
+        self.assertEqual(os.listdir(self.dags_dir), [])
+        self.assertEqual(sorted(os.listdir(outside)), ["marker.txt"])
+        self.assertEqual([call["cmd"] for call in self.lab_calls()],
+                         ["stop", "start", "health"])
 
     def test_repeat_repairs_modified_missing_and_extra_working_files(self):
         self.make_release(SHA, self.full_files())

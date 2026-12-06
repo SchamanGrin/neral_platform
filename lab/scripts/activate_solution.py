@@ -22,18 +22,22 @@ runtime B2 (`LAB_SOLUTION_DAGS`, `LAB_SOLUTION_DBT` из `state/base.env`). Ко
 рабочие source-файлы выбранных компонентов сверяются с release (сгенерированные контейнерами
 каталоги не считаются кодом решения), и при подменённом, лишнем или удалённом файле компонент
 применяется заново; развёрнутый BI подтверждается повторным штатным `bi-deploy` того же release,
-потому что identity работающего BI runtime не отдаёт.
+потому что identity работающего BI runtime не отдаёт. Неподтверждаемое рабочее дерево (symlink или
+спецфайл вместо файла, ошибка обхода) — не пустой каталог: компонент применяется/убирается заново,
+а не принимается молча.
 
 State активации (`--state-dir/<assignment_id>/deploy.json`, каталог 0700, файл 0600, атомарная
 запись, flock на задание) честно различает `attempted_sha`, `deployed_sha`, `status`
 (`deploying`/`ready`/`deploy_failed`/`unknown`), шаг, признак `partial` (runtime мог частично
 обновиться) и `blocked`. Отдельное поле `touched` перечисляет компоненты, рабочий код которых
-попытка могла изменить; оно пишется ДО мутации, поэтому `deploy_failed`/`unknown`/`deploying`
-(отмена, неожиданное исключение, SIGKILL) не считаются чистым состоянием: следующий запуск либо
-заменяет такой компонент содержимым нового release, либо убирает его из bind-каталога, но не
-оставляет старый код как часть новой версии. `deployed_sha` пишется только после успешных
-технических проверок; при отказе прежний `deployed_sha` сохраняется, при отмене/неожиданном
-исключении состояние становится `unknown`, а не ложно `ready`.
+могла изменить попытка; оно пишется ДО мутации и переносится в следующие попытки, пока компонент
+не заменён/убран и не подтверждён проверками. Поэтому `deploy_failed`/`unknown`/`deploying`
+(отмена, неожиданное исключение, SIGKILL), промежуточный отказ precheck/release_verify/BI-blocked
+и запись `deploying` до мутаций не считаются чистым состоянием: следующий запуск либо заменяет
+такой компонент содержимым нового release, либо убирает его из bind-каталога, но не оставляет
+старый код как часть новой версии. `deployed_sha` пишется только после успешных технических
+проверок; при отказе прежний `deployed_sha` сохраняется, при отмене/неожиданном исключении
+состояние становится `unknown`, а не ложно `ready`.
 
 Сгенерированные контейнерами каталоги (`dags/__pycache__`, `dbt/target`) сохраняются, поэтому пути
 release внутри них отвергаются до мутаций, а рабочие каталоги создаются по шагам без следования
@@ -355,30 +359,38 @@ def _has_bi_api(entries):
     return any(path == "bi/api/main.py" for path, _size, _digest in entries)
 
 
+def _pending_components(previous):
+    """Компоненты, чей рабочий код прежняя попытка могла изменить и не подтвердила.
+
+    `touched` пишется ДО мутации, поэтому переживает отказ, отмену и SIGKILL, и переносится в
+    следующие попытки, пока компонент не заменён/убран и не подтверждён проверками. State прежнего
+    формата без `touched`, но с `partial` не даёт точного списка — тогда затронуты оба компонента.
+    """
+    if not previous or previous.get("status") == "ready":
+        return ()
+    touched = previous.get("touched")
+    if isinstance(touched, list):
+        return tuple(item for item in touched if item in ("dags", "dbt"))
+    if previous.get("partial"):
+        return ("dags", "dbt")
+    return ()
+
+
 def _stale_components(previous):
     """Компоненты, рабочий код которых мог измениться и не подтверждён успешной проверкой.
 
-    `components` описывает только последнее УСПЕШНОЕ состояние, поэтому после
-    `deploy_failed`/`unknown`/`deploying` (отказ, отмена, SIGKILL) отдельно учитывается `touched` —
-    компоненты, которые неудачная попытка успела затронуть. Без этого старый код в bind-каталоге
-    выдавался бы за содержимое новой версии. Компонент, уже убранный ранее (`absent`), тоже
-    сверяется повторно: код мог появиться в его bind-каталоге заново.
+    `components` описывает только последнее УСПЕШНОЕ состояние, поэтому рядом учитываются
+    неразрешённые компоненты прежних попыток (`_pending_components`) после
+    `deploy_failed`/`unknown`/`deploying` (отказ, отмена, SIGKILL). Без этого старый код в
+    bind-каталоге выдавался бы за содержимое новой версии. Компонент, уже убранный ранее
+    (`absent`), тоже сверяется повторно: код мог появиться в его bind-каталоге заново.
     """
-    stale = set()
-    if not previous:
-        return stale
-    components = previous.get("components")
+    stale = set(_pending_components(previous))
+    components = (previous or {}).get("components")
     if isinstance(components, dict):
         for component in ("dags", "dbt"):
             if components.get(component) in ("updated", "absent"):
                 stale.add(component)
-    if previous.get("status") != "ready":
-        touched = previous.get("touched")
-        if isinstance(touched, list):
-            stale.update(item for item in touched if item in ("dags", "dbt"))
-        elif previous.get("partial"):
-            # state прежнего формата без `touched`: точный список затронутых компонентов неизвестен
-            stale.update(("dags", "dbt"))
     return stale
 
 
@@ -491,20 +503,34 @@ def _write_state(path, doc):
 
 
 def _base_state(previous, assignment_id, sha, selected, status, step, partial, blocked=None,
-                touched=None):
+                touched=()):
+    """State попытки; неразрешённые компоненты прежней попытки сохраняются до их очистки.
+
+    `touched` — компоненты, которые затронула ЭТА попытка. В state попадает объединение с
+    неразрешёнными компонентами `previous`, поэтому промежуточный отказ precheck/release_verify/
+    BI-blocked, запись `deploying` до мутаций и аварийный выход (SIGKILL) не стирают сведения о
+    нереконсилированном runtime. Только `ready` означает, что все они заменены/убраны и
+    подтверждены проверками.
+    """
+    unresolved = list(_pending_components(previous))
+    for component in touched or ():
+        if component not in unresolved:
+            unresolved.append(component)
+    if status == "ready":
+        unresolved = []
     doc = {
         "assignment_id": assignment_id,
         "attempted_sha": sha,
         "attempted_at": _now(),
         "status": status,
         "step": step,
-        "partial": bool(partial),
+        "partial": bool(partial) or bool(unresolved),
         "blocked": blocked,
         "deployed_sha": (previous or {}).get("deployed_sha"),
         "deployed_at": (previous or {}).get("deployed_at"),
         "components": (previous or {}).get("components"),
         "selected": list(selected),
-        "touched": list(touched or ()),
+        "touched": unresolved,
     }
     return doc
 
@@ -843,9 +869,16 @@ def _expected_sources(entries, component):
 
 
 def _working_code_changed(entries, binds, selected):
-    """Рабочий код разошёлся с release: выбранный не совпал, у невыбранного остались файлы."""
+    """Рабочий код разошёлся с release: выбранный не совпал, у невыбранного остались файлы.
+
+    `_source_tree` вернул None (ошибка обхода или symlink/спецфайл в рабочем дереве) — это не
+    пустой каталог: подтвердить bind-каталог нечем, поэтому компонент применяется (выбранный) или
+    убирается (невыбранный) заново, а не выдаётся за `ready`.
+    """
     for component, bind_dir in binds.items():
         tree = _source_tree(bind_dir, component)
+        if tree is None:
+            return True
         if component in selected:
             if tree != _expected_sources(entries, component):
                 return True
