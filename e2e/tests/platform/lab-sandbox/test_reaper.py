@@ -34,6 +34,7 @@ import pytest
 HERE = Path(__file__).parent
 STAND_YC = HERE.parents[2] / "stand" / "yc"
 REAPER_PY = STAND_YC / "reaper.py"
+REAPER_TIMER = STAND_YC / "neral-yc-reaper.timer"
 YC_VM_PY = STAND_YC / "yc_vm.py"
 FOLDER, CLOUD = "f1do-not-print", "c1do-not-print"
 PUB1, PUB2 = "192.0.2.10", "192.0.2.20"
@@ -1035,6 +1036,23 @@ def test_assignment_deadline_recheck_after_lock_skip(monkeypatch, tmp_path, caps
     assert "vm1" in cloud["vms"]                              # не удалена
     assert not inst_cmds(cloud)
     assert_safe(shown(capsys), tmp_path)
+
+
+def test_timer_has_first_start_trigger_not_only_unit_activation(monkeypatch, tmp_path, capsys):
+    """Штатный timer-юнит: период 60 с и первый запуск с отсчётом от boot/активации таймера.
+    С одним OnUnitActiveSec (дефект, наблюдённый на lab-ctl 2026-12-07) таймер после старта машины
+    не назначает NEXT и проходы не идут до ручного `systemctl start`."""
+    section, timer = None, {}
+    for ln in (ln.strip() for ln in REAPER_TIMER.read_text(encoding="utf-8").splitlines()):
+        if ln.startswith("[") and ln.endswith("]"):
+            section = ln[1:-1]
+        elif section == "Timer" and "=" in ln and not ln.startswith("#"):
+            k, v = ln.split("=", 1)
+            timer[k.strip()] = v.strip()
+    assert timer.get("OnUnitActiveSec") == "60"          # период не менялся
+    assert timer.get("Unit") == "neral-yc-reaper.service"
+    assert timer.get("OnBootSec") == "60"                # первый запуск после boot хоста
+    assert timer.get("OnActiveSec") == "60"              # первый запуск после enable/restart таймера
 
 
 def test_error_of_one_vm_others_still_reaped(monkeypatch, tmp_path, capsys):
