@@ -22,6 +22,10 @@
 #   lab.sh stop | restart       остановить / перезапустить стек (данные в томах сохраняются)
 #   lab.sh destroy --yes        удалить контейнеры, тома и state — необратимо, только с --yes
 #
+# Локальный прогон (рецепт — local-run.md): LAB_STATE вне git, уникальный LAB_COMPOSE_PROJECT,
+# свободные loopback-порты LAB_HTTP_PORT/LAB_AIRFLOW_RESERVE_PORT; AIRFLOW_BASE_URL должен указывать
+# на тот же origin, с которого открывается страница (для браузера в сети compose — http://caddy:8080/airflow).
+#
 # Правила: секреты не печатаются и не попадают в argv процессов ХОСТА (только --env-file и env
 # контейнеров; внутри контейнеров пароли раскрываются из env, а не передаются аргументами).
 # Точная граница внутри контейнеров: одноразовый платформенный airflow-init — `airflow users create -p`
@@ -33,6 +37,10 @@
 # LAB_STATE (по умолчанию <runtime>/state) — каталог вне git; добавлен в .gitignore.
 set -euo pipefail
 
+# project compose задаёт имена контейнеров/томов/сети; локальный прогон рядом с чужими стеками
+# выбирает свой project (LAB_COMPOSE_PROJECT), чтобы down/up не задели чужие ресурсы. Default
+# совпадает с top-level name в compose.yml.
+PROJECT=${LAB_COMPOSE_PROJECT:-neral-lab}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 STATE=${LAB_STATE:-"$HERE/state"}
 BASE_ENV=$STATE/base.env
@@ -92,9 +100,13 @@ print(" ".join(json.load(open(sys.argv[1], encoding="utf-8")).get("tables", {}))
 say() { printf '%s\n' "$*"; }
 log() { [[ -d $STATE ]] && printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$LOG"; }
 die() { printf 'ОШИБКА: %s\n' "$*" >&2; log "error: $*"; exit 1; }
+# имя project задаёт и имя сети (${PROJECT}_default) для одноразовых контейнеров загрузчика/sql;
+# compose нормализует project name — требуем уже нормализованную форму, чтобы сеть не разошлась.
+[[ $PROJECT =~ ^[a-z0-9][a-z0-9_-]*$ ]] \
+  || die "LAB_COMPOSE_PROJECT должен начинаться с буквы/цифры и содержать только a-z, 0-9, - и _: $PROJECT"
 
 compose() {
-  docker compose --project-directory "$HERE" --env-file "$BASE_ENV" --env-file "$SECRET_ENV" -f "$HERE/compose.yml" "$@"
+  docker compose -p "$PROJECT" --project-directory "$HERE" --env-file "$BASE_ENV" --env-file "$SECRET_ENV" -f "$HERE/compose.yml" "$@"
 }
 need_state() {
   [[ -f $BASE_ENV && -f $SECRET_ENV ]] \
@@ -286,7 +298,7 @@ cmd_reset_raw() {
   # DSN загрузчик собирает сам внутри контейнера из env; при отказе traceback не печатается (в нём может
   # быть DSN) — только последние строки вывода через mask.
   local rc=0
-  docker run --rm -i --network "neral-lab_default" \
+  docker run --rm -i --network "${PROJECT}_default" \
     --env-file <(loader_env_value CLICKHOUSE_LOADER_PASSWORD) \
     -e CLICKHOUSE_HOST=clickhouse -e CLICKHOUSE_DB="$db" -e CLICKHOUSE_USER=lab_loader \
     -v "$dataset:/dataset:ro" "$LOADER_IMAGE" \
@@ -315,7 +327,7 @@ cmd_sql() {
   # в header'ах запроса, не в URL и не в argv. Контейнер ничего не пишет на диск и удаляется (--rm),
   # в контейнере ClickHouse файлов не остаётся; параллельные вызовы не смешиваются (у каждого свой stdin).
   # Контейнеру — только пароль candidate, не lab_loader; на хосте ни SQL, ни пароля в argv нет.
-  printf '%s' "$1" | docker run --rm -i --network "neral-lab_default" \
+  printf '%s' "$1" | docker run --rm -i --network "${PROJECT}_default" \
     --env-file <(loader_env_value CLICKHOUSE_CANDIDATE_PASSWORD) \
     -e CLICKHOUSE_HOST=clickhouse "$LOADER_IMAGE" sql \
     2>&1 | mask | tee -a "$LOG"
@@ -349,7 +361,7 @@ cmd_sql() {
 # source=путь хоста. Монтировать логическое имя значило бы создать ДРУГОЙ том (bi-solution без neral-lab_),
 # а runtime видел бы пустоту. Не определено — код 1, deploys отказывает, не хардкод.
 bi_vol() {  # $1 — точка монтирования в контейнере bi (/solution, /outputs); stdout — источник; код 1 — не определён
-  docker compose --project-directory "$HERE" --env-file "$BASE_ENV" --env-file "$SECRET_ENV" -f "$HERE/compose.yml" \
+  docker compose -p "$PROJECT" --project-directory "$HERE" --env-file "$BASE_ENV" --env-file "$SECRET_ENV" -f "$HERE/compose.yml" \
     config --format json 2>/dev/null | python3 -c 'import json, sys
 c = json.load(sys.stdin)
 t = sys.argv[1]

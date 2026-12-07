@@ -11,6 +11,7 @@
 
 import os
 import json
+import importlib.util
 import re
 import shutil
 import stat
@@ -382,7 +383,10 @@ esac
 
     def test_caddy_publishes_8080_and_8081_on_loopback_only(self):
         ports = COMPOSE["services"]["caddy"]["ports"]
-        self.assertEqual(sorted(ports), ["127.0.0.1:8080:8080", "127.0.0.1:8081:8081"])
+        # defaults — штатный стенд; для локального прогона хост-порты переопределяются env
+        # (рецепт lab/runtime/local-run.md), внутри контейнера остаются 8080/8081.
+        self.assertEqual(sorted(ports), ["127.0.0.1:${LAB_AIRFLOW_RESERVE_PORT:-8081}:8081",
+                                        "127.0.0.1:${LAB_HTTP_PORT:-8080}:8080"])
         caddyfile = (HERE / "caddy" / "Caddyfile").read_text(encoding="utf-8")
         self.assertIn(":8081", caddyfile)
         self.assertIn("/airflow/*", caddyfile, "Airflow UI должен быть доступен по префиксу /airflow")
@@ -518,7 +522,8 @@ class AssignmentPageTest(unittest.TestCase):
         self.assertIn("${LAB_PAGE_DIR:-./state/page}", mounts[0],
                       "страница монтируется из каталога state (LAB_PAGE_DIR) с тем же default")
         # новых портов страница не добавляет
-        self.assertEqual(sorted(caddy["ports"]), ["127.0.0.1:8080:8080", "127.0.0.1:8081:8081"])
+        self.assertEqual(sorted(caddy["ports"]), ["127.0.0.1:${LAB_AIRFLOW_RESERVE_PORT:-8081}:8081",
+                                                   "127.0.0.1:${LAB_HTTP_PORT:-8080}:8080"])
 
     def test_lab_sh_passes_page_dir_to_compose(self):
         lab = LAB_SH.read_text(encoding="utf-8")
@@ -900,6 +905,33 @@ class LabShTest(unittest.TestCase):
         self.assertEqual(env_files, [str(self.state / "base.env"), str(self.state / "secret.env")])
         self.assertIn("--project-directory", c)
         self.assertNotIn("env_file", " ".join(c))
+
+    def test_local_compose_project_is_passed_to_compose_and_used_for_network(self):
+        """Локальный прогон рядом с чужими стеками: LAB_COMPOSE_PROJECT задаёт -p compose и имя
+        сети для одноразовых контейнеров (${PROJECT}_default). Без override — прежний neral-lab."""
+        self._make_state()
+        self._fake_ps_healthy()
+        self.env["LAB_COMPOSE_PROJECT"] = "neral-lab-local-test"
+        r = self.run_lab("status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        compose_call = [c for c in self.argv_calls() if c and c[0] == "compose"][0]
+        self.assertIn("-p", compose_call)
+        self.assertEqual(compose_call[compose_call.index("-p") + 1], "neral-lab-local-test")
+        self.log.unlink()
+        r = self.run_lab("sql", "SELECT 1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        run = [c for c in self.argv_calls() if c and c[0] == "run"][0]
+        self.assertIn("neral-lab-local-test_default", run)
+
+    def test_local_compose_project_must_be_normalized_before_docker(self):
+        """compose нормализует имя project; несовпадение с ${PROJECT}_default ломает сеть sql/reset-raw —
+        отказ до Docker, а не непонятная ошибка сети."""
+        self._make_state()
+        self.env["LAB_COMPOSE_PROJECT"] = "Neral-Lab-Local"
+        r = self.run_lab("status")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("LAB_COMPOSE_PROJECT", r.stderr)
+        self.assertEqual(self.argv_calls(), [])
 
     def test_init_state_files_and_secrets_not_printed(self):
         # fake docker отвечает на hash-password bcrypt-хешем с '$' (реальный формат caddy); читает stdin
@@ -2203,3 +2235,38 @@ exit 0''')
         ups = [c for c in self.argv_calls() if c[0] == "compose" and "up" in c]
         self.assertEqual(len(ups), 2, "после отката bi не перезапущен")  # новый + после отката
         self.assertNotIn("задеплоено", r.stdout)
+
+
+class LocalAcceptanceTest(unittest.TestCase):
+    """Локальная браузерная приёмка (local_acceptance.py): чистые чтения state проверяются без
+    Playwright и без браузера; сам браузерный прогон — L2 в ограниченном контейнере."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("local_acceptance", HERE / "local_acceptance.py")
+        cls.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.module)
+
+    def test_dotenv_reads_single_quoted_literal_and_page_password_0600(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            (state / "secret.env").write_text(
+                "CLICKHOUSE_CANDIDATE_PASSWORD='pa$word'\nAIRFLOW_USERNAME=u\n", encoding="utf-8")
+            values = self.module.parse_dotenv(state / "secret.env")
+            self.assertEqual(values["CLICKHOUSE_CANDIDATE_PASSWORD"], "pa$word")
+            self.assertEqual(self.module.read_secret(state / "secret.env", "AIRFLOW_USERNAME"), "u")
+            page_password = state / "page-password"
+            page_password.write_text("page-secret\n", encoding="utf-8")
+            page_password.chmod(0o600)
+            self.assertEqual(self.module.read_page_password(state), "page-secret")
+            page_password.chmod(0o644)
+            with self.assertRaises(self.module.AcceptanceError):
+                self.module.read_page_password(state)
+
+    def test_platform_secrets_absent_but_candidate_password_is_not_platform(self):
+        secret_env = {"CLICKHOUSE_LOADER_PASSWORD": "loader-value", "POSTGRES_PASSWORD": "pg-value"}
+        self.module.assert_no_platform_secrets("<p>только реквизиты candidate</p>", secret_env)
+        self.assertNotIn("CLICKHOUSE_CANDIDATE_PASSWORD", self.module.PLATFORM_SECRET_KEYS)
+        with self.assertRaises(self.module.AcceptanceError) as caught:
+            self.module.assert_no_platform_secrets("<p>loader-value</p>", secret_env)
+        self.assertNotIn("loader-value", str(caught.exception), "значение секрета попало в ошибку")

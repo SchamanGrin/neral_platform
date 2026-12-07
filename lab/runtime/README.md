@@ -48,6 +48,9 @@ cd lab/runtime
 - `LAB_STATE` — каталог state (по умолчанию `lab/runtime/state/`, в `.gitignore`). Без state (или при
   неполном state — один из двух файлов) любая команда, кроме `init`, завершается кодом 1 с инструкцией;
   `reset-raw`/`destroy` без `--yes` — код 2.
+- `LAB_COMPOSE_PROJECT` — имя compose project (по умолчанию `neral-lab`); `LAB_HTTP_PORT` /
+  `LAB_AIRFLOW_RESERVE_PORT` — опубликованные loopback-порты Caddy (по умолчанию `8080`/`8081`).
+  Для локального прогона рядом с другими сервисами они задаются явно — [`local-run.md`](local-run.md).
 - **Что сбрасывается.** `reset-raw --yes` запускает загрузчик B1 (`lab/gen/loader.py`): полностью
   заменяет только 7 raw-таблиц базы `retail` (`raw_customer, raw_product, raw_order, raw_order_item,
   raw_payment, raw_refund, raw_ad_spend`) фиксированным набором seed 42. Рабочие базы и таблицы
@@ -279,6 +282,17 @@ BI реализован как **FastAPI + React + TypeScript** в платфо�
 - **Ограничения.** Lockfile несёт лишние пакеты demo (см. выше) — осознанная цена запрета скачиваний;
   на A2 при первом прогоне можно решить, сократить ли его там (с сетью стенда). BI не даёт кандидату
   готовых инструментов визуализации (графиков/конструктора) — это следующий шаг после живой приёмки.
+
+## Локальный прогон (частичная приёмка, #37 блок L1)
+
+Локальный рецепт — [`local-run.md`](local-run.md): уникальный `LAB_COMPOSE_PROJECT`, свободные
+loopback-порты `LAB_HTTP_PORT`/`LAB_AIRFLOW_RESERVE_PORT`, state вне git (`LAB_STATE`), уборка
+только своего compose project. Он проверяет страницу, ClickHouse `larch_valley`, интерактивный вход
+Airflow, BI `SELECT 1` и смену маркера через прямой `bi-deploy`; полный путь Gitea/poller/SSH/VM
+локально не воспроизводится и остаётся следующим блоком. Браузер — `local_acceptance.py` в
+ограниченном одноразовом контейнере (обычный basic-auth challenge, без пароля в URL).
+Тесты локальной части — в `test_runtime.py` (`LocalAcceptanceTest` проверяет чтения state и
+отсутствие платформенных секретов без Playwright; браузерный прогон — L2).
 
 ## Проверки
 
