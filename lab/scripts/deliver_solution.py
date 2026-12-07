@@ -132,13 +132,14 @@ def _read_private_file(path, label, max_bytes, owner_uid=None):
     uid нужен установщику входа на `lab_ctl`: он идёт от root, а state принадлежит пользователю
     `lab`, от которого работают юниты.
     """
+    expected_uid = os.geteuid() if owner_uid is None else owner_uid
     try:
         info = os.lstat(path)
     except OSError:
         raise DeliveryError("%s не найден" % label)
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         raise DeliveryError("%s должен быть обычным файлом, не symlink" % label)
-    if info.st_uid != (os.geteuid() if owner_uid is None else owner_uid):
+    if info.st_uid != expected_uid:
         raise DeliveryError("%s принадлежит другому пользователю" % label)
     if stat.S_IMODE(info.st_mode) != 0o600:
         raise DeliveryError("%s должен иметь права 0600" % label)
@@ -149,7 +150,7 @@ def _read_private_file(path, label, max_bytes, owner_uid=None):
     try:
         opened = os.fstat(fd)
         if stat.S_ISLNK(opened.st_mode) or not stat.S_ISREG(opened.st_mode) or \
-                opened.st_uid != os.geteuid() or stat.S_IMODE(opened.st_mode) != 0o600:
+                opened.st_uid != expected_uid or stat.S_IMODE(opened.st_mode) != 0o600:
             raise DeliveryError("%s подменён во время чтения" % label)
         if opened.st_size > max_bytes:
             raise DeliveryError("%s больше предела" % label)

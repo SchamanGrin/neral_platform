@@ -784,5 +784,39 @@ class _CancelAfterHeader:
         raise KeyboardInterrupt
 
 
+class PrivateFileOwnerTests(unittest.TestCase):
+    """Ожидаемый владелец state — `owner_uid`, если он задан, и в lstat, и в reopened fstat.
+
+    Штатный путь установки входа идёт от root (`sudo python3 … install_entry.py install`), а state
+    задания принадлежит пользователю `lab`: проверка только по `os.geteuid()` отвергала верный файл
+    сообщением «подменён во время чтения». Права и владелец при этом не ослабляются."""
+
+    def test_explicit_owner_uid_is_honoured_for_root_like_caller(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "assignment.json")
+            Path(path).write_text("{}")
+            os.chmod(path, 0o600)
+            owner = os.geteuid()
+            with mock.patch.object(deliver_solution.os, "geteuid", return_value=owner + 1000):
+                with self.assertRaises(deliver_solution.DeliveryError):
+                    deliver_solution._read_private_file(path, "assignment-state", 4096)
+                self.assertEqual(deliver_solution._read_private_file(
+                    path, "assignment-state", 4096, owner_uid=owner), b"{}")
+
+    def test_explicit_owner_uid_still_refuses_foreign_owner_and_other_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "assignment.json")
+            Path(path).write_text("{}")
+            os.chmod(path, 0o600)
+            owner = os.geteuid()
+            with self.assertRaises(deliver_solution.DeliveryError) as wrong_owner:
+                deliver_solution._read_private_file(path, "assignment-state", 4096, owner_uid=owner + 1)
+            self.assertIn("другому пользователю", str(wrong_owner.exception))
+            os.chmod(path, 0o644)
+            with self.assertRaises(deliver_solution.DeliveryError) as wrong_mode:
+                deliver_solution._read_private_file(path, "assignment-state", 4096, owner_uid=owner)
+            self.assertIn("0600", str(wrong_mode.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
