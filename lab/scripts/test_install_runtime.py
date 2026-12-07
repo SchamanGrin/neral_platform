@@ -297,9 +297,10 @@ class Fixture(unittest.TestCase):
                 runtime_found.add(rel)
         excluded = {"lab/runtime/README.md", "lab/runtime/test_runtime.py",
                     "lab/runtime/.gitignore", "lab/runtime/bi/frontend/.gitignore",
-                    # локальный рецепт и браузерная приёмка на хосте владельца: на ВМ задания
-                    # не устанавливаются (L1 #37)
-                    "lab/runtime/local-run.md", "lab/runtime/local_acceptance.py"}
+                    # локальный рецепт, браузерная приёмка и её образ — на хосте владельца:
+                    # на ВМ задания не устанавливаются (L1 #37)
+                    "lab/runtime/local-run.md", "lab/runtime/local_acceptance.py",
+                    "lab/runtime/images/Dockerfile.browser"}
         self.assertEqual(runtime_found - excluded, {rel for rel in listed
                                                     if rel.startswith("lab/runtime/")})
         scripts = {rel for rel in listed if rel.startswith("lab/scripts/")}

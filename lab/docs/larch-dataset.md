@@ -37,6 +37,10 @@ python3 -m pip install --no-cache-dir -r demo/requirements.txt   # на стен
 python3 lab/gen/larch_valley.py --seed 42 --out <STATE>/dataset-larch-valley
 ~~~
 
+Запуск из узкого staging-каталога без `.git` (рецепт `lab/runtime/local-run.md`: в контейнер идёт
+только allowlist исходников) требует явной ревизии: `--source-revision <git HEAD копии платформы>`.
+Без неё (и без доступного git) подготовка останавливается — manifest с ревизией «unknown» не пишется.
+
 Экспорт делает три вещи и падает, если что-то не так (молчаливой подгонки нет):
 
 1. штатная калибровка `model.calibrate` (сюжетные дни, конфиг и seed — из demo);

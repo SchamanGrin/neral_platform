@@ -1,0 +1,30 @@
+# Образ браузерной приёмки runtime задания (#37, блок L1/L2): python + пакет playwright закреплённой
+# версии и Chromium, установленный НА СТАДИИ СБОРКИ (`playwright install --with-deps chromium`).
+#
+# Готовый образ mcr.microsoft.com/playwright/python здесь не используется: в нём лежат браузеры и
+# системные зависимости, но версия Python-пакета `playwright` этим репозиторием не закреплена, и
+# «браузеры есть — значит пакет есть» неверно (пакет ставится отдельно). Здесь версия пакета и сборка
+# браузера связаны одним `pip install`: `playwright install` качает Chromium, соответствующий
+# установленной версии пакета, поэтому версии не могут разойтись. В рантайме pip не запускается
+# (ADR-026), сеть контейнеру приёмки не нужна — он ходит только в сеть задания.
+#
+# Версия пакета совпадает с npm `@playwright/test` из demo/core/e2e (1.63.0): та же сборка Chromium
+# (chromium-1234, Chrome for Testing 151), что уже лежит в хост-кэше Playwright.
+# Сборка — только на согласованном стенде по рецепту lab/runtime/local-run.md; тег локальный и в
+# registry не публикуется. Контейнер запускается non-root и без capabilities (см. рецепт).
+FROM python:3.12-slim
+
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+RUN python -m pip install --no-cache-dir "playwright==1.63.0" \
+    && python -m playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system acceptance && useradd --system --gid acceptance --home-dir /check acceptance
+
+# Скрипт приёмки входит в образ: браузерный контейнер не монтирует каталоги копии платформы. После
+# правки local_acceptance.py образ пересобирается.
+COPY --chown=acceptance:acceptance runtime/local_acceptance.py /check/local_acceptance.py
+WORKDIR /check
+USER acceptance
+ENTRYPOINT ["python3", "/check/local_acceptance.py", "browser"]

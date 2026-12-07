@@ -307,6 +307,26 @@ def source_revision(root: Path) -> str:
         return "unknown"
 
 
+def resolve_revision(revision: str | None = None) -> str:
+    """Ревизия исходников для provenance: явная (--source-revision) или git копии платформы.
+
+    Подготовка набора может идти из узкого staging-каталога без `.git` (рецепт
+    lab/runtime/local-run.md: в контейнер монтируется только allowlist исходников, а не вся копия):
+    git в таком каталоге недоступен, поэтому ревизию передаёт вызывающая сторона. Неизвестная
+    ревизия — отказ: provenance без неё не записывается молча.
+    """
+    explicit = (revision or "").strip()
+    if explicit:
+        return explicit
+    resolved = source_revision(scenario_dir())
+    if resolved in ("", "unknown"):
+        raise RuntimeError(
+            "ревизия исходников не определена: подготовка идёт из каталога без git — передайте "
+            "--source-revision <git HEAD копии платформы> (provenance без ревизии не пишется)"
+        )
+    return resolved
+
+
 def ensure_checks_passed(checks: list[dict]) -> None:
     """Провал checks исходной модели — остановка экспорта, а не запись набора.
 
@@ -342,12 +362,13 @@ def _is_null(value) -> bool:
     return value is None or type(value).__name__ in ("NAType", "NaTType")
 
 
-def prepare(seed: int, log=None) -> tuple[dict, dict]:
+def prepare(seed: int, log=None, revision: str | None = None) -> tuple[dict, dict]:
     """Штатная калибровка модели → (records по таблицам, provenance для manifest).
 
     Используется существующий model.calibrate (config.yaml → seed → калибровка сюжетных
     дней) и model.checks; ни config, ни значения не правятся. Зависимости demo
     (pandas/numpy/PyYAML) обязательны — это отдельная команда на стенде.
+    revision — ревизия исходников для provenance (см. resolve_revision).
     """
     demo = scenario_dir().parents[1]
     if str(demo) not in sys.path:
@@ -363,7 +384,7 @@ def prepare(seed: int, log=None) -> tuple[dict, dict]:
     records = {name: dataframe_records(ds.tables[name], TABLES[name]) for name in TABLES}
     provenance = {
         "source": str(SOURCE),
-        "source_revision": source_revision(scenario_dir()),
+        "source_revision": resolve_revision(revision),
         "seed": int(seed),
         "period": {"first_day": str(cfg["start"]), "last_day": str(cfg["end"])},
         "calibration_iterations": int(iterations),
@@ -426,8 +447,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Подготовка raw Larch Valley (demo) для ClickHouse")
     parser.add_argument("--seed", type=int, default=42, help="seed модели (config.yaml: 42)")
     parser.add_argument("--out", type=Path, required=True, help="каталог набора (вне git)")
+    parser.add_argument("--source-revision", default=None,
+                        help="ревизия исходников для provenance; нужна при подготовке из каталога без .git")
     args = parser.parse_args()
-    records, provenance = prepare(args.seed, log=lambda msg: print(msg))
+    records, provenance = prepare(args.seed, log=lambda msg: print(msg), revision=args.source_revision)
     manifest = write_dataset(records, args.out, provenance)
     total = sum(info["rows"] for info in manifest["tables"].values())
     print(f"case={CASE} seed={args.seed} ревизия={provenance['source_revision'][:12]} "

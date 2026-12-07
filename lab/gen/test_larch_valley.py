@@ -247,6 +247,25 @@ class PrepareTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 larch_valley.prepare(42)
 
+    def test_explicit_source_revision_goes_to_provenance(self):
+        """Подготовка из staging без .git: ревизию передаёт вызывающая сторона, git не спрашивается."""
+        tables = {name: DataFrameDouble(TABLES[name], ROWS[name]) for name in TABLES}
+        revision = "1" * 40
+        with demo_doubles(fake_model(tables)), \
+                mock.patch.object(larch_valley, "source_revision",
+                                  side_effect=AssertionError("git спрошен при явной ревизии")):
+            _records, provenance = larch_valley.prepare(42, revision=revision)
+        self.assertEqual(provenance["source_revision"], revision)
+
+    def test_unknown_revision_stops_generation(self):
+        """Каталог без git и без --source-revision: отказ, а не manifest с ревизией «unknown»."""
+        tables = {name: DataFrameDouble(TABLES[name], ROWS[name]) for name in TABLES}
+        with demo_doubles(fake_model(tables)), \
+                mock.patch.object(larch_valley, "source_revision", return_value="unknown"):
+            with self.assertRaises(RuntimeError) as caught:
+                larch_valley.prepare(42)
+        self.assertIn("--source-revision", str(caught.exception))
+
 
 class ContractTest(unittest.TestCase):
     """Mapping raw Larch Valley (PostgreSQL, demo sql/raw.sql) → ClickHouse."""

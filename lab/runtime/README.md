@@ -291,8 +291,17 @@ loopback-порты `LAB_HTTP_PORT`/`LAB_AIRFLOW_RESERVE_PORT`, state вне git
 Airflow, BI `SELECT 1` и смену маркера через прямой `bi-deploy`; полный путь Gitea/poller/SSH/VM
 локально не воспроизводится и остаётся следующим блоком. Браузер — `local_acceptance.py` в
 ограниченном одноразовом контейнере (обычный basic-auth challenge, без пароля в URL).
-Тесты локальной части — в `test_runtime.py` (`LocalAcceptanceTest` проверяет чтения state и
-отсутствие платформенных секретов без Playwright; браузерный прогон — L2).
+
+Роли `local_acceptance.py` разделены по доверию: `prepare-input` (хост) собирает отдельный каталог
+browser-input только с кандидатскими реквизитами — его и монтируют в браузерный контейнер, а не
+`$LAB_STATE` с платформенными секретами; `check-page` (хост) проверяет 200 под basic-auth, текст
+задания и отсутствие платформенных секретов на странице, не исполняя её; `browser` (контейнер) ходит
+по странице, ClickHouse, форме входа Airflow и BI, печатая только счётчики/статусы и URL без
+query/userinfo. Образ браузерной приёмки — [`images/Dockerfile.browser`](images/Dockerfile.browser)
+(пакет playwright и Chromium ставятся на стадии сборки, в рантайме pip не запускается).
+Тесты локальной части — в `test_runtime.py` (`LocalAcceptanceTest`: browser-input без платформенных
+секретов, безопасные сообщения, вход Airflow на двойнике страницы — без Playwright; браузерный
+прогон — L2).
 
 ## Проверки
 

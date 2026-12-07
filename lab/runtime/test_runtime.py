@@ -11,16 +11,21 @@
 
 import os
 import json
+import base64
+import contextlib
 import importlib.util
 import re
 import shutil
 import stat
 import subprocess
 import sys
+import io
 import tempfile
+import types
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -2238,14 +2243,45 @@ exit 0''')
 
 
 class LocalAcceptanceTest(unittest.TestCase):
-    """Локальная браузерная приёмка (local_acceptance.py): чистые чтения state проверяются без
-    Playwright и без браузера; сам браузерный прогон — L2 в ограниченном контейнере."""
+    """Локальная приёмка (local_acceptance.py) без Playwright, сети и браузера.
+
+    Проверяются ровно те места ревью L1, где прошлый прогон врал: доверенная подготовка
+    browser-input (только кандидатские реквизиты), доверенный контроль страницы, безопасные
+    сообщения (без текста страницы) и вход Airflow на двойнике страницы (404/500/неожиданная
+    страница/неверный пароль). Сам браузерный прогон — L2 в ограниченном контейнере.
+    """
+
+    PLATFORM_VALUES = ("pg-secret-value", "fernet-secret-value", "webserver-secret-value",
+                       "loader-secret-value", "bcrypt-secret-value")
 
     @classmethod
     def setUpClass(cls):
         spec = importlib.util.spec_from_file_location("local_acceptance", HERE / "local_acceptance.py")
         cls.module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.module)
+
+    def _state(self, tmp, **overrides):
+        """state runtime как его создаёт lab.sh init: платформенные и кандидатские поля."""
+        state = Path(tmp) / "state"
+        state.mkdir()
+        values = {
+            "POSTGRES_PASSWORD": "pg-secret-value",
+            "AIRFLOW_FERNET_KEY": "fernet-secret-value",
+            "AIRFLOW_WEBSERVER_SECRET_KEY": "webserver-secret-value",
+            "CLICKHOUSE_LOADER_PASSWORD": "loader-secret-value",
+            "LAB_BASIC_AUTH_HASH": "$2a$bcrypt-secret-value",
+            "AIRFLOW_USERNAME": "candidate",
+            "AIRFLOW_PASSWORD": "airflow-secret-value",
+            "CLICKHOUSE_CANDIDATE_PASSWORD": "clickhouse-candidate-value",
+            "LAB_BASIC_AUTH_USER": "candidate",
+        }
+        values.update(overrides)
+        lines = ["%s='%s'" % (key, value) for key, value in values.items() if value is not None]
+        (state / "secret.env").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        page_password = state / "page-password"
+        page_password.write_text("page-secret-value\n", encoding="utf-8")
+        page_password.chmod(0o600)
+        return state
 
     def test_dotenv_reads_single_quoted_literal_and_page_password_0600(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2254,7 +2290,7 @@ class LocalAcceptanceTest(unittest.TestCase):
                 "CLICKHOUSE_CANDIDATE_PASSWORD='pa$word'\nAIRFLOW_USERNAME=u\n", encoding="utf-8")
             values = self.module.parse_dotenv(state / "secret.env")
             self.assertEqual(values["CLICKHOUSE_CANDIDATE_PASSWORD"], "pa$word")
-            self.assertEqual(self.module.read_secret(state / "secret.env", "AIRFLOW_USERNAME"), "u")
+            self.assertEqual(values["AIRFLOW_USERNAME"], "u")
             page_password = state / "page-password"
             page_password.write_text("page-secret\n", encoding="utf-8")
             page_password.chmod(0o600)
@@ -2270,3 +2306,346 @@ class LocalAcceptanceTest(unittest.TestCase):
         with self.assertRaises(self.module.AcceptanceError) as caught:
             self.module.assert_no_platform_secrets("<p>loader-value</p>", secret_env)
         self.assertNotIn("loader-value", str(caught.exception), "значение секрета попало в ошибку")
+
+    # --- browser-input: только кандидатские реквизиты (ревью L1, п. 1) ---
+
+    def test_prepare_input_keeps_only_candidate_credentials(self):
+        """В browser-input нет платформенных значений: его можно монтировать недоверенному браузеру."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._state(tmp)
+            out = Path(tmp) / "browser-input"
+            names = self.module.prepare_input(state, out)
+            self.assertEqual(names, sorted([self.module.INPUT_ENV, self.module.INPUT_PASSWORD]))
+            values = self.module.parse_dotenv(out / self.module.INPUT_ENV)
+            self.assertEqual(set(values), set(self.module.CANDIDATE_KEYS))
+            files = "".join((out / name).read_text(encoding="utf-8") for name in names)
+            for platform_value in self.PLATFORM_VALUES:
+                self.assertNotIn(platform_value, files, "платформенный секрет попал в browser-input")
+            for name in names:
+                self.assertEqual(stat.S_IMODE((out / name).stat().st_mode), 0o600, name)
+            self.assertEqual(self.module.read_input(out)["page_password"], "page-secret-value")
+
+    def test_prepare_input_refuses_git_worktree_and_foreign_files(self):
+        """browser-input вне git; посторонние файлы в каталоге — отказ, а не молчаливое смешение."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._state(tmp)
+            worktree = Path(tmp) / "copy"
+            (worktree / ".git").mkdir(parents=True)  # основная копия: .git — каталог
+            (worktree / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.prepare_input(state, worktree / "browser-input")
+            self.assertIn("вне git", str(caught.exception))
+            self.assertFalse((worktree / "browser-input").exists(), "каталог создан до отказа")
+            # .git без HEAD — не репозиторий (пустой каталог не делает путь рабочей копией)
+            stray = Path(tmp) / "stray"
+            (stray / ".git").mkdir(parents=True)
+            self.assertEqual(len(self.module.prepare_input(state, stray / "browser-input")), 2)
+            out = Path(tmp) / "browser-input"
+            out.mkdir()
+            (out / "page.html").write_text("чужая страница", encoding="utf-8")
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.prepare_input(state, out)
+            self.assertIn("page.html", str(caught.exception))
+
+    def test_prepare_input_requires_every_candidate_field(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._state(tmp, AIRFLOW_PASSWORD=None)
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.prepare_input(state, Path(tmp) / "browser-input")
+            self.assertIn("AIRFLOW_PASSWORD", str(caught.exception))
+
+    def test_read_input_refuses_whole_state_or_foreign_files(self):
+        """Смонтирован целый state или лишние файлы — отказ, а не «прочитали что нашли»."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._state(tmp)
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.read_input(state)
+            self.assertIn("secret.env", str(caught.exception))
+            self.assertNotIn("pg-secret-value", str(caught.exception))
+            with self.assertRaises(self.module.AcceptanceError):
+                self.module.read_input(Path(tmp) / "нет-такого")
+
+    def test_read_input_refuses_platform_or_unknown_fields(self):
+        """Платформенное поле или лишний ключ в browser-input — отказ (и без значения в тексте)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / self.module.INPUT_PASSWORD).write_text("page-secret-value\n", encoding="utf-8")
+            env = out / self.module.INPUT_ENV
+            env.write_text("POSTGRES_PASSWORD='pg-secret-value'\n", encoding="utf-8")
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.read_input(out)
+            self.assertIn("POSTGRES_PASSWORD", str(caught.exception))
+            self.assertNotIn("pg-secret-value", str(caught.exception))
+            env.write_text("LAB_BASIC_AUTH_USER=candidate\nEXTRA_KEY=1\n", encoding="utf-8")
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.read_input(out)
+            self.assertIn("EXTRA_KEY", str(caught.exception))
+
+    # --- check-page: доверенный контроль страницы (ревью L1, п. 1) ---
+
+    def test_check_page_requires_text_and_no_platform_secrets(self):
+        """Проверку утечки делает хост: браузерный контейнер платформенных секретов не получает."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._state(tmp)
+            page = "<h1>Задание: маркетинговые источники и выручка</h1>"
+            with mock.patch.object(self.module, "fetch_page", return_value=(200, page)):
+                self.assertEqual(self.module.check_page(state, "http://127.0.0.1:18080"), 200)
+            with mock.patch.object(self.module, "fetch_page", return_value=(404, "")):
+                with self.assertRaises(self.module.AcceptanceError) as caught:
+                    self.module.check_page(state, "http://127.0.0.1:18080")
+                self.assertIn("404", str(caught.exception))
+            with mock.patch.object(self.module, "fetch_page", return_value=(200, "<h1>чужая страница</h1>")):
+                with self.assertRaises(self.module.AcceptanceError) as caught:
+                    self.module.check_page(state, "http://127.0.0.1:18080")
+                self.assertIn("текста задания", str(caught.exception))
+            leaked = page + "<p>loader-secret-value</p>"
+            with mock.patch.object(self.module, "fetch_page", return_value=(200, leaked)):
+                with self.assertRaises(self.module.AcceptanceError) as caught:
+                    self.module.check_page(state, "http://127.0.0.1:18080")
+                self.assertIn("CLICKHOUSE_LOADER_PASSWORD", str(caught.exception))
+                self.assertNotIn("loader-secret-value", str(caught.exception))
+
+    def test_fetch_page_puts_credentials_in_header_not_url(self):
+        """Пароль страницы — только в заголовке запроса: не в argv хоста и не в URL."""
+        seen = {}
+
+        class Response:
+            status = 200
+
+            def read(self):
+                return "маркетинговые источники".encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(request, timeout=None):
+            seen["url"] = request.full_url
+            seen["auth"] = request.get_header("Authorization")
+            return Response()
+
+        with mock.patch.object(self.module.urllib.request, "urlopen", fake_urlopen):
+            status, html = self.module.fetch_page("http://127.0.0.1:18080", "candidate", "page-pw")
+        self.assertEqual(status, 200)
+        self.assertIn("маркетинговые источники", html)
+        self.assertEqual(seen["url"], "http://127.0.0.1:18080/")
+        self.assertNotIn("page-pw", seen["url"])
+        expected = base64.b64encode(b"candidate:page-pw").decode("ascii")
+        self.assertEqual(seen["auth"], "Basic " + expected)
+
+    def test_fetch_page_maps_http_error_without_body(self):
+        with mock.patch.object(self.module.urllib.request, "urlopen",
+                               side_effect=self.module.urllib.error.HTTPError(
+                                   "http://127.0.0.1:18080/", 401, "Unauthorized", {}, None)):
+            self.assertEqual(self.module.fetch_page("http://127.0.0.1:18080", "candidate", "pw"), (401, ""))
+        with mock.patch.object(self.module.urllib.request, "urlopen",
+                               side_effect=self.module.urllib.error.URLError("connection refused")):
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.fetch_page("http://127.0.0.1:18080", "candidate", "pw")
+            self.assertNotIn("pw", str(caught.exception))
+
+    # --- безопасные сообщения и сводка (ревью L1, п. 3) ---
+
+    def test_safe_url_drops_query_userinfo_and_fragment(self):
+        self.assertEqual(self.module.safe_url("https://user:pw@caddy:8080/bi/?token=secret#frag"),
+                         "https://caddy:8080/bi/")
+        self.assertEqual(self.module.safe_url("not a url"), "<URL не разобран>")
+
+    def test_summary_has_no_page_text_or_query(self):
+        """Текст консоли/DOM контролируется страницей: в сводку попадают только счётчики и URL."""
+        handlers = {}
+
+        class FakePage:
+            def on(self, event, handler):
+                handlers[event] = handler
+
+        events = self.module.BrowserEvents().attach(FakePage())
+        handlers["console"](types.SimpleNamespace(type="error", text="page-secret-value"))
+        handlers["console"](types.SimpleNamespace(type="warning", text="page-secret-value"))
+        handlers["pageerror"](Exception("page-secret-value"))
+        handlers["requestfailed"](types.SimpleNamespace(
+            method="GET", url="https://caddy:8080/bi/data?token=page-secret-value"))
+        handlers["response"](types.SimpleNamespace(
+            status=404, url="http://user:pw@caddy:8080/bi/?q=page-secret-value"))
+        summary = "\n".join(events.summary())
+        self.assertIn("console errors: 1", summary)
+        self.assertIn("page errors: 1", summary)
+        self.assertIn("failed requests: 1", summary)
+        self.assertIn("HTTP >= 400: 1", summary)
+        self.assertIn("https://caddy:8080/bi/data", summary)
+        self.assertIn("http://caddy:8080/bi/", summary)
+        for leaked in ("page-secret-value", "token=", "user:pw", "Exception"):
+            self.assertNotIn(leaked, summary, "в сводку попал контролируемый страницей текст")
+
+    # --- вход Airflow: форма → submit → authenticated UI (ревью L1, п. 2) ---
+
+    class FakeAirflowPage:
+        """Двойник страницы Airflow: без Playwright, но с реальным порядком шагов входа."""
+
+        def __init__(self, module, goto_status=200, login_form=True, login_succeeds=True,
+                     authenticated=None):
+            self.module = module
+            self.goto_status = goto_status
+            self.login_form = login_form
+            self.login_succeeds = login_succeeds
+            self.authenticated = login_form if authenticated is None else authenticated
+            self.filled = []
+            self.clicks = 0
+            self.waits = 0
+            self.url = "about:blank"
+
+        def goto(self, url, wait_until=None):
+            self.url = url + "login/?next=/airflow/" if self.login_form else url + "home"
+            return types.SimpleNamespace(status=self.goto_status)
+
+        def wait_for_selector(self, selector, timeout=None):
+            if not (self.login_form and selector in self.module.LOGIN_FORM_SELECTORS):
+                raise RuntimeError("selector not found: %s" % selector)
+
+        def fill(self, selector, value):
+            self.filled.append(selector)
+
+        def locator(self, selector):
+            return self.FakeLocator(self, selector)
+
+        def wait_for_timeout(self, milliseconds):
+            self.waits += 1
+
+        class FakeLocator:
+            def __init__(self, page, selector):
+                self.page = page
+                self.selector = selector
+                self.first = self
+
+            def count(self):
+                if self.selector in ("form input[type=submit], form button[type=submit]",):
+                    return 1 if self.page.login_form else 0
+                if self.selector == self.page.module.LOGIN_FORM_SELECTORS[1]:
+                    return 1 if self.page.login_form else 0
+                if self.selector == self.page.module.AUTHENTICATED_MARKER:
+                    return 1 if self.page.authenticated else 0
+                return 0
+
+            def click(self):
+                self.page.clicks += 1
+                if not self.page.login_succeeds:
+                    return
+                self.page.login_form = False
+                self.page.url = "http://caddy:8080/airflow/home"
+
+            def inner_text(self):
+                return "page-secret-value"
+
+    def _airflow(self, page):
+        self.module._airflow_login(page, "http://caddy:8080", "candidate", "airflow-secret-value")
+
+    def _page(self, **kwargs):
+        return self.FakeAirflowPage(self.module, **kwargs)
+
+    def test_airflow_login_rejects_404_and_500_without_form(self):
+        """Исходная 404/500 — отказ: раньше любой URL без /login засчитывался как выполненный вход."""
+        for status in (404, 500):
+            with self.subTest(status=status):
+                page = self._page(goto_status=status)
+                with self.assertRaises(self.module.AcceptanceError) as caught:
+                    self._airflow(page)
+                self.assertIn(str(status), str(caught.exception))
+                self.assertEqual(page.filled, [], "поля заполнялись на странице ошибки")
+                self.assertEqual(page.clicks, 0)
+
+    def test_airflow_login_rejects_unexpected_page(self):
+        page = self._page(login_form=False)
+        with self.assertRaises(self.module.AcceptanceError) as caught:
+            self._airflow(page)
+        self.assertIn("нет формы входа", str(caught.exception))
+        self.assertEqual(page.clicks, 0, "submit выполнен без формы входа")
+
+    def test_airflow_login_rejects_wrong_password_after_real_submit(self):
+        """Неверный пароль: форма осталась → отказ, но submit действительно выполнялся."""
+        page = self._page(login_succeeds=False)
+        with self.assertRaises(self.module.AcceptanceError) as caught:
+            self._airflow(page)
+        self.assertIn("форма входа осталась", str(caught.exception))
+        self.assertEqual(page.clicks, 1)
+        self.assertEqual(page.filled, list(self.module.LOGIN_FORM_SELECTORS))
+
+    def test_airflow_login_requires_authenticated_ui(self):
+        """Уход с /login без признаков входа — не PASS: нужна навигация с выходом."""
+        page = self._page(login_succeeds=True, authenticated=False)
+        with self.assertRaises(self.module.AcceptanceError) as caught:
+            self._airflow(page)
+        self.assertNotIn("page-secret-value", str(caught.exception))
+        self.assertIn("authenticated UI", str(caught.exception))
+
+    def test_airflow_login_passes_after_submit_and_authenticated_ui(self):
+        page = self._page(login_succeeds=True)
+        self._airflow(page)
+        self.assertEqual(page.clicks, 1)
+        self.assertEqual(page.filled, list(self.module.LOGIN_FORM_SELECTORS))
+
+    # --- браузерный прогон: закрытие ресурсов на ошибке (ревью L1, п. 3) ---
+
+    def test_run_browser_closes_context_and_browser_on_error(self):
+        closed = []
+
+        class FakePage:
+            url = "about:blank"
+
+            def on(self, event, handler):
+                pass
+
+            def goto(self, url, wait_until=None):
+                self.url = url
+                return types.SimpleNamespace(status=200)
+
+            def content(self):
+                return "<h1>нет маркера задания</h1>"
+
+        class FakeContext:
+            def new_page(self):
+                return FakePage()
+
+            def close(self):
+                closed.append("context")
+
+        class FakeBrowser:
+            def new_context(self, **kwargs):
+                self.credentials = kwargs.get("http_credentials")
+                return FakeContext()
+
+            def close(self):
+                closed.append("browser")
+
+        browser = FakeBrowser()
+
+        class FakeChromium:
+            def launch(self, **kwargs):
+                return browser
+
+        class FakePlaywright:
+            chromium = FakeChromium()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        sync_api = types.ModuleType("playwright.sync_api")
+        sync_api.sync_playwright = lambda: FakePlaywright()
+        package = types.ModuleType("playwright")
+        package.sync_api = sync_api
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._state(tmp)
+            out = Path(tmp) / "browser-input"
+            self.module.prepare_input(state, out)
+            output = io.StringIO()
+            with mock.patch.dict(sys.modules, {"playwright": package, "playwright.sync_api": sync_api}), \
+                    contextlib.redirect_stdout(output):
+                with self.assertRaises(self.module.AcceptanceError):
+                    self.module.run_browser(out, "http://caddy:8080", None, None)
+        self.assertEqual(closed, ["context", "browser"], "ресурсы не закрыты при падении")
+        self.assertEqual(browser.credentials, {"username": "candidate", "password": "page-secret-value"})
