@@ -24,7 +24,8 @@
 
 Basic-auth проходит обычный challenge браузера (`http_credentials` контекста), пароль не
 подставляется в URL. Текст консоли и DOM контролируются страницей, поэтому в сообщения и сводку
-попадают только счётчики, статусы и URL без query/fragment/userinfo; сводка печатается в `finally`
+попадают только счётчики, статусы и схема/хост с фиксированным классом маршрута (без query,
+fragment, userinfo и пути); сводка печатается в `finally`
 и при падении. Значения секретов не печатаются никогда.
 """
 
@@ -64,6 +65,8 @@ LOGIN_FORM_SELECTORS = ("form input[name=username]", "form input[name=password]"
 AUTHENTICATED_MARKER = "a[href*='logout']"
 # Логин ClickHouse кандидата закреплён в lab/runtime/clickhouse/users.xml (candidate), пароль — в state.
 CLICKHOUSE_CANDIDATE_USER = "candidate"
+# Маршруты одного origin задания: только они печатаются в сводке; путь за префиксом не выводится.
+SAFE_ROUTE_PREFIXES = ("/clickhouse", "/airflow", "/bi")
 
 
 class AcceptanceError(Exception):
@@ -215,7 +218,12 @@ def check_page(state_dir, base_url):
 
 
 def safe_url(url):
-    """URL без query/fragment/userinfo: контролируемая страницей часть и реквизиты не печатаются."""
+    """URL для печати: только схема/хост/порт и фиксированный класс маршрута.
+
+    Query, fragment, userinfo и сам путь не печатаются: путь в запросе страницы контролируется
+    страницей и может содержать секрет, поэтому из пути остаётся только известный префикс
+    `SAFE_ROUTE_PREFIXES`; остальное сворачивается в «иной маршрут».
+    """
     try:
         parts = urllib.parse.urlsplit(url)
         port = parts.port
@@ -224,11 +232,17 @@ def safe_url(url):
     if not parts.scheme or not parts.hostname:
         return "<URL не разобран>"
     netloc = parts.hostname if port is None else "%s:%d" % (parts.hostname, port)
-    return "%s://%s%s" % (parts.scheme, netloc, parts.path or "/")
+    path = parts.path or "/"
+    if path == "/":
+        return "%s://%s/" % (parts.scheme, netloc)
+    for prefix in SAFE_ROUTE_PREFIXES:
+        if path == prefix or path.startswith(prefix + "/"):
+            return "%s://%s%s/" % (parts.scheme, netloc, prefix)
+    return "%s://%s <иной маршрут>" % (parts.scheme, netloc)
 
 
 class BrowserEvents:
-    """Безопасная сводка консоли и сети: счётчики, статусы и URL без query/userinfo.
+    """Безопасная сводка консоли и сети: счётчики, статусы и маршрут без query/userinfo/пути.
 
     Текст консольного сообщения, текст исключения страницы и DOM (`inner_text`) контролируются
     страницей и могут содержать секреты, поэтому они не сохраняются и не печатаются.

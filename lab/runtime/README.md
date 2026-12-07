@@ -297,7 +297,8 @@ browser-input только с кандидатскими реквизитами 
 `$LAB_STATE` с платформенными секретами; `check-page` (хост) проверяет 200 под basic-auth, текст
 задания и отсутствие платформенных секретов на странице, не исполняя её; `browser` (контейнер) ходит
 по странице, ClickHouse, форме входа Airflow и BI, печатая только счётчики/статусы и URL без
-query/userinfo. Образ браузерной приёмки — [`images/Dockerfile.browser`](images/Dockerfile.browser)
+query/userinfo/пути: из пути остаётся только известный префикс маршрута, остальное — «иной маршрут».
+Образ браузерной приёмки — [`images/Dockerfile.browser`](images/Dockerfile.browser)
 (пакет playwright и Chromium ставятся на стадии сборки, в рантайме pip не запускается).
 Тесты локальной части — в `test_runtime.py` (`LocalAcceptanceTest`: browser-input без платформенных
 секретов, безопасные сообщения, вход Airflow на двойнике страницы — без Playwright; браузерный

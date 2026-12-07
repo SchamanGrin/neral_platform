@@ -2453,6 +2453,17 @@ class LocalAcceptanceTest(unittest.TestCase):
                          "https://caddy:8080/bi/")
         self.assertEqual(self.module.safe_url("not a url"), "<URL не разобран>")
 
+    def test_safe_url_keeps_only_fixed_route_class(self):
+        """Путь запроса контролируется страницей: печатается только известный префикс маршрута."""
+        self.assertEqual(self.module.safe_url("http://caddy:8080/clickhouse/play/?x=page-secret"),
+                         "http://caddy:8080/clickhouse/")
+        # секрет в динамической части пути не выводится, даже если префикс известен
+        self.assertEqual(self.module.safe_url("http://caddy:8080/airflow/dags/page-secret/"),
+                         "http://caddy:8080/airflow/")
+        self.assertEqual(self.module.safe_url("http://caddy:8080/assets/page-secret.js"),
+                         "http://caddy:8080 <иной маршрут>")
+        self.assertEqual(self.module.safe_url("http://caddy:8080"), "http://caddy:8080/")
+
     def test_summary_has_no_page_text_or_query(self):
         """Текст консоли/DOM контролируется страницей: в сводку попадают только счётчики и URL."""
         handlers = {}
@@ -2474,9 +2485,8 @@ class LocalAcceptanceTest(unittest.TestCase):
         self.assertIn("page errors: 1", summary)
         self.assertIn("failed requests: 1", summary)
         self.assertIn("HTTP >= 400: 1", summary)
-        self.assertIn("https://caddy:8080/bi/data", summary)
-        self.assertIn("http://caddy:8080/bi/", summary)
-        for leaked in ("page-secret-value", "token=", "user:pw", "Exception"):
+        self.assertIn("https://caddy:8080/bi/", summary)
+        for leaked in ("page-secret-value", "token=", "user:pw", "Exception", "bi/data"):
             self.assertNotIn(leaked, summary, "в сводку попал контролируемый страницей текст")
 
     # --- вход Airflow: форма → submit → authenticated UI (ревью L1, п. 2) ---
