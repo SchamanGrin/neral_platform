@@ -51,7 +51,11 @@ COOKIE_UNVERIFIED = "unverified (live check pending)"
 # со scope read:repository. Значение токена хранится только в state 0600 (GITEA_STATE_DIR)
 # и в GITEA_DEPLOY_TOKEN_FILE 0600; в stdout/ошибки не попадает.
 DEPLOY_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
-DEPLOY_STATE_NAME = "deploy-identity.json"
+# Identity лежит в отдельном подкаталоге state: фиксированный файл `<state>/deploy-identity.json`
+# совпадал бы со state задания с assignment_id=deploy-identity (`create_assignment` пишет
+# `<state>/<assignment_id>.json`). Имя подкаталога не может совпасть с файлом state задания.
+DEPLOY_STATE_DIR = "deploy-identity"
+DEPLOY_STATE_NAME = "identity.json"
 DEPLOY_TOKEN_NAME = "lab-ctl-deploy"
 DEPLOY_TOKEN_SCOPE = "read:repository"
 DEPLOY_TOKEN_MAX_BYTES = 4096
@@ -789,7 +793,21 @@ class GiteaClient:
         state_dir = state_dir or self.state_dir
         if not state_dir:
             raise ConfigError("GITEA_STATE_DIR is not set")
-        return os.path.join(state_dir, DEPLOY_STATE_NAME)
+        return os.path.join(state_dir, DEPLOY_STATE_DIR, DEPLOY_STATE_NAME)
+
+    def _check_deploy_paths(self, token_file, state_dir=None):
+        """Пути identity state и файла токена не пересекаются: иначе запись токена затирает state
+        (или наоборот). Проверяется до любых API-мутаций и до записи."""
+        identity = os.path.abspath(self._deploy_state_path(state_dir))
+        identity_dir = os.path.dirname(identity)
+        token = os.path.abspath(token_file)
+        if token == identity_dir or token.startswith(identity_dir + os.sep):
+            raise ConfigError("GITEA_DEPLOY_TOKEN_FILE must not point into the deploy identity state "
+                              "directory %s" % DEPLOY_STATE_DIR)
+        state_root = os.path.abspath(state_dir or self.state_dir)
+        if os.path.dirname(token) == state_root and token.endswith(".json"):
+            raise ConfigError("GITEA_DEPLOY_TOKEN_FILE must not be an assignment state file in "
+                              "GITEA_STATE_DIR")
 
     def _load_deploy_state(self, state_dir=None):
         state = self._load_state_doc(self._deploy_state_path(state_dir))
@@ -1023,12 +1041,17 @@ class GiteaClient:
                 raise GiteaError("deploy token write probe failed: HTTP %s" % (exc.code,),
                                  code=exc.code) from None
             return exc.code
+        cleanup_error = None
         try:
             self._request("DELETE", repo_path + "/branches/" + urllib.parse.quote(probe, safe=""))
-        except GiteaError:
-            pass
-        raise GiteaError("deploy token can write to the assignment repo; read-only access is not "
-                         "confirmed", code=409)
+        except GiteaError as exc:
+            cleanup_error = exc
+        message = ("deploy token can write to the assignment repo; read-only access is not confirmed")
+        if cleanup_error is not None:
+            reason = "HTTP %s" % (cleanup_error.code,) if cleanup_error.code else "no HTTP status"
+            # Остаток пробы не скрывается: безопасное имя ветки даёт адресную уборку.
+            message += "; probe branch %s was not deleted (%s) — delete it explicitly" % (probe, reason)
+        raise GiteaError(message, code=409)
 
     def prepare_deploy_access(self, assignment_id, state_dir=None):
         """Read-only Git deploy identity: не-admin GITEA_DEPLOY_USER, collaborator read ровно на
@@ -1047,6 +1070,7 @@ class GiteaClient:
         if self._basic is None:
             raise ConfigError("Basic admin credentials (GITEA_ADMIN_USERNAME/GITEA_ADMIN_PASSWORD) "
                               "are required to create the deploy token")
+        self._check_deploy_paths(token_file, state_dir)
         self._preflight_deploy_token_file(token_file)
         state = self._load_deploy_state(state_dir)
         if state is None:

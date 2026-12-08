@@ -1510,7 +1510,12 @@ class DeployAccessTest(StateDirCase):
         return fake
 
     def state(self):
-        with open(os.path.join(self.state_dir, gitea_api.DEPLOY_STATE_NAME)) as fh:
+        with open(os.path.join(self.state_dir, gitea_api.DEPLOY_STATE_DIR,
+                               gitea_api.DEPLOY_STATE_NAME)) as fh:
+            return json.load(fh)
+
+    def assignment_state(self, assignment_id):
+        with open(os.path.join(self.state_dir, assignment_id + ".json")) as fh:
             return json.load(fh)
 
     def token_posts(self, fake):
@@ -1656,6 +1661,43 @@ class DeployAccessTest(StateDirCase):
         with self.assertRaisesRegex(gitea_api.GiteaError, "does not contain the recorded deploy token"):
             client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
 
+    def test_identity_state_does_not_collide_with_assignment_named_deploy_identity(self):
+        # assignment_id=deploy-identity — допустимый id; его state `<state>/deploy-identity.json`
+        # не должен совпасть с identity state (отдельный подкаталог).
+        fake = self.seed_assignment(FakeGitea())
+        client = self.make(fake)
+        client.create_assignment("deploy-identity", make_template_dir(self), state_dir=self.state_dir)
+        fake.repos["assignments/deploy-identity"]["branches"]["main"] = SHA
+        assignment_before = self.assignment_state("deploy-identity")
+        out = client.prepare_deploy_access("deploy-identity", state_dir=self.state_dir)
+        self.assertEqual(out["assignment"], "deploy-identity")
+        identity = self.state()
+        self.assertEqual(identity["user"], DEPLOY_USER)
+        self.assertEqual(self.assignment_state("deploy-identity"), assignment_before)
+        self.assertNotIn("token", assignment_before)
+        self.assertTrue(os.path.isdir(os.path.join(self.state_dir, gitea_api.DEPLOY_STATE_DIR)))
+
+    def test_token_file_inside_identity_state_is_refused_before_request(self):
+        fake = self.seed_assignment(FakeGitea())
+        for token_file in (os.path.join(self.state_dir, gitea_api.DEPLOY_STATE_DIR,
+                                        gitea_api.DEPLOY_STATE_NAME),
+                           os.path.join(self.state_dir, gitea_api.DEPLOY_STATE_DIR, "deploy-token")):
+            start = len(fake.requests)
+            environ = dict(self.environ, GITEA_DEPLOY_TOKEN_FILE=token_file)
+            with self.assertRaisesRegex(gitea_api.GiteaError, "deploy identity state"):
+                make_client(fake, environ).prepare_deploy_access("hw-01", state_dir=self.state_dir)
+            self.assertEqual(fake.requests[start:], [])
+        self.assertFalse(os.path.exists(os.path.join(self.state_dir, gitea_api.DEPLOY_STATE_DIR)))
+
+    def test_token_file_that_is_assignment_state_is_refused_before_request(self):
+        fake = self.seed_assignment(FakeGitea())
+        start = len(fake.requests)
+        environ = dict(self.environ, GITEA_DEPLOY_TOKEN_FILE=os.path.join(self.state_dir, "hw-01.json"))
+        with self.assertRaisesRegex(gitea_api.GiteaError, "assignment state file"):
+            make_client(fake, environ).prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        self.assertEqual(fake.requests[start:], [])
+        self.assertNotIn("token", self.assignment_state("hw-01"))
+
     def test_write_probe_success_is_fatal_and_cleans_branch(self):
         fake = self.seed_assignment(FakeGitea())
         client = self.make(fake)
@@ -1666,6 +1708,34 @@ class DeployAccessTest(StateDirCase):
         with self.assertRaisesRegex(gitea_api.GiteaError, "can write"):
             client._confirm_read_only("hw-01", token["token"])
         self.assertEqual(list(fake.repos["assignments/hw-01"]["branches"]), ["main"])
+
+    def test_write_probe_with_failed_cleanup_names_remaining_branch(self):
+        # Отказ удалить пробу при ошибочно выданных правах не скрывается: ошибка называет
+        # безопасное имя оставшейся ветки, чтобы её можно было убрать адресно.
+        fake = self.seed_assignment(FakeGitea())
+        client = self.make(fake)
+        client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        token = fake.users[DEPLOY_USER]["tokens"][0]
+        token["scopes"] = ["write:repository"]
+        fake.repos["assignments/hw-01"]["collaborators"][DEPLOY_USER] = "write"
+        real = fake._handle
+
+        def denial(req, method, path, query, body):
+            if method == "DELETE" and "/branches/" in path:
+                return 500, {"message": "cleanup failed"}
+            return real(req, method, path, query, body)
+
+        fake._handle = denial
+        with self.assertRaisesRegex(gitea_api.GiteaError, "was not deleted") as cm:
+            client._confirm_read_only("hw-01", token["token"])
+        self.assertEqual(cm.exception.code, 409)
+        message = str(cm.exception)
+        self.assertIn("can write", message)
+        self.assertIn("HTTP 500", message)
+        probe = [b for b in fake.repos["assignments/hw-01"]["branches"] if b != "main"]
+        self.assertEqual(len(probe), 1)
+        self.assertIn(probe[0], message)
+        self.assertTrue(probe[0].startswith(gitea_api.DEPLOY_BRANCH_PROBE_PREFIX))
 
     def test_invalid_deploy_user_config_rejected_before_request(self):
         fake = self.seed_assignment(FakeGitea())

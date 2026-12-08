@@ -50,12 +50,22 @@ allowlist `bi/`, `airflow/dags/`, `dbt/` (там его исполняют ко�
    urllib-клиент (`gitea_api`), и `git fetch` (`fetch_solution` передаёт её как `GIT_SSL_CAINFO`), поэтому
    самоподписанный Gitea проверяется без отключения TLS. Без CA `urllib`/`git` откажут — это верный
    отказ, а не повод для `http://`. CA копируется **доверенным SSH с ВМ Gitea** (публичный
-   `certs/gitea.crt` из `GITEA_HOME`, не из непроверенного TLS и не `-k`):
+   `certs/gitea.crt` из `GITEA_HOME`, не из непроверенного TLS и не `-k`). `install` работает только
+   с локальными путями, поэтому перенос — два шага: `scp` по закреплённому host key в staging-каталог
+   вне git, затем `install` из него; владелец/группа и права ставятся `install`:
 
    ~~~bash
-   sudo install -m 0644 -o lab -g lab \
-     <gitea-host>:/opt/gitea/certs/gitea.crt /var/lib/neral-lab/gitea/ca.crt
+   staging=$(mktemp -d) && chmod 700 "$staging"
+   scp -q -i <ssh_key> -o IdentitiesOnly=yes \
+     -o UserKnownHostsFile=/var/lib/neral-lab/ssh/gitea_known_hosts -o StrictHostKeyChecking=yes \
+     <ssh_user>@<gitea-host>:/opt/gitea/certs/gitea.crt "$staging/ca.crt"
+   sudo install -m 0644 -o lab -g lab "$staging/ca.crt" /var/lib/neral-lab/gitea/ca.crt
+   rm -rf "$staging"
    ~~~
+
+   `<ssh_key>` / `<ssh_user>` / `<gitea-host>` берутся из конфигурации стенда (не из argv с секретом),
+   `UserKnownHostsFile` — тот же закреплённый host key, что у доставки; `StrictHostKeyChecking=yes`
+   отвергает незакреплённый сервер (TOFU нет).
 
    `GITEA_DEPLOY_TOKEN_FILE` — файл 0600 `lab:lab` с read-only токеном пользователя `deploy-bot`
    (git fetch репозитория задания); сам токен в env-файл не пишется. Идентичность и токен готовятся
@@ -71,7 +81,10 @@ allowlist `bi/`, `airflow/dags/`, `dbt/` (там его исполняют ко�
    (не org owner/member и не write), создаёт один PAT `read:repository` и записывает его в
    `GITEA_DEPLOY_TOKEN_FILE` 0600; read-back — чтение `branches/main` этим токеном проходит, создание
    ветки отказывается. Состояние (id пользователя/токена и значение токена для восстановления файла)
-   — `GITEA_STATE_DIR/deploy-identity.json` 0600. Повтор идемпотентен и не создаёт второй токен;
+   — `GITEA_STATE_DIR/deploy-identity/identity.json` 0600 (отдельный подкаталог: имя
+   `deploy-identity.json` в корне state совпало бы со state задания `deploy-identity`; файл токена
+   не может указывать в этот подкаталог или на `<state>/<assignment_id>.json` — отказ до запросов).
+   Повтор идемпотентен и не создаёт второй токен;
    утерянный на сервере или незаписанный токен — явный отказ, а не слепое повторение. Значения
    токена/пароля не печатаются; в stdout — только безопасные статусы (`access: read`, `write: false`).
    `GITEA_ADMIN_TOKEN` для git fetch не используется — только для admin-операций `lab_ctl`.
