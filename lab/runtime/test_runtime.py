@@ -2659,3 +2659,390 @@ class LocalAcceptanceTest(unittest.TestCase):
                     self.module.run_browser(out, "http://caddy:8080", None, None)
         self.assertEqual(closed, ["context", "browser"], "ресурсы не закрыты при падении")
         self.assertEqual(browser.credentials, {"username": "candidate", "password": "page-secret-value"})
+
+    # --- внешний HTTPS-вход: доверенный CA вместо отключения проверки TLS (блок E0, #37) ---
+
+    # Самостоятельный тестовый CA (публичный сертификат без ключа): настоящий PEM, чтобы
+    # проверялся и разбор файла, и TLS-контекст стандартной библиотеки (без сети).
+    CA_PEM = (
+        "-----BEGIN CERTIFICATE-----\n"
+        "MIIDFzCCAf+gAwIBAgIUCAXqYjwlgRVwdGUWxoQeTEaTcUAwDQYJKoZIhvcNAQEL\n"
+        "BQAwGzEZMBcGA1UEAwwQbGFiLXRlc3QtZml4dHVyZTAeFw0yNjEyMDgwNzUzNDha\n"
+        "Fw0zNjEyMDUwNzUzNDhaMBsxGTAXBgNVBAMMEGxhYi10ZXN0LWZpeHR1cmUwggEi\n"
+        "MA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCln+27DR3V1dhMGvxxuxyTGgUf\n"
+        "/1B1Ticrve6kYXM6PswAyWFKTOcX550w5hTrzhH5caUH9I5AOikYPTAYDo6BPWmU\n"
+        "j3TzEeUdgNtz2W9BPiiQB1YJiC4zywAPo1tstKLnHXTbOLZe8lU26VzDaRTfr6Bk\n"
+        "r06426wbCedBCSwWGMXoMwB9KzXbiMngCFl6baGbVMgRHtLdhpM9M8VlDV1nj8zs\n"
+        "nva87o1zcvKUgW5nm0yZAF7dnz4yJRpWMMS48zMt9QS90DCFzczpzPIhANAK9Yj8\n"
+        "ZUGugUzIvY3g0tsABFvXSPIDdil2U0PTTVbt5cbO/c3qvpRjg3xbcanae5lDAgMB\n"
+        "AAGjUzBRMB0GA1UdDgQWBBQsE68Htb+fHJt2gmB56Ym+XDBp/zAfBgNVHSMEGDAW\n"
+        "gBQsE68Htb+fHJt2gmB56Ym+XDBp/zAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3\n"
+        "DQEBCwUAA4IBAQBL+hgwRaIsXjpEZQAf2dv989+7+SZlQ8ToR7Q4bbljwEnaSjM+\n"
+        "XOZk92PhbKOyABYSZP74T7jTQQY9ZBGkWfWpZ0Rg1LPjV0jLgNa37xEJnIXSzg2a\n"
+        "Wx2OWUG0boX/vVzYpCmoBCRMk+9bP7LSou/86Y5Glax+JISjjz0Vll7a3SXGfbmc\n"
+        "gUaTx9kbyLxbpvzrqY+z6V3EORf3ikx2fm7xcSm58Wyhd7qzsXmdEXgcLf0c+mHU\n"
+        "A32a75j2TBZRBSRu7Dmo6mEX6s8qDrs9OA24ojn4NEtS0ULyIWyPOmcENfx6MV9/\n"
+        "DqB+aFi0JpLCdEJ4Orri4oohBUo2h+Wr1sfJ\n"
+        "-----END CERTIFICATE-----\n"
+    )
+    DEPLOYED_SHA = "a" * 40
+    EXTERNAL_URL = "https://entry.example:8443"
+
+    def _ca(self, tmp, mode=0o444):
+        ca = Path(tmp) / "external-entry.crt"
+        ca.write_text(self.CA_PEM, encoding="utf-8")
+        ca.chmod(mode)
+        return ca
+
+    def _fake_playwright(self, order, launched, context_kwargs):
+        """Двойник playwright: страница падает на первом шаге, но запуск/контекст уже записаны."""
+        class FakePage:
+            url = "about:blank"
+
+            def on(self, event, handler):
+                pass
+
+            def goto(self, url, wait_until=None):
+                self.url = url
+                return types.SimpleNamespace(status=200)
+
+            def content(self):
+                return "<h1>нет маркера задания</h1>"
+
+        class FakeContext:
+            def new_page(self):
+                return FakePage()
+
+            def close(self):
+                order.append("context.close")
+
+        class FakeBrowser:
+            def new_context(self, **kwargs):
+                context_kwargs.update(kwargs)
+                order.append("context")
+                return FakeContext()
+
+            def close(self):
+                order.append("browser.close")
+
+        class FakeChromium:
+            def launch(self, **kwargs):
+                order.append("launch")
+                launched.update(kwargs)
+                return FakeBrowser()
+
+        class FakePlaywright:
+            chromium = FakeChromium()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        sync_api = types.ModuleType("playwright.sync_api")
+        sync_api.sync_playwright = lambda: FakePlaywright()
+        package = types.ModuleType("playwright")
+        package.sync_api = sync_api
+        return package, sync_api
+
+    def test_external_route_requires_https_ca_and_full_sha(self):
+        """Внешний маршрут принимается только как https на внешний адрес, с CA входа и полным SHA."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ca = self._ca(tmp)
+            route = self.module.validate_route("external", self.EXTERNAL_URL, str(ca), self.DEPLOYED_SHA)
+            self.assertTrue(route.external)
+            self.assertEqual(route.scheme, "https")
+            self.assertEqual(str(route.ca_file), str(ca))
+            cases = (
+                (self.EXTERNAL_URL, None, self.DEPLOYED_SHA, "--ca-file"),
+                (self.EXTERNAL_URL, str(ca), None, "deployed-sha"),
+                (self.EXTERNAL_URL, str(ca), "abc123", "deployed-sha"),
+                (self.EXTERNAL_URL, str(ca), "A" * 40, "deployed-sha"),
+                ("http://entry.example:8443", str(ca), self.DEPLOYED_SHA, "https"),
+                (self.EXTERNAL_URL + "/?x=1", str(ca), self.DEPLOYED_SHA, "query"),
+                (self.EXTERNAL_URL + "#frag", str(ca), self.DEPLOYED_SHA, "query"),
+                ("https://candidate:secret@entry.example:8443", str(ca), self.DEPLOYED_SHA, "реквизиты"),
+            )
+            for base_url, ca_file, sha, expected in cases:
+                with self.subTest(base_url=base_url, sha=sha):
+                    with self.assertRaises(self.module.AcceptanceError) as caught:
+                        self.module.validate_route("external", base_url, ca_file, sha)
+                    self.assertIn(expected, str(caught.exception))
+                    self.assertNotIn("secret", str(caught.exception))
+
+    def test_external_route_refuses_compose_and_loopback_origins(self):
+        """Подмена external на внутренний origin/loopback не засчитывается."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ca = self._ca(tmp)
+            for base_url in ("https://caddy:8080", "https://127.0.0.1:8443",
+                             "https://localhost:8443", "https://[::1]:8443"):
+                with self.subTest(base_url=base_url):
+                    with self.assertRaises(self.module.AcceptanceError) as caught:
+                        self.module.validate_route("external", base_url, str(ca), self.DEPLOYED_SHA)
+                    self.assertIn("внутренним адресом", str(caught.exception))
+
+    def test_internal_route_is_unchanged_and_refuses_ca_or_https(self):
+        """Локальный L2 не ломается: internal — http-origin без CA, как и раньше."""
+        route = self.module.validate_route("internal", "http://caddy:8080", None, None)
+        self.assertFalse(route.external)
+        self.assertEqual(route.base_url, "http://caddy:8080")
+        self.assertIsNone(route.ca_file)
+        with tempfile.TemporaryDirectory() as tmp:
+            ca = self._ca(tmp)
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.validate_route("internal", "http://caddy:8080", str(ca), None)
+            self.assertIn("--ca-file", str(caught.exception))
+        with self.assertRaises(self.module.AcceptanceError) as caught:
+            self.module.validate_route("internal", "https://caddy:8080", None, None)
+        self.assertIn("http", str(caught.exception))
+        with self.assertRaises(self.module.AcceptanceError) as caught:
+            self.module.validate_route("browser-net", "http://caddy:8080", None, None)
+        self.assertIn("класс маршрута", str(caught.exception))
+
+    def test_ca_file_refuses_symlink_writable_and_non_pem(self):
+        """CA входа — обычный PEM-файл, не ссылка и не writable для группы/других."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ca = self._ca(tmp)
+            self.assertEqual(str(self.module.read_ca_file(ca)), str(ca))
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.read_ca_file(Path(tmp) / "нет.crt")
+            self.assertIn("нет CA-файла", str(caught.exception))
+            link = Path(tmp) / "link.crt"
+            link.symlink_to(ca)
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.read_ca_file(link)
+            self.assertIn("ссылкой", str(caught.exception))
+            ca.chmod(0o666)
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.read_ca_file(ca)
+            self.assertIn("на запись", str(caught.exception))
+            ca.chmod(0o644)
+            ca.write_text("это не сертификат\n", encoding="utf-8")
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.read_ca_file(ca)
+            self.assertIn("PEM", str(caught.exception))
+            self.assertNotIn("это не сертификат", str(caught.exception))
+
+    def test_trust_ca_imports_into_nss_and_reads_back(self):
+        """CA импортируется в $HOME/.pki/nssdb и read-back подтверждает его наличие."""
+        calls = []
+
+        class Result:
+            returncode = 0
+            stdout = ""
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            result = Result()
+            if "-L" in argv:
+                result.stdout = "Certificate Nickname\n%s\n" % self.module.NSS_CA_NICKNAME
+            return result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ca = self._ca(tmp)
+            home = Path(tmp) / "home"
+            home.mkdir()
+            with mock.patch.object(self.module.subprocess, "run", fake_run):
+                database = self.module.trust_ca_in_nss(ca, home=str(home))
+            self.assertEqual(database, home / ".pki" / "nssdb")
+            self.assertEqual(stat.S_IMODE(database.stat().st_mode), 0o700)
+            database_name = "sql:" + str(database)
+        self.assertEqual(calls[0], ["certutil", "-N", "--empty-password", "-d", database_name])
+        self.assertEqual(calls[1], ["certutil", "-A", "-d", database_name,
+                                    "-n", self.module.NSS_CA_NICKNAME, "-t", "C,,", "-i", str(ca)])
+        self.assertEqual(calls[2], ["certutil", "-L", "-d", database_name])
+        self.assertEqual(len(calls), 3)
+
+    def test_trust_ca_refuses_when_not_in_nss_or_certutil_missing(self):
+        """Нет read-back или нет certutil — отказ: браузер не запускается без доверия CA."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ca = self._ca(tmp)
+            home = Path(tmp) / "home"
+            home.mkdir()
+            empty = types.SimpleNamespace(returncode=0, stdout="")
+            with mock.patch.object(self.module.subprocess, "run", return_value=empty):
+                with self.assertRaises(self.module.AcceptanceError) as caught:
+                    self.module.trust_ca_in_nss(ca, home=str(home))
+            self.assertIn("не найден в NSS-базе", str(caught.exception))
+            with mock.patch.object(self.module.subprocess, "run", side_effect=FileNotFoundError("certutil")):
+                with self.assertRaises(self.module.AcceptanceError) as caught:
+                    self.module.trust_ca_in_nss(ca, home=str(home))
+            self.assertIn("certutil", str(caught.exception))
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.trust_ca_in_nss(ca, home="")
+            self.assertIn("HOME", str(caught.exception))
+            blocked = Path(tmp) / "blocked"
+            blocked.mkdir()
+            (blocked / ".pki").write_text("не каталог", encoding="utf-8")
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.trust_ca_in_nss(ca, home=str(blocked))
+            self.assertIn("NSS-базы", str(caught.exception))
+
+    def test_evidence_header_has_no_host_url_or_credentials(self):
+        """Шапка лога: класс маршрута, UTC и ожидаемый SHA — без URL, хоста, реквизитов и полей cert."""
+        external = self.module.Route("external", self.EXTERNAL_URL, "https", Path("/ca/ca.crt"))
+        header = self.module.evidence_header(external, self.DEPLOYED_SHA, "2026-12-08T09:00:00Z")
+        self.assertEqual(header,
+                         "EVIDENCE route_class=external captured_at=2026-12-08T09:00:00Z "
+                         "expected_sha=%s scheme=https tls_trust=nss-ca" % self.DEPLOYED_SHA)
+        for leaked in ("entry.example", "8443", "ca.crt", "password", "BEGIN CERTIFICATE"):
+            self.assertNotIn(leaked, header)
+        internal = self.module.Route("internal", "http://caddy:8080", "http", None)
+        self.assertEqual(self.module.evidence_header(internal, None, "2026-12-08T09:00:00Z"),
+                         "EVIDENCE route_class=internal captured_at=2026-12-08T09:00:00Z "
+                         "expected_sha=none scheme=http tls_trust=none")
+        self.assertRegex(self.module.utc_now(), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+    def test_safe_url_and_events_hide_host_for_external_route(self):
+        """Во внешнем режиме из сводки сети скрыт и хост: адрес входа задания приватный."""
+        self.assertEqual(self.module.safe_url("https://entry.example:8443/bi/?token=secret",
+                                              redact_host=True), "https://<origin>/bi/")
+        self.assertEqual(self.module.safe_url("https://entry.example:8443/assets/app.js",
+                                              redact_host=True),
+                         "https://<origin> <иной маршрут>")
+        self.assertEqual(self.module.safe_url("http://caddy:8080/bi/"), "http://caddy:8080/bi/")
+        handlers = {}
+
+        class FakePage:
+            def on(self, event, handler):
+                handlers[event] = handler
+
+        events = self.module.BrowserEvents(redact_host=True).attach(FakePage())
+        handlers["requestfailed"](types.SimpleNamespace(
+            method="GET", url="https://entry.example:8443/bi/data?token=page-secret-value"))
+        handlers["response"](types.SimpleNamespace(
+            status=503, url="https://entry.example:8443/bi/?q=page-secret-value"))
+        summary = "\n".join(events.summary())
+        self.assertIn("https://<origin>/bi/", summary)
+        self.assertIn("HTTP 503", summary)
+        for leaked in ("entry.example", "8443", "page-secret-value", "bi/data"):
+            self.assertNotIn(leaked, summary)
+
+    def test_external_run_browser_trusts_ca_before_launch_and_no_tls_bypass(self):
+        """CA импортируется до старта браузера; в launch args и контексте нет обхода проверки TLS."""
+        order, launched, context_kwargs = [], {}, {}
+        package, sync_api = self._fake_playwright(order, launched, context_kwargs)
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._state(tmp)
+            out = Path(tmp) / "browser-input"
+            self.module.prepare_input(state, out)
+            ca = self._ca(tmp)
+
+            def fake_trust(ca_file, home=None):
+                self.assertEqual(str(ca_file), str(ca))
+                order.append("trust")
+                return Path(tmp) / "nssdb"
+
+            output = io.StringIO()
+            with mock.patch.dict(sys.modules, {"playwright": package, "playwright.sync_api": sync_api}), \
+                    mock.patch.object(self.module, "trust_ca_in_nss", side_effect=fake_trust), \
+                    contextlib.redirect_stdout(output):
+                with self.assertRaises(self.module.AcceptanceError):
+                    self.module.run_browser(out, self.EXTERNAL_URL, "starter", self.DEPLOYED_SHA,
+                                            route_class="external", ca_file=str(ca),
+                                            captured_at="2026-12-08T09:00:00Z")
+        self.assertEqual(order[:2], ["trust", "launch"], "CA импортирован не до старта браузера")
+        self.assertEqual(order[-2:], ["context.close", "browser.close"], "ресурсы не закрыты при падении")
+        self.assertEqual(launched["args"], ["--no-sandbox"], "в args браузера попал TLS-bypass")
+        self.assertNotIn("ignore_https_errors", context_kwargs)
+        self.assertEqual(context_kwargs["http_credentials"],
+                         {"username": "candidate", "password": "page-secret-value"})
+        stdout = output.getvalue()
+        self.assertIn("EVIDENCE route_class=external captured_at=2026-12-08T09:00:00Z "
+                      "expected_sha=%s scheme=https tls_trust=nss-ca" % self.DEPLOYED_SHA, stdout)
+        self.assertIn("console errors: 0", stdout)
+        self.assertNotIn("entry.example", stdout, "внешний хост попал в лог")
+        self.assertNotIn("RESULT PASS", stdout, "падение выдано за PASS")
+
+    def test_internal_run_browser_keeps_local_l2_path(self):
+        """Локальный прогон: тот же http-origin, без CA и без subprocess/certutil."""
+        order, launched, context_kwargs = [], {}, {}
+        package, sync_api = self._fake_playwright(order, launched, context_kwargs)
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._state(tmp)
+            out = Path(tmp) / "browser-input"
+            self.module.prepare_input(state, out)
+            output = io.StringIO()
+            with mock.patch.dict(sys.modules, {"playwright": package, "playwright.sync_api": sync_api}), \
+                    mock.patch.object(self.module, "trust_ca_in_nss") as trust, \
+                    mock.patch.object(self.module.subprocess, "run") as subprocess_run, \
+                    contextlib.redirect_stdout(output):
+                with self.assertRaises(self.module.AcceptanceError):
+                    self.module.run_browser(out, "http://caddy:8080", None, None)
+        trust.assert_not_called()
+        subprocess_run.assert_not_called()
+        self.assertEqual(launched["args"], ["--no-sandbox"])
+        self.assertIn("EVIDENCE route_class=internal", output.getvalue())
+        self.assertIn("tls_trust=none", output.getvalue())
+
+    def test_cli_external_rejects_internal_origin_before_browser_import(self):
+        """CLI-валидация срабатывает до импорта playwright: без образа браузера видно причину отказа."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._state(tmp)
+            out = Path(tmp) / "browser-input"
+            self.module.prepare_input(state, out)
+            ca = self._ca(tmp)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+                rc = self.module.main(["browser", "--input", str(out), "--route-class", "external",
+                                       "--base-url", "https://caddy:8080", "--ca-file", str(ca),
+                                       "--deployed-sha", self.DEPLOYED_SHA])
+            self.assertEqual(rc, 1)
+            self.assertIn("внутренним адресом", stderr.getvalue())
+
+    def test_check_page_external_uses_ca_and_requires_https(self):
+        """Хост-контроль внешнего входа идёт по https с CA входа, а не с отключённой проверкой."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._state(tmp)
+            ca = self._ca(tmp)
+            page = "<h1>Задание: маркетинговые источники и выручка</h1>"
+            seen = {}
+
+            def fake_fetch(base_url, user, password, timeout=30, context=None):
+                seen["context"] = context
+                return 200, page
+
+            with mock.patch.object(self.module, "fetch_page", side_effect=fake_fetch):
+                self.assertEqual(self.module.check_page(state, self.EXTERNAL_URL, str(ca)), 200)
+                self.assertIsNotNone(seen["context"], "CA передан не в TLS-контекст")
+                with self.assertRaises(self.module.AcceptanceError) as caught:
+                    self.module.check_page(state, "http://127.0.0.1:18080", str(ca))
+                self.assertIn("https", str(caught.exception))
+            with mock.patch.object(self.module, "fetch_page", return_value=(401, "")):
+                with self.assertRaises(self.module.AcceptanceError) as caught:
+                    self.module.check_page(state, self.EXTERNAL_URL)
+                self.assertIn("401", str(caught.exception))
+
+    def test_browser_image_provides_certutil_for_trusted_ca(self):
+        """CA входа импортируется certutil'ом: это зависимость образа приёмки, а не хоста."""
+        dockerfile = (HERE / "images" / "Dockerfile.browser").read_text(encoding="utf-8")
+        self.assertIn("libnss3-tools", dockerfile)
+        self.assertIn("COPY --chown=acceptance:acceptance runtime/local_acceptance.py", dockerfile)
+
+    def test_fetch_page_uses_given_tls_context(self):
+        """Контекст с CA входа передаётся в urlopen; проверка TLS при этом не отключается."""
+        seen = {}
+
+        class Response:
+            status = 200
+
+            def read(self):
+                return "маркетинговые источники".encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(request, timeout=None, context=None):
+            seen["context"] = context
+            return Response()
+
+        context = object()
+        with mock.patch.object(self.module.urllib.request, "urlopen", fake_urlopen):
+            status, _html = self.module.fetch_page(self.EXTERNAL_URL, "candidate", "page-pw",
+                                                   context=context)
+        self.assertEqual(status, 200)
+        self.assertIs(seen["context"], context)

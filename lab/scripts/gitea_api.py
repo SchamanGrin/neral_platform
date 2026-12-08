@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Единственный клиент admin API Gitea для lab-ctl (neral_platform#12).
 
-Операции: head, status, set-status, create-assignment, revoke, assignment-status.
+Операции: head, status, set-status, create-assignment, prepare-deploy, revoke,
+assignment-status.
 Транспорт — stdlib urllib. Admin-токен — из GITEA_ADMIN_TOKEN (header `Authorization:
-token …`); удаление personal access tokens кандидата требует Basic auth администратора
-(GITEA_ADMIN_USERNAME / GITEA_ADMIN_PASSWORD, header `Authorization: Basic …`, только
-для /users/{username}/tokens). Сетевых вызовов на import нет. Проверено по исходникам
+token …`); создание personal access token deploy-пользователя и удаление токенов
+кандидата требуют Basic auth администратора (GITEA_ADMIN_USERNAME /
+GITEA_ADMIN_PASSWORD, header `Authorization: Basic …`, только для
+/users/{username}/tokens). Сетевых вызовов на import нет. Проверено по исходникам
 Gitea v28.4.0 (см. lab/gitea/README.md). Репозиторий задания: assignments/<assignment_id>,
 ветка main.
 """
@@ -44,6 +46,20 @@ TEMPLATE_COMMIT_MESSAGE = "lab: assignment template"
 # cookie переживает prohibit_login. Пока живой эксперимент не подтвердит эффект active=false, полный
 # отзыв web-сессии не заявляется — это единственное честное значение поля `cookie` в результате revoke.
 COOKIE_UNVERIFIED = "unverified (live check pending)"
+# Read-only deploy-доступ для git fetch (neral_platform#37 блок F): отдельный не-admin
+# пользователь GITEA_DEPLOY_USER, collaborator read ровно на repo задания и один PAT
+# со scope read:repository. Значение токена хранится только в state 0600 (GITEA_STATE_DIR)
+# и в GITEA_DEPLOY_TOKEN_FILE 0600; в stdout/ошибки не попадает.
+DEPLOY_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
+# Identity лежит в отдельном подкаталоге state: фиксированный файл `<state>/deploy-identity.json`
+# совпадал бы со state задания с assignment_id=deploy-identity (`create_assignment` пишет
+# `<state>/<assignment_id>.json`). Имя подкаталога не может совпасть с файлом state задания.
+DEPLOY_STATE_DIR = "deploy-identity"
+DEPLOY_STATE_NAME = "identity.json"
+DEPLOY_TOKEN_NAME = "lab-ctl-deploy"
+DEPLOY_TOKEN_SCOPE = "read:repository"
+DEPLOY_TOKEN_MAX_BYTES = 4096
+DEPLOY_BRANCH_PROBE_PREFIX = "lab-read-only-probe-"
 
 
 class GiteaError(Exception):
@@ -99,6 +115,8 @@ class GiteaClient:
                 raise ConfigError("GITEA_ADMIN_USERNAME/GITEA_ADMIN_PASSWORD are invalid")
         self._basic = (basic_user, basic_password) if basic_user else None
         self.state_dir = None  # каталог защищённого state назначений (GITEA_STATE_DIR)
+        self.deploy_user = None  # GITEA_DEPLOY_USER: read-only пользователь для git fetch
+        self.deploy_token_file = None  # GITEA_DEPLOY_TOKEN_FILE: файл 0600 с его токеном
         self._auth_uid = None  # ожидаемый id аутентифицированного пользователя для _password_is_ours
         if not token or any(c in token for c in "\r\n"):
             raise ConfigError("GITEA_ADMIN_TOKEN is empty or contains invalid characters")
@@ -139,6 +157,8 @@ class GiteaClient:
             client = GiteaClient(base_url, token, ca_file=ca_file,
                                  basic_user=basic_user, basic_password=basic_password)
             client.state_dir = state_dir or None
+            client.deploy_user = environ.get("GITEA_DEPLOY_USER") or None
+            client.deploy_token_file = environ.get("GITEA_DEPLOY_TOKEN_FILE") or None
             return client
         except (ssl.SSLError, OSError):
             # Не включаем текст исключения: путь CA может быть окружением.
@@ -157,7 +177,7 @@ class GiteaClient:
         with opener.open(request, timeout=self.timeout) as resp:
             return resp.status, resp.read()
 
-    def _request(self, method, path, payload=None, basic=False):
+    def _request(self, method, path, payload=None, basic=False, token=None):
         body = None
         if basic:
             if self._basic is None:
@@ -166,7 +186,8 @@ class GiteaClient:
             pair = (self._basic[0] + ":" + self._basic[1]).encode("utf-8")
             auth = "Basic " + base64.b64encode(pair).decode("ascii")
         else:
-            auth = "token " + self._token
+            # token — read-only PAT deploy-пользователя для read-back; иначе admin-токен.
+            auth = "token " + (token if token is not None else self._token)
         headers = {
             "Authorization": auth,
             "Accept": "application/json",
@@ -696,8 +717,9 @@ class GiteaClient:
                              "user (expected mode 700); its permissions are not changed")
         return current
 
-    def _load_state(self, assignment_id, state_dir=None):
-        path = self._state_path(assignment_id, state_dir)
+    def _load_state_doc(self, path):
+        """Чтение защищённого JSON state: каталог 0700, файл 0600 нашего uid; иначе отказ
+        без чтения. Отсутствующий каталог/файл — None."""
         try:
             self._check_secure_dir(os.path.dirname(path))
         except GiteaError as exc:
@@ -710,34 +732,40 @@ class GiteaClient:
         except FileNotFoundError:
             return None
         except OSError:
-            raise GiteaError("cannot inspect assignment state") from None
+            raise GiteaError("cannot inspect state file") from None
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o600:
-            raise GiteaError("assignment state file must be a regular file owned by the current user "
+            raise GiteaError("state file must be a regular file owned by the current user "
                              "with mode 600; nothing is read or changed")
         try:
             with open(path, "rb") as fh:
                 data = fh.read(65536)
         except OSError:
-            raise GiteaError("cannot read assignment state") from None
+            raise GiteaError("cannot read state file") from None
         try:
             state = json.loads(data.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
-            raise GiteaError("assignment state is malformed") from None
-        if not isinstance(state, dict) or not isinstance(state.get("password"), str) \
-                or not isinstance(state.get("template"), dict):
+            raise GiteaError("state is malformed") from None
+        if not isinstance(state, dict):
+            raise GiteaError("state is malformed")
+        return state
+
+    def _load_state(self, assignment_id, state_dir=None):
+        path = self._state_path(assignment_id, state_dir)
+        state = self._load_state_doc(path)
+        if state is not None and (not isinstance(state.get("password"), str)
+                                  or not isinstance(state.get("template"), dict)):
             raise GiteaError("assignment state is malformed")
         return state
 
-    def _save_state(self, state, state_dir=None):
+    def _save_state_doc(self, path, state):
         """Каталог 0700 (новый — создаётся, существующий — проверяется, права не меняются), файл 0600,
         атомарная замена; содержимое не печатается."""
-        path = self._state_path(state["assignment"], state_dir)
         directory = self._check_secure_dir(os.path.dirname(path), create=True)
         try:
             try:
                 st = os.lstat(path)
                 if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o600:
-                    raise GiteaError("assignment state file must be a regular file owned by the current "
+                    raise GiteaError("state file must be a regular file owned by the current "
                                      "user with mode 600; it is not overwritten")
             except FileNotFoundError:
                 pass
@@ -754,7 +782,323 @@ class GiteaClient:
                     pass
                 raise
         except OSError:
-            raise GiteaError("cannot write assignment state") from None
+            raise GiteaError("cannot write state file") from None
+
+    def _save_state(self, state, state_dir=None):
+        self._save_state_doc(self._state_path(state["assignment"], state_dir), state)
+
+    # ---- read-only deploy-доступ для git fetch (блок F) ----
+
+    def _deploy_state_path(self, state_dir=None):
+        state_dir = state_dir or self.state_dir
+        if not state_dir:
+            raise ConfigError("GITEA_STATE_DIR is not set")
+        return os.path.join(state_dir, DEPLOY_STATE_DIR, DEPLOY_STATE_NAME)
+
+    def _check_deploy_paths(self, token_file, state_dir=None):
+        """Пути identity state и файла токена не пересекаются: иначе запись токена затирает state
+        (или наоборот). Проверяется до любых API-мутаций и до записи."""
+        identity = os.path.abspath(self._deploy_state_path(state_dir))
+        identity_dir = os.path.dirname(identity)
+        token = os.path.abspath(token_file)
+        if token == identity_dir or token.startswith(identity_dir + os.sep):
+            raise ConfigError("GITEA_DEPLOY_TOKEN_FILE must not point into the deploy identity state "
+                              "directory %s" % DEPLOY_STATE_DIR)
+        state_root = os.path.abspath(state_dir or self.state_dir)
+        if os.path.dirname(token) == state_root and token.endswith(".json"):
+            raise ConfigError("GITEA_DEPLOY_TOKEN_FILE must not be an assignment state file in "
+                              "GITEA_STATE_DIR")
+
+    def _load_deploy_state(self, state_dir=None):
+        state = self._load_state_doc(self._deploy_state_path(state_dir))
+        if state is None:
+            return None
+        if (not isinstance(state.get("user"), str) or not isinstance(state.get("password"), str)
+                or not isinstance(state.get("token_name"), str)
+                or not (state.get("user_id") is None or isinstance(state.get("user_id"), int))
+                or not (state.get("token_id") is None or isinstance(state.get("token_id"), int))
+                or not (state.get("token") is None or isinstance(state.get("token"), str))):
+            raise GiteaError("deploy identity state is malformed")
+        return state
+
+    def _save_deploy_state(self, state, state_dir=None):
+        self._save_state_doc(self._deploy_state_path(state_dir), state)
+
+    @staticmethod
+    def _check_token_value(token):
+        """Токен fetch принимает только одну строку печатного ASCII (fetch_solution); иное — отказ,
+        не запись и не печать."""
+        if not isinstance(token, str) or not token or len(token) > DEPLOY_TOKEN_MAX_BYTES \
+                or any(b < 0x21 or b > 0x7E for b in token.encode("utf-8")):
+            raise GiteaError("gitea returned a token that is not a single printable line; refusing", code=409)
+        return token
+
+    @staticmethod
+    def _check_token_scopes(doc):
+        """Минимальный read-only scope по состоянию сервера: read:repository без all/write:*."""
+        scopes = doc.get("scopes") if isinstance(doc, dict) else None
+        if not isinstance(scopes, list) or DEPLOY_TOKEN_SCOPE not in scopes:
+            raise GiteaError("gitea token scopes do not confirm read-only access", code=409)
+        for scope in scopes:
+            if not isinstance(scope, str) or scope == "all" or scope.startswith("write:"):
+                raise GiteaError("gitea token has a non-read scope; refusing", code=409)
+
+    def _read_deploy_token_file(self, path):
+        """Существующий файл токена: обычный файл 0600 нашего uid, одна непустая строка; иначе отказ.
+        Отсутствующий файл — None."""
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise GiteaError("cannot inspect GITEA_DEPLOY_TOKEN_FILE") from None
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o600:
+            raise GiteaError("GITEA_DEPLOY_TOKEN_FILE must be a regular file owned by the current user "
+                             "with mode 600; nothing is read or changed")
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            raise GiteaError("cannot read GITEA_DEPLOY_TOKEN_FILE") from None
+        try:
+            raw = os.read(fd, DEPLOY_TOKEN_MAX_BYTES + 1)
+        except OSError:
+            raise GiteaError("cannot read GITEA_DEPLOY_TOKEN_FILE") from None
+        finally:
+            os.close(fd)
+        body = raw[:-1] if raw.endswith(b"\n") else raw
+        if len(raw) > DEPLOY_TOKEN_MAX_BYTES or not body:
+            raise GiteaError("GITEA_DEPLOY_TOKEN_FILE is empty or too large")
+        return self._check_token_value(body.decode("ascii", "replace"))
+
+    def _preflight_deploy_token_file(self, path):
+        """Проверка цели ДО мутаций: существующий файл/каталог небезопасен — отказ."""
+        self._read_deploy_token_file(path)
+        try:
+            self._check_secure_dir(os.path.dirname(path))
+        except GiteaError as exc:
+            if not (exc.code is None and str(exc).endswith("is missing")):
+                raise
+
+    def _write_deploy_token_file(self, path, token):
+        """Атомарная запись токена: каталог 0700 (новый — создаётся), файл 0600; небезопасный
+        существующий файл не перезаписывается."""
+        self._check_token_value(token)
+        directory = self._check_secure_dir(os.path.dirname(path), create=True)
+        try:
+            try:
+                st = os.lstat(path)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() \
+                        or stat.S_IMODE(st.st_mode) != 0o600:
+                    raise GiteaError("GITEA_DEPLOY_TOKEN_FILE must be a regular file owned by the current "
+                                     "user with mode 600; it is not overwritten")
+            except FileNotFoundError:
+                pass
+            fd, tmp = tempfile.mkstemp(prefix=".deploy-token-", dir=directory)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write((token + "\n").encode("ascii"))
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        except OSError:
+            raise GiteaError("cannot write GITEA_DEPLOY_TOKEN_FILE") from None
+
+    def _ensure_deploy_user(self, state, state_dir):
+        """Не-admin пользователь GITEA_DEPLOY_USER: существующий используем только при доказанном
+        владении (user_id в state или запланированный пароль), чужой аккаунт не усыновляется."""
+        username = state["user"]
+        doc = self._get_user(username)
+        if doc is not None and state.get("user_id") is None:
+            self._auth_uid = self._int_id(doc, "user")
+            try:
+                proven = self._password_is_ours(username, state["password"])
+            finally:
+                self._auth_uid = None
+            if not proven:
+                raise OwnershipError("gitea user %s exists but is not owned by the deploy identity state"
+                                     % username)
+            state["user_id"] = self._int_id(doc, "user")
+            self._save_deploy_state(state, state_dir)
+        elif doc is None and state.get("user_id") is not None:
+            raise GiteaError("deploy identity state has user_id but gitea user %s is missing" % username,
+                             code=409)
+        if doc is None:
+            self._request("POST", "/api/v1/admin/users", payload={
+                "username": username,
+                "email": username + "@deploy.invalid",
+                "password": state["password"],
+                "must_change_password": False,
+                "visibility": "private",
+                "restricted": False,
+                "admin": False,
+            })
+            doc = self._get_user(username)
+            if doc is None:
+                raise GiteaError("gitea did not return deploy user %s after create" % username)
+        if doc.get("is_admin"):
+            raise GiteaError("gitea user %s is a site admin, refusing" % username, code=409)
+        if doc.get("prohibit_login") or doc.get("active") is False:
+            raise GiteaError("deploy user %s is blocked; refusing" % username, code=409)
+        uid = self._int_id(doc, "user")
+        if state.get("user_id") is None:
+            state["user_id"] = uid
+            self._save_deploy_state(state, state_dir)
+        elif state["user_id"] != uid:
+            raise OwnershipError("gitea user %s id mismatch: deploy identity state has another account"
+                                 % username)
+
+    def _refuse_org_membership(self, username):
+        """Deploy-пользователь — collaborator ровно repo задания, не участник org (иначе доступ шире)."""
+        path = "/api/v1/orgs/%s/members/%s" % (ORG, urllib.parse.quote(username, safe=""))
+        try:
+            self._request("GET", path)
+        except GiteaError as exc:
+            if exc.code != 404:
+                raise
+            return
+        raise GiteaError("deploy user %s is a member of org %s; refusing broader access" % (username, ORG),
+                         code=409)
+
+    def _grant_read(self, assignment_id, username):
+        """Только read collaborator ровно на repo задания (не org owner/member, не write), с read-back."""
+        repo_path = self._repo_path(assignment_id)
+        doc = self._request("GET", repo_path)
+        if not isinstance(doc, dict) or doc.get("full_name") != ORG + "/" + assignment_id \
+                or not doc.get("private"):
+            raise GiteaError("assignment repo %s/%s is missing or not private"
+                             % (ORG, assignment_id), code=409)
+        path = repo_path + "/collaborators/" + urllib.parse.quote(username, safe="")
+        self._request("PUT", path, payload={"permission": "read"})
+        perm = self._request("GET", path + "/permission")
+        if not isinstance(perm, dict) or perm.get("permission") != "read" \
+                or perm.get("role_name") not in ("read", None):
+            raise GiteaError("gitea did not confirm read-only collaborator access for %s" % username)
+        return "read"
+
+    def _ensure_deploy_token(self, state, token_file, state_dir):
+        """Ровно один PAT deploy-пользователя: записанное значение переиспользуется и не теряется;
+        утерянный/чужой токен — явная остановка, а не создание нового."""
+        tokens = self._list_all(_user_path(state["user"]) + "/tokens", basic=True)
+        by_id = {t.get("id"): t for t in tokens if isinstance(t, dict)}
+        if state.get("token_id") is not None:
+            recorded = by_id.get(state["token_id"])
+            if recorded is None:
+                raise GiteaError("deploy token recorded in the deploy identity state is missing on the "
+                                 "gitea server; its value is not recoverable — recreate it explicitly",
+                                 code=409)
+            self._check_token_scopes(recorded)
+            token = state.get("token")
+            if not isinstance(token, str) or not token:
+                raise GiteaError("deploy token value is not in the deploy identity state; refusing to "
+                                 "create another token", code=409)
+            current = self._read_deploy_token_file(token_file)
+            if current is None:
+                self._write_deploy_token_file(token_file, token)
+            elif current != token:
+                raise GiteaError("GITEA_DEPLOY_TOKEN_FILE does not contain the recorded deploy token; "
+                                 "refusing to overwrite", code=409)
+            return token, state["token_id"]
+        unrecorded = [t for t in tokens if isinstance(t, dict) and t.get("name") == state["token_name"]]
+        if unrecorded:
+            raise GiteaError("gitea has an unrecorded deploy token named %s (a create response was lost); "
+                             "delete it explicitly before repeating" % state["token_name"], code=409)
+        doc = self._request("POST", _user_path(state["user"]) + "/tokens", basic=True,
+                            payload={"name": state["token_name"], "scopes": [DEPLOY_TOKEN_SCOPE]})
+        if not isinstance(doc, dict) or not isinstance(doc.get("id"), int) \
+                or isinstance(doc.get("id"), bool) or not isinstance(doc.get("sha1"), str):
+            raise GiteaError("gitea schema error: token response has no integer id/sha1")
+        self._check_token_scopes(doc)
+        token = self._check_token_value(doc["sha1"])
+        # Checkpoint до записи файла: id и значение уже в state 0600, потеря записи файла — явная
+        # остановка повтора, а не второй токен.
+        state["token_id"] = doc["id"]
+        state["token"] = token
+        self._save_deploy_state(state, state_dir)
+        self._write_deploy_token_file(token_file, token)
+        return token, state["token_id"]
+
+    def _confirm_read_only(self, assignment_id, token):
+        """Read-back токеном deploy-пользователя: ветка main читается; создание ветки отказывается.
+        Создание пробы возможно только при ошибочно выданных правах и сразу же убирается."""
+        repo_path = self._repo_path(assignment_id)
+        doc = self._request("GET", repo_path + "/branches/" + BRANCH, token=token)
+        commit = doc.get("commit") if isinstance(doc, dict) else None
+        sha = commit.get("id") if isinstance(commit, dict) else None
+        if not isinstance(sha, str):
+            raise GiteaError("gitea schema error: deploy token read-back has no commit.id", code=409)
+        _validate_sha(sha)
+        probe = DEPLOY_BRANCH_PROBE_PREFIX + secrets.token_hex(8)
+        try:
+            self._request("POST", repo_path + "/branches", token=token,
+                          payload={"new_branch_name": probe, "old_branch_name": BRANCH})
+        except GiteaError as exc:
+            if exc.code not in (403, 404):
+                raise GiteaError("deploy token write probe failed: HTTP %s" % (exc.code,),
+                                 code=exc.code) from None
+            return exc.code
+        cleanup_error = None
+        try:
+            self._request("DELETE", repo_path + "/branches/" + urllib.parse.quote(probe, safe=""))
+        except GiteaError as exc:
+            cleanup_error = exc
+        message = ("deploy token can write to the assignment repo; read-only access is not confirmed")
+        if cleanup_error is not None:
+            reason = "HTTP %s" % (cleanup_error.code,) if cleanup_error.code else "no HTTP status"
+            # Остаток пробы не скрывается: безопасное имя ветки даёт адресную уборку.
+            message += "; probe branch %s was not deleted (%s) — delete it explicitly" % (probe, reason)
+        raise GiteaError(message, code=409)
+
+    def prepare_deploy_access(self, assignment_id, state_dir=None):
+        """Read-only Git deploy identity: не-admin GITEA_DEPLOY_USER, collaborator read ровно на
+        repo задания, один PAT read:repository в GITEA_DEPLOY_TOKEN_FILE 0600; read-back чтением
+        main и отказом записи. Admin-токен для fetch не используется. Повтор идемпотентен;
+        чужой/утерянный токен — явная остановка до мутации, без второго токена."""
+        _validate_assignment(assignment_id)
+        username = self.deploy_user
+        if not isinstance(username, str) or not DEPLOY_USER_RE.fullmatch(username):
+            raise ConfigError("GITEA_DEPLOY_USER must be a Gitea login [A-Za-z0-9._-], 1-40 chars")
+        token_file = self.deploy_token_file
+        if not token_file:
+            raise ConfigError("GITEA_DEPLOY_TOKEN_FILE is not set")
+        if not isinstance(token_file, str) or not os.path.isabs(token_file):
+            raise ConfigError("GITEA_DEPLOY_TOKEN_FILE must be an absolute path")
+        if self._basic is None:
+            raise ConfigError("Basic admin credentials (GITEA_ADMIN_USERNAME/GITEA_ADMIN_PASSWORD) "
+                              "are required to create the deploy token")
+        self._check_deploy_paths(token_file, state_dir)
+        self._preflight_deploy_token_file(token_file)
+        state = self._load_deploy_state(state_dir)
+        if state is None:
+            state = {"user": username, "user_id": None, "password": secrets.token_urlsafe(32),
+                     "token_id": None, "token_name": DEPLOY_TOKEN_NAME, "token": None,
+                     "phase": "planned"}
+            self._save_deploy_state(state, state_dir)
+        elif state.get("user") != username:
+            raise GiteaError("deploy identity state was created for another user; refusing", code=409)
+        self._ensure_deploy_user(state, state_dir)
+        self._refuse_org_membership(username)
+        self._grant_read(assignment_id, username)
+        token, token_id = self._ensure_deploy_token(state, token_file, state_dir)
+        refused = self._confirm_read_only(assignment_id, token)
+        state["phase"] = "ready"
+        self._save_deploy_state(state, state_dir)
+        return {
+            "assignment": assignment_id,
+            "user": username,
+            "repo": ORG + "/" + assignment_id,
+            "access": "read",
+            "read": True,
+            "write": False,
+            "write_probe": refused,
+            "token_id": token_id,
+            "token": "saved to GITEA_DEPLOY_TOKEN_FILE (not printed)",
+        }
+
 def candidate_username(assignment_id):
     """Устойчивое имя кандидата: cand-<id>; при длине > 40 — хвост id заменяется hash."""
     _validate_assignment(assignment_id)
@@ -811,7 +1155,7 @@ def build_parser():
     parser = argparse.ArgumentParser(
         prog="gitea_api",
         description="Admin API Gitea для lab-ctl: head, status, set-status, create-assignment, "
-                    "revoke, assignment-status.",
+                    "prepare-deploy, revoke, assignment-status.",
     )
     parser.add_argument(
         "--timeout", type=float, default=DEFAULT_TIMEOUT,
@@ -830,6 +1174,9 @@ def build_parser():
     p_create = sub.add_parser("create-assignment", help="org, кандидат, приватный repo из шаблона, write доступ")
     p_create.add_argument("assignment")
     p_create.add_argument("--template-dir", required=True, help="доверенный локальный каталог шаблона (без исполнения)")
+    p_deploy = sub.add_parser("prepare-deploy",
+                              help="read-only deploy-пользователь и PAT для git fetch repo задания")
+    p_deploy.add_argument("assignment")
     p_revoke = sub.add_parser("revoke", help="заблокировать аккаунт кандидата, удалить PAT и SSH-ключи")
     p_revoke.add_argument("assignment")
     p_astatus = sub.add_parser("assignment-status", help="состояние назначения без credentials")
@@ -855,6 +1202,8 @@ def main(argv=None, environ=None, stdout=None, stderr=None):
             _print_json(client.set_status(args.assignment, args.sha, args.state, args.text), stdout)
         elif args.command == "create-assignment":
             _print_json(client.create_assignment(args.assignment, args.template_dir), stdout)
+        elif args.command == "prepare-deploy":
+            _print_json(client.prepare_deploy_access(args.assignment), stdout)
         elif args.command == "revoke":
             _print_json(client.revoke(args.assignment), stdout)
         else:

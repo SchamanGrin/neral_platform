@@ -2,7 +2,7 @@
 
 | Файл | Назначение |
 | --- | --- |
-| `gitea_api.py` | клиент admin API Gitea: head, статусы, создание/отзыв задания (C2) |
+| `gitea_api.py` | клиент admin API Gitea: head, статусы, создание/отзыв задания (C2), read-only deploy-доступ для fetch (F) |
 | `solution_snapshot.py` | подготовка снимка каталогов решения на точном SHA для доставки на ВМ задания (C1) |
 | `fetch_solution.py` | получение точного commit задания из Gitea в закрытый временный mirror и снимок (C1) |
 | `deliver_solution.py` | SSH-доставка проверенного снимка на подготовленную ВМ задания (C1, блок 3a) |

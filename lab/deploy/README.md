@@ -8,6 +8,32 @@ allowlist `bi/`, `airflow/dags/`, `dbt/` (там его исполняют ко�
 остаются только исходный SHA, приватные ключи, candidate-only поля страницы и admin-токен Gitea.
 Внешний HTTPS-вход задания — отдельно, `lab/deploy/entry.md` (блок 2c).
 
+## Состояние проверки (2026-12-08)
+
+Код и живой прогон L проверялись на `0ea6393`, R — на коде `06c9ad6` (ветка `feature/lab-autodeploy-live`,
+HEAD `bba0624`); в `main` (`08eff0d`) этих коммитов нет — принятие feature-ветки не переносится на
+`main`. Read-only deploy-идентичность появилась только в `c5bfe9c`/`0ea6393`, её нет в `main`.
+
+Подтверждено первичными данными (`V`/журнал): Gitea statuses (pending→success, failure→fix→success),
+не-admin `deploy-bot` с read ровно на repo, revoke и cleanup `larch-01` (юниты inactive,
+порты 8443/18443 = 0, YC instances/disks/addresses = 0, reaper active), журнал таймера `e214127`.
+Триггер таймера доказывает только этот журнал; poll-once тем же кодом (E1) доказательством
+таймера не является.
+
+R (2026-12-08, `06c9ad6`) — внешний путь одного задания **принят по первичным логам**:
+candidate push `27a0c91…` 13:18:42Z → таймер сам обнаружил SHA 13:19:24Z (≈42 с) → Gitea
+`pending`→`success`, страница показывает тот же `deployed_sha`, повторный цикл — `skipped`;
+внешний HTTPS browser-прогон — 4 PASS, 0 console/page/network/HTTP-ошибок, `RESULT PASS`, rc=0;
+cleanup подтверждён API тем же SA/folder (instances/disks/addresses 0/0/0), revoke до удаления
+state, отказ Git rc=128. Оценка стоимости ≈2–3 ₽ по публичному тарифу (биллинг не читался).
+
+По отчёту исполнителя L (`0ea6393`) — **самоотчёт, первичный лог не сохранён, для L независимо не
+принято**: `prepare-deploy`, реальный `git push`, SSH-доставка, runtime/ClickHouse, внешний
+HTTPS-вход (TLS/`curl`, 401/200). Значительная часть этого пути повторена вживую и принята в R
+(`06c9ad6`). Не принято: полная изоляция/C6/ISO, второе задание, cookie-revoke, предметная оценка;
+внешний пилот не начат. E1 остаётся датированной историей: тогда внешний browser-лог не сохранился,
+а cleanup `larch-03` не был подтверждён; его SSH-блокер и возможный остаток сняты сверкой R.
+
 | Файл | Роль |
 | --- | --- |
 | `lab/scripts/deploy_assignment.py` | `deploy --config <json> --sha <40hex>` и `poll-once --config <json>` |
@@ -49,9 +75,48 @@ allowlist `bi/`, `airflow/dags/`, `dbt/` (там его исполняют ко�
    `GITEA_CA_FILE` — открытая часть CA Gitea (`certs/gitea.crt`, `lab/gitea/README.md`): её читают и
    urllib-клиент (`gitea_api`), и `git fetch` (`fetch_solution` передаёт её как `GIT_SSL_CAINFO`), поэтому
    самоподписанный Gitea проверяется без отключения TLS. Без CA `urllib`/`git` откажут — это верный
-   отказ, а не повод для `http://`.
+   отказ, а не повод для `http://`. CA копируется **доверенным SSH с ВМ Gitea** (публичный
+   `certs/gitea.crt` из `GITEA_HOME`, не из непроверенного TLS и не `-k`). `install` работает только
+   с локальными путями, поэтому перенос — два шага: `scp` по закреплённому host key в staging-каталог
+   вне git, затем `install` из него; владелец/группа и права ставятся `install`:
+
+   ~~~bash
+   staging=$(mktemp -d) && chmod 700 "$staging"
+   scp -q -i <ssh_key> -o IdentitiesOnly=yes \
+     -o UserKnownHostsFile=/var/lib/neral-lab/ssh/gitea_known_hosts -o StrictHostKeyChecking=yes \
+     <ssh_user>@<gitea-host>:/opt/gitea/certs/gitea.crt "$staging/ca.crt"
+   sudo install -m 0644 -o lab -g lab "$staging/ca.crt" /var/lib/neral-lab/gitea/ca.crt
+   rm -rf "$staging"
+   ~~~
+
+   `<ssh_key>` / `<ssh_user>` / `<gitea-host>` берутся из конфигурации стенда (не из argv с секретом),
+   `UserKnownHostsFile` — тот же закреплённый host key, что у доставки; `StrictHostKeyChecking=yes`
+   отвергает незакреплённый сервер (TOFU нет).
+
    `GITEA_DEPLOY_TOKEN_FILE` — файл 0600 `lab:lab` с read-only токеном пользователя `deploy-bot`
-   (git fetch репозитория задания); сам токен в env-файл не пишется.
+   (git fetch репозитория задания); сам токен в env-файл не пишется. Идентичность и токен готовятся
+   командой `prepare-deploy` (admin Basic, не admin-токен создания PAT) после создания repo задания:
+
+   ~~~bash
+   sudo bash -c 'set -a; . /etc/neral-lab/gitea.env; set +a; exec sudo -u lab --preserve-env \
+     /usr/bin/python3 -I /opt/neral/lab/scripts/gitea_api.py prepare-deploy larch-01'
+   ~~~
+
+   Команда создаёт/подтверждает не-admin `deploy-bot` (собственный пароль и `user_id` — только в
+   state 0600, не печатаются), выдаёт ему **read** collaborator ровно на `assignments/larch-01`
+   (не org owner/member и не write), создаёт один PAT `read:repository` и записывает его в
+   `GITEA_DEPLOY_TOKEN_FILE` 0600; read-back — чтение `branches/main` этим токеном проходит, создание
+   ветки отказывается. Состояние (id пользователя/токена и значение токена для восстановления файла)
+   — `GITEA_STATE_DIR/deploy-identity/identity.json` 0600 (отдельный подкаталог: имя
+   `deploy-identity.json` в корне state совпало бы со state задания `deploy-identity`; файл токена
+   не может указывать в этот подкаталог или на `<state>/<assignment_id>.json` — отказ до запросов).
+   Повтор идемпотентен и не создаёт второй токен;
+   утерянный на сервере или незаписанный токен — явный отказ, а не слепое повторение. Значения
+   токена/пароля не печатаются; в stdout — только безопасные статусы (`access: read`, `write: false`).
+   `GITEA_ADMIN_TOKEN` для git fetch не используется — только для admin-операций `lab_ctl`.
+   Запускать после `create-assignment` (шаг 6) и **до первого деплоя**: read-back требует
+   существующую ветку `main`; существующий `deploy-bot` без записи владения, site admin или участник
+   org — отказ, а не усыновление аккаунта.
 
 4. **Private-конфиг задания** `/var/lib/neral-lab/assignments/<assignment>.json` (0600 `lab:lab`):
 
@@ -99,7 +164,8 @@ allowlist `bi/`, `airflow/dags/`, `dbt/` (там его исполняют ко�
 
    Состояние задания (`user`, `password`, `assignment`, `phase`) пишется в
    `GITEA_STATE_DIR`/`larch-01.json` — тот же файл, что `gitea_state` в конфиге задания; пароли не
-   печатаются. Затем до выдачи ссылки — исходный деплой точного SHA `main`:
+   печатаются. Затем — read-only deploy-доступ для fetch (шаг 3, `prepare-deploy larch-01`), и только
+   после него до выдачи ссылки — исходный деплой точного SHA `main`:
 
    ~~~bash
    sudo systemctl start neral-lab-poll@larch-01.service   # один цикл: деплой + статус; нужен и для первой выдачи
@@ -159,8 +225,16 @@ sudo bash -c 'set -a; . /etc/neral-lab/gitea.env; set +a; exec sudo -u lab --pre
   `lab_ctl` — `install_entry.py`, `neral-lab-tunnel@.service`, `neral-lab-entry@.service`,
   `lab/deploy/entry.md` с рецептом живой приёмки.
 - Не сделано здесь: живой refresh A3/облако, reaper прерываемых ВМ, предметная оценка решения.
-- Не проверено этим блоком вживую: настоящие Gitea, SSH, Docker, ClickHouse, прерываемая ВМ,
-  Caddy входа, TLS и браузер. Локально проверены настоящие `fetch_solution`/`deliver_solution`/
+- Подтверждено первичными данными (`V`/журнал): таймер и Gitea statuses (pending→success,
+  failure→fix→success), revoke и cleanup `larch-01`.
+- По отчёту исполнителя L (`0ea6393`) — **самоотчёт, первичный лог не сохранён, для L независимо не
+  принято**: настоящие Gitea, read-only deploy-токен, SSH-доставка, Docker/runtime, ClickHouse
+  (23 таблицы, `fact_sale` 260317), прерываемая ВМ, внешний HTTPS-вход (Caddy/туннель/TLS через
+  `curl`). R (`06c9ad6`) повторил этот путь вживую и принял внешний browser-прогон: 4 PASS,
+  0 ошибок, push `27a0c91…` → таймер → SHA за ≈42 с, cleanup API 0/0/0. L2 остаётся internal
+  и внешнюю приёмку не заменяет. E1 — историческая запись: тогда browser не выполнился и cleanup
+  не подтвердился. Не принято: полная изоляция/C6/ISO, второе задание, cookie-revoke, оценка.
+  Локально проверены `fetch_solution`/`deliver_solution`/
   `receive_solution`/`activate_solution`/`render_page` на tempFS с подменой только внешних границ
   (клиент Gitea, `ssh`, `lab.sh`) и рендер входа на синтетическом private state:
   `python3 -m unittest lab.scripts.test_deploy_assignment lab.scripts.test_lab_dispatch

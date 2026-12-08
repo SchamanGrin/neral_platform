@@ -3,11 +3,30 @@
 Это рецепт **частичной** локальной приёмки платформенного runtime ВМ задания на машине владельца:
 страница задания, ClickHouse `larch_valley`, интерактивный вход Airflow, BI starter `SELECT 1` и
 смена видимого маркера. Полный путь `push → Gitea poller → SSH-доставка → activate` локально **не
-воспроизводится** (нужны Gitea и ВМ задания); его граница и следующий блок названы в конце.
+воспроизводится** (нужны Gitea и ВМ задания). Он проверялся отдельным живым блоком L (`0ea6393`,
+feature-ветка); локальная приёмка ниже остаётся честно частичной.
 
 Рецепт не создаёт новый оркестратор: он использует `lab/runtime/lab.sh`, тот же compose, ту же
 активацию `bi-deploy` и тот же кандидатский комплект. Все команды выполняются в копии платформы;
 `demo/` и другие компоненты не меняются.
+
+## Состояние приёмки (2026-12-08)
+
+- **L2 internal принят** на `d8576b4` (коммит вошёл в `main` через merge `08eff0d`). Оба browser-прогона
+  прошли на внутреннем origin `http://caddy:8080`: страница + `deployed_sha`, ClickHouse `fact_sale`
+  260317, интерактивный Airflow login, BI `SELECT 1` + маркер; счётчики ошибок 0. Первичные логи
+  сохранены (`browser-l2-run1.log`/`browser-l2-run2.log`), URL/baseURL в них нет — это internal.
+- **E0 external — режим с доверенным CA** на `06c9ad6` (ветка `feature/lab-autodeploy-live`;
+  в `main` этого коммита нет): `test_runtime` 147 OK; образ с `libnss3-tools` и подхват NSS
+  Chromium впервые проверены живьём в R.
+- **E1 external browser не выполнен** на том же `06c9ad6` (датированная запись): `vm_browser.sh` не
+  загрузился, первичного external-лога нет; тогда 4 PASS/RESULT PASS не заявлялись, cleanup
+  `larch-03` не был подтверждён. Старый SSH-блокер и возможный остаток сняты сверкой R.
+- **R принят** на коде `06c9ad6` (ветка HEAD `bba0624`): внешний HTTPS browser-прогон — 4 PASS,
+  0 console/page/network/HTTP-ошибок, `RESULT PASS`, rc=0; реальный push `27a0c91…` → таймер →
+  тот же `deployed_sha` за ≈42 с; cleanup API тем же SA/folder 0/0/0. L2 internal при этом остаётся
+  internal и внешнюю приёмку не заменяет. Полная изоляция/C6 и внешний пилот не приняты.
+  Поэтому внешняя браузерная приёмка была **OPEN** до R; сейчас принят внешний путь одного задания.
 
 ## Что именно проверяется
 
@@ -18,6 +37,7 @@
 | Airflow | исходная форма `/airflow/login`, ввод кандидатских логина/пароля, реальный submit, authenticated UI | браузер |
 | BI | `SELECT 1` отвечает, виден маркер starter; нет `TypeError`/`fail` | браузер |
 | смена маркера | копия starter с новым маркером после `bi-deploy` видна в браузере | `bi-deploy` + браузер |
+| внешний вход | тот же браузерный прогон по https внешнего входа: CA входа в NSS-базе, без обхода проверки TLS | браузер `--route-class external` + `check-page --ca-file` |
 
 Пароль страницы передаётся браузеру обычным basic-auth challenge (`http_credentials` контекста), не
 подставляется в URL и не передаётся аргументом ни одной хост-команды. Ссылки на странице относительные,
@@ -74,8 +94,9 @@ docker build -t neral-lab/browser-acceptance:1 -f runtime/images/Dockerfile.brow
 
 Это несколько сборок, а не одно скачивание: `bi`/`bi-builder` тянут `node:22-alpine` и npm-зависимости
 по lockfile; `dbt`/`loader` ставят закреплённые pip-пакеты при сборке; `browser-acceptance` ставит
-pip-пакет playwright и качает соответствующий ему Chromium с системными зависимостями. `pip`/`npm`
-запускаются только на стадии сборки образов; в рантайме установок нет.
+pip-пакет playwright и качает соответствующий ему Chromium с системными зависимостями, а также
+`libnss3-tools` (`certutil`): им приёмка внешнего входа доверяет CA входа пользовательской NSS-базе
+Chromium. `pip`/`npm`/`apt` запускаются только на стадии сборки образов; в рантайме установок нет.
 
 Готовый образ `mcr.microsoft.com/playwright/python` не используется: в нём лежат браузеры и системные
 зависимости, но версия Python-пакета `playwright` этим репозиторием не закреплена, а «браузеры есть —
@@ -244,6 +265,71 @@ privileged, host network, административных реквизитов 
 доказанный дефект приложения: смотрите сводку `console errors`/`failed requests`/`HTTP >= 400`,
 которую скрипт печатает в `finally` и при падении.
 
+### Внешний HTTPS-вход задания: доверенный CA, а не отключение проверки TLS
+
+Прогон выше ходит по `http://caddy:8080` в сети compose — это класс маршрута `internal` (значение по
+умолчанию, команда не меняется). Приёмка **внешнего** входа — отдельный явный режим
+`--route-class external`, и внутренним он не подменяется: скрипт отказывает, если origin не `https`,
+если это композ-сервис `caddy` или loopback, если не передан CA входа или не передан полный
+ожидаемый `--deployed-sha`.
+
+Сертификат входа берётся из доверенного источника (сертификат внешнего входа задания, сверенный с
+известным отпечатком, а не TOFU из проверяемого соединения) и монтируется в контейнер только для
+чтения. Файл должен быть обычным PEM: не ссылка и не writable для группы/других.
+
+~~~bash
+export EXTERNAL_CA="$LAB_LOCAL_ROOT/external-entry.crt"   # вне git, 0444, из доверенного источника
+chmod 444 "$EXTERNAL_CA"
+sha256sum "$EXTERNAL_CA"                                  # сверить с известным отпечатком входа
+~~~
+
+В образе приёмки есть `certutil` (см. `images/Dockerfile.browser`): скрипт импортирует CA входа в
+пользовательскую NSS-базу Chromium (`$HOME/.pki/nssdb`, поэтому в контейнере нужен `-e HOME=/tmp`) и
+подтверждает импорт read-back'ом `certutil -L`. Chromium при этом полноценно проверяет цепочку, срок
+и имя хоста; `-k`, `--ignore-certificate-errors` и `ignore_https_errors` не используются, а любая
+ошибка импорта — отказ, а не прогон без доверия (`FAIL: ...`). Внешний вход должен быть доступен из
+сети контейнера приёмки; недоступность — блокер, а не повод переключиться на internal.
+
+Шапка лога печатается до прогона и содержит только класс маршрута, время UTC и ожидаемый SHA:
+`EVIDENCE route_class=external captured_at=<UTC> expected_sha=<40 hex> scheme=https tls_trust=nss-ca`.
+URL, хост, реквизиты и поля сертификата не печатаются; в сводке сети внешний хост скрыт
+(`https://<origin>/bi/`). Хост-проверки внешнего входа — с тем же CA, а не с `-k`:
+
+~~~bash
+cd /home/grin/project/Neral/neral_monorepo/wt/lab-candidate-demo/lab/runtime
+curl -sS -o /dev/null -w 'page без auth: %{http_code}\n' --cacert "$EXTERNAL_CA" "$EXTERNAL_URL/"  # 401
+python3 local_acceptance.py check-page --state "$LAB_STATE" \
+  --base-url "$EXTERNAL_URL" --ca-file "$EXTERNAL_CA"                                               # 200
+~~~
+
+Лог прогона сохраняется на хосте **до** уборки стенда: шапка, `PASS`-строки, счётчики
+(`console errors`, `page errors`, `failed requests`, `HTTP >= 400`), `RESULT PASS` или
+`FAIL: <причина>` и код возврата.
+
+~~~bash
+export EXTERNAL_URL='https://<внешний-адрес-входа>'   # https, не caddy/loopback, без userinfo/query
+export EXPECTED_SHA=<deployed_sha из state задания>   # полный 40-символьный SHA
+export LOG_DIR="/var/lib/neral-lab/deploy/$LAB_LOCAL_ID"
+install -d -m 700 "$LOG_DIR"
+umask 077
+set -o pipefail
+docker run --rm --network "${LAB_COMPOSE_PROJECT}_default" \
+  --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 \
+  --memory 1g --shm-size 1g \
+  --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -v "$BROWSER_INPUT:/input:ro" -v "$EXTERNAL_CA:/ca/ca.crt:ro" \
+  neral-lab/browser-acceptance:1 \
+  --input /input --route-class external --base-url "$EXTERNAL_URL" \
+    --ca-file /ca/ca.crt --deployed-sha "$EXPECTED_SHA" --marker larch-valley-starter-2-local \
+  2>&1 | tee "$LOG_DIR/browser.log"; rc=${PIPESTATUS[0]}
+echo "browser rc=$rc" >>"$LOG_DIR/browser.log"
+~~~
+
+`$LOG_DIR` — вне git; файл 0600 создаётся под `umask 077`. Внешний прогон живой (нужны внешний вход и
+CA задания) и относится к блоку приёмки стенда, а не к локальному L2. На 2026-12-08 он впервые
+выполнен в R (`06c9ad6`): 4 PASS/0 ошибок, `RESULT PASS`, rc=0; E1 до него не смог загрузить
+`vm_browser.sh`. Команда выше — воспроизводимый рецепт для отдельного допуска.
+
 ## Уборка только своих ресурсов
 
 ~~~bash
@@ -269,13 +355,16 @@ render-page/bi-deploy` (собственная активация каталог
 `fetch_solution` (HTTPS Gitea + read-only deploy-токен), `deliver_solution` (ssh на ВМ задания),
 `deploy_assignment poll-once` (таймер 30 с, commit status), `activate_solution` (активация release в
 Git-пути), `install_entry` (systemd на `lab_ctl`) и внешний HTTPS-вход. Подменять Gitea fake и
-объявлять прямой `bi-deploy` доказательством `push → deploy` нельзя. Это следующий блок; локальная
-приёмка выше — честно частичная.
+объявлять прямой `bi-deploy` доказательством `push → deploy` нельзя. Этот путь проверялся живым
+блоком L (`0ea6393`), а внешняя браузерная часть принята в R (`06c9ad6`); локальная приёмка выше
+всё равно не воспроизводит Gitea/SSH-путь и остаётся честно частичной.
 
 ## Известные ограничения рецепта
 
 - Airflow в локальном прогоне имеет `base_url=http://caddy:8080/airflow` (origin браузера в сети
-  compose). Публичный HTTPS-вход и его схема/редиректы здесь не проверяются.
+  compose). Схема/редиректы внешнего HTTPS-входа проверяются отдельным режимом
+  `--route-class external` (нужны CA и живой вход задания); этот режим проверен живьём в R
+  (`06c9ad6`).
 - Синтетический state задания не заменяет Gitea: реквизиты кандидата локальные, репозиторий и
   poller отсутствуют.
 - Прямой `bi-deploy` проверяет сборку и активацию, но не Git-путь.
