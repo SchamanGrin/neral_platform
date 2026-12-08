@@ -27,15 +27,28 @@ Basic-auth проходит обычный challenge браузера (`http_cre
 попадают только счётчики, статусы и схема/хост с фиксированным классом маршрута (без query,
 fragment, userinfo и пути); сводка печатается в `finally`
 и при падении. Значения секретов не печатаются никогда.
+
+Класс маршрута задаётся явно (`--route-class`): `internal` (по умолчанию) — origin `http://caddy:8080`
+в сети compose, `external` — внешний HTTPS-вход задания. Для `external` браузер доверяет CA входа
+через пользовательскую NSS-базу Chromium (`certutil` в образе, `$HOME/.pki/nssdb`), а проверка
+цепочки/срока/имени хоста остаётся включённой: `ignore_https_errors`, `--ignore-certificate-errors`
+и `-k` не используются. Перед прогоном печатается безопасная шапка лога (`EVIDENCE ...`): класс
+маршрута, время UTC и ожидаемый SHA — без URL, хоста, реквизитов и полей сертификата; для
+`external` хост в сводке сети тоже скрыт (`<origin>`).
 """
 
 import argparse
 import base64
+import os
+import re
+import ssl
 import stat
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Платформенные секреты: их значения не должны оказаться ни на странице, ни в browser-input.
@@ -67,6 +80,18 @@ AUTHENTICATED_MARKER = "a[href*='logout']"
 CLICKHOUSE_CANDIDATE_USER = "candidate"
 # Маршруты одного origin задания: только они печатаются в сводке; путь за префиксом не выводится.
 SAFE_ROUTE_PREFIXES = ("/clickhouse", "/airflow", "/bi")
+# Класс маршрута приёмки: internal — origin в сети compose, external — внешний HTTPS-вход задания.
+ROUTE_INTERNAL = "internal"
+ROUTE_EXTERNAL = "external"
+ROUTE_CLASSES = (ROUTE_INTERNAL, ROUTE_EXTERNAL)
+# Внутренний origin задания (композ-сервис `caddy` или loopback) внешним входом быть не может:
+# подмена external на internal не засчитывается. Значения хостов не печатаются.
+INTERNAL_ORIGIN_HOSTS = ("caddy", "localhost", "127.0.0.1", "::1")
+# Доверие внешнему входу: CA импортируется в пользовательскую NSS-базу Chromium (`$HOME/.pki/nssdb`).
+NSS_CA_NICKNAME = "neral-lab-external-entry"
+CA_PEM_BLOCK = re.compile(r"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+?-----END CERTIFICATE-----")
+MAX_CA_BYTES = 64 * 1024
+DEPLOYED_SHA = re.compile(r"[0-9a-f]{40}")
 
 
 class AcceptanceError(Exception):
@@ -185,13 +210,16 @@ def read_input(input_dir):
     return {"values": values, "page_password": read_page_password(directory)}
 
 
-def fetch_page(base_url, user, password, timeout=30):
+def fetch_page(base_url, user, password, timeout=30, context=None):
     """HTTP GET страницы задания с basic-auth: (статус, HTML). Пароль — в заголовке, не в argv."""
     token = base64.b64encode(("%s:%s" % (user, password)).encode("utf-8")).decode("ascii")
     request = urllib.request.Request(base_url.rstrip("/") + "/",
                                      headers={"Authorization": "Basic " + token})
+    options = {"timeout": timeout}
+    if context is not None:  # TLS-контекст с доверенным CA входа, а не отключение проверки
+        options["context"] = context
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with urllib.request.urlopen(request, **options) as response:
             return response.status, response.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as error:
         return error.code, ""  # тело ошибки не читаем: печатать его нечего
@@ -199,15 +227,173 @@ def fetch_page(base_url, user, password, timeout=30):
         raise AcceptanceError("страница задания недоступна: %s" % error.reason) from None
 
 
-def check_page(state_dir, base_url):
+def read_ca_file(path):
+    """Проверить CA-файл (PEM) внешнего входа и вернуть его путь.
+
+    Файл получен из доверенного источника (сертификат входа со сверенным отпечатком), а не из
+    проверяемого соединения: TOFU здесь нет. Монтируется в контейнер приёмки только для чтения.
+    """
+    ca = Path(path)
+    try:
+        info = ca.lstat()
+    except OSError:
+        raise AcceptanceError("нет CA-файла внешнего входа: %s" % ca) from None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise AcceptanceError("CA-файл должен быть обычным файлом, а не ссылкой")
+    if info.st_mode & 0o022:
+        raise AcceptanceError("CA-файл доступен на запись группе/другим: %s" % ca)
+    if info.st_size == 0 or info.st_size > MAX_CA_BYTES:
+        raise AcceptanceError("CA-файл пуст или слишком велик: %s" % ca)
+    text = ca.read_text(encoding="utf-8", errors="replace")
+    if not CA_PEM_BLOCK.search(text):
+        raise AcceptanceError("в CA-файле нет PEM-сертификата: %s" % ca)
+    return ca
+
+
+def tls_context(ca_file):
+    """TLS-контекст проверки с доверенным CA входа; без CA — None (проверка по умолчанию)."""
+    if not ca_file:
+        return None
+    ca = read_ca_file(ca_file)
+    try:
+        return ssl.create_default_context(cafile=str(ca))
+    except (ssl.SSLError, OSError):
+        raise AcceptanceError("CA-файл не принят как CA-хранилище: %s" % ca) from None
+
+
+def validate_origin(base_url):
+    """Разобрать origin задания: схема и хост без userinfo/query/fragment."""
+    try:
+        parts = urllib.parse.urlsplit(base_url)
+        parts.port  # ValueError на битом порту
+    except ValueError:
+        raise AcceptanceError("origin задания не разобран") from None
+    if not parts.scheme or not parts.hostname:
+        raise AcceptanceError("origin задания не разобран: нужна схема и хост")
+    if parts.username or parts.password:
+        raise AcceptanceError("в origin задания недопустимы реквизиты (userinfo)")
+    if parts.query or parts.fragment:
+        raise AcceptanceError("в origin задания недопустимы query/fragment")
+    return parts
+
+
+class Route:
+    """Проверенный маршрут приёмки: класс, origin и (только для external) путь к CA входа."""
+
+    def __init__(self, route_class, base_url, scheme, ca_file):
+        self.route_class = route_class
+        self.base_url = base_url
+        self.scheme = scheme
+        self.ca_file = ca_file
+
+    @property
+    def external(self):
+        return self.route_class == ROUTE_EXTERNAL
+
+
+def validate_route(route_class, base_url, ca_file, deployed_sha):
+    """Проверить, что маршрут приёмки — действительно заявленный: внешний не подменён внутренним.
+
+    internal — обычный origin в сети compose по http, без CA; external — только https на адрес
+    внешнего входа (не композ-сервис и не loopback), с CA входа и полным ожидаемым deployed SHA.
+    """
+    if route_class not in ROUTE_CLASSES:
+        raise AcceptanceError("неизвестный класс маршрута: %s" % route_class)
+    parts = validate_origin(base_url)
+    if route_class == ROUTE_INTERNAL:
+        if ca_file:
+            raise AcceptanceError("--ca-file относится к внешнему входу; internal проверяется без CA")
+        if parts.scheme != "http":
+            raise AcceptanceError("internal — origin в сети compose по http, а не %s" % parts.scheme)
+        return Route(ROUTE_INTERNAL, base_url, parts.scheme, None)
+    if parts.scheme != "https":
+        raise AcceptanceError("external-приёмка требует https, а не %s" % parts.scheme)
+    if parts.hostname in INTERNAL_ORIGIN_HOSTS:
+        raise AcceptanceError("external не может быть внутренним адресом задания (caddy/loopback)")
+    if not ca_file:
+        raise AcceptanceError("external-приёмка требует --ca-file доверенного CA входа")
+    if not deployed_sha or not DEPLOYED_SHA.fullmatch(deployed_sha):
+        raise AcceptanceError("external-приёмка требует --deployed-sha (40 hex символов)")
+    return Route(ROUTE_EXTERNAL, base_url, parts.scheme, read_ca_file(ca_file))
+
+
+def utc_now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def evidence_header(route, deployed_sha, captured_at):
+    """Безопасная шапка лога приёмки: класс маршрута, время UTC и ожидаемый SHA.
+
+    URL, хост, реквизиты и поля сертификата в шапку не попадают: лог сохраняется снаружи задания
+    (до cleanup) и должен быть безопасен для показа без private-контекста.
+    """
+    return ("EVIDENCE route_class=%s captured_at=%s expected_sha=%s scheme=%s tls_trust=%s"
+            % (route.route_class, captured_at, deployed_sha or "none", route.scheme,
+               "nss-ca" if route.ca_file is not None else "none"))
+
+
+def _certutil(args, timeout=60):
+    """Вызов certutil. Вывод не печатается: в ошибках NSS могут быть поля сертификата."""
+    try:
+        return subprocess.run(["certutil", *args], capture_output=True, text=True,
+                              timeout=timeout, check=False)
+    except FileNotFoundError:
+        raise AcceptanceError("в образе нет certutil (пакет libnss3-tools): доверие CA входа "
+                             "не установлено") from None
+    except subprocess.SubprocessError:
+        raise AcceptanceError("certutil не выполнился: доверие CA входа не установлено") from None
+
+
+def trust_ca_in_nss(ca_file, home=None):
+    """Доверить CA внешнего входа пользовательской NSS-базе Chromium (`$HOME/.pki/nssdb`).
+
+    Это не общий TLS-bypass: Chromium по-прежнему проверяет цепочку, срок и имя хоста, а доверенным
+    становится только предъявленный CA — никакие `-k`/`ignore-certificate-errors` не используются.
+    База читается браузером при старте, поэтому импорт идёт до запуска. Read-back `certutil -L`
+    подтверждает, что CA действительно в базе; при любой ошибке — отказ, а не прогон без доверия.
+    """
+    ca = read_ca_file(ca_file)
+    home_dir = Path(home) if home is not None else Path(os.environ.get("HOME") or "")
+    if str(home_dir) in ("", "."):
+        raise AcceptanceError("HOME не задан: Chromium читает NSS-базу из $HOME/.pki/nssdb")
+    database = home_dir / ".pki" / "nssdb"
+    try:
+        database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        database.mkdir(mode=0o700, exist_ok=True)
+    except OSError:
+        raise AcceptanceError("каталог NSS-базы Chromium недоступен: HOME должен быть writable "
+                              "(в контейнере -e HOME=/tmp)") from None
+    database_name = "sql:" + str(database)
+    if not (database / "cert9.db").exists():
+        created = _certutil(["-N", "--empty-password", "-d", database_name])
+        if created.returncode != 0:
+            raise AcceptanceError("NSS-база Chromium не создана (certutil -N, rc=%s)"
+                                  % created.returncode)
+    added = _certutil(["-A", "-d", database_name, "-n", NSS_CA_NICKNAME, "-t", "C,,",
+                       "-i", str(ca)])
+    if added.returncode != 0:
+        raise AcceptanceError("CA не добавлен в NSS-базу Chromium (certutil -A, rc=%s)"
+                              % added.returncode)
+    listing = _certutil(["-L", "-d", database_name])
+    if listing.returncode != 0 or NSS_CA_NICKNAME not in (listing.stdout or ""):
+        raise AcceptanceError("CA внешнего входа не найден в NSS-базе после импорта")
+    return database
+
+
+def check_page(state_dir, base_url, ca_file=None):
     """Доверенный контроль страницы задания: 200 с basic-auth, текст задания, нет платформенных секретов.
 
     Выполняется на хосте, а не в браузерном контейнере: у контейнера платформенных секретов нет
     (см. `prepare_input`), поэтому проверку утечки делает сторона, которая не рендерит страницу.
+    Внешний вход проверяется с CA входа (`--ca-file`), а не с отключённой проверкой TLS.
     """
+    parts = validate_origin(base_url)
+    context = tls_context(ca_file)
+    if context is not None and parts.scheme != "https":
+        raise AcceptanceError("CA-файл относится к внешнему входу: нужен https-origin")
     values = parse_dotenv(Path(state_dir) / "secret.env")
     user = values.get("LAB_BASIC_AUTH_USER") or "candidate"
-    status, html = fetch_page(base_url, user, read_page_password(state_dir))
+    status, html = fetch_page(base_url, user, read_page_password(state_dir), context=context)
     if status != 200:
         raise AcceptanceError("страница задания с basic-auth: HTTP %s (ожидался 200; до render-page — 404)"
                               % status)
@@ -217,12 +403,13 @@ def check_page(state_dir, base_url):
     return status
 
 
-def safe_url(url):
+def safe_url(url, redact_host=False):
     """URL для печати: только схема/хост/порт и фиксированный класс маршрута.
 
     Query, fragment, userinfo и сам путь не печатаются: путь в запросе страницы контролируется
     страницей и может содержать секрет, поэтому из пути остаётся только известный префикс
-    `SAFE_ROUTE_PREFIXES`; остальное сворачивается в «иной маршрут».
+    `SAFE_ROUTE_PREFIXES`; остальное сворачивается в «иной маршрут». Для внешнего входа
+    (`redact_host`) не печатается и хост: адрес входа задания приватный.
     """
     try:
         parts = urllib.parse.urlsplit(url)
@@ -231,7 +418,10 @@ def safe_url(url):
         return "<URL не разобран>"
     if not parts.scheme or not parts.hostname:
         return "<URL не разобран>"
-    netloc = parts.hostname if port is None else "%s:%d" % (parts.hostname, port)
+    if redact_host:
+        netloc = "<origin>"
+    else:
+        netloc = parts.hostname if port is None else "%s:%d" % (parts.hostname, port)
     path = parts.path or "/"
     if path == "/":
         return "%s://%s/" % (parts.scheme, netloc)
@@ -250,11 +440,15 @@ class BrowserEvents:
 
     MAX_ENTRIES = 5
 
-    def __init__(self):
+    def __init__(self, redact_host=False):
         self.console_errors = 0
         self.page_errors = 0
         self.failed_requests = []
         self.http_errors = []
+        self.redact_host = redact_host
+
+    def _safe(self, url):
+        return safe_url(url, redact_host=self.redact_host)
 
     def attach(self, page):
         page.on("console", self._on_console)
@@ -271,12 +465,12 @@ class BrowserEvents:
         self.page_errors += 1
 
     def _on_request_failed(self, request):
-        self.failed_requests.append((str(getattr(request, "method", "?")), safe_url(request.url)))
+        self.failed_requests.append((str(getattr(request, "method", "?")), self._safe(request.url)))
 
     def _on_response(self, response):
         status = getattr(response, "status", 0)
         if isinstance(status, int) and status >= 400:
-            self.http_errors.append((status, safe_url(response.url)))
+            self.http_errors.append((status, self._safe(response.url)))
 
     def summary(self):
         lines = ["console errors: %d" % self.console_errors,
@@ -387,12 +581,18 @@ def _bi(page, base_url, marker):
             raise AcceptanceError("BI показал другой маркер сборки")
 
 
-def run_browser(input_dir, base_url, marker, deployed_sha):
+def run_browser(input_dir, base_url, marker, deployed_sha, route_class=ROUTE_INTERNAL, ca_file=None,
+                captured_at=None):
+    # Класс маршрута проверяется до импорта playwright: отказ виден и без браузерного образа.
+    route = validate_route(route_class, base_url, ca_file, deployed_sha)
+    print(evidence_header(route, deployed_sha, captured_at or utc_now()))
     from playwright.sync_api import sync_playwright  # только в контейнере приёмки
 
     candidate = read_input(input_dir)
     values = candidate["values"]
-    events = BrowserEvents()
+    if route.external:
+        trust_ca_in_nss(route.ca_file)  # до старта: NSS-базу Chromium читает при запуске
+    events = BrowserEvents(redact_host=route.external)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
         try:
@@ -423,6 +623,7 @@ def run_browser(input_dir, base_url, marker, deployed_sha):
                 context.close()
         finally:
             browser.close()
+    print("RESULT PASS")
 
 
 def main(argv=None):
@@ -437,6 +638,8 @@ def main(argv=None):
     page_check = commands.add_parser("check-page", help="доверенный HTTP-контроль страницы задания")
     page_check.add_argument("--state", required=True, help="каталог state runtime")
     page_check.add_argument("--base-url", required=True, help="origin задания на хосте")
+    page_check.add_argument("--ca-file", default=None,
+                            help="CA внешнего входа (PEM): проверка https по нему, без отключения TLS")
 
     browser = commands.add_parser("browser", help="браузерный прогон в ограниченном контейнере")
     browser.add_argument("--input", required=True, help="каталог browser-input (кандидатские реквизиты)")
@@ -444,6 +647,11 @@ def main(argv=None):
                          help="origin задания; для контейнера в сети compose — http://caddy:8080")
     browser.add_argument("--marker", default=None, help="ожидаемый маркер BI starter/решения")
     browser.add_argument("--deployed-sha", default=None, help="deployed_sha, который должна показать страница")
+    browser.add_argument("--route-class", choices=ROUTE_CLASSES, default=ROUTE_INTERNAL,
+                         help="internal — origin в сети compose (по умолчанию); external — внешний "
+                              "HTTPS-вход задания (требует --ca-file и --deployed-sha)")
+    browser.add_argument("--ca-file", default=None,
+                         help="CA внешнего входа (PEM), только с --route-class external")
 
     args = parser.parse_args(argv)
     try:
@@ -451,10 +659,11 @@ def main(argv=None):
             names = prepare_input(args.state, args.out)
             print("PASS: browser-input собран (только кандидатские реквизиты: %s)" % ", ".join(names))
         elif args.command == "check-page":
-            check_page(args.state, args.base_url.rstrip("/"))
+            check_page(args.state, args.base_url.rstrip("/"), args.ca_file)
             print("PASS: страница задания 200 под basic-auth, текст задания, платформенных секретов нет")
         else:
-            run_browser(args.input, args.base_url.rstrip("/"), args.marker, args.deployed_sha)
+            run_browser(args.input, args.base_url.rstrip("/"), args.marker, args.deployed_sha,
+                        route_class=args.route_class, ca_file=args.ca_file)
     except AcceptanceError as error:
         print("FAIL: %s" % error, file=sys.stderr)
         return 1

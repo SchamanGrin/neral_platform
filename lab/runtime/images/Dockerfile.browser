@@ -12,6 +12,10 @@
 # (chromium-1234, Chrome for Testing 151), что уже лежит в хост-кэше Playwright.
 # Сборка — только на согласованном стенде по рецепту lab/runtime/local-run.md; тег локальный и в
 # registry не публикуется. Контейнер запускается non-root и без capabilities (см. рецепт).
+#
+# libnss3-tools (certutil) нужен для внешнего HTTPS-входа задания: приёмка импортирует CA входа в
+# пользовательскую NSS-базу Chromium ($HOME/.pki/nssdb) и проверяет read-back. Это доверие CA, а не
+# отключение проверки TLS: -k/--ignore-certificate-errors/ignore_https_errors не используются.
 FROM python:3.12-slim
 
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
@@ -19,6 +23,8 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
 
 RUN python -m pip install --no-cache-dir "playwright==1.63.0" \
     && python -m playwright install --with-deps chromium \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends libnss3-tools \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system acceptance && useradd --system --gid acceptance --home-dir /check acceptance
 
