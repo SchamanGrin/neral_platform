@@ -49,9 +49,35 @@ allowlist `bi/`, `airflow/dags/`, `dbt/` (там его исполняют ко�
    `GITEA_CA_FILE` — открытая часть CA Gitea (`certs/gitea.crt`, `lab/gitea/README.md`): её читают и
    urllib-клиент (`gitea_api`), и `git fetch` (`fetch_solution` передаёт её как `GIT_SSL_CAINFO`), поэтому
    самоподписанный Gitea проверяется без отключения TLS. Без CA `urllib`/`git` откажут — это верный
-   отказ, а не повод для `http://`.
+   отказ, а не повод для `http://`. CA копируется **доверенным SSH с ВМ Gitea** (публичный
+   `certs/gitea.crt` из `GITEA_HOME`, не из непроверенного TLS и не `-k`):
+
+   ~~~bash
+   sudo install -m 0644 -o lab -g lab \
+     <gitea-host>:/opt/gitea/certs/gitea.crt /var/lib/neral-lab/gitea/ca.crt
+   ~~~
+
    `GITEA_DEPLOY_TOKEN_FILE` — файл 0600 `lab:lab` с read-only токеном пользователя `deploy-bot`
-   (git fetch репозитория задания); сам токен в env-файл не пишется.
+   (git fetch репозитория задания); сам токен в env-файл не пишется. Идентичность и токен готовятся
+   командой `prepare-deploy` (admin Basic, не admin-токен создания PAT) после создания repo задания:
+
+   ~~~bash
+   sudo bash -c 'set -a; . /etc/neral-lab/gitea.env; set +a; exec sudo -u lab --preserve-env \
+     /usr/bin/python3 -I /opt/neral/lab/scripts/gitea_api.py prepare-deploy larch-01'
+   ~~~
+
+   Команда создаёт/подтверждает не-admin `deploy-bot` (собственный пароль и `user_id` — только в
+   state 0600, не печатаются), выдаёт ему **read** collaborator ровно на `assignments/larch-01`
+   (не org owner/member и не write), создаёт один PAT `read:repository` и записывает его в
+   `GITEA_DEPLOY_TOKEN_FILE` 0600; read-back — чтение `branches/main` этим токеном проходит, создание
+   ветки отказывается. Состояние (id пользователя/токена и значение токена для восстановления файла)
+   — `GITEA_STATE_DIR/deploy-identity.json` 0600. Повтор идемпотентен и не создаёт второй токен;
+   утерянный на сервере или незаписанный токен — явный отказ, а не слепое повторение. Значения
+   токена/пароля не печатаются; в stdout — только безопасные статусы (`access: read`, `write: false`).
+   `GITEA_ADMIN_TOKEN` для git fetch не используется — только для admin-операций `lab_ctl`.
+   Запускать после `create-assignment` (шаг 6) и **до первого деплоя**: read-back требует
+   существующую ветку `main`; существующий `deploy-bot` без записи владения, site admin или участник
+   org — отказ, а не усыновление аккаунта.
 
 4. **Private-конфиг задания** `/var/lib/neral-lab/assignments/<assignment>.json` (0600 `lab:lab`):
 
@@ -99,7 +125,8 @@ allowlist `bi/`, `airflow/dags/`, `dbt/` (там его исполняют ко�
 
    Состояние задания (`user`, `password`, `assignment`, `phase`) пишется в
    `GITEA_STATE_DIR`/`larch-01.json` — тот же файл, что `gitea_state` в конфиге задания; пароли не
-   печатаются. Затем до выдачи ссылки — исходный деплой точного SHA `main`:
+   печатаются. Затем — read-only deploy-доступ для fetch (шаг 3, `prepare-deploy larch-01`), и только
+   после него до выдачи ссылки — исходный деплой точного SHA `main`:
 
    ~~~bash
    sudo systemctl start neral-lab-poll@larch-01.service   # один цикл: деплой + статус; нужен и для первой выдачи

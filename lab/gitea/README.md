@@ -19,7 +19,7 @@ Source of truth по назначению: `lab/docs/architecture.md` (разд�
 
 | Файл | Ответственность |
 | --- | --- |
-| `lab/scripts/gitea_api.py` | единственный клиент admin API Gitea (stdlib `urllib`), CLI `head` / `status` / `set-status` / `create-assignment` / `revoke` / `assignment-status` |
+| `lab/scripts/gitea_api.py` | единственный клиент admin API Gitea (stdlib `urllib`), CLI `head` / `status` / `set-status` / `create-assignment` / `prepare-deploy` / `revoke` / `assignment-status` |
 | `lab/scripts/test_gitea_api.py` | unittest с подменённым транспортом/opener и stateful `FakeGitea`; `socket.create_connection` и `socket.connect` запрещены в каждом тесте |
 | `lab/gitea/compose.yaml`, `Caddyfile` | (блок 3) pinned Gitea 28.4.0-rootless + Caddy 2.10.2-alpine; публично только HTTPS 443 (catch-all `https://:443`), Gitea только `127.0.0.1:3000` |
 | `lab/gitea/setup.sh`, `lib.sh` | (блок 3) воспроизводимая установка на пустой ВМ `gitea`: docker, самоподписанный сертификат, `app.ini`, `compose up`, bootstrap администратора с intent; `lib.sh` — путь SQLite из реального `app.ini` + mount |
@@ -392,6 +392,7 @@ Gitea хранит **историю** статусов коммита: кажд�
 | write только свой repo | `PUT /repos/assignments/<id>/collaborators/<user>` (`{"permission":"write"}`) + подтверждение `GET …/permission` | `routers/api/v1/repo/collaborators.go` `AddOrUpdateCollaborator` |
 | дезактивация | `PATCH /api/v1/admin/users/<u>` `{"prohibit_login": true, "active": false}` (одним запросом) + подтверждение `GET /api/v1/users/<u>`: оба флага строгими bool | `modules/structs/admin_user.go` `EditUserOption` (`Active *bool json:"active"`, `ProhibitLogin`), `admin/user.go` `EditUser` (`IsActive: optional.FromPtr(form.Active)`), `modules/structs/user.go` `User.IsActive json:"active"`, `routers/common/auth.go` `CheckSignedInUser` |
 | PAT | `GET /api/v1/users/<u>/tokens?page=&limit=` → `DELETE /api/v1/users/<u>/tokens/{id}` — **только Basic admin** | `api.go` (`reqSelfOrAdmin(), reqBasicOrRevProxyAuth()`), `user/app.go` `DeleteAccessToken` |
+| read-only deploy PAT | `POST /api/v1/users/<u>/tokens` (Basic admin, `{"name","scopes":["read:repository"]}`; значение — `sha1` только в ответе создания) | тот же маршрут `reqSelfOrAdmin` + Basic, что у списка/удаления PAT; создание с `scopes` — живой вызов C2 с `write:repository` (блок 10), `read:repository` — тот же контракт (`lab/gitea/acceptance.md`) |
 | SSH-ключи | `GET /api/v1/users/<u>/keys` → `DELETE /api/v1/admin/users/<u>/keys/{id}` (admin token) | `admin/user.go` `DeleteUserPublicKey` |
 
 Имена устойчивые: пользователь `cand-<assignment_id>` (при длине > 40 — `cand-<sha256[:35]>`),
@@ -444,11 +445,14 @@ repo `assignments/<assignment_id>`. Но имя — **не доказатель�
   `GITEA_CA_FILE`; `verify=false` не предусмотрен.
 - Redirect не выполняется: ответ 3xx — ошибка, токен не уйдёт на другой origin.
 - Токен читается только из окружения, уходит только в header, не попадает в URL, argv и вывод.
-- Basic-заголовок строится только для `/users/<u>/tokens` (и их DELETE); на остальных запросах — admin token.
+- Basic-заголовок строится только для `/users/<u>/tokens` (список, создание и DELETE); на остальных запросах —
+  admin token, кроме read-back `prepare-deploy`: он одноразово вызывает repo-маршруты токеном
+  deploy-пользователя (значение только в памяти/state 0600, не печатается).
   Заголовки `Authorization` не смешиваются; Basic-пары в URL, argv и выводе нет.
 - Пароль кандидата генерируется случайно (`secrets.token_urlsafe(32)`), сохраняется только в state-файле
-(`0600`) и не печатается. Basic-заголовок строится: для `/users/<u>/tokens` — администратора (revoke),
-для `/users/<u>` — один раз кандидата с запланированным паролем (только проверка владения).
+(`0600`) и не печатается. Basic-заголовок строится: для `/users/<u>/tokens` — администратора (revoke,
+создание deploy PAT), для `/users/<u>` — один раз кандидата/deploy-пользователя с запланированным
+паролем (только проверка владения).
   Сообщения об ошибках не включают тело ответа, URL с userinfo и текст transport-исключений;
   `__cause__` подавлен, traceback не печатается.
 - Один запрос — ограниченный timeout (по умолчанию 10 с, `--timeout`), без retry.

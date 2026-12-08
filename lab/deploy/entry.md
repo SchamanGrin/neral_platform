@@ -197,6 +197,11 @@ Caddy входа, туннель, TLS, браузер и CH вживую не з
     python3 e2e/stand/yc/yc_vm.py list            # ВМ task-larch-01 в списке быть не должно
     ~~~
 
+    `revoke` читает state задания (`GITEA_STATE_DIR/larch-01.json`), поэтому state Gitea удаляется
+    только **после** revoke — иначе отзыв уже нечего доказывать. `GITEA_DEPLOY_TOKEN_FILE` и
+    `GITEA_STATE_DIR/deploy-identity.json` — общая read-only deploy-идентичность всех заданий
+    `lab_ctl` (`lab/deploy/README.md`): при уборке одного задания они не удаляются.
+
     Шаблонные unit-файлы `/etc/systemd/system/neral-lab-entry@.service` и
     `neral-lab-tunnel@.service` — **общие для всех заданий** на этом `lab_ctl` (`install_entry.py`
     пишет их для каждого `install`): при уборке одного задания они не удаляются и `daemon-reload`
@@ -204,6 +209,9 @@ Caddy входа, туннель, TLS, браузер и CH вживую не з
     уборка всего стенда, отдельное решение ведущего, а не шаг уборки задания.
     `destroy` сам проверяет, что ВМ исчезла (диски удаляются вместе с ней); отказ `destroy` — остаток,
     который нельзя закрыть обещанием расписания: повторить или удалить вручную и назвать ведущему.
+    Статус TTL/reaper запрашивается от `lab` (его state 0700 `lab:lab`, у root доступа нет):
+    `sudo -n -u lab env HOME=/home/lab python3 -I /opt/neral/e2e/stand/yc/reaper.py status`;
+    отказ от root — ограничение прав, а не признак отсутствия ВМ.
     Остаток, который этот рецепт не убирает: репозиторий задания в Gitea — механизма удаления в
     `gitea_api` нет (есть только `revoke`: аккаунт блокируется, PAT и SSH-ключи удаляются). Удаление
     репозитория — отдельное решение владельца, а не скрытая часть уборки.

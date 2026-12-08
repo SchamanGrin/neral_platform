@@ -407,6 +407,7 @@ if __name__ == "__main__":
 
 ADMIN_BASIC = {"GITEA_ADMIN_USERNAME": "lab-admin", "GITEA_ADMIN_PASSWORD": "admin-pass-DO-NOT-PRINT"}
 ENV_BASIC = dict(ENV, **ADMIN_BASIC)
+DEPLOY_USER = "deploy-bot"
 
 
 class FakeGitea:
@@ -418,6 +419,7 @@ class FakeGitea:
         self.users, self.repos, self.orgs = {}, {}, {}
         self.requests = []
         self.fail_once = None  # (method, path_suffix) -> GiteaError до обработки
+        self.fail_after = None  # (method, path_suffix) -> GiteaError после обработки (потерянный ответ)
         self._id = 1000
         self._ids = iter(range(5000, 100000))
 
@@ -428,9 +430,10 @@ class FakeGitea:
     def _public_user(self, u):
         return {k: v for k, v in u.items() if k not in ("tokens", "keys", "password")}
 
-    def add_token(self, name, token_id=None):
+    def add_token(self, name, token_id=None, value=None, scopes=("all",)):
         self._id = token_id if token_id is not None else self._id + 1
-        self.users[name]["tokens"].append({"id": self._id, "name": "t%d" % self._id})
+        self.users[name]["tokens"].append({"id": self._id, "name": "t%d" % self._id,
+                                           "token": value, "scopes": list(scopes)})
 
     def add_key(self, name, key_id=None):
         self._id = key_id if key_id is not None else self._id + 1
@@ -454,6 +457,55 @@ class FakeGitea:
             return self.basic_enabled and auth == expected
         return auth == "token " + TOKEN
 
+    def _deploy_auth(self, req):
+        """Не-admin PAT из /users/{u}/tokens: (user, token) или None (admin token/неизвестный)."""
+        auth = req.get_header("Authorization") or ""
+        if not auth.startswith("token ") or auth == "token " + TOKEN:
+            return None
+        value = auth[6:]
+        for user in self.users.values():
+            for tok in user.get("tokens", []):
+                if tok.get("token") == value:
+                    return user, tok
+        return None
+
+    def _handle_scoped(self, method, path, parts, unq, body, scoped):
+        """Scoped PAT: только repo-маршруты, scope read:/write:repository и collaborator permission."""
+        user, tok = scoped
+        scopes = tok.get("scopes") or []
+        if parts[0] == "admin":
+            return 403, {"message": "admin scope required"}
+        repo = self.repos.get("/".join(unq[1:3])) if parts[0] == "repos" and len(parts) >= 3 else None
+        if repo is None:
+            return 404, None
+        perm = repo["collaborators"].get(user["login"])
+        if perm is None:
+            return 404, None
+        if method == "GET":
+            if not ({"read:repository", "write:repository", "all"} & set(scopes)):
+                return 403, {"message": "read scope required"}
+        else:
+            if not ({"write:repository", "all"} & set(scopes)) or perm != "write":
+                return 403, {"message": "write access required"}
+        if len(parts) == 3 and method == "GET":
+            return 200, {"id": repo["id"], "name": repo["name"], "private": repo["private"],
+                         "owner": repo["owner"], "full_name": "assignments/" + repo["name"]}
+        if parts[3] == "branches" and len(parts) == 5 and method == "GET":
+            sha = repo["branches"].get(unq[4])
+            return (200, {"name": unq[4], "commit": {"id": sha}}) if sha else (404, None)
+        if parts[3] == "branches" and len(parts) == 4 and method == "POST":
+            name, old = body.get("new_branch_name"), body.get("old_branch_name")
+            if old not in repo["branches"]:
+                return 404, None
+            repo["branches"][name] = repo["branches"][old]
+            return 201, {"name": name}
+        if parts[3] == "branches" and len(parts) == 5 and method == "DELETE":
+            if unq[4] not in repo["branches"]:
+                return 404, None
+            del repo["branches"][unq[4]]
+            return 204, None
+        return 403, {"message": "forbidden for scoped token"}
+
     def __call__(self, req):
         method, url = req.get_method(), req.full_url
         split = urllib.parse.urlsplit(url)
@@ -466,6 +518,9 @@ class FakeGitea:
             self.fail_once = None
             raise gitea_api.GiteaError("gitea transport error: %s %s" % (method, path))
         status, doc = self._handle(req, method, path, query, body)
+        if self.fail_after and self.fail_after[0] == method and path.endswith(self.fail_after[1]):
+            self.fail_after = None
+            raise gitea_api.GiteaError("gitea transport error: %s %s" % (method, path))
         data = b"" if doc is None else json.dumps(doc).encode("utf-8")
         if status >= 400:
             raise urllib.error.HTTPError(url, status, "err", {}, io.BytesIO(data))
@@ -485,10 +540,18 @@ class FakeGitea:
                 return 403, {"message": "prohibited"}
             return 200, self._public_user(user)
         # Неверный Basic → 401 до любого обработчика (services/auth AuthShared).
-        # /users/{u}/tokens — только Basic admin; остальное — admin token.
+        # /users/{u}/tokens — только Basic admin; scoped PAT deploy-пользователя — узкий набор
+        # repo-маршрутов с проверкой scope и collaborator permission; остальное — admin token.
         basic_only = len(parts) >= 3 and parts[0] == "users" and parts[2] == "tokens"
-        if not self._auth_ok(req, basic=basic_only):
-            return 401, {"message": "auth required"}
+        if basic_only:
+            if not self._auth_ok(req, basic=True):
+                return 401, {"message": "auth required"}
+        else:
+            scoped = self._deploy_auth(req)
+            if scoped is not None:
+                return self._handle_scoped(method, path, parts, unq, body, scoped)
+            if not self._auth_ok(req, basic=False):
+                return 401, {"message": "auth required"}
         page, limit = int(query.get("page", 1)), int(query.get("limit", 50))
         if parts[0] == "admin" and len(parts) > 2 and parts[1] == "users":
             u = self.users.get(parts[2])
@@ -508,6 +571,14 @@ class FakeGitea:
             return 200, self._public_user(u)
         if method == "GET" and parts[0] == "users" and len(parts) == 3 and parts[2] in ("tokens", "keys"):
             return 200, u[parts[2]][(page - 1) * limit:page * limit]
+        if method == "POST" and parts[0] == "users" and len(parts) == 3 and parts[2] == "tokens":
+            # reqBasicOrRevProxyAuth + reqSelfOrAdmin; sha1 (значение токена) отдаётся один раз.
+            token_id = next(self._ids)
+            value = "fake-pat-%d" % token_id
+            tok = {"id": token_id, "name": body.get("name"), "token": value,
+                   "scopes": body.get("scopes") or ["all"]}
+            u["tokens"].append(tok)
+            return 201, {"id": token_id, "name": tok["name"], "sha1": value, "scopes": tok["scopes"]}
         if method == "DELETE" and parts[0] == "users" and len(parts) == 4 and parts[2] == "tokens":
             before = len(u["tokens"])
             u["tokens"] = [t for t in u["tokens"] if t["id"] != int(parts[3])]
@@ -523,17 +594,24 @@ class FakeGitea:
             return 200, self._public_user(u)
         if method == "GET" and parts[0] == "orgs" and len(parts) == 2:
             return (200, self.orgs[parts[1]]) if parts[1] in self.orgs else (404, None)
+        if method == "GET" and parts[0] == "orgs" and len(parts) == 4 and parts[2] == "members":
+            org = self.orgs.get(parts[1])
+            if org is None:
+                return 404, None
+            return (204, None) if parts[3] in org.get("members", ()) else (404, None)
         if method == "POST" and path == "/orgs":
             if body["username"] in self.orgs or body["username"] in self.users:
                 return 422, {"message": "already exists"}
-            self.orgs[body["username"]] = {"username": body["username"], "visibility": body.get("visibility")}
+            self.orgs[body["username"]] = {"username": body["username"], "visibility": body.get("visibility"),
+                                           "members": []}
             return 201, self.orgs[body["username"]]
         if method == "POST" and parts[:3] == ["orgs", "assignments", "repos"]:
             full = "assignments/" + body["name"]
             if full in self.repos:
                 return 422, {"message": "repo already exists"}
             self.repos[full] = {"id": next(self._ids), "name": body["name"], "private": body["private"],
-                                "owner": {"login": "assignments"}, "collaborators": {}, "files": {}}
+                                "owner": {"login": "assignments"}, "collaborators": {}, "files": {},
+                                "branches": {}}
             repo = self.repos[full]
             return 201, {"name": body["name"]}
         repo = self.repos.get("/".join(unq[1:3])) if parts[0] == "repos" and len(parts) >= 3 else None
@@ -542,6 +620,22 @@ class FakeGitea:
         if method == "GET" and len(parts) == 3:
             return 200, {"id": repo["id"], "name": repo["name"], "private": repo["private"], "owner": repo["owner"],
                          "full_name": "assignments/" + repo["name"]}
+        if parts[3] == "branches" and len(parts) == 5 and method == "GET":
+            sha = repo["branches"].get(unq[4])
+            return (200, {"name": unq[4], "commit": {"id": sha}}) if sha else (404, None)
+        if parts[3] == "branches" and len(parts) == 4 and method == "POST":
+            name, old = body.get("new_branch_name"), body.get("old_branch_name")
+            if old not in repo["branches"]:
+                return 404, None
+            if name in repo["branches"]:
+                return 422, None
+            repo["branches"][name] = repo["branches"][old]
+            return 201, {"name": name}
+        if parts[3] == "branches" and len(parts) == 5 and method == "DELETE":
+            if unq[4] not in repo["branches"]:
+                return 404, None
+            del repo["branches"][unq[4]]
+            return 204, None
         if parts[3] == "collaborators" and len(parts) == 5 and method == "PUT":
             if parts[4] not in self.users:
                 return 422, None
@@ -1395,6 +1489,212 @@ class AssignmentStatusTest(StateDirCase):
         self.assertEqual((st["blocked"], st["active"], st["is_admin"]), (True, False, False))
         self.assertEqual(st["state"], "revoked")
         self.assertNotIn(TOKEN, json.dumps(st))
+
+
+class DeployAccessTest(StateDirCase):
+    """Read-only deploy-идентичность git fetch (блок F): не-admin пользователь, collaborator read
+    ровно на repo задания, один PAT read:repository, read-back и явные остановки."""
+
+    def setUp(self):
+        super().setUp()
+        self.token_file = os.path.join(self.state_dir, "deploy-token")
+        self.environ = dict(ENV_BASIC, GITEA_DEPLOY_USER=DEPLOY_USER,
+                            GITEA_DEPLOY_TOKEN_FILE=self.token_file, GITEA_STATE_DIR=self.state_dir)
+
+    def make(self, fake):
+        return make_client(fake, self.environ)
+
+    def seed_assignment(self, fake):
+        self.make(fake).create_assignment("hw-01", make_template_dir(self), state_dir=self.state_dir)
+        fake.repos["assignments/hw-01"]["branches"]["main"] = SHA
+        return fake
+
+    def state(self):
+        with open(os.path.join(self.state_dir, gitea_api.DEPLOY_STATE_NAME)) as fh:
+            return json.load(fh)
+
+    def token_posts(self, fake):
+        return [r for r in fake.requests if r[0] == "POST" and r[1].endswith("/tokens")]
+
+    def test_prepares_read_only_deploy_identity(self):
+        fake = self.seed_assignment(FakeGitea())
+        out = self.make(fake).prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        self.assertEqual((out["access"], out["read"], out["write"]), ("read", True, False))
+        user = fake.users[DEPLOY_USER]
+        self.assertFalse(user["is_admin"])
+        self.assertNotEqual(user["password"], ADMIN_BASIC["GITEA_ADMIN_PASSWORD"])
+        self.assertEqual(fake.repos["assignments/hw-01"]["collaborators"][DEPLOY_USER], "read")
+        posts = self.token_posts(fake)
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0][2], {"name": "lab-ctl-deploy", "scopes": ["read:repository"]})
+        self.assertTrue(posts[0][3].startswith("Basic "))  # PAT создаётся Basic admin, не admin-токеном
+        st = os.lstat(self.token_file)
+        self.assertEqual(st.st_mode & 0o777, 0o600)
+        with open(self.token_file) as fh:
+            value = fh.read().strip()
+        self.assertEqual(value, user["tokens"][0]["token"])
+        self.assertNotIn(value, json.dumps(out))
+        self.assertNotIn(user["password"], json.dumps(out))
+        # read-back действительно токеном deploy-пользователя, проба не оставила ветку
+        probe = [r for r in fake.requests if r[0] == "POST" and r[1].endswith("/branches")][0]
+        self.assertEqual(probe[3], "token " + value)
+        self.assertEqual(list(fake.repos["assignments/hw-01"]["branches"]), ["main"])
+        self.assertEqual(self.state()["token_id"], user["tokens"][0]["id"])
+
+    def test_repeat_creates_no_second_token(self):
+        fake = self.seed_assignment(FakeGitea())
+        client = self.make(fake)
+        first = client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        with open(self.token_file) as fh:
+            value = fh.read()
+        second = client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        self.assertEqual(first["token_id"], second["token_id"])
+        self.assertEqual(len(self.token_posts(fake)), 1)
+        self.assertEqual(len(fake.users[DEPLOY_USER]["tokens"]), 1)
+        with open(self.token_file) as fh:
+            self.assertEqual(fh.read(), value)
+
+    def test_repeat_restores_missing_token_file_from_state(self):
+        fake = self.seed_assignment(FakeGitea())
+        client = self.make(fake)
+        client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        with open(self.token_file) as fh:
+            value = fh.read()
+        os.remove(self.token_file)
+        client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        self.assertEqual(len(self.token_posts(fake)), 1)
+        with open(self.token_file) as fh:
+            self.assertEqual(fh.read(), value)
+
+    def test_token_missing_on_server_is_explicit_stop(self):
+        fake = self.seed_assignment(FakeGitea())
+        client = self.make(fake)
+        client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        fake.users[DEPLOY_USER]["tokens"].clear()
+        with self.assertRaisesRegex(gitea_api.GiteaError, "missing on the gitea server"):
+            client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        self.assertEqual(len(self.token_posts(fake)), 1)
+
+    def test_lost_token_create_response_stops_without_second_token(self):
+        fake = self.seed_assignment(FakeGitea())
+        client = self.make(fake)
+        fake.fail_after = ("POST", "/tokens")
+        with self.assertRaises(gitea_api.GiteaError):
+            client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        self.assertEqual(len(fake.users[DEPLOY_USER]["tokens"]), 1)
+        self.assertFalse(os.path.exists(self.token_file))
+        self.assertIsNone(self.state()["token_id"])
+        with self.assertRaisesRegex(gitea_api.GiteaError, "unrecorded deploy token"):
+            client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        self.assertEqual(len(fake.users[DEPLOY_USER]["tokens"]), 1)
+        self.assertEqual(len(self.token_posts(fake)), 1)
+
+    def test_lost_user_create_response_is_recovered_by_password_proof(self):
+        fake = self.seed_assignment(FakeGitea())
+        client = self.make(fake)
+        fake.fail_after = ("POST", "/admin/users")
+        with self.assertRaises(gitea_api.GiteaError):
+            client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        self.assertIsNotNone(fake.users.get(DEPLOY_USER))
+        self.assertIsNone(self.state()["user_id"])
+        out = client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        self.assertEqual(out["user"], DEPLOY_USER)
+        self.assertEqual(fake.users[DEPLOY_USER]["is_admin"], False)
+        self.assertIsNotNone(self.state()["user_id"])
+
+    def test_refuses_foreign_user_before_any_mutation(self):
+        fake = FakeGitea()
+        self.seed_assignment(fake)
+        fake.add_user(DEPLOY_USER, password="someone-else")
+        start = len(fake.requests)
+        with self.assertRaises(gitea_api.OwnershipError):
+            self.make(fake).prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        self.assertEqual(writes(fake, start), [])
+        self.assertFalse(os.path.exists(self.token_file))
+
+    def test_refuses_admin_account(self):
+        fake = self.seed_assignment(FakeGitea())
+        client = self.make(fake)
+        client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        fake.users[DEPLOY_USER]["is_admin"] = True
+        with self.assertRaisesRegex(gitea_api.GiteaError, "site admin"):
+            client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
+
+    def test_refuses_org_member(self):
+        fake = self.seed_assignment(FakeGitea())
+        client = self.make(fake)
+        client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        fake.orgs[gitea_api.ORG]["members"].append(DEPLOY_USER)
+        with self.assertRaisesRegex(gitea_api.GiteaError, "member of org"):
+            client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
+
+    def test_refuses_server_side_non_read_scope(self):
+        fake = self.seed_assignment(FakeGitea())
+        client = self.make(fake)
+        client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        fake.users[DEPLOY_USER]["tokens"][0]["scopes"] = ["all"]
+        with self.assertRaisesRegex(gitea_api.GiteaError, "do not confirm read-only access"):
+            client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        self.assertEqual(len(self.token_posts(fake)), 1)
+
+    def test_insecure_token_file_refused_before_any_request(self):
+        fake = self.seed_assignment(FakeGitea())
+        with open(self.token_file, "w") as fh:
+            fh.write("foreign\n")
+        os.chmod(self.token_file, 0o644)
+        start = len(fake.requests)
+        with self.assertRaisesRegex(gitea_api.GiteaError, "mode 600"):
+            self.make(fake).prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        self.assertEqual(fake.requests[start:], [])
+
+    def test_foreign_token_file_content_is_not_overwritten(self):
+        fake = self.seed_assignment(FakeGitea())
+        client = self.make(fake)
+        client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        with open(self.token_file, "w") as fh:
+            fh.write("another-value\n")
+        with self.assertRaisesRegex(gitea_api.GiteaError, "does not contain the recorded deploy token"):
+            client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
+
+    def test_write_probe_success_is_fatal_and_cleans_branch(self):
+        fake = self.seed_assignment(FakeGitea())
+        client = self.make(fake)
+        client.prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        token = fake.users[DEPLOY_USER]["tokens"][0]
+        token["scopes"] = ["write:repository"]
+        fake.repos["assignments/hw-01"]["collaborators"][DEPLOY_USER] = "write"
+        with self.assertRaisesRegex(gitea_api.GiteaError, "can write"):
+            client._confirm_read_only("hw-01", token["token"])
+        self.assertEqual(list(fake.repos["assignments/hw-01"]["branches"]), ["main"])
+
+    def test_invalid_deploy_user_config_rejected_before_request(self):
+        fake = self.seed_assignment(FakeGitea())
+        for bad in ("bad name", "../x", "a" * 41, ""):
+            environ = dict(self.environ, GITEA_DEPLOY_USER=bad)
+            start = len(fake.requests)
+            with self.assertRaisesRegex(gitea_api.GiteaError, "GITEA_DEPLOY_USER"):
+                make_client(fake, environ).prepare_deploy_access("hw-01", state_dir=self.state_dir)
+            self.assertEqual(fake.requests[start:], [])
+
+    def test_missing_basic_admin_rejected_before_mutation(self):
+        fake = self.seed_assignment(FakeGitea())
+        environ = {k: v for k, v in self.environ.items()
+                   if k not in ("GITEA_ADMIN_USERNAME", "GITEA_ADMIN_PASSWORD")}
+        start = len(fake.requests)
+        with self.assertRaisesRegex(gitea_api.GiteaError, "Basic admin credentials"):
+            make_client(fake, environ).prepare_deploy_access("hw-01", state_dir=self.state_dir)
+        self.assertEqual(writes(fake, start), [])
+
+    def test_cli_prepare_deploy_no_secrets(self):
+        fake = self.seed_assignment(FakeGitea())
+        code, out, err = run_cli(["prepare-deploy", "hw-01"], fake, environ=self.environ)
+        self.assertEqual(code, 0, err)
+        doc = json.loads(out)
+        self.assertEqual((doc["user"], doc["access"]), (DEPLOY_USER, "read"))
+        secrets = [TOKEN, ADMIN_BASIC["GITEA_ADMIN_PASSWORD"], self.state()["password"],
+                   fake.users[DEPLOY_USER]["tokens"][0]["token"]]
+        for secret in secrets:
+            self.assertNotIn(secret, out + err)
 
 
 class LarchValleyTemplateTest(NoSocketCase):
