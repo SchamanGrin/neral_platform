@@ -14,18 +14,17 @@ allowlist `bi/`, `airflow/dags/`, `dbt/` (там его исполняют ко�
 (`08eff0d`) этих коммитов нет — принятие feature-ветки не переносится на `main`. Read-only
 deploy-идентичность появилась только в `c5bfe9c`/`0ea6393`, её нет в `main`.
 
-Подтверждено в L/V: `prepare-deploy` создаёт не-admin `deploy-bot` с read ровно на repo (реальный
-`git push` отвергается 403, не admin fallback); один цикл таймера задеплоил push `e214127…`
-(pending→success), повтор того же SHA — `skipped`; ошибочный `182076a…` дал `failure` (две попытки
-в истории Gitea API), исправление `926b87b…` — `success`; cleanup `larch-01` подтверждён
-(юниты inactive, порты 8443/18443 = 0, YC instances/disks/addresses = 0, reaper active). Триггер
-таймера доказывает только журнал L `e214127`; poll-once тем же кодом (E1) доказательством
+Подтверждено первичными данными (`V`/журнал): Gitea statuses (pending→success, failure→fix→success),
+не-admin `deploy-bot` с read ровно на repo, revoke и cleanup `larch-01` (юниты inactive,
+порты 8443/18443 = 0, YC instances/disks/addresses = 0, reaper active), журнал таймера `e214127`.
+Триггер таймера доказывает только этот журнал; poll-once тем же кодом (E1) доказательством
 таймера не является.
 
-Не принято/не подтверждено: внешний browser-прогон (L2 — internal, внешнего первичного лога
-нет; E1 не выполнил прогон); cleanup `larch-03` после E1 (destroy запущен, exit/API-сверки нет,
-возможен платный остаток); controller SSH недоступен. Внешний HTTPS-вход проверялся в L через
-`curl` (401/200, ClickHouse), но первичного лога curl нет — это самоотчёт, не приёмка.
+По отчёту исполнителя L (`0ea6393`) — **самоотчёт, первичный лог не сохранён, независимо не
+принято**: `prepare-deploy`, реальный `git push` 403, SSH-доставка, runtime/ClickHouse, внешний
+HTTPS-вход (TLS/`curl`, 401/200). Не принято/не подтверждено: внешний browser-прогон (L2 —
+internal, внешнего первичного лога нет; E1 не выполнил прогон); cleanup `larch-03` после E1
+(destroy запущен, exit/API-сверки нет, возможен платный остаток); controller SSH недоступен.
 
 | Файл | Роль |
 | --- | --- |
@@ -218,11 +217,13 @@ sudo bash -c 'set -a; . /etc/neral-lab/gitea.env; set +a; exec sudo -u lab --pre
   `lab_ctl` — `install_entry.py`, `neral-lab-tunnel@.service`, `neral-lab-entry@.service`,
   `lab/deploy/entry.md` с рецептом живой приёмки.
 - Не сделано здесь: живой refresh A3/облако, reaper прерываемых ВМ, предметная оценка решения.
-- Проверено вживую в L (`0ea6393`): настоящие Gitea, read-only deploy-токен, SSH-доставка,
-  Docker/runtime, ClickHouse (23 таблицы, `fact_sale` 260317), прерываемая ВМ, внешний HTTPS-вход
-  (Caddy/туннель/TLS через `curl`), таймер и Gitea statuses, revoke и cleanup `larch-01`.
-  Внешний браузерный прогон **не принят**; L2 — internal; E1 внешний браузер не выполнил и
-  cleanup `larch-03` не подтвердил. Локально проверены `fetch_solution`/`deliver_solution`/
+- Подтверждено первичными данными (`V`/журнал): таймер и Gitea statuses (pending→success,
+  failure→fix→success), revoke и cleanup `larch-01`.
+- По отчёту исполнителя L (`0ea6393`) — **самоотчёт, первичный лог не сохранён, независимо не
+  принято**: настоящие Gitea, read-only deploy-токен, SSH-доставка, Docker/runtime, ClickHouse
+  (23 таблицы, `fact_sale` 260317), прерываемая ВМ, внешний HTTPS-вход (Caddy/туннель/TLS через
+  `curl`). Внешний браузерный прогон **не принят**; L2 — internal; E1 внешний браузер не выполнил
+  и cleanup `larch-03` не подтвердил. Локально проверены `fetch_solution`/`deliver_solution`/
   `receive_solution`/`activate_solution`/`render_page` на tempFS с подменой только внешних границ
   (клиент Gitea, `ssh`, `lab.sh`) и рендер входа на синтетическом private state:
   `python3 -m unittest lab.scripts.test_deploy_assignment lab.scripts.test_lab_dispatch

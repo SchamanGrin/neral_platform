@@ -2,7 +2,7 @@
 
 Code-first, AI-native BI playground for skills assessment, training and experimentation.
 
-Статус на 2026-12-08: BI Lab — функциональный модуль Neral Platform. Трек A (A0–A2) закрыт, кейс данных B1 реализован, платформенный runtime B2 прошёл локальную Docker-приёмку L2. Задача [#37](https://github.com/SchamanGrin/neral_platform/issues/37) (рабочее задание larch_valley, push → автодеплой) — **BLOCKED и не закрыта**: живой Git/autodeploy путь L проверен частично, внешняя браузерная приёмка не принята.
+Статус на 2026-12-08: BI Lab — функциональный модуль Neral Platform. Трек A: A0–A4 закрыты, A5/E03 закрыта административно, технически не доказана; кейс данных B1 реализован, платформенный runtime B2 прошёл локальную Docker-приёмку L2. Задача [#37](https://github.com/SchamanGrin/neral_platform/issues/37) (рабочее задание larch_valley, push → автодеплой) — **BLOCKED и не закрыта**: живой Git/autodeploy путь L проверен частично, внешняя браузерная приёмка не принята.
 
 Проверенные версии разделены: L — `0ea6393`, E0 — `06c9ad6` в ветке `feature/lab-autodeploy-live`; в `main` сейчас `08eff0d` (merge PR #38), этих коммитов там нет. Принятие feature-ветки не переносится на `main`. L2 — внутренний origin задания (`http://caddy:8080`), а не внешний вход. E1 (`06c9ad6`) не выполнил внешний browser-прогон, cleanup `larch-03` не подтверждён, возможен платный остаток; controller SSH недоступен. Внешний пилот/ISO/C6 не приняты. Issues #37, #11 и #13 открыты. План работ — эпик [neral_platform#1](https://github.com/SchamanGrin/neral_platform/issues/1); фактические статусы — [roadmap.md](docs/roadmap.md).
 

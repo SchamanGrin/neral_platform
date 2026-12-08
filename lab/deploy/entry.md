@@ -133,12 +133,12 @@ webserver — это же проверяет healthcheck и `/airflow/health`.
 
 ## Живая приёмка (рецепт; выполнен частично в L на `0ea6393`)
 
-Статус на 2026-12-08: в L (`0ea6393`, ветка `feature/lab-autodeploy-live`; в `main` `08eff0d`
-этих коммитов нет) внешний HTTPS-вход поднят, TLS SAN/`-checkip` сошлись, туннель и entry
-active, `curl --cacert` дал 401 без auth и 200 с auth, ClickHouse через вход — 23 таблицы,
-`fact_sale` 260317, BI ping — ok. Первичного лога `curl` нет: это самоотчёт L, независимо он не
-подтверждён. Внешний **браузерный** прогон не выполнен: E1 не загрузил `vm_browser.sh`, первичного
-external-лога нет, 4 PASS/RESULT PASS не заявляются. L2 — internal
+Статус на 2026-12-08: по отчёту исполнителя L (`0ea6393`, ветка `feature/lab-autodeploy-live`;
+в `main` `08eff0d` этих коммитов нет) внешний HTTPS-вход поднят, TLS SAN/`-checkip` сошлись,
+туннель и entry active, `curl --cacert` дал 401 без auth и 200 с auth, ClickHouse через вход —
+23 таблицы, `fact_sale` 260317, BI ping — ok. Это **самоотчёт**: первичного лога `curl` нет,
+независимо он не подтверждён. Внешний **браузерный** прогон не выполнен: E1 не загрузил
+`vm_browser.sh`, первичного external-лога нет, 4 PASS/RESULT PASS не заявляются. L2 — internal
 (`http://caddy:8080`) и внешнюю приёмку не заменяет. Cleanup `larch-01` подтверждён (`V`);
 cleanup `larch-03` после E1 — нет, возможен платный остаток.
 
@@ -229,10 +229,11 @@ cleanup `larch-03` после E1 — нет, возможен платный о�
 
 ## Границы
 
-- Проверено вживую в L (`0ea6393`): Caddy входа в контейнере, SSH-туннель, самоподписанный TLS,
-  `curl --cacert` (401/200), ClickHouse через вход, BI ping; `AIRFLOW_BASE_URL`/ProxyFix живым
-  редиректом отдельно не подтверждены. Внешний браузерный прогон (форма Airflow, BI marker,
-  страница с `deployed_sha`) — **не принят**: L2 был internal, E1 external не выполнил.
+- По отчёту исполнителя L (`0ea6393`) — **самоотчёт, первичный лог не сохранён, независимо не
+  принято**: Caddy входа в контейнере, SSH-туннель, самоподписанный TLS, `curl --cacert` (401/200),
+  ClickHouse через вход, BI ping; `AIRFLOW_BASE_URL`/ProxyFix живым редиректом отдельно не
+  подтверждены. Внешний браузерный прогон (форма Airflow, BI marker, страница с `deployed_sha`) —
+  **не принят**: L2 был internal, E1 external не выполнил.
 - Локально проверяется `lab/scripts/test_install_entry.py`: рендер ssh/Caddy конфигурации на
   синтетическом private state (loopback-only forward, pin host key, отсутствие agent forwarding),
   порты из диапазона `8443–8452`, `entry_url` от публичного host `lab_ctl` (не от адреса ВМ задания),
