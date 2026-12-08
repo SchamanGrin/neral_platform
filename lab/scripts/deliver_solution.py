@@ -18,6 +18,13 @@ release root принадлежит root (drop-in ставит `install_runtime.
 аргументов, поэтому нестандартный `--ssh-user` без такого правила доставку не выполнит). Payload
 уходит только в stdin; ключи, токены и cloud-конфиг в него не добавляются, дочернее окружение чистое.
 
+Повторно снимок не строится: `deliver_prepared` принимает уже проверенный снимок
+`fetch_solution.fetch_snapshot` и переиспользует ту же сверку manifest/файлов и тот же транспорт.
+Тем же SSH-допуском `run_remote_deploy` вызывает фиксированный платформенный entrypoint ВМ
+`lab_dispatch.py deploy` (активация release + обновление страницы задания): в stdin уходит только
+документ assignment/SHA/явные компоненты/поля страницы, удалённая команда и пути не зависят от
+данных задания, итог — проверенный structured ack.
+
 Успех требует корректного structured ack receiver (`status`, assignment, SHA, число файлов, байты):
 одного `exit 0` недостаточно. Сырой stdout/stderr гостя недоверенны и наружу не печатаются, только
 безопасная классификация. Потерянный/испорченный ответ, обрыв соединения (код 255), timeout и
@@ -80,10 +87,25 @@ REMOTE_RECEIVER = "/usr/local/lib/neral/receive_solution.py"
 # даёт логину ubuntu NOPASSWD: ALL.
 REMOTE_SUDO = "/usr/bin/sudo"
 REMOTE_COMMAND = "%s -n %s -I %s" % (REMOTE_SUDO, REMOTE_PYTHON, REMOTE_RECEIVER)
+# Платформенный dispatcher активации на ВМ: тот же SSH-допуск и та же фиксированная политика, что у
+# receiver-а. Отдельная строка sudoers разрешает ровно этот вызов с единственным аргументом `deploy`;
+# путь входит в штатный manifest install_runtime.py и принадлежит root (0755), поэтому логин ubuntu
+# не может подменить код, который выполняется от root.
+REMOTE_DISPATCHER = "/opt/neral/lab/scripts/lab_dispatch.py"
+REMOTE_DEPLOY_COMMAND = "%s -n %s -I %s deploy" % (REMOTE_SUDO, REMOTE_PYTHON, REMOTE_DISPATCHER)
+DEPLOY_TIMEOUT = 1800
+MAX_DEPLOY_PAYLOAD_BYTES = 1024 * 1024
+MAX_DEPLOY_ACK_BYTES = 64 * 1024
+DEPLOY_ACK_FIELDS = frozenset({"status", "assignment_id", "sha", "attempted_sha", "deployed_sha",
+                          "step", "page"})
+DEPLOY_ACK_STATUSES = ("deployed", "failed")
+DEPLOY_PAGE_STATUSES = ("written", "failed")
 HOST_KEY_TYPES = ("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384",
                   "ecdsa-sha2-nistp521", "ssh-rsa")
 UNKNOWN_STATE = ("release мог быть доставлен — состояние неизвестно, повтор безопасен, "
                  "deployed_sha не записан")
+UNKNOWN_DEPLOY_STATE = ("активация могла выполниться — состояние неизвестно, повтор безопасен"
+                       )
 
 
 class DeliveryError(Exception):
@@ -103,15 +125,21 @@ def _no_duplicates(pairs):
     return doc
 
 
-def _read_private_file(path, label, max_bytes):
-    """Прочитать защищённый обычный файл 0600 нашего uid без symlink; иначе явный отказ."""
+def _read_private_file(path, label, max_bytes, owner_uid=None):
+    """Прочитать защищённый обычный файл 0600 без symlink; иначе явный отказ.
+
+    `owner_uid` — владелец, которому разрешено читать state (по умолчанию текущий uid). Отдельный
+    uid нужен установщику входа на `lab_ctl`: он идёт от root, а state принадлежит пользователю
+    `lab`, от которого работают юниты.
+    """
+    expected_uid = os.geteuid() if owner_uid is None else owner_uid
     try:
         info = os.lstat(path)
     except OSError:
         raise DeliveryError("%s не найден" % label)
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         raise DeliveryError("%s должен быть обычным файлом, не symlink" % label)
-    if info.st_uid != os.geteuid():
+    if info.st_uid != expected_uid:
         raise DeliveryError("%s принадлежит другому пользователю" % label)
     if stat.S_IMODE(info.st_mode) != 0o600:
         raise DeliveryError("%s должен иметь права 0600" % label)
@@ -122,7 +150,7 @@ def _read_private_file(path, label, max_bytes):
     try:
         opened = os.fstat(fd)
         if stat.S_ISLNK(opened.st_mode) or not stat.S_ISREG(opened.st_mode) or \
-                opened.st_uid != os.geteuid() or stat.S_IMODE(opened.st_mode) != 0o600:
+                opened.st_uid != expected_uid or stat.S_IMODE(opened.st_mode) != 0o600:
             raise DeliveryError("%s подменён во время чтения" % label)
         if opened.st_size > max_bytes:
             raise DeliveryError("%s больше предела" % label)
@@ -177,9 +205,9 @@ def _validate_endpoint(value):
     return str(address)
 
 
-def load_assignment_endpoint(state_path, assignment_id):
+def load_assignment_endpoint(state_path, assignment_id, owner_uid=None):
     """Проверенный кэш A3 из защищённого JSON state: assignment/status/vm_id/public_ip."""
-    raw = _read_private_file(state_path, "assignment-state", MAX_STATE_BYTES)
+    raw = _read_private_file(state_path, "assignment-state", MAX_STATE_BYTES, owner_uid)
     try:
         doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates)
     except (UnicodeDecodeError, ValueError):
@@ -197,9 +225,9 @@ def load_assignment_endpoint(state_path, assignment_id):
     return endpoint
 
 
-def require_pinned_host_key(known_hosts_path, endpoint):
+def require_pinned_host_key(known_hosts_path, endpoint, owner_uid=None):
     """Host key должен быть закреплён bootstrap; нет pin — отказ до запуска ssh."""
-    raw = _read_private_file(known_hosts_path, "known_hosts", MAX_KNOWN_HOSTS_BYTES)
+    raw = _read_private_file(known_hosts_path, "known_hosts", MAX_KNOWN_HOSTS_BYTES, owner_uid)
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -220,7 +248,8 @@ def require_pinned_host_key(known_hosts_path, endpoint):
     raise DeliveryError("host key задания не закреплён в known_hosts")
 
 
-def build_ssh_command(ssh_binary, endpoint, login, key_path, known_hosts_path):
+def build_ssh_command(ssh_binary, endpoint, login, key_path, known_hosts_path,
+                      remote_command=REMOTE_COMMAND):
     """Фиксированная политика ssh: без пользовательского config, agent и remote-shell текста."""
     _validate_login(login)
     endpoint = _validate_endpoint(endpoint)
@@ -247,7 +276,7 @@ def build_ssh_command(ssh_binary, endpoint, login, key_path, known_hosts_path):
         "-i", key_path,
         "-l", login,
         endpoint,
-        REMOTE_COMMAND,
+        remote_command,
     ]
 
 
@@ -474,8 +503,12 @@ def _parse_ack(raw, assignment_id, sha, file_count, total_bytes):
     return doc
 
 
-def _run_ssh(command, payload, assignment_id, sha, file_count, total_bytes, timeout):
-    """Запустить ssh, писать payload в stdin и одновременно ограниченно читать ответ."""
+def _run_ssh(command, payload, timeout, unknown_state, max_out):
+    """Запустить ssh, писать payload в stdin, ограниченно читать stdout; вернуть stdout.
+
+    `unknown_state` — хвост сообщения об отказе: он различает «release мог быть доставлен» и
+    «активация могла выполниться», поэтому текст ошибки передаёт вызывающий.
+    """
     try:
         proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, env=_clean_env(), bufsize=0,
@@ -542,8 +575,9 @@ def _run_ssh(command, payload, assignment_id, sha, file_count, total_bytes, time
                         out_done = True
                     else:
                         out.extend(chunk)
-                        if len(out) > MAX_ACK_BYTES:
-                            raise DeliveryError("ответ receiver больше предела; " + UNKNOWN_STATE)
+                        if len(out) > max_out:
+                            raise DeliveryError("ответ удалённого процесса больше предела; "
+                                                + unknown_state)
                 else:
                     if not chunk:
                         err_done = True
@@ -557,7 +591,7 @@ def _run_ssh(command, payload, assignment_id, sha, file_count, total_bytes, time
         returncode = _wait_bounded(proc, deadline)
     except _DeliveryTimeout:
         _kill_group(proc)
-        raise DeliveryError("SSH-доставка не завершилась за %g с; %s" % (timeout, UNKNOWN_STATE))
+        raise DeliveryError("SSH-вызов не завершился за %g с; %s" % (timeout, unknown_state))
     except BaseException:
         _kill_group(proc)
         raise
@@ -569,21 +603,18 @@ def _run_ssh(command, payload, assignment_id, sha, file_count, total_bytes, time
                 pass
     if returncode != 0:
         if returncode == 255:
-            # 255 — ошибка самого ssh, но release мог быть уже опубликован до обрыва связи.
+            # 255 — ошибка самого ssh, но удалённая операция могла уже выполниться до обрыва связи.
             raise DeliveryError("SSH: соединение, аутентификация или host key не подтверждены "
-                                "(код 255); " + UNKNOWN_STATE)
-        raise DeliveryError("удалённый приём завершился с кодом %d; %s" % (returncode, UNKNOWN_STATE))
-    doc = _parse_ack(bytes(out), assignment_id, sha, file_count, total_bytes)
-    return doc["status"]
+                                "(код 255); " + unknown_state)
+        raise DeliveryError("удалённый вызов завершился с кодом %d; %s"
+                            % (returncode, unknown_state))
+    return bytes(out)
 
 
 def deliver_snapshot(repo, assignment_id, sha, snapshot_parent, state_path, ssh_key,
                      known_hosts, login=PLATFORM_LOGIN, ssh_binary=None, timeout=SSH_TIMEOUT):
     """Подготовить и доставить снимок; вернуть безопасный результат без путей и адреса."""
-    if not isinstance(assignment_id, str) or not ASSIGNMENT_RE.fullmatch(assignment_id):
-        raise DeliveryError("неверный assignment id: ожидается [A-Za-z0-9_-], 1-64 символа")
-    if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
-        raise DeliveryError("неверный sha: ожидается полный 40-hex commit SHA, не ветка/тег")
+    _validate_identity(assignment_id, sha)
     login = _validate_login(login)
     endpoint = load_assignment_endpoint(state_path, assignment_id)
     require_pinned_host_key(known_hosts, endpoint)
@@ -597,13 +628,39 @@ def deliver_snapshot(repo, assignment_id, sha, snapshot_parent, state_path, ssh_
         raise DeliveryError(str(exc))
     except OSError as exc:
         raise DeliveryError("сбой подготовки снимка: %s" % (exc.strerror or exc.__class__.__name__))
+    return deliver_prepared(result, assignment_id, sha, state_path, ssh_key, known_hosts,
+                            login=login, ssh_binary=ssh_binary, timeout=timeout,
+                            endpoint=endpoint)
+
+
+def deliver_prepared(result, assignment_id, sha, state_path, ssh_key, known_hosts,
+                     login=PLATFORM_LOGIN, ssh_binary=None, timeout=SSH_TIMEOUT, endpoint=None):
+    """Доставить уже подготовленный снимок (`fetch_solution.fetch_snapshot`) без второго git.
+
+    Автодеплой получает снимок точного SHA от `fetch_solution.fetch_snapshot` и не должен делать
+    второй mirror/clone: здесь тот же _verified_snapshot/_snapshot_payload/_run_ssh и та же политика
+    host key, что у `deliver_snapshot`.
+    """
+    _validate_identity(assignment_id, sha)
+    login = _validate_login(login)
+    manifest = result.get("manifest") if isinstance(result, dict) else None
+    if not isinstance(manifest, dict) or manifest.get("assignment_id") != assignment_id or \
+            manifest.get("commit") != sha:
+        raise DeliveryError("снимок относится к другому заданию/SHA: доставка отменена")
+    endpoint = endpoint or load_assignment_endpoint(state_path, assignment_id)
+    require_pinned_host_key(known_hosts, endpoint)
+    _require_private_file(ssh_key, "ssh-ключ")
+    ssh_binary = ssh_binary or shutil.which("ssh")
+    if not ssh_binary:
+        raise DeliveryError("системный ssh не найден")
     snapshot_dir, entries, total = _verified_snapshot(result, assignment_id, sha)
     header = _payload_header(assignment_id, sha, entries, total)
     if len(header) > MAX_WIRE_HEADER_BYTES:
         raise DeliveryError("заголовок payload больше предела receiver-а: доставка отменена до SSH")
     command = build_ssh_command(ssh_binary, endpoint, login, ssh_key, known_hosts)
-    status = _run_ssh(command, _snapshot_payload(snapshot_dir, header, entries), assignment_id, sha,
-                      len(entries), total, timeout)
+    raw = _run_ssh(command, _snapshot_payload(snapshot_dir, header, entries), timeout,
+                   UNKNOWN_STATE, MAX_ACK_BYTES)
+    status = _parse_ack(raw, assignment_id, sha, len(entries), total)["status"]
     return {
         "assignment_id": assignment_id,
         "commit": sha,
@@ -612,6 +669,90 @@ def deliver_snapshot(repo, assignment_id, sha, snapshot_parent, state_path, ssh_
         "status": status,
         "snapshot_reused": bool(result.get("reused")),
     }
+
+
+def _validate_identity(assignment_id, sha):
+    if not isinstance(assignment_id, str) or not ASSIGNMENT_RE.fullmatch(assignment_id):
+        raise DeliveryError("неверный assignment id: ожидается [A-Za-z0-9_-], 1-64 символа")
+    if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
+        raise DeliveryError("неверный sha: ожидается полный 40-hex commit SHA, не ветка/тег")
+
+
+def _deploy_document(assignment_id, sha, components, page):
+    """Документ dispatcher-а: только assignment/SHA/явные компоненты и поля страницы."""
+    if not isinstance(components, (list, tuple)) or not components or \
+            not all(isinstance(item, str) for item in components):
+        raise DeliveryError("неверный явный список компонентов деплоя")
+    if not isinstance(page, dict):
+        raise DeliveryError("неверный документ страницы деплоя")
+    return {
+        "assignment_id": assignment_id,
+        "sha": sha,
+        "components": list(components),
+        "page": page,
+    }
+
+
+def _parse_deploy_ack(raw, assignment_id, sha):
+    """Проверить structured ack dispatcher-а; сырой текст гостя наружу не попадает."""
+    if not raw.strip():
+        raise DeliveryError("активация завершилась без подтверждения; " + UNKNOWN_DEPLOY_STATE)
+    try:
+        doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates)
+    except (UnicodeDecodeError, ValueError, DeliveryError):
+        raise DeliveryError("подтверждение активации повреждено; " + UNKNOWN_DEPLOY_STATE)
+    if not isinstance(doc, dict) or set(doc) != DEPLOY_ACK_FIELDS:
+        raise DeliveryError("подтверждение активации не соответствует формату; "
+                            + UNKNOWN_DEPLOY_STATE)
+    if doc["status"] not in DEPLOY_ACK_STATUSES:
+        raise DeliveryError("подтверждение активации содержит неизвестный статус; "
+                            + UNKNOWN_DEPLOY_STATE)
+    if doc["assignment_id"] != assignment_id or doc["sha"] != sha:
+        raise DeliveryError("подтверждение активации относится к другому заданию/SHA; "
+                            + UNKNOWN_DEPLOY_STATE)
+    for field in ("attempted_sha", "deployed_sha"):
+        value = doc[field]
+        if value is not None and (not isinstance(value, str) or not SHA_RE.fullmatch(value)):
+            raise DeliveryError("подтверждение активации содержит неверный SHA; "
+                                + UNKNOWN_DEPLOY_STATE)
+    if doc["attempted_sha"] != sha:
+        raise DeliveryError("подтверждение активации относится к другой попытке; "
+                            + UNKNOWN_DEPLOY_STATE)
+    if not isinstance(doc["step"], str) or not doc["step"] or len(doc["step"]) > 64:
+        raise DeliveryError("подтверждение активации содержит неверный шаг; "
+                            + UNKNOWN_DEPLOY_STATE)
+    if doc["page"] not in DEPLOY_PAGE_STATUSES:
+        raise DeliveryError("подтверждение активации содержит неверный статус страницы; "
+                            + UNKNOWN_DEPLOY_STATE)
+    if doc["status"] == "deployed" and doc["deployed_sha"] != sha:
+        raise DeliveryError("активация не подтвердила работающий SHA; " + UNKNOWN_DEPLOY_STATE)
+    return doc
+
+
+def run_remote_deploy(assignment_id, sha, components, page, state_path, ssh_key, known_hosts,
+                      login=PLATFORM_LOGIN, ssh_binary=None, timeout=DEPLOY_TIMEOUT):
+    """Вызвать фиксированный платформенный entrypoint ВМ (`lab_dispatch.py deploy`).
+
+    Тот же SSH-допуск и та же политика host key, что у доставки: в stdin уходит только документ
+    assignment/SHA/компоненты/страница, аргументы удалённой команды фиксированы (пути и коды — из
+    trusted layout ВМ). Итог — проверенный structured ack, а не свободный текст гостя.
+    """
+    document = _deploy_document(assignment_id, sha, components, page)
+    _validate_identity(assignment_id, sha)
+    login = _validate_login(login)
+    endpoint = load_assignment_endpoint(state_path, assignment_id)
+    require_pinned_host_key(known_hosts, endpoint)
+    _require_private_file(ssh_key, "ssh-ключ")
+    ssh_binary = ssh_binary or shutil.which("ssh")
+    if not ssh_binary:
+        raise DeliveryError("системный ssh не найден")
+    payload = (json.dumps(document, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    if len(payload) > MAX_DEPLOY_PAYLOAD_BYTES:
+        raise DeliveryError("документ активации больше предела: вызов отменён до SSH")
+    command = build_ssh_command(ssh_binary, endpoint, login, ssh_key, known_hosts,
+                                REMOTE_DEPLOY_COMMAND)
+    raw = _run_ssh(command, iter([payload]), timeout, UNKNOWN_DEPLOY_STATE, MAX_DEPLOY_ACK_BYTES)
+    return _parse_deploy_ack(raw, assignment_id, sha)
 
 
 def _sigterm_to_exit(signum, _frame):

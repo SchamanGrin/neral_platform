@@ -1,0 +1,25 @@
+[Unit]
+Description=BI Lab: внешний HTTPS-вход задания %i на lab_ctl (#37 блок 2c)
+Documentation=file:///opt/neral/lab/deploy/README.md
+Wants=network-online.target
+After=network-online.target neral-lab-tunnel@%i.service
+
+[Service]
+Type=simple
+# Терминация TLS на lab_ctl (самоподписанный сертификат тестового этапа, ADR-032) и передача запроса
+# в SSH-туннель задания на 127.0.0.1. Платформенный образ Caddy закреплён тем же тегом, что runtime
+# ВМ задания (lab/runtime/.env.example); host network нужен, чтобы слушать порт задания (8443–8452
+# группы lab-ctl) и видеть loopback туннеля. basic-auth не дублируется: пароль страницы проверяет
+# Caddy ВМ задания.
+Environment=LAB_ENTRY_CADDY_IMAGE=caddy:2.8
+User=lab
+Group=lab
+ExecStartPre=-/usr/bin/docker rm -f neral-lab-entry-%i
+ExecStart=/usr/bin/docker run --rm --name neral-lab-entry-%i --network host \
+    -v /var/lib/neral-lab/entry/%i/Caddyfile:/etc/caddy/Caddyfile:ro \
+    -v /var/lib/neral-lab/entry/%i/tls:/etc/caddy/tls:ro \
+    ${LAB_ENTRY_CADDY_IMAGE} caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+ExecStop=/usr/bin/docker stop -t 5 neral-lab-entry-%i
+Restart=always
+RestartSec=5
+TimeoutStopSec=30

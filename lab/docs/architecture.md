@@ -86,7 +86,9 @@ CLI: `lab create --candidate ID --template retail --role fullstack --level middl
 - `lab/docs/experiments/` — отчёты опытов.
 - Lifecycle и reaper — клиент Яндекс Облака рядом с `e2e/stand/a2/` (точное место — задача A3); паспорта машин и каталога — `devops/servers/{lab-ctl,neral-sanbox}/`.
 
-Шаблон кандидата: `README.md`, `AGENTS.md`, `assignment.yaml`, `airflow/dags/`, `dbt/models/{staging,core,marts}/`, `dbt/tests/`, `bi/`, открытые проверки `tests/`. Без `docker-compose.yml`: кандидат работает со своей ВМ через страницу задания, локальный стек не нужен. Конфигурация платформы, секреты и приватные памятки интервьюера в шаблон не попадают; готовых витрин, формул ROMI, DAG и дашборда решения в среде нет (B2, [neral_platform#9](https://github.com/SchamanGrin/neral_platform/issues/9)).
+Шаблон кандидата (`lab/template/larch_valley/`, #37): `README.md` (задание), `AGENTS.md` (правила и AI-агенты),
+`docs/raw.md` (словарь raw-слоя), `bi/` (минимальный starter: `api/main.py`, `frontend/index.html`, `frontend/src/**`).
+`airflow/dags/` и `dbt/` кандидат добавляет сам, если они нужны: обязательного конвейера нет. Без `docker-compose.yml`: кандидат работает со своей ВМ через страницу задания, локальный стек не нужен. Конфигурация платформы, секреты и приватные памятки интервьюера в шаблон не попадают; готовых витрин, формул ROMI, DAG и дашборда решения в среде нет (B2, [neral_platform#9](https://github.com/SchamanGrin/neral_platform/issues/9)).
 
 ## Открытые вопросы
 

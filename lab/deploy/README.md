@@ -1,0 +1,167 @@
+# Автодеплой задания на `lab_ctl` (#37 блок 2b)
+
+Доверенный опрос Gitea раз в 30 секунд и точный деплой одного задания: `push` в `main` →
+`fetch_solution` (снимок точного SHA) → `deliver_solution` (SSH-доставка проверенного снимка) →
+`lab_dispatch` на ВМ задания (активация release + обновление страницы) → commit status в Gitea.
+Кандидатский код **на `lab_ctl` не исполняется и не импортируется**: в гость уходит release по
+allowlist `bi/`, `airflow/dags/`, `dbt/` (там его исполняют контейнеры платформы), а на `lab_ctl`
+остаются только исходный SHA, приватные ключи, candidate-only поля страницы и admin-токен Gitea.
+Внешний HTTPS-вход задания — отдельно, `lab/deploy/entry.md` (блок 2c).
+
+| Файл | Роль |
+| --- | --- |
+| `lab/scripts/deploy_assignment.py` | `deploy --config <json> --sha <40hex>` и `poll-once --config <json>` |
+| `lab/scripts/lab_dispatch.py` | entrypoint на ВМ задания (root через узкую строку sudoers): активация + страница |
+| `lab/scripts/install_entry.py` | установка внешнего входа на `lab_ctl` (`lab/deploy/entry.md`) |
+| `neral-lab-poll@.service`, `neral-lab-poll@.timer` | один цикл; экземпляр на задание (`%i` = assignment id) |
+
+## Стендовая подготовка (до включения таймера)
+
+1. **`lab_ctl`**: пользователь `lab` и его защищённые каталоги уже созданы паспортом
+   `devops/servers/lab-ctl/README.md` (`setup.sh`: `useradd -m -s /bin/bash lab`, группа `docker`,
+   `/srv/lab/**` 0700 `lab:lab`). Повторно пользователя не создавать и чужие права/каталоги не менять —
+   только докатать приватные каталоги автодеплоя (владелец `lab`, 0700; файлы внутри 0600):
+
+   ~~~bash
+   sudo install -d -m 0700 -o lab -g lab \
+     /var/lib/neral-lab/{assignments,snapshots,a3,ssh,deploy,entry,gitea}
+   ~~~
+
+2. **Платформенные модули на `lab_ctl`** (те же файлы, что установлены на ВМ задания):
+
+   ~~~bash
+   sudo install -d -m 0755 /opt/neral/lab/scripts /opt/neral/lab/template
+   sudo install -m 0755 lab/scripts/{deploy_assignment,fetch_solution,deliver_solution,gitea_api,render_page,solution_snapshot,install_entry}.py /opt/neral/lab/scripts/
+   sudo cp -a lab/template/larch_valley /opt/neral/lab/template/
+   ~~~
+
+3. **`/etc/neral-lab/gitea.env`** (0600 `lab:lab`) — доступ к Gitea для опроса и чтения repo задания:
+
+   ~~~
+   GITEA_URL=https://<gitea-host>
+   GITEA_CA_FILE=/var/lib/neral-lab/gitea/ca.crt
+   GITEA_STATE_DIR=/var/lib/neral-lab/gitea
+   GITEA_ADMIN_TOKEN=<admin token, только lab_ctl>
+   GITEA_DEPLOY_USER=deploy-bot
+   GITEA_DEPLOY_TOKEN_FILE=/var/lib/neral-lab/gitea/deploy-token
+   ~~~
+
+   `GITEA_CA_FILE` — открытая часть CA Gitea (`certs/gitea.crt`, `lab/gitea/README.md`): её читают и
+   urllib-клиент (`gitea_api`), и `git fetch` (`fetch_solution` передаёт её как `GIT_SSL_CAINFO`), поэтому
+   самоподписанный Gitea проверяется без отключения TLS. Без CA `urllib`/`git` откажут — это верный
+   отказ, а не повод для `http://`.
+   `GITEA_DEPLOY_TOKEN_FILE` — файл 0600 `lab:lab` с read-only токеном пользователя `deploy-bot`
+   (git fetch репозитория задания); сам токен в env-файл не пишется.
+
+4. **Private-конфиг задания** `/var/lib/neral-lab/assignments/<assignment>.json` (0600 `lab:lab`):
+
+   ~~~json
+   {
+     "assignment_id": "larch-01",
+     "components": ["bi"],
+     "snapshot_parent": "/var/lib/neral-lab/snapshots",
+     "assignment_state": "/var/lib/neral-lab/a3/larch-01.json",
+     "ssh_key": "/var/lib/neral-lab/ssh/larch-01",
+     "known_hosts": "/var/lib/neral-lab/ssh/known_hosts",
+     "gitea_state": "/var/lib/neral-lab/gitea/larch-01.json",
+     "task_file": "/opt/neral/lab/template/larch_valley/README.md",
+     "state_dir": "/var/lib/neral-lab/deploy"
+   }
+   ~~~
+
+   - `components` — явный выбор; аналитическое задание разворачивает `bi`, `dags`/`dbt` только если
+     задание их действительно использует;
+   - `assignment_state` — защищённый A3-кэш (`assignment_id`, `vm_id`, `public_ip`, `status: ready`),
+     который читает доставка. На стенде A2 это явно настроенный **фиксированный** endpoint из private
+     state — не живой refresh A3 (перечитывание адреса после `start` прерываемой ВМ — следующий
+     блок);
+   - `ssh_key` (0600) и `known_hosts` (0600) — SSH-ключ ВМ задания и закреплённый host key: без pin
+     доставка отказывает;
+   - `gitea_state` — файл, который пишет `gitea_api create-assignment` (`assignment`, `user`,
+     `password`, `phase`); отсюда берутся реквизиты кандидата **только для страницы**;
+   - `task_file` — README кандидатского комплекта в checkout `lab_ctl`
+     (`lab/template/larch_valley/README.md`).
+
+5. **ВМ задания**: платформа уже разложила runtime и платформенные файлы
+   (`install_runtime.py` ставит receiver, dispatcher и две точные строки sudoers) и выполнила
+   `lab.sh init/start` **от root**: активация читает `state/base.env`/`state/secret.env` и
+   собственный state, поэтому владелец runtime state — root платформы.
+6. **Репозиторий задания и исходный деплой до выдачи ссылки.** Репозиторий создаётся существующим
+   `gitea_api` из кандидатского комплекта (сервер только копирует файлы, код не исполняет).
+   Рабочий вариант (env — из `gitea.env`, без печати секретов; `--preserve-env` передаёт только
+   перечисленные переменные дочернему процессу, сами значения не печатаются):
+
+   ~~~bash
+   sudo bash -c 'set -a; . /etc/neral-lab/gitea.env; set +a; exec sudo -u lab --preserve-env \
+     /usr/bin/python3 -I /opt/neral/lab/scripts/gitea_api.py create-assignment larch-01 \
+     --template-dir /opt/neral/lab/template/larch_valley'
+   ~~~
+
+   Состояние задания (`user`, `password`, `assignment`, `phase`) пишется в
+   `GITEA_STATE_DIR`/`larch-01.json` — тот же файл, что `gitea_state` в конфиге задания; пароли не
+   печатаются. Затем до выдачи ссылки — исходный деплой точного SHA `main`:
+
+   ~~~bash
+   sudo systemctl start neral-lab-poll@larch-01.service   # один цикл: деплой + статус; нужен и для первой выдачи
+   ~~~
+
+## Запуск таймера
+
+~~~bash
+cd <checkout платформы>
+sudo install -m 0644 lab/deploy/neral-lab-poll@.service /etc/systemd/system/
+sudo install -m 0644 lab/deploy/neral-lab-poll@.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now neral-lab-poll@larch-01.timer
+systemctl list-timers 'neral-lab-poll@*'
+journalctl -u neral-lab-poll@larch-01 -f      # журнал одного цикла
+sudo systemctl stop neral-lab-poll@larch-01.timer   # выключить автодеплой задания
+~~~
+
+Ручные команды (те же, что у таймера; полезны для проверки стенда):
+
+~~~bash
+# один цикл руками — через тот же юнит, поэтому EnvironmentFile и User=lab подхватываются systemd:
+# `sudo -u lab python3 …` так env-файл НЕ загружает, запускать poll-once вручную от lab не нужно.
+sudo systemctl start neral-lab-poll@larch-01.service
+journalctl -u neral-lab-poll@larch-01 -n 50
+# точный SHA без commit status — env нужен только для Gitea-операций, путь тот же:
+sudo bash -c 'set -a; . /etc/neral-lab/gitea.env; set +a; exec sudo -u lab --preserve-env \
+  /usr/bin/python3 -I /opt/neral/lab/scripts/deploy_assignment.py deploy \
+  --config /var/lib/neral-lab/assignments/larch-01.json --sha <40hex>'
+~~~
+
+`deploy` — деплой точного SHA без commit status; `poll-once` — один цикл опроса, он же ставит статус.
+Обе команды пишут в stdout одну JSON-строку итога; отказ — код 2 и безопасный текст в stderr.
+
+## Кандидатский вход
+
+Внешний HTTPS-вход задания (`https://<адрес lab_ctl>:8443/`) ставится отдельной командой
+`install_entry.py install` — `lab/deploy/entry.md` (схема, TLS, порты, порядок живого прогона).
+Он не меняет автодеплой: таймер опрашивает Gitea, вход только отдаёт страницу/BI/Airflow/ClickHouse
+через SSH-туннель. Выдача ссылки и пароля кандидату — вручную, вне системы (ADR-032).
+
+## Семантика цикла
+
+- `poll-once` читает SHA ветки `main` (`gitea_api.GiteaClient.head`). Совпадение с локально записанным
+  успешным SHA → `skipped`: тот же commit не разворачивается повторно и статус не переписывается.
+- Перед попыткой ставится commit status `pending`, после — `success` или `failure` с шагом отказа.
+  Отказ Gitea, доставки или активации никогда не выдаётся за `success`; последний успешный SHA
+  (`<state_dir>/<assignment>/last-deploy.json`) отказом не стирается.
+- Один `flock` на задание: параллельный цикл или ручная команда получают `busy`/отказ, двойного
+  деплоя нет. Новый пуш во время деплоя проверяется следующим циклом — очереди нет.
+- Страница задания обновляется тем же state активации (`<state-dir>/<assignment>/deploy.json`):
+  кандидат видит `attempted_sha`, `deployed_sha`, статус и шаг.
+
+## Границы этого блока
+
+- Сделано в блоке 2c (код и конфигурация, без живого запуска): внешний HTTPS-вход задания на
+  `lab_ctl` — `install_entry.py`, `neral-lab-tunnel@.service`, `neral-lab-entry@.service`,
+  `lab/deploy/entry.md` с рецептом живой приёмки.
+- Не сделано здесь: живой refresh A3/облако, reaper прерываемых ВМ, предметная оценка решения.
+- Не проверено этим блоком вживую: настоящие Gitea, SSH, Docker, ClickHouse, прерываемая ВМ,
+  Caddy входа, TLS и браузер. Локально проверены настоящие `fetch_solution`/`deliver_solution`/
+  `receive_solution`/`activate_solution`/`render_page` на tempFS с подменой только внешних границ
+  (клиент Gitea, `ssh`, `lab.sh`) и рендер входа на синтетическом private state:
+  `python3 -m unittest lab.scripts.test_deploy_assignment lab.scripts.test_lab_dispatch
+  lab.scripts.test_install_entry`.

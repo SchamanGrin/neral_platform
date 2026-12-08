@@ -33,10 +33,14 @@ cd lab/runtime
 ./lab.sh start           # docker compose up -d; повторный up сохраняет данные (именованные тома)
 ./lab.sh health          # ждать ClickHouse/Postgres/Airflow webserver+scheduler/BI/Caddy (до 5 мин), состояние без секретов
 ./lab.sh reset-raw       # только предупреждение (код 2); reset-raw --yes — восстановить исходный raw
+./lab.sh reset-raw --yes --case larch_valley   # raw demo-сценария Larch Valley (база larch_valley,
+                                               # набор state/dataset-larch-valley, lab/docs/larch-dataset.md)
 ./lab.sh dbt -- debug    # dbt -- debug в контейнере платформы (профиль /platform) — технический пример; `--` снимается
 ./lab.sh sql 'SELECT 1'  # SQL через HTTP от пользователя candidate — технический пример (одноразовый контейнер, SQL по stdin)
 ./lab.sh bi-deploy <dir> # деплой решения BI из подготовленного каталога: allowlist → offline builder (--network none,
                          #   uid 10001) → атомарное переключение API+frontend → только bi перезапущен; ошибка — прежний результат
+./lab.sh render-page --task <README.md> --gitea-state <state.json> --gitea-url https://<gitea>
+                         # собрать state/page/index.html: только реквизиты кандидата (allowlist), Caddy отдаёт корень :8080
 ./lab.sh status | stop | restart
 ./lab.sh destroy --yes   # контейнеры, тома и state — необратимо
 ~~~
@@ -44,6 +48,9 @@ cd lab/runtime
 - `LAB_STATE` — каталог state (по умолчанию `lab/runtime/state/`, в `.gitignore`). Без state (или при
   неполном state — один из двух файлов) любая команда, кроме `init`, завершается кодом 1 с инструкцией;
   `reset-raw`/`destroy` без `--yes` — код 2.
+- `LAB_COMPOSE_PROJECT` — имя compose project (по умолчанию `neral-lab`); `LAB_HTTP_PORT` /
+  `LAB_AIRFLOW_RESERVE_PORT` — опубликованные loopback-порты Caddy (по умолчанию `8080`/`8081`).
+  Для локального прогона рядом с другими сервисами они задаются явно — [`local-run.md`](local-run.md).
 - **Что сбрасывается.** `reset-raw --yes` запускает загрузчик B1 (`lab/gen/loader.py`): полностью
   заменяет только 7 raw-таблиц базы `retail` (`raw_customer, raw_product, raw_order, raw_order_item,
   raw_payment, raw_refund, raw_ad_spend`) фиксированным набором seed 42. Рабочие базы и таблицы
@@ -81,7 +88,8 @@ cd lab/runtime
   Повторный `init` секреты не меняет; после частичного сбоя — пересоздаёт оба файлов. Значение с
   апострофом (single-quoted dotenv его не экранирует) — `init` отказывает кодом 1, не подставляя
   случайную замену: bcrypt вернуло caddy, подмена дала бы неверный хеш.
-  Пароль страницы задания — `state/page-password`, передаёт кандидату владелец (ADR-029).
+  Пароль страницы задания — `state/page-password`, передаёт кандидату владелец (ADR-029). Саму страницу
+  (`state/page/index.html`) собирает `lab.sh render-page` — см. «Страница задания».
 - **Код решения.** DAG — том `solution-dags` (`/opt/airflow/dags`, `airflow-scheduler` rw, webserver ro),
   проект dbt — отдельный том `solution-dbt` (`/solution` в контейнере dbt), логи Airflow — общий том
   `airflow-logs`. Вместо именованных томов можно подключить каталоги ВМ: `LAB_SOLUTION_DAGS=<путь>`,
@@ -100,6 +108,80 @@ cd lab/runtime
 - Пользователь ClickHouse `candidate` — полный доступ к данным своей ВМ, без управления пользователями
   (`access_management=0`); `lab_loader` — отдельный платформенный, чтобы реквизиты страницы задания
   не подходили к `reset-raw`; `default` закрыт. Профили ограничивают память/время/потоки на запрос.
+
+## Страница задания (FR-12, ADR-029; #37 блок 2a)
+
+Статическая страница — один файл `state/page/index.html`, никакого портала, базы и запросов к
+сервисам. Caddy отдаёт её по корню `:8080` под тем же basic-auth (директива `root * /srv/page` +
+`file_server`); каталог монтируется в контейнер read-only (`LAB_PAGE_DIR` — `lab.sh` экспортирует
+`$LAB_STATE/page`; default в compose `./state/page` верен только для штатного state relative project
+directory). `init` создаёт каталог страницы 0700 (Caddy в образе работает от root и читает его).
+До первой сборки файла нет — корень отвечает 404; это явное состояние «страницы ещё нет», а не
+заглушка и не забытая маршрутизация.
+
+Сборка — `lab.sh render-page` (`lab/scripts/render_page.py`, stdlib, без сети и Docker):
+
+~~~bash
+./lab.sh render-page --task lab/template/larch_valley/README.md \
+  --gitea-state <GITEA_STATE_DIR>/<assignment>.json \
+  --gitea-url https://<gitea-host> [--deploy-status <deploy.json>]
+~~~
+
+- **Источники — только явные пути.** Из `state/secret.env` рендерер берёт **только allowlist**: пароль
+  ClickHouse candidate, логин и пароль Airflow. State задания Gitea (`gitea_api create-assignment`:
+  `assignment`, `user`, `password`, `phase`) даёт логин/пароль кандидата и `assignments/<id>`.
+  Admin-, облачные и loader-пароли, ключи Airflow, bcrypt-хеш и пароль самой страницы на страницу не
+  попадают (проверяется тестом по фактическим значениям).
+- **Содержимое:** текст задания (README кандидатского комплекта, экранируется), что уже готово,
+  ссылки на сервисы (относительные `/clickhouse/play`, `/airflow/`, `/bi/` — реквизиты не попадают в
+  URL), логины/пароли кандидата, инструкция входа в ClickHouse (пользователь `candidate` в Play и
+  проверочный `SELECT count() FROM larch_valley.fact_sale`), клон/пуш и правила, база `larch_valley` с
+  составом raw, `attempted_sha`/`deployed_sha` и статус деплоя из state активации (`activate_solution`
+  пишет `<state-dir>/<assignment>/deploy.json`: `attempted_sha`, `deployed_sha`, `status`, `step`,
+  `attempted_at`, `deployed_at`; свободного текста/сырого stderr на странице нет). Файла статуса нет —
+  страница честно пишет, что деплой ещё не выполнялся; после первого автодеплоя файл пишет
+  `lab_dispatch.py` (entrypoint ВМ, `lab/deploy/README.md`).
+- **Права и вывод:** файл 0600, атомарная замена; `stdout` — только путь и статус, значения секретов
+  не печатаются; кандидатский код не импортируется и не исполняется.
+
+## Доступ к ClickHouse через прокси
+
+Наружу опубликован только Caddy (`127.0.0.1:8080`), поэтому ClickHouse доступен только через
+`/clickhouse/*`: `handle_path` снимает префикс, а basic-auth страницы задания до ClickHouse НЕ доходит
+(`header_up -Authorization`) — ClickHouse требует собственные `X-ClickHouse-User`/`X-ClickHouse-Key`.
+Клик по `/clickhouse/` в браузере поэтому не проверяет доступ: там нет ни формы, ни страницы, только
+HTTP-интерфейс. Смотреть так:
+
+- **Кандидат** работает во встроенном интерфейсе запросов ClickHouse `/clickhouse/play` (ClickHouse
+  отдаёт его по `/play` за тем же прокси): открывает страницу задания → Play, вводит пользователя
+  `candidate` и пароль со страницы, проверяет доступ запросом
+  `SELECT count() FROM larch_valley.fact_sale`. Из кода — HTTP POST на `/clickhouse/`: SQL телом,
+  реквизиты в заголовках (пример в `docs/raw.md` кандидатского комплекта).
+- **Проверка платформы** (на ВМ задания, без пароля в URL и argv): скрипт сам читает `state/secret.env`
+  и `state/page-password` и передаёт значения только в заголовки, SQL — телом POST, поэтому ни пароль,
+  ни SQL не видны в `ps`:
+
+~~~bash
+# из каталога lab/runtime ВМ задания; при нештатном state путь `state` заменить на LAB_STATE
+python3 - <<'PY'
+import base64, pathlib, urllib.request
+
+state = pathlib.Path("state")
+values = dict(line.split("=", 1) for line in (state / "secret.env").read_text().splitlines() if "=" in line)
+plain = lambda value: value[1:-1] if len(value) > 1 and value[0] == value[-1] == "'" else value
+basic = plain(values["LAB_BASIC_AUTH_USER"]) + ":" + (state / "page-password").read_text().strip()
+request = urllib.request.Request(
+    "http://127.0.0.1:8080/clickhouse/?default_format=TSVRaw",
+    data=b"SELECT count() FROM larch_valley.fact_sale", method="POST",
+    headers={"Authorization": "Basic " + base64.b64encode(basic.encode()).decode(),
+             "X-ClickHouse-User": "candidate",
+             "X-ClickHouse-Key": plain(values["CLICKHOUSE_CANDIDATE_PASSWORD"])})
+print(urllib.request.urlopen(request, timeout=60).read().decode().strip())
+PY
+~~~
+
+Живьём `/clickhouse/play` через прокси и этот запрос ещё не проверялись (локально проверяется только
+конфигурация Caddy и рендер страницы); живая проверка — на стенде A2.
 
 ## Границы и изоляция
 
@@ -147,11 +229,11 @@ BI реализован как **FastAPI + React + TypeScript** в платфо�
   собран с `base: "/bi/"` и ходит в `/bi/api/…` тем же origin). `Authorization` страницы задания
   (basic-auth) до BI **не передаётся** (`header_up -Authorization`): реквизит доступа кандидата не
   утекает в недоверенный контур. На `:8081` BI нет.
-- **КОНТРАКТ ОТДЕЛЬНОГО ORIGIN (обязателен для C1, внешний доступ пока НЕ принят).** Привилегированный
-  интерфейс контролёра (страница задания, `/airflow`, `/clickhouse`) и недоверенный BI **не смешиваются
-  на одном origin**: внешне BI обязан получать **отдельный origin** (другой host или port — за lab-ctl).
-  Текущий локальный прокси по префиксу `/bi/` — только техническая связка внутри ВМ для проверок; он
-  **не является** принятым внешним доступом и не выдаётся за него.
+- **Origin.** Внутри одной ВМ задания страница задания и BI живут на одном origin (`:8080`): отдельного
+  origin для BI внутри задания не требуется — BI не получает basic-auth страницы и работает только с
+  паролем ClickHouse candidate. Граница между заданиями — отдельная ВМ на задание и отдельный порт
+  `lab-ctl` на задание (`lab/docs/sandbox.md`, «Сети»), а не разделение путей внутри гостя; этот
+  локальный прокси `/bi/` не смешивается с интерфейсами других заданий.
 - **Структура `bi/` и поддержка решения (`lab.sh bi-deploy`).** Образ `runtime/bi/Dockerfile` имеет два
   target: `builder` (node 22 + `node_modules` по lockfile, uid 10001, ENTRYPOINT — платформенный
   `build.sh`: `tsc --noEmit` + `vite build` с платформенным конфигом `build/tsconfig.json` +
@@ -201,12 +283,35 @@ BI реализован как **FastAPI + React + TypeScript** в платфо�
   на A2 при первом прогоне можно решить, сократить ли его там (с сетью стенда). BI не даёт кандидату
   готовых инструментов визуализации (графиков/конструктора) — это следующий шаг после живой приёмки.
 
+## Локальный прогон (частичная приёмка, #37 блок L1)
+
+Локальный рецепт — [`local-run.md`](local-run.md): уникальный `LAB_COMPOSE_PROJECT`, свободные
+loopback-порты `LAB_HTTP_PORT`/`LAB_AIRFLOW_RESERVE_PORT`, state вне git (`LAB_STATE`), уборка
+только своего compose project. Он проверяет страницу, ClickHouse `larch_valley`, интерактивный вход
+Airflow, BI `SELECT 1` и смену маркера через прямой `bi-deploy`; полный путь Gitea/poller/SSH/VM
+локально не воспроизводится и остаётся следующим блоком. Браузер — `local_acceptance.py` в
+ограниченном одноразовом контейнере (обычный basic-auth challenge, без пароля в URL).
+
+Роли `local_acceptance.py` разделены по доверию: `prepare-input` (хост) собирает отдельный каталог
+browser-input только с кандидатскими реквизитами — его и монтируют в браузерный контейнер, а не
+`$LAB_STATE` с платформенными секретами; `check-page` (хост) проверяет 200 под basic-auth, текст
+задания и отсутствие платформенных секретов на странице, не исполняя её; `browser` (контейнер) ходит
+по странице, ClickHouse, форме входа Airflow и BI, печатая только счётчики/статусы и URL без
+query/userinfo/пути: из пути остаётся только известный префикс маршрута, остальное — «иной маршрут».
+Образ браузерной приёмки — [`images/Dockerfile.browser`](images/Dockerfile.browser)
+(пакет playwright и Chromium ставятся на стадии сборки, в рантайме pip не запускается).
+Тесты локальной части — в `test_runtime.py` (`LocalAcceptanceTest`: browser-input без платформенных
+секретов, безопасные сообщения, вход Airflow на двойнике страницы — без Playwright; браузерный
+прогон — L2).
+
 ## Проверки
 
 - Локально (stdlib, без Docker/сети): `cd lab/runtime && python3 -m unittest -v test_runtime` —
   конфигурация compose и ClickHouse, команды `lab.sh` с подменным `docker` (отказ без state,
   предупреждение перед разрушением, секреты вне argv и вывода), BI (образ/lockfile/frontend, API
-  с fake HTTP; FastAPI локально не установлен — роутинг проверяется stub-заглушкой, не фреймворком).
+  с fake HTTP; FastAPI локально не установлен — роутинг проверяется stub-заглушкой, не фреймворком),
+  страница задания (корень Caddy отдаёт файл из state, монтирование `LAB_PAGE_DIR:ro`, `init` создаёт
+  каталог, `render-page` пишет страницу из синтетического state без платформенных секретов).
 - Интеграция на временной ВМ A2 (маркер `cloud`, Docker на ВМ стенда, не у владельца):
   `e2e/tests/lab/b2-runtime/test_b2_runtime.py` — один сценарий: init → start → health → raw по
   manifest → произвольный SQL → рабочая таблица → restart/повторный up → порча raw → `reset-raw`
@@ -246,7 +351,8 @@ BI реализован как **FastAPI + React + TypeScript** в платфо�
 
 ## Статус проверок (честно)
 
-- Проверено локально: 96 тестов `test_runtime` (конфиги, команды, секреты, sql-клиент с fake HTTP;
+- Проверено локально: 109 тестов `test_runtime` (конфиги, команды, секреты, sql-клиент с fake HTTP,
+  страница задания `init`/`render-page`;
   права набора `state/dataset` для непривилегированного загрузчика; `bi-deploy`
   с fake docker — allowlist/offline/лимиты/откат; загрузчик решения с fastapi-заглушкой, в том числе на
   фикстуре шага 7c сценария — самостоятельный API, не копия загрузчика; контракт

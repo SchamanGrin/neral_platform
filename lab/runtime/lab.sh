@@ -4,8 +4,10 @@
 #   lab.sh init                 создать state вне git: .env со случайными секретами (0600), page-password, датасет seed 42
 #   lab.sh start                docker compose up -d (идемпотентно: повторный up сохраняет данные в томах)
 #   lab.sh health               дождаться готовности ClickHouse/Postgres/Airflow(scheduler)/BI/Caddy; состояние без секретов
-#   lab.sh reset-raw --yes      ЯВНО восстановить исходный raw: уничтожаются только 7 raw-таблиц базы retail,
-#                               рабочие таблицы/базы кандидата сохраняются; без --yes — только предупреждение (код 2)
+#   lab.sh reset-raw --yes      ЯВНО восстановить исходный raw: уничтожаются только raw-таблицы базы выбранного
+#                               набора, рабочие таблицы/базы кандидата сохраняются; без --yes — предупреждение (код 2).
+#                               --case larch_valley — raw demo-сценария Larch Valley (база larch_valley, набор
+#                               state/dataset-larch-valley, lab/docs/larch-dataset.md); по умолчанию retail_small
 #   lab.sh dbt -- <args>        запустить dbt в контейнере платформы (профиль /platform)
 #   lab.sh sql "<SQL>"          выполнить SQL через HTTP ClickHouse от пользователя candidate (технический пример;
 #                               одноразовый контейнер образа загрузчика, SQL по stdin, пароль только из env)
@@ -13,9 +15,16 @@
 #                               копируются по allowlist (без package.json/конфигов/symlink), frontend собирается
 #                               OFFLINE в контейнере neral-lab/bi-builder (--network none, uid 10001, лимиты),
 #                               успешный билд атомарно переключает API+frontend; ошибка — прежний результат работает
+#   lab.sh render-page --task <файл> --gitea-state <state.json> --gitea-url <url> [--deploy-status <файл>]
+#                               собрать статическую страницу задания (state/page/index.html): только реквизиты
+#                               кандидата из allowlist; страницу отдаёт Caddy (:8080) под basic-auth
 #   lab.sh status               состояние сервисов без секретов
 #   lab.sh stop | restart       остановить / перезапустить стек (данные в томах сохраняются)
 #   lab.sh destroy --yes        удалить контейнеры, тома и state — необратимо, только с --yes
+#
+# Локальный прогон (рецепт — local-run.md): LAB_STATE вне git, уникальный LAB_COMPOSE_PROJECT,
+# свободные loopback-порты LAB_HTTP_PORT/LAB_AIRFLOW_RESERVE_PORT; AIRFLOW_BASE_URL должен указывать
+# на тот же origin, с которого открывается страница (для браузера в сети compose — http://caddy:8080/airflow).
 #
 # Правила: секреты не печатаются и не попадают в argv процессов ХОСТА (только --env-file и env
 # контейнеров; внутри контейнеров пароли раскрываются из env, а не передаются аргументами).
@@ -28,11 +37,20 @@
 # LAB_STATE (по умолчанию <runtime>/state) — каталог вне git; добавлен в .gitignore.
 set -euo pipefail
 
+# project compose задаёт имена контейнеров/томов/сети; локальный прогон рядом с чужими стеками
+# выбирает свой project (LAB_COMPOSE_PROJECT), чтобы down/up не задели чужие ресурсы. Default
+# совпадает с top-level name в compose.yml.
+PROJECT=${LAB_COMPOSE_PROJECT:-neral-lab}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 STATE=${LAB_STATE:-"$HERE/state"}
 BASE_ENV=$STATE/base.env
 SECRET_ENV=$STATE/secret.env
 DATASET_DIR=$STATE/dataset
+DATASET_DIR_LARCH=$STATE/dataset-larch-valley
+# каталог статической страницы задания (FR-12): его создаёт init, заполняет render-page, compose
+# монтирует read-only в Caddy как /srv/page. Экспорт, а не запись в base.env: путь зависит от LAB_STATE;
+# compose default (./state/page) верен только для штатного state relative project directory.
+export LAB_PAGE_DIR=${LAB_PAGE_DIR:-$STATE/page}
 LOG=$STATE/lab.log
 GEN=$HERE/../gen
 
@@ -46,15 +64,49 @@ LOADER_IMAGE=${LAB_LOADER_IMAGE:-$(sed -n 's/^LOADER_IMAGE=//p' "$HERE/.env.exam
 BI_BUILDER_IMAGE=${LAB_BI_BUILDER_IMAGE:-$(sed -n 's/^BI_BUILDER_IMAGE=//p' "$HERE/.env.example")}
 BI_UID=10001  # фиксированный uid пользователя bi в образах bi/bi-builder (Dockerfile); с ним согласованы права томов
 
-# 7 raw-таблиц контракта (единый источник — lab/gen/schema.py; здесь только для предупреждения)
+# 7 raw-таблиц контракта retail_small (единый источник — lab/gen/schema.py; здесь только для предупреждения)
 RAW_TABLES="raw_customer raw_product raw_order raw_order_item raw_payment raw_refund raw_ad_spend"
+
+# --- выбор набора raw: retail_small (по умолчанию) или larch_valley (#37) ---
+# Набор выбирается явно при reset-raw; загрузчик один и тот же (lab/gen/loader.py), контракт
+# raw (таблицы, типы, DDL) берётся из manifest набора: lab/gen/schema.py или lab/gen/larch_valley.py.
+# База и каталог подготовленного набора у наборов разные, чтобы raw одного не затирал другой.
+RAW_CASE_DEFAULT=retail_small
+raw_case_dataset() {
+  case $1 in
+    retail_small) printf '%s' "$DATASET_DIR" ;;
+    larch_valley) printf '%s' "$DATASET_DIR_LARCH" ;;
+    *) die "неизвестный набор: $1 (ожидается retail_small или larch_valley)" ;;
+  esac
+}
+raw_case_db() {
+  case $1 in
+    retail_small) printf '%s' retail ;;
+    larch_valley) printf '%s' larch_valley ;;
+    *) die "неизвестный набор: $1 (ожидается retail_small или larch_valley)" ;;
+  esac
+}
+# имена таблиц набора для предупреждения: retail — константа выше; larch_valley — из manifest
+# набора (единственный источник имён — lab/gen/larch_valley.py). Нет manifest — подсказка.
+raw_case_tables() {
+  if [[ $1 == retail_small ]]; then printf '%s' "$RAW_TABLES"; return 0; fi
+  local names
+  names=$(python3 -c 'import json, sys
+print(" ".join(json.load(open(sys.argv[1], encoding="utf-8")).get("tables", {})))' \
+    "$(raw_case_dataset "$1")/manifest.json" 2>/dev/null) || names=''
+  printf '%s' "${names:-имена таблиц — в manifest.json набора}"
+}
 
 say() { printf '%s\n' "$*"; }
 log() { [[ -d $STATE ]] && printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$LOG"; }
 die() { printf 'ОШИБКА: %s\n' "$*" >&2; log "error: $*"; exit 1; }
+# имя project задаёт и имя сети (${PROJECT}_default) для одноразовых контейнеров загрузчика/sql;
+# compose нормализует project name — требуем уже нормализованную форму, чтобы сеть не разошлась.
+[[ $PROJECT =~ ^[a-z0-9][a-z0-9_-]*$ ]] \
+  || die "LAB_COMPOSE_PROJECT должен начинаться с буквы/цифры и содержать только a-z, 0-9, - и _: $PROJECT"
 
 compose() {
-  docker compose --project-directory "$HERE" --env-file "$BASE_ENV" --env-file "$SECRET_ENV" -f "$HERE/compose.yml" "$@"
+  docker compose -p "$PROJECT" --project-directory "$HERE" --env-file "$BASE_ENV" --env-file "$SECRET_ENV" -f "$HERE/compose.yml" "$@"
 }
 need_state() {
   [[ -f $BASE_ENV && -f $SECRET_ENV ]] \
@@ -111,11 +163,13 @@ write_atomic() { local f=$1; cat >"$f.tmp" && mv -f "$f.tmp" "$f"; }
 # 0700: секреты не публикуются, bind монтирует только $DATASET_DIR как /dataset (родителя загрузчик не
 # видит). chmod -R по state не делается — права меняются только внутри набора. find вызывается без -L:
 # симлинки не разворачиваются, цель ссылки прав не получает и за пределы набора нормализация не выходит.
-normalize_dataset_modes() {
-  [[ -d $DATASET_DIR ]] || return 0
-  find "$DATASET_DIR" -type d -exec chmod 755 {} + \
-    && find "$DATASET_DIR" -type f -exec chmod 644 {} + \
-    || die "не удалось выставить права чтения набора $DATASET_DIR (нужен владелец state)"
+normalize_dataset_modes() {  # $1 — каталог набора (по умолчанию state/dataset)
+  local dir="$DATASET_DIR"
+  [[ $# -eq 0 ]] || dir=$1
+  [[ -d $dir ]] || return 0
+  find "$dir" -type d -exec chmod 755 {} + \
+    && find "$dir" -type f -exec chmod 644 {} + \
+    || die "не удалось выставить права чтения набора $dir (нужен владелец state)"
 }
 
 # --- init ---
@@ -163,6 +217,9 @@ cmd_init() {
     } | write_atomic "$SECRET_ENV"
     say "state создан: $STATE; пароль страницы задания — $STATE/page-password (передаёт кандидату владелец, ADR-029)"
   fi
+  # каталог страницы задания (содержимое пишет render-page после создания задания в Gitea); 0700 —
+  # в контейнер Caddy он уходит bind'ом read-only, а Caddy в образе работает от root и читает каталог
+  mkdir -p "$LAB_PAGE_DIR" && chmod 700 "$LAB_PAGE_DIR"
   # фиксированный исходный набор (seed 42) — детерминированно, в state, вне git
   if [[ ! -f $DATASET_DIR/manifest.json ]]; then
     mkdir -p "$DATASET_DIR"
@@ -209,31 +266,50 @@ cmd_health() {
 # --- reset-raw (и начальная загрузка) ---
 cmd_reset_raw() {
   need_state
-  local arg=${1:-}
-  if [[ $arg != --yes ]]; then
-    say "ВНИМАНИЕ: восстановление исходного набора ПОЛНОСТЬЮ ЗАМЕНЯЕТ raw-таблицы базы retail:"
-    say "  $RAW_TABLES"
-    say "Рабочие таблицы и базы кандидата не затрагиваются. Подтверждение: lab.sh reset-raw --yes"
+  local case_name=$RAW_CASE_DEFAULT confirmed=0 arg dataset db hint
+  while [[ $# -gt 0 ]]; do
+    arg=$1
+    case $arg in
+      --yes) confirmed=1 ;;
+      --case) shift; case_name=${1:-} ;;
+      --case=*) case_name=${arg#--case=} ;;
+      *) die "reset-raw: неизвестный аргумент $arg (ожидается --yes и/или --case <набор>)" ;;
+    esac
+    shift
+  done
+  dataset=$(raw_case_dataset "$case_name") || exit 1
+  db=$(raw_case_db "$case_name")
+  if ((!confirmed)); then
+    say "ВНИМАНИЕ: восстановление исходного набора ПОЛНОСТЬЮ ЗАМЕНЯЕТ raw-таблицы базы $db (набор $case_name):"
+    say "  $(raw_case_tables "$case_name")"
+    say "Рабочие таблицы и базы кандидата не затрагиваются. Подтверждение: lab.sh reset-raw --yes --case $case_name"
     log "reset-raw: предупреждение показано, загрузка не запущена"
     return 2
   fi
-  [[ -f $DATASET_DIR/manifest.json ]] || die "нет датасета в $DATASET_DIR — выполните lab.sh init"
+  hint="lab.sh init"
+  [[ $case_name == retail_small ]] || hint="подготовьте набор командой из lab/docs/larch-dataset.md"
+  [[ -f $dataset/manifest.json ]] || die "нет датасета в $dataset — $hint"
   # state, созданный до исправления (или копией), уже содержит набор 0700/0600 — права чинятся здесь,
   # перед загрузкой; набор при этом не перегенерируется
-  normalize_dataset_modes
+  normalize_dataset_modes "$dataset"
   [[ $(health_of clickhouse) == healthy ]] || die "ClickHouse не healthy — выполните lab.sh start && lab.sh health"
   # Контейнеру загрузчика — ТОЛЬКО пароль lab_loader (однострочный файл на лету из secret.env; в argv
   # хоста его нет). `docker run --env-file` не понимает кавычек — значение берётся без quotes (dotenv_value).
   # DSN загрузчик собирает сам внутри контейнера из env; при отказе traceback не печатается (в нём может
   # быть DSN) — только последние строки вывода через mask.
   local rc=0
-  docker run --rm -i --network "neral-lab_default" \
+  docker run --rm -i --network "${PROJECT}_default" \
     --env-file <(loader_env_value CLICKHOUSE_LOADER_PASSWORD) \
-    -e CLICKHOUSE_HOST=clickhouse -e CLICKHOUSE_DB=retail -e CLICKHOUSE_USER=lab_loader \
-    -v "$DATASET_DIR:/dataset:ro" "$LOADER_IMAGE" \
+    -e CLICKHOUSE_HOST=clickhouse -e CLICKHOUSE_DB="$db" -e CLICKHOUSE_USER=lab_loader \
+    -v "$dataset:/dataset:ro" "$LOADER_IMAGE" \
     >"$STATE/reset-raw.out" 2>&1 || rc=$?
   mask <"$STATE/reset-raw.out" | tail -n 40 | tee -a "$LOG"
-  ((rc == 0)) && log "reset-raw: ok" || { log "reset-raw: failed rc=$rc"; die "загрузка raw не удалась (код $rc), вывод выше"; }
+  if ((rc == 0)); then
+    log "reset-raw: ok (набор $case_name)"
+  else
+    log "reset-raw: failed rc=$rc (набор $case_name)"
+    die "загрузка raw не удалась (код $rc), вывод выше"
+  fi
 }
 
 # --- dbt / sql: технические примеры, не решение кейса ---
@@ -251,7 +327,7 @@ cmd_sql() {
   # в header'ах запроса, не в URL и не в argv. Контейнер ничего не пишет на диск и удаляется (--rm),
   # в контейнере ClickHouse файлов не остаётся; параллельные вызовы не смешиваются (у каждого свой stdin).
   # Контейнеру — только пароль candidate, не lab_loader; на хосте ни SQL, ни пароля в argv нет.
-  printf '%s' "$1" | docker run --rm -i --network "neral-lab_default" \
+  printf '%s' "$1" | docker run --rm -i --network "${PROJECT}_default" \
     --env-file <(loader_env_value CLICKHOUSE_CANDIDATE_PASSWORD) \
     -e CLICKHOUSE_HOST=clickhouse "$LOADER_IMAGE" sql \
     2>&1 | mask | tee -a "$LOG"
@@ -285,7 +361,7 @@ cmd_sql() {
 # source=путь хоста. Монтировать логическое имя значило бы создать ДРУГОЙ том (bi-solution без neral-lab_),
 # а runtime видел бы пустоту. Не определено — код 1, deploys отказывает, не хардкод.
 bi_vol() {  # $1 — точка монтирования в контейнере bi (/solution, /outputs); stdout — источник; код 1 — не определён
-  docker compose --project-directory "$HERE" --env-file "$BASE_ENV" --env-file "$SECRET_ENV" -f "$HERE/compose.yml" \
+  docker compose -p "$PROJECT" --project-directory "$HERE" --env-file "$BASE_ENV" --env-file "$SECRET_ENV" -f "$HERE/compose.yml" \
     config --format json 2>/dev/null | python3 -c 'import json, sys
 c = json.load(sys.stdin)
 t = sys.argv[1]
@@ -480,6 +556,41 @@ bi_rollback() {
   return 0
 }
 
+# --- render-page: статическая страница задания (FR-12, ADR-029) ---
+# Сборку делает доверенный рендерер lab/scripts/render_page.py; здесь только пути state и явные
+# аргументы. Рендерер читает из state/secret.env ТОЛЬКО allowlist кандидатских полей (пароль ClickHouse
+# candidate, логин/пароль Airflow) и state задания Gitea (создаёт gitea_api create-assignment) —
+# admin/cloud/loader-пароли и bcrypt-хеш страницы на страницу не попадают. stdout — путь и статус без
+# значений секретов; сам файл — state/page/index.html, 0600 (Caddy читает его от root в контейнере).
+cmd_render_page() {
+  need_state
+  local task='' gitea_state='' gitea_url='' deploy=''
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --task) shift; task=${1:-} ;;
+      --task=*) task=${1#--task=} ;;
+      --gitea-state) shift; gitea_state=${1:-} ;;
+      --gitea-state=*) gitea_state=${1#--gitea-state=} ;;
+      --gitea-url) shift; gitea_url=${1:-} ;;
+      --gitea-url=*) gitea_url=${1#--gitea-url=} ;;
+      --deploy-status) shift; deploy=${1:-} ;;
+      --deploy-status=*) deploy=${1#--deploy-status=} ;;
+      *) die "render-page: неизвестный аргумент $1 (ожидается --task, --gitea-state, --gitea-url, --deploy-status)" ;;
+    esac
+    shift
+  done
+  [[ -n $task && -n $gitea_state && -n $gitea_url ]] \
+    || die "render-page: нужны --task <файл текста задания>, --gitea-state <state.json задания>, --gitea-url <адрес Gitea>"
+  [[ -d $LAB_PAGE_DIR ]] || die "нет каталога страницы $LAB_PAGE_DIR — выполните 'lab.sh init'"
+  local args=(--state "$STATE" --out "$LAB_PAGE_DIR" --task "$task" --gitea-state "$gitea_state"
+              --gitea-url "$gitea_url")
+  [[ -z $deploy ]] || args+=(--deploy-status "$deploy")
+  local rc=0
+  python3 "$HERE/../scripts/render_page.py" "${args[@]}" || rc=$?
+  ((rc == 0)) || die "страница не собрана (код $rc); значения секретов не печатаются"
+  log "render-page: ok"
+}
+
 # --- destroy ---
 cmd_destroy() {
   need_state
@@ -494,14 +605,15 @@ case "${1:-}" in
   start) cmd_start ;;
   health) cmd_health ;;
   status) cmd_status ;;
-  reset-raw) cmd_reset_raw "${2:-}" ;;
+  reset-raw) shift; cmd_reset_raw "$@" ;;
   dbt) shift; cmd_dbt "$@" ;;
   sql) shift; cmd_sql "$@" ;;
   bi-deploy) cmd_bi_deploy "${2:-}" ;;
+  render-page) shift; cmd_render_page "$@" ;;
   stop) cmd_stop ;;
   restart) cmd_restart ;;
   destroy) cmd_destroy "${2:-}" ;;
-  -h|--help) sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
+  -h|--help) sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
   "") die "не задана команда; справка: lab.sh --help" ;;
   *) die "неизвестная команда: $1; справка: lab.sh --help" ;;
 esac

@@ -11,15 +11,21 @@
 
 import os
 import json
+import base64
+import contextlib
+import importlib.util
 import re
 import shutil
 import stat
 import subprocess
 import sys
+import io
 import tempfile
+import types
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -382,7 +388,10 @@ esac
 
     def test_caddy_publishes_8080_and_8081_on_loopback_only(self):
         ports = COMPOSE["services"]["caddy"]["ports"]
-        self.assertEqual(sorted(ports), ["127.0.0.1:8080:8080", "127.0.0.1:8081:8081"])
+        # defaults — штатный стенд; для локального прогона хост-порты переопределяются env
+        # (рецепт lab/runtime/local-run.md), внутри контейнера остаются 8080/8081.
+        self.assertEqual(sorted(ports), ["127.0.0.1:${LAB_AIRFLOW_RESERVE_PORT:-8081}:8081",
+                                        "127.0.0.1:${LAB_HTTP_PORT:-8080}:8080"])
         caddyfile = (HERE / "caddy" / "Caddyfile").read_text(encoding="utf-8")
         self.assertIn(":8081", caddyfile)
         self.assertIn("/airflow/*", caddyfile, "Airflow UI должен быть доступен по префиксу /airflow")
@@ -416,6 +425,30 @@ esac
         self.assertIn("handle /airflow/* {", caddyfile, "Caddy не снимает префикс /airflow")
         self.assertNotIn("handle_path /airflow/*", caddyfile,
                          "handle_path снимает /airflow — редиректы Airflow уйдут за пределы префикса")
+
+    def test_airflow_takes_forwarded_scheme_from_the_https_entry(self):
+        """Внешний вход терминирует TLS, а соединение до Caddy ВМ — plain HTTP: без ProxyFix Airflow
+        строит абсолютные 308 по схеме соединения (http), и HTTPS-вход уводит браузер на http://.
+        Проверяется только конфигурация (какие заголовки дойдут до Airflow) — реальные редиректы и
+        вход проверяются браузером на стенде (lab/deploy/entry.md)."""
+        ws = COMPOSE["services"]["airflow-webserver"]
+        self.assertEqual(ws["environment"]["AIRFLOW__WEBSERVER__ENABLE_PROXY_FIX"], "True",
+                         "Airflow должен читать forwarded-схему (ProxyFix), иначе 308 уйдут на http")
+        caddyfile = (HERE / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+        # Матчер — только path + входной X-Forwarded-Proto: IP-матчер в контейнере не сработал бы:
+        # туннель приходит на опубликованный 127.0.0.1:8080 хоста, а Caddy видит bridge gateway.
+        entry_route = re.search(
+            r"@airflow_via_entry \{\n\s*path /airflow/\*\n"
+            r"\s*header X-Forwarded-Proto https\n\s*\}\n\s*handle @airflow_via_entry \{\n"
+            r"\s*reverse_proxy airflow-webserver:8080 \{\n\s*header_up -Authorization\n"
+            r"\s*header_up X-Forwarded-Proto https\n", caddyfile)
+        self.assertTrue(entry_route, "Caddyfile: схема https от входа не передаётся Airflow явно")
+        self.assertNotRegex(caddyfile, r"(?m)^\s*remote_ip\s",
+                            "IP-матчер не соответствует Docker bridge: схема выбирается по path+заголовку")
+        fallback = re.search(r"handle /airflow/\* \{\n(.*?)\n\t\}", caddyfile, re.S)
+        self.assertTrue(fallback, "Caddyfile: нет маршрута /airflow/* для прямых запросов")
+        self.assertNotIn("X-Forwarded-Proto", fallback.group(1),
+                         "прямой http-запрос на 127.0.0.1:8080 не должен получать схему https")
 
     def test_env_example_has_no_secret_values(self):
         for line in (HERE / ".env.example").read_text(encoding="utf-8").splitlines():
@@ -475,6 +508,35 @@ class ClickhouseUsersTest(unittest.TestCase):
         self.assertLess(int(pool.text), limit, f"пул {pool.text} потоков не меньше pids_limit {limit}")
 
 
+class AssignmentPageTest(unittest.TestCase):
+    """Статическая страница задания (#37 блок 2a, FR-12/ADR-029): корень :8080 отдаёт index.html из
+    каталога state, который init создаёт и compose монтирует read-only; фиксированного 404 больше нет."""
+
+    def test_caddy_serves_page_from_state_under_basic_auth(self):
+        caddyfile = (HERE / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+        root_block = caddyfile.split("\n:8080 {", 1)[1].split("handle_path /clickhouse/*", 1)[0]
+        self.assertIn("import lab_auth", root_block, "страница задания не под basic-auth")
+        self.assertIn("root * /srv/page", root_block, "корень Caddy не смотрит в каталог страницы")
+        self.assertIn("file_server", root_block, "корень Caddy не отдаёт файл страницы")
+        self.assertNotIn("respond 404", caddyfile, "корень :8080 всё ещё отвечает фиксированным 404")
+
+    def test_compose_mounts_page_directory_read_only(self):
+        caddy = COMPOSE["services"]["caddy"]
+        mounts = [v for v in caddy["volumes"] if str(v).endswith(":/srv/page:ro")]
+        self.assertEqual(len(mounts), 1, caddy["volumes"])
+        self.assertIn("${LAB_PAGE_DIR:-./state/page}", mounts[0],
+                      "страница монтируется из каталога state (LAB_PAGE_DIR) с тем же default")
+        # новых портов страница не добавляет
+        self.assertEqual(sorted(caddy["ports"]), ["127.0.0.1:${LAB_AIRFLOW_RESERVE_PORT:-8081}:8081",
+                                                   "127.0.0.1:${LAB_HTTP_PORT:-8080}:8080"])
+
+    def test_lab_sh_passes_page_dir_to_compose(self):
+        lab = LAB_SH.read_text(encoding="utf-8")
+        self.assertIn("export LAB_PAGE_DIR=${LAB_PAGE_DIR:-$STATE/page}", lab,
+                      "lab.sh должен выставлять путь страницы для compose (default верен только для ./state)")
+        self.assertIn('mkdir -p "$LAB_PAGE_DIR"', lab, "init не создаёт каталог страницы")
+
+
 class LabShTest(unittest.TestCase):
     """lab.sh с fake docker в PATH: argv процессов хоста пишутся в журнал."""
 
@@ -513,7 +575,8 @@ class LabShTest(unittest.TestCase):
 
     def test_refuses_without_state(self):
         for cmd in (["start"], ["health"], ["reset-raw", "--yes"], ["stop"], ["dbt", "debug"],
-                    ["sql", "SELECT 1"], ["destroy"], ["status"]):
+                    ["sql", "SELECT 1"], ["destroy"], ["status"],
+                    ["render-page", "--task", "t", "--gitea-state", "g", "--gitea-url", "u"]):
             with self.subTest(cmd=cmd):
                 r = self.run_lab(*cmd)
                 self.assertEqual(r.returncode, 1, r.stderr)
@@ -526,6 +589,55 @@ class LabShTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         for t in ("raw_customer", "raw_ad_spend", "retail", "не затрагиваются", "--yes"):
             self.assertIn(t, r.stdout)
+        self.assertEqual(self.argv_calls(), [])
+
+    def test_reset_raw_larch_case_uses_prepared_dataset_and_own_db(self):
+        """#37 блок 1: raw demo-сценария Larch Valley грузится штатной командой runtime. `--case
+        larch_valley` выбирает подготовленный набор state/dataset-larch-valley и базу larch_valley;
+        без --case остаётся прежний retail_small (state/dataset, база retail). Набор retail не
+        трогается, права набора Larch Valley нормализуются как у основного."""
+        import json
+
+        self._make_state()
+        self._fake_ps_healthy()
+        larch = self.state / "dataset-larch-valley"
+        larch.mkdir()
+        (larch / "manifest.json").write_text(json.dumps(
+            {"case": "larch_valley", "tables": {"dim_date": {"rows": 1}, "fact_sale": {"rows": 1}}}))
+        # предупреждение без --yes: имена таблиц берутся из manifest набора, docker не вызывается
+        r = self.run_lab("reset-raw", "--case", "larch_valley")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("базы larch_valley", r.stdout)
+        self.assertIn("dim_date fact_sale", r.stdout)
+        self.assertEqual(self.argv_calls(), [])
+        # загрузка: выбранный набор и база, retail-набор не перегенерируется
+        r = self.run_lab("reset-raw", "--yes", "--case=larch_valley")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        run = [c for c in self.argv_calls() if c and c[0] == "run"]
+        self.assertEqual(len(run), 1, run)
+        self.assertIn("CLICKHOUSE_DB=larch_valley", run[0])
+        self.assertIn("CLICKHOUSE_USER=lab_loader", run[0])
+        self.assertIn(f"{larch}:/dataset:ro", run[0])
+        self.assertNotIn(f"{self.state / 'dataset'}:/dataset:ro", run[0], "смонтирован набор retail")
+        self.assertNotIn("s3cret-loader", "\0".join(run[0]), "пароль загрузчика в argv хоста")
+        self.assertEqual((self.state / "dataset" / "manifest.json").read_text(), "{}")
+
+    def test_reset_raw_refuses_larch_case_without_prepared_dataset(self):
+        """Нет подготовленного набора Larch Valley — явный отказ с указанием, откуда взять команду
+        подготовки (генерация требует зависимостей demo и в runtime не выполняется)."""
+        self._make_state()
+        self._fake_ps_healthy()
+        r = self.run_lab("reset-raw", "--yes", "--case", "larch_valley")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("dataset-larch-valley", r.stderr)
+        self.assertIn("lab/docs/larch-dataset.md", r.stderr)
+        self.assertEqual(self.argv_calls(), [])
+
+    def test_reset_raw_refuses_unknown_case(self):
+        self._make_state()
+        r = self.run_lab("reset-raw", "--yes", "--case", "mystery")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("неизвестный набор", r.stderr)
         self.assertEqual(self.argv_calls(), [])
 
     def test_unknown_command_and_help(self):
@@ -669,7 +781,8 @@ class LabShTest(unittest.TestCase):
             "    return object()\n"
             "def load_dataset(client, dataset, db):\n"
             "    _save(db=db, dataset=str(dataset))\n"
-            "    return {'manifest': {'seed': 42, 'generator_version': 'test'}, 'counts': {'raw_order': 3}}\n")
+            "    return {'manifest': {'case': 'retail_small', 'seed': 42, 'generator_version': 'test'},\n"
+            "            'counts': {'raw_order': 3}}\n")
         runner = self.tmp / "run-load.py"
         # fake loader важнее lab/gen в sys.path (путь /app/gen из образа здесь не существует)
         runner.write_text(
@@ -798,6 +911,33 @@ class LabShTest(unittest.TestCase):
         self.assertIn("--project-directory", c)
         self.assertNotIn("env_file", " ".join(c))
 
+    def test_local_compose_project_is_passed_to_compose_and_used_for_network(self):
+        """Локальный прогон рядом с чужими стеками: LAB_COMPOSE_PROJECT задаёт -p compose и имя
+        сети для одноразовых контейнеров (${PROJECT}_default). Без override — прежний neral-lab."""
+        self._make_state()
+        self._fake_ps_healthy()
+        self.env["LAB_COMPOSE_PROJECT"] = "neral-lab-local-test"
+        r = self.run_lab("status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        compose_call = [c for c in self.argv_calls() if c and c[0] == "compose"][0]
+        self.assertIn("-p", compose_call)
+        self.assertEqual(compose_call[compose_call.index("-p") + 1], "neral-lab-local-test")
+        self.log.unlink()
+        r = self.run_lab("sql", "SELECT 1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        run = [c for c in self.argv_calls() if c and c[0] == "run"][0]
+        self.assertIn("neral-lab-local-test_default", run)
+
+    def test_local_compose_project_must_be_normalized_before_docker(self):
+        """compose нормализует имя project; несовпадение с ${PROJECT}_default ломает сеть sql/reset-raw —
+        отказ до Docker, а не непонятная ошибка сети."""
+        self._make_state()
+        self.env["LAB_COMPOSE_PROJECT"] = "Neral-Lab-Local"
+        r = self.run_lab("status")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("LAB_COMPOSE_PROJECT", r.stderr)
+        self.assertEqual(self.argv_calls(), [])
+
     def test_init_state_files_and_secrets_not_printed(self):
         # fake docker отвечает на hash-password bcrypt-хешем с '$' (реальный формат caddy); читает stdin
         fake = self.bindir / "docker"
@@ -845,6 +985,54 @@ class LabShTest(unittest.TestCase):
         r2 = self.run_lab("init")
         self.assertEqual(r2.returncode, 0)
         self.assertEqual((self.state / "secret.env").read_text(), secret)
+
+    def test_init_creates_empty_assignment_page_directory(self):
+        """#37 блок 2a: init создаёт каталог страницы, который compose монтирует в Caddy (:ro). Самой страницы
+        до render-page нет — корень отвечает 404, и это явное состояние, а не заглушка."""
+        fake = self.bindir / "docker"
+        fake.write_text(FAKE_DOCKER.replace(
+            "exit 0", '[[ " ${*} " == *" hash-password "* ]] && cat >/dev/null && printf %s "$FAKE_BCRYPT"; exit 0'))
+        self.env["FAKE_BCRYPT"] = "$2y$05$aBcDeFgHiJkLmNoPqRsTuKeXvWz1Yz2X3Y4Z5W6a7b8c9d0e1f"
+        r = self.run_lab("init")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        page = self.state / "page"
+        self.assertTrue(page.is_dir(), "init не создал каталог страницы для монтирования")
+        self.assertEqual(stat.S_IMODE(page.stat().st_mode), 0o700)
+        self.assertEqual(list(page.iterdir()), [], "init не рисует страницу заранее")
+
+    def test_render_page_writes_page_from_state_without_platform_secrets(self):
+        """Страница задания собирается командой runtime из синтетического state: реквизиты кандидата есть,
+        паролей загрузчика/Postgres/ключей Airflow и пароля самой страницы — нет; docker не вызывается."""
+        import json
+
+        self._make_state()
+        (self.state / "page").mkdir()
+        (self.state / "page-password").write_text("page-pw-synthetic\n")
+        (self.state / "page-password").chmod(0o600)
+        task = self.tmp / "README.md"
+        task.write_text("# Задание\n\nБизнес-запрос заказчика.\n", encoding="utf-8")
+        gitea = self.tmp / "gitea"
+        gitea.mkdir()
+        (gitea / "larch-01.json").write_text(json.dumps({
+            "assignment": "larch-01", "user": "cand-larch-01", "password": "gw-synthetic",
+            "phase": "ready", "template": {}}), encoding="utf-8")
+        (gitea / "larch-01.json").chmod(0o600)
+        # без обязательных аргументов — явный отказ, не пишется ничего
+        r = self.run_lab("render-page", "--task", str(task))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("нужны --task", r.stderr)
+        r = self.run_lab("render-page", "--task", str(task), "--gitea-state", str(gitea / "larch-01.json"),
+                         "--gitea-url", "https://gitea.example.test")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        page = (self.state / "page" / "index.html").read_text(encoding="utf-8")
+        for value in ("s3cret-candidate", "ap-s3cret", "cand-larch-01", "gw-synthetic", "larch_valley"):
+            self.assertIn(value, page, "реквизит кандидата не попал на страницу")
+        for secret in ("s3cret-loader", "pw-postgres-s3cret", "fk-s3cret", "JDJh$12$h8xYz",
+                       "page-pw-synthetic"):
+            self.assertNotIn(secret, page, "платформенный секрет на странице кандидата")
+            self.assertNotIn(secret, r.stdout + r.stderr, "секрет напечатан")
+        self.assertEqual(stat.S_IMODE((self.state / "page" / "index.html").stat().st_mode), 0o600)
+        self.assertEqual(self.argv_calls(), [], "рендерер страницы не должен вызывать docker")
 
     def test_init_dataset_is_readable_by_loader_uid_without_publishing_state(self):
         """Живой прогон run5 (05f6e22): `reset-raw --yes` падал на `PermissionError: /dataset/manifest.json` —
@@ -2052,3 +2240,422 @@ exit 0''')
         ups = [c for c in self.argv_calls() if c[0] == "compose" and "up" in c]
         self.assertEqual(len(ups), 2, "после отката bi не перезапущен")  # новый + после отката
         self.assertNotIn("задеплоено", r.stdout)
+
+
+class LocalAcceptanceTest(unittest.TestCase):
+    """Локальная приёмка (local_acceptance.py) без Playwright, сети и браузера.
+
+    Проверяются ровно те места ревью L1, где прошлый прогон врал: доверенная подготовка
+    browser-input (только кандидатские реквизиты), доверенный контроль страницы, безопасные
+    сообщения (без текста страницы) и вход Airflow на двойнике страницы (404/500/неожиданная
+    страница/неверный пароль). Сам браузерный прогон — L2 в ограниченном контейнере.
+    """
+
+    PLATFORM_VALUES = ("pg-secret-value", "fernet-secret-value", "webserver-secret-value",
+                       "loader-secret-value", "bcrypt-secret-value")
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("local_acceptance", HERE / "local_acceptance.py")
+        cls.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.module)
+
+    def _state(self, tmp, **overrides):
+        """state runtime как его создаёт lab.sh init: платформенные и кандидатские поля."""
+        state = Path(tmp) / "state"
+        state.mkdir()
+        values = {
+            "POSTGRES_PASSWORD": "pg-secret-value",
+            "AIRFLOW_FERNET_KEY": "fernet-secret-value",
+            "AIRFLOW_WEBSERVER_SECRET_KEY": "webserver-secret-value",
+            "CLICKHOUSE_LOADER_PASSWORD": "loader-secret-value",
+            "LAB_BASIC_AUTH_HASH": "$2a$bcrypt-secret-value",
+            "AIRFLOW_USERNAME": "candidate",
+            "AIRFLOW_PASSWORD": "airflow-secret-value",
+            "CLICKHOUSE_CANDIDATE_PASSWORD": "clickhouse-candidate-value",
+            "LAB_BASIC_AUTH_USER": "candidate",
+        }
+        values.update(overrides)
+        lines = ["%s='%s'" % (key, value) for key, value in values.items() if value is not None]
+        (state / "secret.env").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        page_password = state / "page-password"
+        page_password.write_text("page-secret-value\n", encoding="utf-8")
+        page_password.chmod(0o600)
+        return state
+
+    def test_dotenv_reads_single_quoted_literal_and_page_password_0600(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            (state / "secret.env").write_text(
+                "CLICKHOUSE_CANDIDATE_PASSWORD='pa$word'\nAIRFLOW_USERNAME=u\n", encoding="utf-8")
+            values = self.module.parse_dotenv(state / "secret.env")
+            self.assertEqual(values["CLICKHOUSE_CANDIDATE_PASSWORD"], "pa$word")
+            self.assertEqual(values["AIRFLOW_USERNAME"], "u")
+            page_password = state / "page-password"
+            page_password.write_text("page-secret\n", encoding="utf-8")
+            page_password.chmod(0o600)
+            self.assertEqual(self.module.read_page_password(state), "page-secret")
+            page_password.chmod(0o644)
+            with self.assertRaises(self.module.AcceptanceError):
+                self.module.read_page_password(state)
+
+    def test_platform_secrets_absent_but_candidate_password_is_not_platform(self):
+        secret_env = {"CLICKHOUSE_LOADER_PASSWORD": "loader-value", "POSTGRES_PASSWORD": "pg-value"}
+        self.module.assert_no_platform_secrets("<p>только реквизиты candidate</p>", secret_env)
+        self.assertNotIn("CLICKHOUSE_CANDIDATE_PASSWORD", self.module.PLATFORM_SECRET_KEYS)
+        with self.assertRaises(self.module.AcceptanceError) as caught:
+            self.module.assert_no_platform_secrets("<p>loader-value</p>", secret_env)
+        self.assertNotIn("loader-value", str(caught.exception), "значение секрета попало в ошибку")
+
+    # --- browser-input: только кандидатские реквизиты (ревью L1, п. 1) ---
+
+    def test_prepare_input_keeps_only_candidate_credentials(self):
+        """В browser-input нет платформенных значений: его можно монтировать недоверенному браузеру."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._state(tmp)
+            out = Path(tmp) / "browser-input"
+            names = self.module.prepare_input(state, out)
+            self.assertEqual(names, sorted([self.module.INPUT_ENV, self.module.INPUT_PASSWORD]))
+            values = self.module.parse_dotenv(out / self.module.INPUT_ENV)
+            self.assertEqual(set(values), set(self.module.CANDIDATE_KEYS))
+            files = "".join((out / name).read_text(encoding="utf-8") for name in names)
+            for platform_value in self.PLATFORM_VALUES:
+                self.assertNotIn(platform_value, files, "платформенный секрет попал в browser-input")
+            for name in names:
+                self.assertEqual(stat.S_IMODE((out / name).stat().st_mode), 0o600, name)
+            self.assertEqual(self.module.read_input(out)["page_password"], "page-secret-value")
+
+    def test_prepare_input_refuses_git_worktree_and_foreign_files(self):
+        """browser-input вне git; посторонние файлы в каталоге — отказ, а не молчаливое смешение."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._state(tmp)
+            worktree = Path(tmp) / "copy"
+            (worktree / ".git").mkdir(parents=True)  # основная копия: .git — каталог
+            (worktree / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.prepare_input(state, worktree / "browser-input")
+            self.assertIn("вне git", str(caught.exception))
+            self.assertFalse((worktree / "browser-input").exists(), "каталог создан до отказа")
+            # .git без HEAD — не репозиторий (пустой каталог не делает путь рабочей копией)
+            stray = Path(tmp) / "stray"
+            (stray / ".git").mkdir(parents=True)
+            self.assertEqual(len(self.module.prepare_input(state, stray / "browser-input")), 2)
+            out = Path(tmp) / "browser-input"
+            out.mkdir()
+            (out / "page.html").write_text("чужая страница", encoding="utf-8")
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.prepare_input(state, out)
+            self.assertIn("page.html", str(caught.exception))
+
+    def test_prepare_input_requires_every_candidate_field(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._state(tmp, AIRFLOW_PASSWORD=None)
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.prepare_input(state, Path(tmp) / "browser-input")
+            self.assertIn("AIRFLOW_PASSWORD", str(caught.exception))
+
+    def test_read_input_refuses_whole_state_or_foreign_files(self):
+        """Смонтирован целый state или лишние файлы — отказ, а не «прочитали что нашли»."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._state(tmp)
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.read_input(state)
+            self.assertIn("secret.env", str(caught.exception))
+            self.assertNotIn("pg-secret-value", str(caught.exception))
+            with self.assertRaises(self.module.AcceptanceError):
+                self.module.read_input(Path(tmp) / "нет-такого")
+
+    def test_read_input_refuses_platform_or_unknown_fields(self):
+        """Платформенное поле или лишний ключ в browser-input — отказ (и без значения в тексте)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / self.module.INPUT_PASSWORD).write_text("page-secret-value\n", encoding="utf-8")
+            env = out / self.module.INPUT_ENV
+            env.write_text("POSTGRES_PASSWORD='pg-secret-value'\n", encoding="utf-8")
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.read_input(out)
+            self.assertIn("POSTGRES_PASSWORD", str(caught.exception))
+            self.assertNotIn("pg-secret-value", str(caught.exception))
+            env.write_text("LAB_BASIC_AUTH_USER=candidate\nEXTRA_KEY=1\n", encoding="utf-8")
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.read_input(out)
+            self.assertIn("EXTRA_KEY", str(caught.exception))
+
+    # --- check-page: доверенный контроль страницы (ревью L1, п. 1) ---
+
+    def test_check_page_requires_text_and_no_platform_secrets(self):
+        """Проверку утечки делает хост: браузерный контейнер платформенных секретов не получает."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._state(tmp)
+            page = "<h1>Задание: маркетинговые источники и выручка</h1>"
+            with mock.patch.object(self.module, "fetch_page", return_value=(200, page)):
+                self.assertEqual(self.module.check_page(state, "http://127.0.0.1:18080"), 200)
+            with mock.patch.object(self.module, "fetch_page", return_value=(404, "")):
+                with self.assertRaises(self.module.AcceptanceError) as caught:
+                    self.module.check_page(state, "http://127.0.0.1:18080")
+                self.assertIn("404", str(caught.exception))
+            with mock.patch.object(self.module, "fetch_page", return_value=(200, "<h1>чужая страница</h1>")):
+                with self.assertRaises(self.module.AcceptanceError) as caught:
+                    self.module.check_page(state, "http://127.0.0.1:18080")
+                self.assertIn("текста задания", str(caught.exception))
+            leaked = page + "<p>loader-secret-value</p>"
+            with mock.patch.object(self.module, "fetch_page", return_value=(200, leaked)):
+                with self.assertRaises(self.module.AcceptanceError) as caught:
+                    self.module.check_page(state, "http://127.0.0.1:18080")
+                self.assertIn("CLICKHOUSE_LOADER_PASSWORD", str(caught.exception))
+                self.assertNotIn("loader-secret-value", str(caught.exception))
+
+    def test_fetch_page_puts_credentials_in_header_not_url(self):
+        """Пароль страницы — только в заголовке запроса: не в argv хоста и не в URL."""
+        seen = {}
+
+        class Response:
+            status = 200
+
+            def read(self):
+                return "маркетинговые источники".encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(request, timeout=None):
+            seen["url"] = request.full_url
+            seen["auth"] = request.get_header("Authorization")
+            return Response()
+
+        with mock.patch.object(self.module.urllib.request, "urlopen", fake_urlopen):
+            status, html = self.module.fetch_page("http://127.0.0.1:18080", "candidate", "page-pw")
+        self.assertEqual(status, 200)
+        self.assertIn("маркетинговые источники", html)
+        self.assertEqual(seen["url"], "http://127.0.0.1:18080/")
+        self.assertNotIn("page-pw", seen["url"])
+        expected = base64.b64encode(b"candidate:page-pw").decode("ascii")
+        self.assertEqual(seen["auth"], "Basic " + expected)
+
+    def test_fetch_page_maps_http_error_without_body(self):
+        with mock.patch.object(self.module.urllib.request, "urlopen",
+                               side_effect=self.module.urllib.error.HTTPError(
+                                   "http://127.0.0.1:18080/", 401, "Unauthorized", {}, None)):
+            self.assertEqual(self.module.fetch_page("http://127.0.0.1:18080", "candidate", "pw"), (401, ""))
+        with mock.patch.object(self.module.urllib.request, "urlopen",
+                               side_effect=self.module.urllib.error.URLError("connection refused")):
+            with self.assertRaises(self.module.AcceptanceError) as caught:
+                self.module.fetch_page("http://127.0.0.1:18080", "candidate", "pw")
+            self.assertNotIn("pw", str(caught.exception))
+
+    # --- безопасные сообщения и сводка (ревью L1, п. 3) ---
+
+    def test_safe_url_drops_query_userinfo_and_fragment(self):
+        self.assertEqual(self.module.safe_url("https://user:pw@caddy:8080/bi/?token=secret#frag"),
+                         "https://caddy:8080/bi/")
+        self.assertEqual(self.module.safe_url("not a url"), "<URL не разобран>")
+
+    def test_safe_url_keeps_only_fixed_route_class(self):
+        """Путь запроса контролируется страницей: печатается только известный префикс маршрута."""
+        self.assertEqual(self.module.safe_url("http://caddy:8080/clickhouse/play/?x=page-secret"),
+                         "http://caddy:8080/clickhouse/")
+        # секрет в динамической части пути не выводится, даже если префикс известен
+        self.assertEqual(self.module.safe_url("http://caddy:8080/airflow/dags/page-secret/"),
+                         "http://caddy:8080/airflow/")
+        self.assertEqual(self.module.safe_url("http://caddy:8080/assets/page-secret.js"),
+                         "http://caddy:8080 <иной маршрут>")
+        self.assertEqual(self.module.safe_url("http://caddy:8080"), "http://caddy:8080/")
+
+    def test_summary_has_no_page_text_or_query(self):
+        """Текст консоли/DOM контролируется страницей: в сводку попадают только счётчики и URL."""
+        handlers = {}
+
+        class FakePage:
+            def on(self, event, handler):
+                handlers[event] = handler
+
+        events = self.module.BrowserEvents().attach(FakePage())
+        handlers["console"](types.SimpleNamespace(type="error", text="page-secret-value"))
+        handlers["console"](types.SimpleNamespace(type="warning", text="page-secret-value"))
+        handlers["pageerror"](Exception("page-secret-value"))
+        handlers["requestfailed"](types.SimpleNamespace(
+            method="GET", url="https://caddy:8080/bi/data?token=page-secret-value"))
+        handlers["response"](types.SimpleNamespace(
+            status=404, url="http://user:pw@caddy:8080/bi/?q=page-secret-value"))
+        summary = "\n".join(events.summary())
+        self.assertIn("console errors: 1", summary)
+        self.assertIn("page errors: 1", summary)
+        self.assertIn("failed requests: 1", summary)
+        self.assertIn("HTTP >= 400: 1", summary)
+        self.assertIn("https://caddy:8080/bi/", summary)
+        for leaked in ("page-secret-value", "token=", "user:pw", "Exception", "bi/data"):
+            self.assertNotIn(leaked, summary, "в сводку попал контролируемый страницей текст")
+
+    # --- вход Airflow: форма → submit → authenticated UI (ревью L1, п. 2) ---
+
+    class FakeAirflowPage:
+        """Двойник страницы Airflow: без Playwright, но с реальным порядком шагов входа."""
+
+        def __init__(self, module, goto_status=200, login_form=True, login_succeeds=True,
+                     authenticated=None):
+            self.module = module
+            self.goto_status = goto_status
+            self.login_form = login_form
+            self.login_succeeds = login_succeeds
+            self.authenticated = login_form if authenticated is None else authenticated
+            self.filled = []
+            self.clicks = 0
+            self.waits = 0
+            self.url = "about:blank"
+
+        def goto(self, url, wait_until=None):
+            self.url = url + "login/?next=/airflow/" if self.login_form else url + "home"
+            return types.SimpleNamespace(status=self.goto_status)
+
+        def wait_for_selector(self, selector, timeout=None):
+            if not (self.login_form and selector in self.module.LOGIN_FORM_SELECTORS):
+                raise RuntimeError("selector not found: %s" % selector)
+
+        def fill(self, selector, value):
+            self.filled.append(selector)
+
+        def locator(self, selector):
+            return self.FakeLocator(self, selector)
+
+        def wait_for_timeout(self, milliseconds):
+            self.waits += 1
+
+        class FakeLocator:
+            def __init__(self, page, selector):
+                self.page = page
+                self.selector = selector
+                self.first = self
+
+            def count(self):
+                if self.selector in ("form input[type=submit], form button[type=submit]",):
+                    return 1 if self.page.login_form else 0
+                if self.selector == self.page.module.LOGIN_FORM_SELECTORS[1]:
+                    return 1 if self.page.login_form else 0
+                if self.selector == self.page.module.AUTHENTICATED_MARKER:
+                    return 1 if self.page.authenticated else 0
+                return 0
+
+            def click(self):
+                self.page.clicks += 1
+                if not self.page.login_succeeds:
+                    return
+                self.page.login_form = False
+                self.page.url = "http://caddy:8080/airflow/home"
+
+            def inner_text(self):
+                return "page-secret-value"
+
+    def _airflow(self, page):
+        self.module._airflow_login(page, "http://caddy:8080", "candidate", "airflow-secret-value")
+
+    def _page(self, **kwargs):
+        return self.FakeAirflowPage(self.module, **kwargs)
+
+    def test_airflow_login_rejects_404_and_500_without_form(self):
+        """Исходная 404/500 — отказ: раньше любой URL без /login засчитывался как выполненный вход."""
+        for status in (404, 500):
+            with self.subTest(status=status):
+                page = self._page(goto_status=status)
+                with self.assertRaises(self.module.AcceptanceError) as caught:
+                    self._airflow(page)
+                self.assertIn(str(status), str(caught.exception))
+                self.assertEqual(page.filled, [], "поля заполнялись на странице ошибки")
+                self.assertEqual(page.clicks, 0)
+
+    def test_airflow_login_rejects_unexpected_page(self):
+        page = self._page(login_form=False)
+        with self.assertRaises(self.module.AcceptanceError) as caught:
+            self._airflow(page)
+        self.assertIn("нет формы входа", str(caught.exception))
+        self.assertEqual(page.clicks, 0, "submit выполнен без формы входа")
+
+    def test_airflow_login_rejects_wrong_password_after_real_submit(self):
+        """Неверный пароль: форма осталась → отказ, но submit действительно выполнялся."""
+        page = self._page(login_succeeds=False)
+        with self.assertRaises(self.module.AcceptanceError) as caught:
+            self._airflow(page)
+        self.assertIn("форма входа осталась", str(caught.exception))
+        self.assertEqual(page.clicks, 1)
+        self.assertEqual(page.filled, list(self.module.LOGIN_FORM_SELECTORS))
+
+    def test_airflow_login_requires_authenticated_ui(self):
+        """Уход с /login без признаков входа — не PASS: нужна навигация с выходом."""
+        page = self._page(login_succeeds=True, authenticated=False)
+        with self.assertRaises(self.module.AcceptanceError) as caught:
+            self._airflow(page)
+        self.assertNotIn("page-secret-value", str(caught.exception))
+        self.assertIn("authenticated UI", str(caught.exception))
+
+    def test_airflow_login_passes_after_submit_and_authenticated_ui(self):
+        page = self._page(login_succeeds=True)
+        self._airflow(page)
+        self.assertEqual(page.clicks, 1)
+        self.assertEqual(page.filled, list(self.module.LOGIN_FORM_SELECTORS))
+
+    # --- браузерный прогон: закрытие ресурсов на ошибке (ревью L1, п. 3) ---
+
+    def test_run_browser_closes_context_and_browser_on_error(self):
+        closed = []
+
+        class FakePage:
+            url = "about:blank"
+
+            def on(self, event, handler):
+                pass
+
+            def goto(self, url, wait_until=None):
+                self.url = url
+                return types.SimpleNamespace(status=200)
+
+            def content(self):
+                return "<h1>нет маркера задания</h1>"
+
+        class FakeContext:
+            def new_page(self):
+                return FakePage()
+
+            def close(self):
+                closed.append("context")
+
+        class FakeBrowser:
+            def new_context(self, **kwargs):
+                self.credentials = kwargs.get("http_credentials")
+                return FakeContext()
+
+            def close(self):
+                closed.append("browser")
+
+        browser = FakeBrowser()
+
+        class FakeChromium:
+            def launch(self, **kwargs):
+                return browser
+
+        class FakePlaywright:
+            chromium = FakeChromium()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        sync_api = types.ModuleType("playwright.sync_api")
+        sync_api.sync_playwright = lambda: FakePlaywright()
+        package = types.ModuleType("playwright")
+        package.sync_api = sync_api
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._state(tmp)
+            out = Path(tmp) / "browser-input"
+            self.module.prepare_input(state, out)
+            output = io.StringIO()
+            with mock.patch.dict(sys.modules, {"playwright": package, "playwright.sync_api": sync_api}), \
+                    contextlib.redirect_stdout(output):
+                with self.assertRaises(self.module.AcceptanceError):
+                    self.module.run_browser(out, "http://caddy:8080", None, None)
+        self.assertEqual(closed, ["context", "browser"], "ресурсы не закрыты при падении")
+        self.assertEqual(browser.credentials, {"username": "candidate", "password": "page-secret-value"})
