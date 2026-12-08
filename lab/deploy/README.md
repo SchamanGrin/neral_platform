@@ -10,9 +10,9 @@ allowlist `bi/`, `airflow/dags/`, `dbt/` (там его исполняют ко�
 
 ## Состояние проверки (2026-12-08)
 
-Код и живой прогон L проверялись на `0ea6393` в ветке `feature/lab-autodeploy-live`; в `main`
-(`08eff0d`) этих коммитов нет — принятие feature-ветки не переносится на `main`. Read-only
-deploy-идентичность появилась только в `c5bfe9c`/`0ea6393`, её нет в `main`.
+Код и живой прогон L проверялись на `0ea6393`, R — на коде `06c9ad6` (ветка `feature/lab-autodeploy-live`,
+HEAD `bba0624`); в `main` (`08eff0d`) этих коммитов нет — принятие feature-ветки не переносится на
+`main`. Read-only deploy-идентичность появилась только в `c5bfe9c`/`0ea6393`, её нет в `main`.
 
 Подтверждено первичными данными (`V`/журнал): Gitea statuses (pending→success, failure→fix→success),
 не-admin `deploy-bot` с read ровно на repo, revoke и cleanup `larch-01` (юниты inactive,
@@ -20,11 +20,19 @@ deploy-идентичность появилась только в `c5bfe9c`/`0e
 Триггер таймера доказывает только этот журнал; poll-once тем же кодом (E1) доказательством
 таймера не является.
 
-По отчёту исполнителя L (`0ea6393`) — **самоотчёт, первичный лог не сохранён, независимо не
-принято**: `prepare-deploy`, реальный `git push` 403, SSH-доставка, runtime/ClickHouse, внешний
-HTTPS-вход (TLS/`curl`, 401/200). Не принято/не подтверждено: внешний browser-прогон (L2 —
-internal, внешнего первичного лога нет; E1 не выполнил прогон); cleanup `larch-03` после E1
-(destroy запущен, exit/API-сверки нет, возможен платный остаток); controller SSH недоступен.
+R (2026-12-08, `06c9ad6`) — внешний путь одного задания **принят по первичным логам**:
+candidate push `27a0c91…` 13:18:42Z → таймер сам обнаружил SHA 13:19:24Z (≈42 с) → Gitea
+`pending`→`success`, страница показывает тот же `deployed_sha`, повторный цикл — `skipped`;
+внешний HTTPS browser-прогон — 4 PASS, 0 console/page/network/HTTP-ошибок, `RESULT PASS`, rc=0;
+cleanup подтверждён API тем же SA/folder (instances/disks/addresses 0/0/0), revoke до удаления
+state, отказ Git rc=128. Оценка стоимости ≈2–3 ₽ по публичному тарифу (биллинг не читался).
+
+По отчёту исполнителя L (`0ea6393`) — **самоотчёт, первичный лог не сохранён, для L независимо не
+принято**: `prepare-deploy`, реальный `git push`, SSH-доставка, runtime/ClickHouse, внешний
+HTTPS-вход (TLS/`curl`, 401/200). Значительная часть этого пути повторена вживую и принята в R
+(`06c9ad6`). Не принято: полная изоляция/C6/ISO, второе задание, cookie-revoke, предметная оценка;
+внешний пилот не начат. E1 остаётся датированной историей: тогда внешний browser-лог не сохранился,
+а cleanup `larch-03` не был подтверждён; его SSH-блокер и возможный остаток сняты сверкой R.
 
 | Файл | Роль |
 | --- | --- |
@@ -219,11 +227,14 @@ sudo bash -c 'set -a; . /etc/neral-lab/gitea.env; set +a; exec sudo -u lab --pre
 - Не сделано здесь: живой refresh A3/облако, reaper прерываемых ВМ, предметная оценка решения.
 - Подтверждено первичными данными (`V`/журнал): таймер и Gitea statuses (pending→success,
   failure→fix→success), revoke и cleanup `larch-01`.
-- По отчёту исполнителя L (`0ea6393`) — **самоотчёт, первичный лог не сохранён, независимо не
+- По отчёту исполнителя L (`0ea6393`) — **самоотчёт, первичный лог не сохранён, для L независимо не
   принято**: настоящие Gitea, read-only deploy-токен, SSH-доставка, Docker/runtime, ClickHouse
   (23 таблицы, `fact_sale` 260317), прерываемая ВМ, внешний HTTPS-вход (Caddy/туннель/TLS через
-  `curl`). Внешний браузерный прогон **не принят**; L2 — internal; E1 внешний браузер не выполнил
-  и cleanup `larch-03` не подтвердил. Локально проверены `fetch_solution`/`deliver_solution`/
+  `curl`). R (`06c9ad6`) повторил этот путь вживую и принял внешний browser-прогон: 4 PASS,
+  0 ошибок, push `27a0c91…` → таймер → SHA за ≈42 с, cleanup API 0/0/0. L2 остаётся internal
+  и внешнюю приёмку не заменяет. E1 — историческая запись: тогда browser не выполнился и cleanup
+  не подтвердился. Не принято: полная изоляция/C6/ISO, второе задание, cookie-revoke, оценка.
+  Локально проверены `fetch_solution`/`deliver_solution`/
   `receive_solution`/`activate_solution`/`render_page` на tempFS с подменой только внешних границ
   (клиент Gitea, `ssh`, `lab.sh`) и рендер входа на синтетическом private state:
   `python3 -m unittest lab.scripts.test_deploy_assignment lab.scripts.test_lab_dispatch
