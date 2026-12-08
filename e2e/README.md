@@ -1,15 +1,26 @@
 # Neral e2e
 
-Сквозные приёмочные тесты платформы Neral: шлюз `neral-gw`, модуль отчётов `neral-reports`, хост
-`neral-demo` и связки между ними. По зелёной приёмке задача считается готовой.
+Сквозные приёмочные тесты платформы Neral: модуль отчётов `neral-reports`, хост `neral-demo`,
+Lab и связки между ними. Проверок шлюза `neral-gw` в монорепо нет: кода `gw/` тоже нет, старый
+тестовый каталог gateway сюда не переносился. По зелёной приёмке задача считается готовой только
+в границах реально существующих тестов.
 
-Статус: каркас (2026-10-07). Первая задача — `infra-deploy` шлюза (`tests/gateway/infra-deploy/`).
+Статус на 2026-12-08: рабочий набор проверок, не каркас. В монорепо есть `tests/reports/`
+(report-engine, reports-service, author-workspace, service-contract), `tests/platform/`
+(e2e-stand-a2, stand-speed, E03, lab-sandbox) и `tests/lab/b2-runtime/`; стенд временных ВМ —
+[`stand/a2`](stand/a2/README.md), клиент Sandbox и reaper — [`stand/yc`](stand/yc/README.md).
+Проверок шлюза в монорепо нет: кода `gw/` тоже нет, готовность шлюза e2e не подтверждает.
 
-Запуск (после появления тестов):
+Запуск локальных тестов:
 
 ```bash
+cd e2e
 python -m venv .venv && .venv/bin/pip install -e .
-GATEWAY_REPO=../gw GATEWAY_URL=https://localhost .venv/bin/pytest tests/gateway -m "local"
+.venv/bin/pytest tests/reports/report-engine -m local
 ```
+
+Облачные/стендовые прогоны — через `stand/a2/stand.sh` (см. README стенда), а не с машины разработчика.
+Для Lab: локальная Docker-приёмка L2 internal принята, внешняя браузерная приёмка #37 не принята
+(E1 BLOCKED), поэтому зелёный e2e-набор не означает готовность внешнего входа.
 
 Правила для агентов — `AGENTS.md`.

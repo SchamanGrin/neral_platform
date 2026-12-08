@@ -2,7 +2,9 @@
 
 Code-first, AI-native BI playground for skills assessment, training and experimentation.
 
-Статус: MVP v0.3 (2026-12-01), план работ — эпик [neral_platform#1](https://github.com/SchamanGrin/neral_platform/issues/1) и его issues. BI Lab — функциональный модуль Neral Platform. Реализованы стенд и `lab-ctl` (трек A, A0–A2) и кейс данных B1; платформенный runtime и шаблон кандидата — задачи B2/B3.
+Статус на 2026-12-08: BI Lab — функциональный модуль Neral Platform. Трек A (A0–A2) закрыт, кейс данных B1 реализован, платформенный runtime B2 прошёл локальную Docker-приёмку L2. Задача [#37](https://github.com/SchamanGrin/neral_platform/issues/37) (рабочее задание larch_valley, push → автодеплой) — **BLOCKED и не закрыта**: живой Git/autodeploy путь L проверен частично, внешняя браузерная приёмка не принята.
+
+Проверенные версии разделены: L — `0ea6393`, E0 — `06c9ad6` в ветке `feature/lab-autodeploy-live`; в `main` сейчас `08eff0d` (merge PR #38), этих коммитов там нет. Принятие feature-ветки не переносится на `main`. L2 — внутренний origin задания (`http://caddy:8080`), а не внешний вход. E1 (`06c9ad6`) не выполнил внешний browser-прогон, cleanup `larch-03` не подтверждён, возможен платный остаток; controller SSH недоступен. Внешний пилот/ISO/C6 не приняты. Issues #37, #11 и #13 открыты. План работ — эпик [neral_platform#1](https://github.com/SchamanGrin/neral_platform/issues/1); фактические статусы — [roadmap.md](docs/roadmap.md).
 
 ## Назначение
 
@@ -33,11 +35,13 @@ GitHub — хостинг исходного кода самой платфор�
 
 Проверки `lab/gen/`: локальный unit-check — `cd lab/gen && python3 -m unittest test_retail_small test_larch_valley`
 (без docker и сети). Живой ClickHouse проверялся ранее отдельным прогоном на временной ВМ стенда
-(загрузчик, замена seed1→seed2 без остатков, типизация native-INSERT); новой облачной приёмки у
-задачи нет, при необходимости живая проверка — отдельным согласованным запуском на стенде
-`e2e/stand/a2` (общий рецепт lab — unittest `lab/gen` и `lab/runtime`). Платформенный runtime задания (compose,
+(загрузчик, замена seed1→seed2 без остатков, типизация native-INSERT), а в живом L (`0ea6393`)
+загрузка Larch дала 23 таблицы и `fact_sale` 260317 (по отчёту L); внешняя браузерная приёмка
+не принята. Повторная живая проверка — отдельным согласованным запуском на стенде `e2e/stand/a2`
+(общий рецепт lab — unittest `lab/gen` и `lab/runtime`). Платформенный runtime задания (compose,
 закреплённые версии, `lab.sh init/start/health/reset-raw/stop`) — [`lab/runtime/`](runtime/README.md), B2 (#9):
-код и локальные проверки без Docker готовы, живой прогон на A2 — отдельный блок.
+код и локальная Docker-приёмка L2 приняты (`d8576b4`, внутренний origin); живой прогон runtime на ВМ
+задания входил в L (`0ea6393`, feature-ветка), внешняя браузерная проверка не принята.
 
 ## Документация
 
