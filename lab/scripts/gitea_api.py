@@ -505,8 +505,8 @@ class GiteaClient:
             try:
                 parsed = urllib.parse.urlsplit(entry_url)
                 valid = (parsed.scheme == "https" and parsed.hostname and parsed.port != 0
-                         and not parsed.username and not parsed.password and not parsed.query
-                         and not parsed.fragment and parsed.path in ("", "/")
+                         and parsed.username is None and parsed.password is None
+                         and "?" not in entry_url and "#" not in entry_url and parsed.path in ("", "/")
                          and not any(c.isspace() or ord(c) < 33 for c in entry_url)
                          and "\\" not in entry_url)
             except ValueError:

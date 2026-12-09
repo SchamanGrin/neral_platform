@@ -5,6 +5,7 @@ import json
 from email.message import Message
 from pathlib import Path
 import ssl
+import socket
 import sys
 import tempfile
 import unittest
@@ -24,6 +25,10 @@ finally:
 
 class BootstrapTests(unittest.TestCase):
     def setUp(self):
+        for name in ("connect", "connect_ex"):
+            guard = mock.patch.object(socket.socket, name, side_effect=AssertionError("network forbidden"))
+            guard.start()
+            self.addCleanup(guard.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -94,12 +99,12 @@ class BootstrapTests(unittest.TestCase):
             b.read_env(path)
 
     def test_url_rejections(self):
-        for url in ("http://lab.test", "https://u:p@lab.test", "https://lab.test/#x", "https://lab.test/path", "https://lab.test?x", "https://lab.test:bad", "https://lab.test\\@other", "https://lab.test\n"):
+        for url in ("http://lab.test", "https://u:p@lab.test", "https://lab.test/#x", "https://lab.test/path", "https://lab.test?x", "https://lab.test:bad", "https://lab.test\\@other", "https://lab.test\n", "https://@lab.test", "https://lab.test#", "https://lab.test?"):
             with self.subTest(url=url), self.assertRaises(b.Refused):
                 b.origin(url)
 
     def test_response_rejections(self):
-        invalid = [self.response(b"x" * (b.LIMIT + 1)), self.response(b"not-json"),
+        invalid = [self.response(b"x" * (b.LIMIT + 1)), self.response(b"not-json"), self.response(b"[" * 2000 + b"]" * 2000),
                    self.response(content_type="text/html"), self.response(status=302),
                    self.response(json.dumps(dict(self.values, ADMIN_PASSWORD="no")).encode()),
                    self.response(json.dumps(dict(self.values, AIRFLOW_PASSWORD="x\nADMIN=yes")).encode())]
@@ -116,6 +121,7 @@ class BootstrapTests(unittest.TestCase):
                 with self.assertRaises(b.Refused) as caught:
                     b.fetch("https://lab.test", "secret-password")
                 self.assertNotIn("secret", str(caught.exception))
+                self.assertIn(caught.exception.category, {"auth-or-expired", "network-tls-or-format"})
         with self.assertRaises(b.Refused):
             b.NoRedirect().redirect_request(None, None, 302, "", {}, "https://evil.test")
 
@@ -133,6 +139,24 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(b.main([]), 2)
             self.assertFalse((self.root / ".env").exists())
             self.assertNotIn("secret-password", out.getvalue() + err.getvalue())
+
+    def test_legacy_empty_context_requires_explicit_url(self):
+        (self.root / "assignment-context.json").write_text(
+            '{"entry_url":"","credentials_url":""}')
+        with mock.patch.object(b, "ROOT", self.root), mock.patch.object(b.getpass, "getpass", return_value="page-synthetic") as prompt, mock.patch.object(b, "fetch", return_value=dict(self.values)) as fetch, mock.patch("sys.stdout", new_callable=io.StringIO), mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(b.main([]), 2)
+            prompt.assert_not_called()
+            fetch.assert_not_called()
+            self.assertEqual(b.main(["--entry-url", "https://lab.test"]), 0)
+            fetch.assert_called_once_with("https://lab.test", "page-synthetic", None)
+
+    def test_existing_env_refused_before_prompt_or_network(self):
+        b.write_env(self.root / ".env", self.local)
+        with mock.patch.object(b, "ROOT", self.root), mock.patch.object(b.getpass, "getpass") as prompt, mock.patch.object(b, "fetch") as fetch, mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(b.main([]), 2)
+            self.assertIn("existing-env", err.getvalue())
+            prompt.assert_not_called()
+            fetch.assert_not_called()
 
     def test_no_clobber_publication_race(self):
         path = self.root / ".env"

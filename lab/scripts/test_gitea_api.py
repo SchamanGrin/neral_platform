@@ -745,6 +745,14 @@ class CreateAssignmentTest(StateDirCase):
                 client.create_assignment("hw-01", template, state_dir=self.state_dir, entry_url=url)
         self.assertEqual(writes(fake, first), [])
 
+    def test_cli_create_passes_explicit_entry_url(self):
+        template = make_template_dir(self)
+        with mock.patch.object(gitea_api.GiteaClient, "create_assignment", return_value={}) as create:
+            code, out, err = run_cli(["create-assignment", "hw-01", "--template-dir", template,
+                                      "--entry-url", "https://lab.test"], FakeGitea())
+        self.assertEqual(code, 0, err)
+        create.assert_called_once_with("hw-01", template, entry_url="https://lab.test")
+
     def test_entry_url_cannot_modify_legacy_ready_repository(self):
         fake = FakeGitea()
         client = make_client(fake)
@@ -760,7 +768,8 @@ class CreateAssignmentTest(StateDirCase):
         fake = FakeGitea()
         client = make_client(fake)
         for url in ("http://lab.test", "https://u:p@lab.test", "https://lab.test/#f",
-                    "https://lab.test/path", "https://lab.test?x", "https://lab.test:bad"):
+                    "https://lab.test/path", "https://lab.test?x", "https://lab.test:bad",
+                    "https://@lab.test", "https://lab.test#", "https://lab.test?"):
             with self.assertRaises(gitea_api.GiteaError):
                 client.create_assignment("hw-01", make_template_dir(self),
                                          state_dir=self.state_dir, entry_url=url)

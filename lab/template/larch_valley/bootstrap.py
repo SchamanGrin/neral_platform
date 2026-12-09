@@ -6,7 +6,6 @@ import getpass
 import http.client
 import ipaddress
 import re
-import warnings
 import json
 import os
 from pathlib import Path
@@ -18,6 +17,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 
 ROOT = Path(__file__).resolve().parent
 REMOTE_FIELDS = frozenset(("CLICKHOUSE_CANDIDATE_PASSWORD", "AIRFLOW_USERNAME", "AIRFLOW_PASSWORD",
@@ -27,14 +27,19 @@ LIMIT = 16384
 
 
 class Refused(Exception):
-    pass
+    """Only a fixed failure category crosses the CLI boundary, never response/exception text."""
+
+    def __init__(self, message, category="validation"):
+        super().__init__(message)
+        self.category = category
+
 
 
 def origin(value):
     try:
         p = urllib.parse.urlsplit(value)
-        if (p.scheme != "https" or not p.hostname or p.port == 0 or p.username or p.password
-                or p.path not in ("", "/") or p.query or p.fragment
+        if (p.scheme != "https" or not p.hostname or p.port == 0 or p.username is not None or p.password is not None
+                or p.path not in ("", "/") or "?" in value or "#" in value
                 or any(c.isspace() or ord(c) < 33 for c in value) or "\\" in value):
             raise ValueError()
     except (ValueError, TypeError):
@@ -61,7 +66,7 @@ def validate(values, fields):
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise Refused("Credential redirect refused")
+        raise Refused("Credential redirect refused", "redirect")
 
 
 def unique_object(pairs):
@@ -84,15 +89,16 @@ def fetch(entry, password, ca=None):
             urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=ca)))
         with opener.open(request, timeout=30) as response:
             if response.status != 200 or response.headers.get_content_type() != "application/json":
-                raise Refused("Unexpected credential response")
+                raise Refused("Unexpected credential response", "response")
             raw = response.read(LIMIT + 1)
             if len(raw) > LIMIT:
-                raise Refused("Credential response too large")
+                raise Refused("Credential response too large", "response")
         return validate(json.loads(raw, object_pairs_hook=unique_object), REMOTE_FIELDS)
     except urllib.error.HTTPError as error:
-        raise Refused("Credential HTTP failure (%d); check access/expiry" % error.code) from None
-    except (OSError, ValueError, UnicodeError, http.client.HTTPException):
-        raise Refused("Credential network/TLS or format failure") from None
+        raise Refused("Credential HTTP failure", "auth-or-expired" if error.code in (401, 403)
+                      else "http") from None
+    except (OSError, ValueError, UnicodeError, RecursionError, http.client.HTTPException):
+        raise Refused("Credential network/TLS or format failure", "network-tls-or-format") from None
 
 
 def read_env(path):
@@ -123,7 +129,7 @@ def write_env(path, values, replace=False):
     if exists:
         read_env(path)
         if not replace:
-            raise Refused("Env already exists; use --replace explicitly to replace all values")
+            raise Refused("Env already exists; use --replace explicitly to replace all values", "existing-env")
     serialized = "".join(key + "=" + json.dumps(value, ensure_ascii=True) + "\n"
                          for key, value in sorted(values.items()))
     if len(serialized.encode("utf-8")) > LIMIT:
@@ -163,7 +169,7 @@ def main(argv=None):
         if os.path.lexists(path):
             read_env(path)
             if not args.replace:
-                raise Refused("Env already exists; use --replace explicitly")
+                raise Refused("Env already exists; use --replace explicitly", "existing-env")
         context = json.loads((ROOT / "assignment-context.json").read_text())
         if not isinstance(context, dict) or set(context) != {"entry_url", "credentials_url"}:
             raise Refused("Invalid assignment context")
@@ -178,7 +184,13 @@ def main(argv=None):
         write_env(path, values, args.replace)
         print("Created private .env (0600); credentials not printed")
         return 0
-    except (Refused, OSError, ValueError, EOFError, KeyboardInterrupt, getpass.GetPassWarning):
+    except Refused as error:
+        category = error.category if error.category in {
+            "validation", "redirect", "response", "auth-or-expired", "http",
+            "network-tls-or-format", "existing-env"} else "validation"
+        print("Bootstrap failed [%s]; no secrets printed" % category, file=sys.stderr)
+        return 2
+    except (OSError, ValueError, EOFError, KeyboardInterrupt, getpass.GetPassWarning):
         print("Bootstrap failed: check URL, auth/expiry, CA, response and private env file; no secrets printed",
               file=sys.stderr)
         return 2
