@@ -383,6 +383,36 @@ class SnapshotTests(unittest.TestCase):
         with self.assertRaises(OSError):
             collector.task_source("own-project", run)
 
+    def test_task_rotation_depth_and_entry_bounds_fail_closed(self):
+        root = self.state / "volume"
+        path = root / "dag_id=own/attempt=1.log"
+        path.parent.mkdir(parents=True)
+        path.write_text("original")
+        run, _, _, _ = self.source_runner("airflow-scheduler", root)
+        real = collector.os.fstat
+        calls = 0
+        def changed(fd):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                path.write_text("rotated larger data")
+            return real(fd)
+        with mock.patch.object(collector.os, "fstat", side_effect=changed), self.assertRaises(collector.Refused):
+            collector.task_source("own-project", run)
+        path.unlink()
+        deep = path.parent
+        for number in range(17):
+            deep = deep / str(number)
+        deep.mkdir(parents=True)
+        with self.assertRaises(collector.Refused):
+            collector.task_source("own-project", run)
+        import shutil
+        shutil.rmtree(root / "dag_id=own")
+        for number in range(4097):
+            (root / ("dag_id=%d" % number)).mkdir()
+        with self.assertRaises(collector.Refused):
+            collector.task_source("own-project", run)
+
     def test_query_errors_empty_malformed_ownership_and_env_only_password(self):
         row = {"timestamp": "2026-12-09T10:00:00.123456Z", "query_id": "own-query",
                "exception_code": 62, "exception": "Syntax error\n  SQL traceback synthetic-db"}
