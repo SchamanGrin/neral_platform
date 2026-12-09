@@ -341,13 +341,13 @@ class SnapshotTests(unittest.TestCase):
             with self.assertRaises(bootstrap.Refused):
                 client.read_page("https://example.invalid", "secret", "own", "bi", first["generation"] + ":0")
 
-    def test_no_secret_stdout_and_partial_exit_code(self):
+    def test_no_secret_stdout_and_source_failure_exit_code(self):
         import contextlib
         import io
         output, errors = io.StringIO(), io.StringIO()
         with mock.patch.object(collector, "collect", return_value=self.publish()), contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
             code = collector.main(["--state", str(self.state), "--assignment", "own", "--project", "own-project"])
-        self.assertEqual(code, 2)
+        self.assertEqual(code, 3)
         with mock.patch.object(collector, "collect", side_effect=OSError("synthetic-secret")), contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
             code = collector.main(["--state", str(self.state), "--assignment", "own", "--project", "own-project"])
         self.assertEqual(code, 1)

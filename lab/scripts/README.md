@@ -676,21 +676,34 @@ lab/runtime/lab.sh render-page \
 
 ### B2a: task/query diagnostic snapshots (not full B2)
 
-`collect_diagnostics.py` is delivered by `install_runtime.py`, but is NOT automatically
-started and no timer is installed in this checkpoint. The platform operator must first
-create `<runtime-state>/diagnostics-binding.json` as an owned regular `0600` file in the
-owned `0700` state directory, with exactly `{"assignment":"<assignment-id>","project":"<compose-project>"}`.
-Use the actual assignment and Compose project, not values supplied by the candidate.
-Then, on the assignment VM only, explicitly run the installed trusted collector:
+`collect_diagnostics.py` and `setup_diagnostics.py` are delivered by `install_runtime.py`.
+The explicit operator procedure is in `lab/deploy/README.md`, section B2c. On an authorized
+assignment VM, after runtime init and candidate page rendering, install the binding/units,
+then separately start the timer. Nothing is started by installation or candidate Git.
+The fixed runtime state is `/opt/neral/lab/runtime/state`, page is its `page/` directory.
+Custom `LAB_STATE`/`LAB_PAGE_DIR` layouts are not supported by this installer.
 
 ```sh
-python3 /opt/neral/lab/scripts/collect_diagnostics.py --state /opt/neral/lab/runtime/state --assignment <assignment-id> --project <compose-project>
+python3 /opt/neral/lab/scripts/setup_diagnostics.py install --assignment <assignment-id>
+python3 /opt/neral/lab/scripts/setup_diagnostics.py start
+python3 /opt/neral/lab/scripts/setup_diagnostics.py status
+python3 /opt/neral/lab/scripts/setup_diagnostics.py stop
 ```
 
-This is a platform command, NOT a command for the candidate and NOT permission to run it
-on the owner's development machine. Updating old VMs requires an explicitly authorized
-platform installation and Caddy configuration reload; neither happens through candidate Git.
-New candidate repositories include `logs.py`; existing repositories/digests are not migrated.
+These are root operator commands on the assignment VM, NOT candidate commands or permission
+to execute on the owner's development machine. `install` checks the trusted installed Compose
+name against lab.sh's `neral-lab` default, and refuses ambiguous path/project keys in base.env.
+For runtime actually started with a different explicit `LAB_COMPOSE_PROJECT`, pass the SAME
+`--project <actual-project>` to install. The assignment id is never used as project by inference;
+base.env `COMPOSE_PROJECT_NAME` cannot override lab.sh's explicit `docker compose -p`.
+Only trusted operator configuration is accepted; no candidate config, Docker execution or
+resource adoption occurs during setup. Actual container labels/mounts are checked on collection.
+Binding is private0600, atomic and immutable on repeat except identical configuration. A
+binding change is refused; operators must not repurpose this VM for another assignment.
+
+Updating old VMs requires an explicitly authorized platform installation and Caddy configuration
+reload; neither happens through candidate Git. New candidate repositories include `logs.py`;
+existing repositories/digests are not migrated.
 
 The collector verifies the private binding, runtime secret files and candidate credential
 artifact, then finds exactly one container for each fixed Compose project/service pair
@@ -727,8 +740,8 @@ Supported additional sources:
   no client/Docker/SQL was executed locally. Actual system.query_log permission/config/schema
   and TLS integration still require authorized VM acceptance; query failure is `failed`, not empty.
 
-**B2b adds** per-SHA build/activation pipe capture below. Controller-only delivery errors,
-automatic refresh/timer and full B2 remain unavailable. A BI container log can span several
+**B2b adds** per-SHA build/activation pipe capture below. B2c adds explicit binding/timer setup.
+Controller-only delivery errors and full B2 remain unavailable. A BI container log can span several
 deployed SHAs and never inherits the activation artifact SHA.
 
 Pages now carry `text` plus `records` with timestamp/source/file/query_id, record number and
@@ -754,7 +767,7 @@ locks/temporary files. Publication is serialized and the manifest is replaced la
 redacted complete pages are public. Old pages are removed after a successful refresh, so
 continuation cursors expire explicitly (retry from the new manifest). A failed publication
 leaves the old manifest readable; clients report its age. Freshness threshold is 120 seconds,
-NOT a promise of refresh. Retention is only the latest snapshot; Docker json-file is already
+not an unconditional promise of refresh (see B2c timeout/failure semantics). Retention is only the latest snapshot; Docker json-file is already
 10m x 3 per container. History before the retained window may be lost, and container recreation
 loses prior container logs. No live stream or complete historical coverage is promised.
 
@@ -769,7 +782,7 @@ encoded values, or secrets unknown to this runtime. Raw subprocess output is spo
 private unnamed temporary files, never exposed by Caddy or printed in exceptions.
 
 Exit codes: collector `0` only for complete supported manifest coverage (currently never, because
-controller delivery is explicitly unavailable), `2` for a published partial snapshot,
+controller delivery is explicitly unavailable), `2` for expected controller-only partial coverage, `3` for published source failures,
 `1` for refusal/publication failure. Client `0` for one fresh page (not proof of full B2), `2`
 for a stale page, `1` for source/auth/TLS/format/cursor/invalid-period failure. Source failure
 still allows reading another supported source. Caddy route assertions are static tests, not
@@ -826,5 +839,5 @@ Collector validates private ownership/modes/no symlink/hardlink, assignment and 
 consistency, redacts the complete records (including chunk-boundary secrets) BEFORE atomic
 HTTP publication. It never serves raw artifacts. Unknown/encoded secrets remain outside the
 known-value policy. No real build/Docker/rollback/TLS/HTTP or installation has been tested by
-this block; synthetic tests alone are not integration evidence. B2c binding/refresh,
-large-source streaming, file-only scheduler/manager and live acceptance remain outstanding.
+this block; synthetic tests alone are not integration evidence. B2c binding/refresh is implemented
+locally only; large-source streaming, file-only scheduler/manager and live acceptance remain outstanding.

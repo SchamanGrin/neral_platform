@@ -6,6 +6,7 @@ sources remain explicit in the manifest; this collector is not a live stream.
 """
 import argparse
 import bisect
+import contextlib
 import datetime as dt
 import fcntl
 import io
@@ -53,6 +54,36 @@ def read_private(path, limit=LIMIT):
     if len(data) > limit:
         raise Refused("source oversized")
     return data
+
+
+@contextlib.contextmanager
+def collection_lock(state):
+    private_dir(state)
+    fd = os.open(state / '.diagnostics-collection.lock',
+                 os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+            raise Refused('unsafe collection lock')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused('collection already running') from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def summary(manifest):
+    statuses = {name: source['status'] for name, source in manifest['sources'].items()}
+    failed = sorted(name for name, status in statuses.items()
+                    if status != 'ok' and not
+                    (name in UNAVAILABLE and status == 'unavailable'))
+    return {'status': 'source_failures' if failed else
+            'partial' if any(s != 'ok' for s in statuses.values()) else 'complete',
+            'failed_sources': failed,
+            'unavailable_sources': sorted(n for n, s in statuses.items() if s == 'unavailable')}
 
 
 def secrets_from(state, page):
@@ -419,6 +450,7 @@ def publish(page, assignment, sources, secrets, now=None):
                           "unavailable" if source in UNAVAILABLE else "failed")
                 manifest["sources"][source] = {"status": status,
                     "reason": UNAVAILABLE.get(source, "source read failed/unsafe/rotated, missing capture, or bounded limit exceeded; not an empty log"), "pages": []}
+        manifest["summary"] = summary(manifest)
         write_atomic(directory, "manifest.json", json.dumps(manifest).encode())
         # Old cursors fail explicitly after refresh. Never delete unrecognized paths.
         for child in directory.iterdir():
@@ -428,6 +460,11 @@ def publish(page, assignment, sources, secrets, now=None):
 
 
 def collect(state, assignment, project, run=run_bounded):
+    with collection_lock(state):
+        return _collect_locked(state, assignment, project, run)
+
+
+def _collect_locked(state, assignment, project, run):
     if not IDENTIFIER.fullmatch(assignment) or not IDENTIFIER.fullmatch(project):
         raise Refused("invalid assignment or project")
     private_dir(state)
@@ -476,8 +513,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         result = collect(args.state, args.assignment, args.project)
-        print("diagnostic snapshot published; inspect manifest for source failures and gaps")
-        return 0 if all(s["status"] == "ok" for s in result["sources"].values()) else 2
+        outcome = summary(result)
+        print(json.dumps(outcome, sort_keys=True))
+        return {"complete": 0, "partial": 2, "source_failures": 3}[outcome["status"]]
     except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         print("diagnostic collection refused; no raw diagnostics printed", file=sys.stderr)
         return 1

@@ -239,3 +239,71 @@ sudo bash -c 'set -a; . /etc/neral-lab/gitea.env; set +a; exec sudo -u lab --pre
   (клиент Gitea, `ssh`, `lab.sh`) и рендер входа на синтетическом private state:
   `python3 -m unittest lab.scripts.test_deploy_assignment lab.scripts.test_lab_dispatch
   lab.scripts.test_install_entry`.
+
+## B2c: Диагностика На ВМ Задания (Локально Проверенный Код)
+
+Это отдельная **явная операторская процедура**, не расширение controller lifecycle #42.
+Новые порты, daemon, HTTP API, привилегии кандидата не добавляются. Здесь только synthetic
+проверки; реальные systemd/Docker/Caddy/TLS и установка на ВМ пока НЕ проверены.
+Ни одну из следующих команд не запускать на машине разработки владельца.
+
+Предпосылки на отдельно разрешённой ВМ: актуальный `install_runtime.py` уже доставил
+платформенные скрипты; `initialize_runtime.py` завершил init; страница и candidate-only credential
+artifact сформированы. Один assignment/Compose project на ВМ. State только
+`/opt/neral/lab/runtime/state`0700, page только `state/page`0700, raw activation capture остаётся
+в `state/activation-diagnostics` вне HTTP. Custom LAB_STATE/LAB_PAGE_DIR этот setup не поддерживает.
+Действия от root, шаги install/start раздельны:
+
+```sh
+python3 /opt/neral/lab/scripts/setup_diagnostics.py install --assignment <assignment-id>
+python3 /opt/neral/lab/scripts/setup_diagnostics.py start
+python3 /opt/neral/lab/scripts/setup_diagnostics.py status
+python3 /opt/neral/lab/scripts/setup_diagnostics.py stop
+```
+
+`install` атомарно создаёт `state/diagnostics-binding.json`0600 и устанавливает ровно
+`/etc/systemd/system/neral-lab-diagnostics.{service,timer}`0644. Проверяется trusted installed
+compose.yml `name: neral-lab`, соответствующий default lab.sh. lab.sh всегда передаёт `-p`,
+поэтому COMPOSE_PROJECT_NAME из base.env не является фактическим project. Неоднозначные
+project/path overrides в base.env отказывают. Если оператор ранее запускал runtime с явным
+`LAB_COMPOSE_PROJECT`, он обязан передать этот точный project через `install --project <name>`;
+унаследованное окружение не читается. Assignment id не используется как project по догадке.
+Настройки из кандидатского репозитория не принимаются. Повтор same binding идемпотентен;
+смена assignment/project отказывает, чужие ресурсы не усыновляются. Owner/mode/symlink/hardlink
+и компоненты путей проверяются; от hostile concurrent root это не защита.
+
+`start` проверяет binding, делает daemon-reload и enable --now только конкретного timer.
+Первый запуск по OnBootSec=15s (если boot уже прошёл, systemd запускает его сразу). Snapshot
+ещё нужно проверить через status. Timer `OnUnitInactiveSec=15s`, `AccuracySec=1s`: oneshot
+не перекрывается сам с собой, общий nonblocking flock покрывает весь collector и setup,
+включая ручной сбор. Сервис запускает фиксированный установленный скрипт без shell и env-файла,
+без секретов в argv/journal. `TimeoutStartSec=45`, `TimeoutStopSec=5`, KillMode=control-group,
+SIGKILL и Restart=no не дают копить процессы. Docker read по-прежнему ограничен30s/command;
+совокупность источников МОЖЕТ не уложиться в45s — это явная collection failure, а не silent success.
+В таком случае systemd убивает cgroup, старый atomic manifest остаётся и затем устаревает.
+Производительность реального runtime не измерялась; интервал гарантировать нельзя.
+
+При успешных сборах bound45s + pause15s + следующий bound45s (+accuracy) укладывается в
+freshness120s, считая от НАЧАЛА предыдущего сбора. При медленном I/O, timeout, остановке,
+ошибке публикации или scheduler delay это не гарантия: stale виден явно. Status JSON различает
+`timer` inactive/active, `service_result` (включая timeout/exit-code), `collection` failure,
+`snapshot` no_snapshot/fresh/stale, age и summary источников. Это состояние последнего snapshot,
+не подтверждение готовности всех сервисов. Нет history/manifest — не «ошибок не было».
+Malformed/unsafe snapshot даёт отказ, а не no_snapshot.
+
+Collector exit0 = все sources ok; exit2 = только ожидаемый `controller-delivery unavailable`;
+exit3 = хотя бы один иной failed/oversized/unavailable source (даже при опубликованном snapshot);
+exit1 = collection/binding/publication refusal, старый manifest не подменяется. Manifest.summary
+явно содержит partial/source_failures и списки failed/unavailable. SuccessExitStatus=2 принимает
+только известное ограничение, не exit3; partial НЕ означает полную готовность. Отсутствие
+activation history, query permission errors, oversized и unsafe files остаются source failures.
+
+`stop` disable --now только `neral-lab-diagnostics.timer`, затем stop только соответствующего
+service (вся cgroup). Иные units не трогает. Опубликованный snapshot не удаляется, становится
+stale. Collector новых доступов не открывает: после закрытия HTTPS-входа/туннеля снаружи он
+недоступен вместе с diagnostics endpoint. Сам stop НЕ отзывает существующий HTTPS-доступ.
+Интеграция установки/старта/остановки в trusted #42 lifecycle — отдельный следующий блок.
+
+B2 не закрыт: streaming больших sources, file-only scheduler/manager, controller-delivery,
+точный Docker event period и live-приёмка остаются за границей. Команды systemctl выше
+реально здесь не исполнялись, unit assertions не доказывают работу systemd/Caddy/Docker.
