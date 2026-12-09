@@ -15,6 +15,7 @@ Gitea v28.4.0 (см. lab/gitea/README.md). Репозиторий задания
 import argparse
 import base64
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -492,7 +493,7 @@ class GiteaClient:
             raise GiteaError("gitea did not confirm write-only collaborator access for %s" % username)
         return {"permission": "write"}
 
-    def create_assignment(self, assignment_id, template_dir, state_dir=None):
+    def create_assignment(self, assignment_id, template_dir, state_dir=None, entry_url=None):
         """Создаёт/использует org, кандидата и приватный repo, доставляет шаблон в main, даёт
         кандидату write только в этот repo. Намерение (пароль, исходный шаблон) записывается в
         state ДО мутаций; повтор завершённого create не доставляет шаблон заново; существующие
@@ -500,6 +501,30 @@ class GiteaClient:
         _validate_assignment(assignment_id)
         username = candidate_username(assignment_id)
         files = load_template_files(template_dir)
+        if entry_url is not None:
+            try:
+                parsed = urllib.parse.urlsplit(entry_url)
+                valid = (parsed.scheme == "https" and parsed.hostname and parsed.port != 0
+                         and not parsed.username and not parsed.password and not parsed.query
+                         and not parsed.fragment and parsed.path in ("", "/")
+                         and not any(c.isspace() or ord(c) < 33 for c in entry_url)
+                         and "\\" not in entry_url)
+            except ValueError:
+                valid = False
+            if valid:
+                try:
+                    ipaddress.ip_address(parsed.hostname)
+                except ValueError:
+                    valid = len(parsed.hostname) <= 253 and all(
+                        re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                        for label in parsed.hostname.split("."))
+            if not valid:
+                raise GiteaError("entry URL must be an HTTPS origin without credentials or path")
+            origin = entry_url.rstrip("/")
+            context = json.dumps({"entry_url": origin,
+                                  "credentials_url": origin + "/candidate-credentials.json"})
+            files = [(rel, data) for rel, data in files if rel != "assignment-context.json"]
+            files.append(("assignment-context.json", (context + "\n").encode()))
         digests = {rel: hashlib.sha256(content).hexdigest() for rel, content in files}
         state = self._load_state(assignment_id, state_dir)
         if state is None:
@@ -1173,6 +1198,7 @@ def build_parser():
     p_set.add_argument("text")
     p_create = sub.add_parser("create-assignment", help="org, кандидат, приватный repo из шаблона, write доступ")
     p_create.add_argument("assignment")
+    p_create.add_argument("--entry-url", help="explicit HTTPS origin of the assignment")
     p_create.add_argument("--template-dir", required=True, help="доверенный локальный каталог шаблона (без исполнения)")
     p_deploy = sub.add_parser("prepare-deploy",
                               help="read-only deploy-пользователь и PAT для git fetch repo задания")
@@ -1201,7 +1227,7 @@ def main(argv=None, environ=None, stdout=None, stderr=None):
         elif args.command == "set-status":
             _print_json(client.set_status(args.assignment, args.sha, args.state, args.text), stdout)
         elif args.command == "create-assignment":
-            _print_json(client.create_assignment(args.assignment, args.template_dir), stdout)
+            _print_json(client.create_assignment(args.assignment, args.template_dir, entry_url=args.entry_url), stdout)
         elif args.command == "prepare-deploy":
             _print_json(client.prepare_deploy_access(args.assignment), stdout)
         elif args.command == "revoke":

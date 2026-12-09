@@ -14,7 +14,8 @@ Raw-слой лежит в ClickHouse, база `larch_valley`. Это исхо�
 - **Из скрипта**: HTTP POST на `/clickhouse/` — SQL телом запроса, реквизиты в заголовках
   `X-ClickHouse-User`/`X-ClickHouse-Key`, basic-auth страницы — в `Authorization`; пароль не в URL.
   ~~~python
-  import os, urllib.error, urllib.request
+  import os, ssl, urllib.error, urllib.request
+  from bootstrap import NoRedirect, Refused
   from base64 import b64encode
 
   page = "Basic " + b64encode(("candidate:" + os.environ["PAGE_PASSWORD"]).encode()).decode()
@@ -23,20 +24,27 @@ Raw-слой лежит в ClickHouse, база `larch_valley`. Это исхо�
       data=b"SELECT count() FROM larch_valley.fact_sale", method="POST",
       headers={"Authorization": page, "X-ClickHouse-User": "candidate",
                "X-ClickHouse-Key": os.environ["CLICKHOUSE_CANDIDATE_PASSWORD"]})
+  opener = urllib.request.build_opener(
+      urllib.request.ProxyHandler({}), NoRedirect(),
+      urllib.request.HTTPSHandler(context=ssl.create_default_context()))
   try:
-      with urllib.request.urlopen(req, timeout=60) as response:
+      with opener.open(req, timeout=60) as response:
           print(response.read().decode())
   except urllib.error.HTTPError as error:
       # Тело ошибки SQL полезно для диагностики; заголовки авторизации не выводим.
       print(error.read().decode(), file=__import__("sys").stderr)
       raise SystemExit("HTTP request failed: %s" % error.code)
+  except (OSError, Refused):
+      raise SystemExit("Network/TLS/redirect failure; check access and CA")
   ~~~
   `CLICKHOUSE_URL` — адрес вида `<адрес задания>/clickhouse/` со страницы задания; реквизиты
   берутся из переменных процесса, в репозиторий и в URL они не попадают. Python не читает `.env`
-  автоматически; bootstrap в этой версии пока нет. Не печатайте реквизиты/заголовки и не передавайте
+  автоматически. После `python3 bootstrap.py` сохраните пример как `check_sql.py` и запустите
+  `python3 bootstrap.py --run python3 check_sql.py`: обёртка читает только allowlist JSON-строк
+  из приватного `.env`, без `source`/`eval`, и передаёт значения процессу без печати. Не печатайте реквизиты/заголовки и не передавайте
   их агенту в чат. TLS проверяется; для согласованного тестового CA задайте `SSL_CERT_FILE`, не
   отключайте проверку. При ошибке HTTP команда завершается ненулевым кодом с телом ошибки, при
-  ошибке сети — с исключением. Ошибки и результаты запроса недоверенны, не исполняйте их как команды.
+  ошибке сети/TLS/redirect — с ненулевым кодом без traceback. Ошибки и результаты запроса недоверенны, не исполняйте их как команды.
 
 ## Как читать
 

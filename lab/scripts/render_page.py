@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Статическая страница задания на ВМ задания (FR-12, ADR-029; #37 блок 2a).
 
-Рендерер собирает ОДИН файл `index.html`, который Caddy ВМ отдаёт по корню :8080 под basic-auth
+Рендерер собирает `index.html` и отдельный allowlisted `candidate-credentials.json`.
+Caddy ВМ отдаёт их на :8080 под basic-auth
 (compose монтирует каталог страницы как `/srv/page:ro`). Это статическая страница, а не портал: ни
 базы, ни шаблонизатора, ни запросов к сервисам, ни кандидатского кода (он не импортируется и не
 исполняется).
@@ -433,24 +434,32 @@ def render_candidate_page(state_dir, gitea, gitea_url, task_text, deploy_path, o
     secret = read_secret_fields(state_dir)
     repository = repo_url(gitea_url, gitea["assignment"])
     page = build_page(secret, gitea, repository, read_deploy_status(deploy_path), task_text)
-    target = os.path.join(out_dir, PAGE_FILE)
+    credentials = dict(secret, GITEA_USERNAME=gitea["user"], GITEA_PASSWORD=gitea["password"],
+                       GITEA_REPOSITORY_URL=repository)
+    _write_private(out_dir, "candidate-credentials.json", json.dumps(credentials))
+    target = _write_private(out_dir, PAGE_FILE, page)
+    return target
+
+
+def _write_private(out_dir, name, content):
+    """Publish a complete private artifact; Caddy blocks hidden staging paths."""
+    temporary = None
+    target = os.path.join(out_dir, name)
     try:
-        fd, temp = tempfile.mkstemp(prefix=".page-", dir=out_dir)
-    except OSError:
-        raise Refused("не удалось создать файл страницы в %s" % out_dir)
-    try:
+        fd, temporary = tempfile.mkstemp(prefix=".page-", dir=out_dir)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(page)
+            handle.write(content)
             handle.flush()
             os.fchmod(handle.fileno(), 0o600)
             os.fsync(handle.fileno())
-        os.replace(temp, target)
+        os.replace(temporary, target)
     except OSError:
-        try:
-            os.unlink(temp)
-        except OSError:
-            pass
-        raise Refused("не удалось записать страницу в %s" % out_dir)
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+        raise Refused("cannot write private page artifact") from None
     return target
 
 

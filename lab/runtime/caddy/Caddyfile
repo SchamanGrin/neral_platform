@@ -39,6 +39,18 @@
 
 :8080 {
 	import lab_auth
+	# Both the page and credentials contain secrets, including alternate normalized paths.
+	header Cache-Control "no-store"
+	handle /candidate-credentials.json {
+		header Cache-Control "no-store"
+		header Content-Type "application/json"
+		root * /srv/page
+		file_server
+	}
+	# Temporary atomic-write files must never be served, even to an authenticated client.
+	handle /.* {
+		respond 404
+	}
 	# страница задания — статический index.html из state (монтируется как /srv/page:ro). root +
 	# file_server, а не фиксированный ответ: содержимое готовит `lab.sh render-page`, Caddy только отдаёт
 	# файл под тем же basic-auth. Каталога/файла нет — 404 от file_server (страница ещё не собрана).

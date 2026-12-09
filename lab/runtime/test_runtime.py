@@ -518,7 +518,10 @@ class AssignmentPageTest(unittest.TestCase):
         self.assertIn("import lab_auth", root_block, "страница задания не под basic-auth")
         self.assertIn("root * /srv/page", root_block, "корень Caddy не смотрит в каталог страницы")
         self.assertIn("file_server", root_block, "корень Caddy не отдаёт файл страницы")
-        self.assertNotIn("respond 404", caddyfile, "корень :8080 всё ещё отвечает фиксированным 404")
+        self.assertIn("handle {\n\t\troot * /srv/page\n\t\tfile_server", root_block)
+        self.assertIn('header Cache-Control "no-store"', root_block)
+        self.assertIn('handle /candidate-credentials.json {', root_block)
+        self.assertIn('handle /.* {\n\t\trespond 404', root_block)
 
     def test_compose_mounts_page_directory_read_only(self):
         caddy = COMPOSE["services"]["caddy"]
@@ -1032,6 +1035,15 @@ class LabShTest(unittest.TestCase):
             self.assertNotIn(secret, page, "платформенный секрет на странице кандидата")
             self.assertNotIn(secret, r.stdout + r.stderr, "секрет напечатан")
         self.assertEqual(stat.S_IMODE((self.state / "page" / "index.html").stat().st_mode), 0o600)
+        credentials = self.state / "page" / "candidate-credentials.json"
+        artifact = json.loads(credentials.read_text())
+        self.assertEqual(set(artifact), {"CLICKHOUSE_CANDIDATE_PASSWORD", "AIRFLOW_USERNAME",
+                                       "AIRFLOW_PASSWORD", "GITEA_USERNAME", "GITEA_PASSWORD",
+                                       "GITEA_REPOSITORY_URL"})
+        self.assertEqual(artifact["GITEA_PASSWORD"], "gw-synthetic")
+        self.assertEqual(stat.S_IMODE(credentials.stat().st_mode), 0o600)
+        for secret in ("s3cret-loader", "pw-postgres-s3cret", "fk-s3cret", "page-pw-synthetic"):
+            self.assertNotIn(secret, credentials.read_text())
         self.assertEqual(self.argv_calls(), [], "рендерер страницы не должен вызывать docker")
 
     def test_init_dataset_is_readable_by_loader_uid_without_publishing_state(self):

@@ -93,6 +93,22 @@ class RenderPageTest(unittest.TestCase):
     def page(self):
         return (self.out / render_page.PAGE_FILE).read_text(encoding="utf-8")
 
+    def test_separate_credential_artifact_is_private_and_allowlisted(self):
+        self.assertEqual(self.render(), 0)
+        path = self.out / "candidate-credentials.json"
+        credentials = json.loads(path.read_text())
+        self.assertEqual(set(credentials), set(render_page.SECRET_FIELDS) |
+                         {"GITEA_USERNAME", "GITEA_PASSWORD", "GITEA_REPOSITORY_URL"})
+        self.assertEqual(credentials["GITEA_PASSWORD"], GITEA_PW)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        for value in (LOADER_PW, POSTGRES_PW, FERNET, SECRET_KEY, BCRYPT, PAGE_PASSWORD):
+            self.assertNotIn(value, path.read_text())
+        caddy = (Path(__file__).resolve().parents[1] / "runtime/caddy/Caddyfile").read_text()
+        self.assertIn(':8080 {\n\timport lab_auth', caddy)
+        self.assertIn('handle /candidate-credentials.json {', caddy)
+        self.assertIn('header Cache-Control "no-store"', caddy)
+        self.assertNotIn('candidate-credentials', caddy.split(':8081 {')[1])
+
     def test_page_has_candidate_credentials_links_and_database(self):
         self.assertEqual(self.render(), 0)
         page = self.page()
@@ -114,7 +130,8 @@ class RenderPageTest(unittest.TestCase):
         self.assertIn("<li>выручка</li>", page, "список задания не отрендерен")
         # файл страницы — 0600, атомарная замена (временных файлов не осталось)
         self.assertEqual(stat.S_IMODE((self.out / render_page.PAGE_FILE).stat().st_mode), 0o600)
-        self.assertEqual([p.name for p in self.out.iterdir()], [render_page.PAGE_FILE])
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()),
+                         ["candidate-credentials.json", render_page.PAGE_FILE])
 
     def test_platform_secrets_and_page_password_never_reach_page_or_stdout(self):
         """Отрицательная проверка по фактическим значениям: на странице только реквизиты кандидата."""
@@ -174,7 +191,7 @@ class RenderPageTest(unittest.TestCase):
         for path in ("README.md", "AGENTS.md", "docs/raw.md"):
             self.assertIn('href="%s/assignments/%s/src/branch/main/%s"' %
                           (GITEA_URL, ASSIGNMENT, path), page)
-        self.assertIn("автоматического bootstrap", page)
+        self.assertIn("python3 bootstrap.py", page)
         self.assertIn("нет доверенного deadline", page)
         self.assertNotIn("<form", page)
         self.assertNotIn("<button", page)

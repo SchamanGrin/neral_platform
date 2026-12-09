@@ -627,7 +627,7 @@ python3 /opt/neral/lab/scripts/initialize_runtime.py --reload-raw  # тольк�
 
 ## Статическая страница задания: `render_page.py`
 
-Страница задания (FR-12, ADR-029; #37 блок 2a) — один файл `state/page/index.html`, который Caddy ВМ
+Страница задания (FR-12, ADR-029; #37 блок 2a) — файл `state/page/index.html`, который Caddy ВМ
 отдаёт по корню `:8080` под basic-auth (каталог монтируется read-only как `/srv/page`). Рендерер
 запускается после создания задания в Gitea:
 
@@ -655,6 +655,16 @@ lab/runtime/lab.sh render-page \
   встроенный интерфейс запросов `/clickhouse/play` (basic-auth страницы до ClickHouse не доходит; в
   Play вводятся `candidate` и пароль) и проверочный `SELECT count() FROM larch_valley.fact_sale`;
   из кода — HTTP POST с заголовками `X-ClickHouse-User`/`X-ClickHouse-Key`.
+- Рядом атомарно пишется `state/page/candidate-credentials.json` (0600): только
+  `CLICKHOUSE_CANDIDATE_PASSWORD`, `AIRFLOW_USERNAME`, `AIRFLOW_PASSWORD`, `GITEA_USERNAME`,
+  `GITEA_PASSWORD`, `GITEA_REPOSITORY_URL`. Пароля страницы там нет: человек вводит его через
+  `getpass`, клиент сохраняет его локально при bootstrap. Caddy отдаёт endpoint на том же
+  basic-auth входе, без новых портов; `Cache-Control: no-store` распространяется на страницу и
+  реквизиты. Скрытые временные файлы закрыты. Существующий read-only mount каталога страницы
+  доставляет оба файла, изменений compose/lab.sh и документа dispatcher не требуется. Отзыв
+  HTTPS-входа/туннеля закрывает этот endpoint вместе со страницей; один Gitea revoke НЕ отзывает
+  basic-auth страницы. Lifecycle/submit здесь не реализуется. Настоящие TLS/auth/revoke ещё
+  требуют отдельно разрешённой живой приёмки.
 - Без файла `--deploy-status` страница честно сообщает, что деплой ещё не выполнялся, а не выдаёт его за
   выполненный.
 - Второй вход — `render_candidate_page`: его вызывает entrypoint ВМ `lab_dispatch.py` после каждой

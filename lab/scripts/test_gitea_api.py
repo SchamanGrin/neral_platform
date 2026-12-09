@@ -726,6 +726,46 @@ class CreateAssignmentTest(StateDirCase):
         self.assertNotIn(TOKEN, json.dumps(out))
         self.assertNotEqual(user["password"], ADMIN_BASIC["GITEA_ADMIN_PASSWORD"])
 
+    def test_explicit_entry_url_is_initial_template_intention(self):
+        fake = FakeGitea()
+        client = make_client(fake)
+        template = make_template_dir(self)
+        client.create_assignment("hw-01", template, state_dir=self.state_dir,
+                                 entry_url="https://lab.example.test:8443/")
+        repo = fake.repos["assignments/hw-01"]
+        context = json.loads(base64.b64decode(repo["files"]["assignment-context.json"]["content"]))
+        self.assertEqual(context, {"entry_url": "https://lab.example.test:8443",
+                                   "credentials_url": "https://lab.example.test:8443/candidate-credentials.json"})
+        first = len(fake.requests)
+        client.create_assignment("hw-01", template, state_dir=self.state_dir,
+                                 entry_url="https://lab.example.test:8443/")
+        self.assertEqual(writes(fake, first), [])
+        for url in (None, "https://other.test"):
+            with self.assertRaises(gitea_api.GiteaError):
+                client.create_assignment("hw-01", template, state_dir=self.state_dir, entry_url=url)
+        self.assertEqual(writes(fake, first), [])
+
+    def test_entry_url_cannot_modify_legacy_ready_repository(self):
+        fake = FakeGitea()
+        client = make_client(fake)
+        template = make_template_dir(self)
+        client.create_assignment("hw-01", template, state_dir=self.state_dir)
+        first = len(fake.requests)
+        with self.assertRaises(gitea_api.GiteaError):
+            client.create_assignment("hw-01", template, state_dir=self.state_dir,
+                                     entry_url="https://lab.test")
+        self.assertEqual(writes(fake, first), [])
+
+    def test_invalid_entry_urls_refused_before_mutations(self):
+        fake = FakeGitea()
+        client = make_client(fake)
+        for url in ("http://lab.test", "https://u:p@lab.test", "https://lab.test/#f",
+                    "https://lab.test/path", "https://lab.test?x", "https://lab.test:bad"):
+            with self.assertRaises(gitea_api.GiteaError):
+                client.create_assignment("hw-01", make_template_dir(self),
+                                         state_dir=self.state_dir, entry_url=url)
+        self.assertEqual(fake.requests, [])
+
     def test_repeat_after_ready_does_not_touch_template(self):
         # Повтор завершённого create не доставляет шаблон заново: ни одного запроса contents,
         # кандидатские изменения не затрагиваются.
@@ -1808,7 +1848,9 @@ class LarchValleyTemplateTest(NoSocketCase):
         files = dict(gitea_api.load_template_files(self.TEMPLATE))
         fields = files[".env.example"].decode().splitlines()
         self.assertEqual(fields, ["PAGE_PASSWORD=", "CLICKHOUSE_URL=",
-                                  "CLICKHOUSE_CANDIDATE_PASSWORD="])
+                                  "CLICKHOUSE_CANDIDATE_PASSWORD=", "AIRFLOW_USERNAME=",
+                                  "AIRFLOW_PASSWORD=", "GITEA_USERNAME=", "GITEA_PASSWORD=",
+                                  "GITEA_REPOSITORY_URL="])
         with tempfile.TemporaryDirectory(prefix="lab-candidate-ignore-") as temp:
             with open(os.path.join(temp, ".gitignore"), "wb") as handle:
                 handle.write(files[".gitignore"])
