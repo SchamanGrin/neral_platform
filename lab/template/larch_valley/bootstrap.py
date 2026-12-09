@@ -5,9 +5,9 @@ import base64
 import getpass
 import http.client
 import ipaddress
-import re
 import json
 import os
+import re
 from pathlib import Path
 import ssl
 import stat
@@ -32,7 +32,6 @@ class Refused(Exception):
     def __init__(self, message, category="validation"):
         super().__init__(message)
         self.category = category
-
 
 
 def origin(value):
@@ -134,7 +133,7 @@ def write_env(path, values, replace=False):
                          for key, value in sorted(values.items()))
     if len(serialized.encode("utf-8")) > LIMIT:
         raise Refused("Env too large")
-    fd, temporary = tempfile.mkstemp(prefix=".bootstrap-", dir=path.parent)
+    fd, temporary = tempfile.mkstemp(prefix=".env.bootstrap-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             os.fchmod(handle.fileno(), 0o600)

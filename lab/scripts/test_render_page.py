@@ -18,6 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 import activate_solution  # noqa: E402
@@ -108,6 +109,16 @@ class RenderPageTest(unittest.TestCase):
         self.assertIn('handle /candidate-credentials.json {', caddy)
         self.assertIn('header Cache-Control "no-store"', caddy)
         self.assertNotIn('candidate-credentials', caddy.split(':8081 {')[1])
+
+    def test_failed_credential_publication_preserves_previous_private_file(self):
+        self.assertEqual(self.render(), 0)
+        path = self.out / "candidate-credentials.json"
+        previous = path.read_bytes()
+        with mock.patch.object(render_page.os, "replace", side_effect=OSError("synthetic")):
+            self.assertEqual(self.render(), 2)
+        self.assertEqual(path.read_bytes(), previous)
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()),
+                         ["candidate-credentials.json", render_page.PAGE_FILE])
 
     def test_page_has_candidate_credentials_links_and_database(self):
         self.assertEqual(self.render(), 0)

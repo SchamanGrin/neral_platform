@@ -1865,7 +1865,7 @@ class LarchValleyTemplateTest(NoSocketCase):
                 handle.write(files[".gitignore"])
             subprocess.run(["git", "-C", temp, "init", "-q"], check=True,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            for path in (".env", ".env.local", "docs/.env", "docs/.env.dev",
+            for path in (".env", ".env.local", ".env.bootstrap-interrupted", "docs/.env", "docs/.env.dev",
                          "bi/.env.example", "bi/api/.env", "bi/frontend/src/.env.example"):
                 result = subprocess.run(["git", "-C", temp, "check-ignore", path],
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)

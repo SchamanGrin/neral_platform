@@ -78,7 +78,7 @@ class BootstrapTests(unittest.TestCase):
             b.write_env(path, self.local)
         self.assertEqual(path.read_bytes(), before)
         b.write_env(path, self.local, replace=True)
-        self.assertEqual(list(self.root.glob(".bootstrap-*")), [])
+        self.assertEqual(list(self.root.glob(".env.bootstrap-*")), [])
 
     def test_symlink_permissions_partial_and_hardlink_rejected(self):
         path = self.root / ".env"
@@ -95,6 +95,11 @@ class BootstrapTests(unittest.TestCase):
             b.read_env(path)
         path.chmod(0o600)
         path.write_text('PAGE_PASSWORD="partial"\n')
+        with self.assertRaises(b.Refused):
+            b.read_env(path)
+        path.unlink()
+        b.write_env(path, self.local)
+        b.os.link(path, self.root / "linked")
         with self.assertRaises(b.Refused):
             b.read_env(path)
 
@@ -168,7 +173,7 @@ class BootstrapTests(unittest.TestCase):
             with self.assertRaises(b.Refused):
                 b.write_env(path, self.local)
         self.assertEqual(path.read_text(), "competing-file")
-        self.assertEqual(list(self.root.glob(".bootstrap-*")), [])
+        self.assertEqual(list(self.root.glob(".env.bootstrap-*")), [])
 
     def test_ca_is_verified_and_no_proxy(self):
         context = ssl.create_default_context()
