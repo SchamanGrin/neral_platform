@@ -534,7 +534,7 @@ class AssignmentPageTest(unittest.TestCase):
         self.assertIn("respond 404", block)
         self.assertIn("import lab_auth", root_block)
         self.assertIn('header Cache-Control "no-store"', root_block)
-        self.assertIn(r"^/diagnostics/(manifest\.json|[0-9a-f]{32}-[a-z-]+-[0-9]+\.json)$", block)
+        self.assertIn(r"^/diagnostics/(manifest\.json|[0-9a-f]{32}-manifest\.json|[0-9a-f]{32}-[a-z-]+-[0-9]+\.json)$", block)
 
     def test_compose_mounts_page_directory_read_only(self):
         caddy = COMPOSE["services"]["caddy"]

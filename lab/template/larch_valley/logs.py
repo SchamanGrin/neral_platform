@@ -20,10 +20,13 @@ MANIFEST_LIMIT = 4 * 1024 * 1024
 MAX_PAGES = 8192
 SERVICES = ("airflow-scheduler", "airflow-webserver", "airflow-task", "clickhouse",
             "clickhouse-query", "bi", "bi-build", "deploy", "controller-delivery")
+PAGE_NAME = re.compile(r"[0-9a-f]{32}-[a-z-]+-\d+\.json")
+GENERATION_MANIFEST = re.compile(r"[0-9a-f]{32}-manifest\.json")
 
 
 def fetch(entry, password, name, ca=None):
-    if name != "manifest.json" and not re.fullmatch(r"[0-9a-f]{32}-[a-z-]+-\d+\.json", name):
+    if (name != "manifest.json" and not PAGE_NAME.fullmatch(name)
+            and not GENERATION_MANIFEST.fullmatch(name)):
         raise bootstrap.Refused("Invalid snapshot path")
     request = urllib.request.Request(entry + "/diagnostics/" + name, headers={
         "Authorization": "Basic " + base64.b64encode(("candidate:" + password).encode()).decode(),
@@ -34,7 +37,7 @@ def fetch(entry, password, name, ca=None):
         with opener.open(request, timeout=30) as response:
             if response.status != 200 or response.headers.get_content_type() != "application/json":
                 raise bootstrap.Refused("Unexpected diagnostics response")
-            limit = MANIFEST_LIMIT if name == "manifest.json" else LIMIT
+            limit = MANIFEST_LIMIT if name == "manifest.json" or GENERATION_MANIFEST.fullmatch(name) else LIMIT
             raw = response.read(limit + 1)
             if len(raw) > limit:
                 raise bootstrap.Refused("Diagnostics response oversized")
@@ -101,11 +104,25 @@ def read_page(entry, password, assignment, service, cursor=None, since=None, unt
     until = timestamp(until) if until else None
     if since and until and since > until:
         raise bootstrap.Refused("Invalid time range")
-    manifest = fetch(entry, password, "manifest.json", ca)
-    if (not isinstance(manifest, dict) or manifest.get("assignment") != assignment
-            or not re.fullmatch(r"[0-9a-f]{32}", manifest.get("generation", ""))):
-        raise bootstrap.Refused("Snapshot assignment/format mismatch")
-    generation = manifest["generation"]
+    if cursor:
+        match = re.fullmatch(r"([0-9a-f]{32}):(\d{1,5})", cursor)
+        if not match:
+            raise bootstrap.Refused("Cursor expired or invalid")
+        generation = match[1]
+        index = int(match[2])
+        # Bind continuation to the immutable manifest of the chosen generation, not the
+        # latest pointer; a refresh must not invalidate an in-flight pagination.
+        manifest = fetch(entry, password, generation + "-manifest.json", ca)
+        if (not isinstance(manifest, dict) or manifest.get("assignment") != assignment
+                or manifest.get("generation") != generation):
+            raise bootstrap.Refused("Snapshot assignment/format mismatch")
+    else:
+        manifest = fetch(entry, password, "manifest.json", ca)
+        if (not isinstance(manifest, dict) or manifest.get("assignment") != assignment
+                or not re.fullmatch(r"[0-9a-f]{32}", manifest.get("generation", ""))):
+            raise bootstrap.Refused("Snapshot assignment/format mismatch")
+        generation = manifest["generation"]
+        index = 0
     source = manifest["sources"][service]
     if source["status"] != "ok":
         if source["status"] not in ("unavailable", "failed", "oversized"):
@@ -124,12 +141,6 @@ def read_page(entry, password, assignment, service, cursor=None, since=None, unt
     for number, name in enumerate(pages):
         if name != "%s-%s-%d.json" % (generation, service, number):
             raise bootstrap.Refused("Invalid snapshot page")
-    index = 0
-    if cursor:
-        match = re.fullmatch(r"([0-9a-f]{32}):(\d{1,5})", cursor)
-        if not match or match[1] != generation:
-            raise bootstrap.Refused("Cursor expired or invalid")
-        index = int(match[2])
     if index >= max(1, len(pages)):
         raise bootstrap.Refused("Cursor out of range")
     collected = timestamp(manifest["collected_at"])
@@ -171,6 +182,8 @@ def read_page(entry, password, assignment, service, cursor=None, since=None, unt
             "source_bounds": source.get("bounds"), "source_gap": source.get("gap"),
             "excluded": source.get("excluded", {}), "period": period,
             "attempts": attempts, "provenance": source.get("provenance"), "requested_sha": sha,
+            "read_window_seconds": manifest.get("read_window_seconds"),
+            "retained_generations": manifest.get("retained_generations"),
             "undated_policy": "included; cannot attribute time", "records": selected if records is not None else None}
 
 

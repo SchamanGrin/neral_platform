@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -29,6 +30,15 @@ DOCKER_OUTPUT_LIMIT = 256 * 1024 * 1024
 DOCKER_MAX_PAGES = 8192
 GENERATION_LIMIT = 4 * DOCKER_OUTPUT_LIMIT + 4 * LIMIT * 12
 HTTP_PAGE_LIMIT = 256 * 1024
+# A superseded generation stays readable for this window; publication is slowed
+# instead of accumulating a full generation every 15s. Disk is bounded by keeping
+# at most MAX_RETAINED_GENERATIONS (latest + previous) under a hard byte budget.
+READ_WINDOW_SECONDS = 600
+MAX_RETAINED_GENERATIONS = 2
+RETENTION_BYTES = 2 * GENERATION_LIMIT
+GENERATION_NAME = re.compile(r"[0-9a-f]{32}\Z")
+GENERATION_PAGE = re.compile(r"([0-9a-f]{32})-[a-z-]+-\d+\.json\Z")
+GENERATION_MANIFEST = re.compile(r"([0-9a-f]{32})-manifest\.json\Z")
 SERVICES = ("airflow-scheduler", "airflow-webserver", "clickhouse", "bi")
 UNAVAILABLE = {
     "controller-delivery": "controller-only fetch/delivery errors unavailable on assignment VM",
@@ -503,20 +513,15 @@ def write_atomic(directory, name, data):
             os.unlink(temporary)
 
 
+def install_signal_handlers():
+    """Convert SIGTERM into a raised exception so publish cleanup runs, not a raw kill."""
+    def handler(signum, frame):
+        raise SystemExit(128 + signum)
+    signal.signal(signal.SIGTERM, handler)
+
+
 @contextlib.contextmanager
-def unpublished_generation(directory, generation):
-    try:
-        yield
-    except BaseException:
-        for path in directory.glob(generation + "-*.json"):
-            path.unlink()
-        raise
-
-
-def publish(page, assignment, sources, secrets, now=None):
-    private_dir(page)
-    directory = page / "diagnostics"
-    directory.mkdir(mode=0o700, exist_ok=True)
+def publication_lock(directory):
     private_dir(directory)
     lock_fd = os.open(directory / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(lock_fd, "rb") as lock:
@@ -525,11 +530,159 @@ def publish(page, assignment, sources, secrets, now=None):
                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
             raise Refused("unsafe publication lock")
         fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _ensure_diagnostics_directory(page):
+    private_dir(page)
+    directory = page / "diagnostics"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    private_dir(directory)
+    return directory
+
+
+def _read_manifest(directory):
+    try:
+        data = read_private(directory / "manifest.json", LIMIT)
+    except FileNotFoundError:
+        return None
+    try:
+        manifest = json.loads(data)
+    except (ValueError, UnicodeError):
+        raise Refused("snapshot manifest malformed") from None
+    if not isinstance(manifest, dict):
+        raise Refused("snapshot manifest malformed")
+    return manifest
+
+
+def _generation_page_id(name):
+    match = GENERATION_PAGE.fullmatch(name)
+    return match.group(1) if match else None
+
+
+def _generation_manifest_id(name):
+    match = GENERATION_MANIFEST.fullmatch(name)
+    return match.group(1) if match else None
+
+
+def _generation_ids_on_disk(directory):
+    ids = set()
+    for child in directory.iterdir():
+        gen = _generation_page_id(child.name) or _generation_manifest_id(child.name)
+        if gen:
+            ids.add(gen)
+    return ids
+
+
+def _delete_generation_files(directory, generation):
+    for child in directory.iterdir():
+        if (_generation_page_id(child.name) == generation
+                or _generation_manifest_id(child.name) == generation):
+            child.unlink()
+
+
+def _generation_collected_at(directory, generation):
+    try:
+        manifest = json.loads(read_private(directory / (generation + "-manifest.json"), LIMIT))
+    except (FileNotFoundError, ValueError, UnicodeError, Refused):
+        return None
+    if not isinstance(manifest, dict) or manifest.get("generation") != generation:
+        return None
+    value = manifest.get("collected_at")
+    try:
+        stamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (ValueError, AttributeError, TypeError):
+        return None
+    if stamp.tzinfo is None:
+        return None
+    return stamp.astimezone(dt.timezone.utc)
+
+
+def _generation_within_window(directory, generation, now):
+    stamp = _generation_collected_at(directory, generation)
+    if stamp is None:
+        return False
+    return (now - stamp).total_seconds() <= READ_WINDOW_SECONDS
+
+
+def _committed_generations(directory):
+    manifest = _read_manifest(directory)
+    if manifest is None:
+        return []
+    retained = manifest.get("retained_generations")
+    committed = [gen for gen in (retained if isinstance(retained, list) else [])
+                 if isinstance(gen, str) and GENERATION_NAME.fullmatch(gen)]
+    current = manifest.get("generation")
+    if isinstance(current, str) and GENERATION_NAME.fullmatch(current) and current not in committed:
+        committed.insert(0, current)
+    return committed
+
+
+def _previous_generations_to_retain(directory, now):
+    committed = _committed_generations(directory)
+    result = [generation for generation in committed
+              if _generation_within_window(directory, generation, now)]
+    return result[:max(0, MAX_RETAINED_GENERATIONS - 1)]
+
+
+def _cleanup_generations(directory, keep_generations):
+    keep = set(keep_generations)
+    for generation in _generation_ids_on_disk(directory):
+        if generation not in keep:
+            _delete_generation_files(directory, generation)
+    for child in directory.iterdir():
+        if child.name.startswith(".diagnostics-"):
+            child.unlink()
+
+
+def recover_unpublished(directory):
+    """Under collection lock, remove orphaned unpublished generations/temp files left by a hard kill.
+
+    Only known generation artifacts not listed as committed in the latest manifest are
+    removed; all manifests/pages of retained snapshots and foreign paths are preserved.
+    """
+    if not directory.exists():
+        return
+    private_dir(directory)
+    keep = set(_committed_generations(directory))
+    for generation in _generation_ids_on_disk(directory):
+        if generation not in keep:
+            _delete_generation_files(directory, generation)
+    for child in directory.iterdir():
+        if child.name.startswith(".diagnostics-"):
+            child.unlink()
+
+
+def _refresh_postponed(directory, now):
+    manifest = _read_manifest(directory)
+    if manifest is None:
+        return False
+    committed = _committed_generations(directory)
+    current = manifest.get("generation")
+    superseded = [gen for gen in committed if gen != current]
+    if not superseded or len(committed) < MAX_RETAINED_GENERATIONS:
+        return False
+    # Publishing would force deleting a still-readable superseded generation; skip instead.
+    return any(_generation_within_window(directory, gen, now) for gen in superseded)
+
+
+def publish(page, assignment, sources, secrets, now=None):
+    now = dt.datetime.now(dt.timezone.utc) if now is None else dt.datetime.fromisoformat(now.replace("Z", "+00:00"))
+    directory = _ensure_diagnostics_directory(page)
+    with publication_lock(directory):
+        previous = _previous_generations_to_retain(directory, now)
         generation = uuid.uuid4().hex
-        with unpublished_generation(directory, generation):
+        committed = False
+        try:
             manifest = {"assignment": assignment, "generation": generation,
-                        "collected_at": now or dt.datetime.now(dt.timezone.utc).isoformat(),
-                        "stale_after_seconds": 120, "retention": "latest snapshot only; Docker json-file 10m x 3",
+                        "collected_at": now.astimezone(dt.timezone.utc).isoformat(),
+                        "stale_after_seconds": 120,
+                        "retention": ("latest snapshot plus previous generation within %ds read window; "
+                                      "Docker json-file 10m x 3" % READ_WINDOW_SECONDS),
+                        "read_window_seconds": READ_WINDOW_SECONDS,
+                        "retained_generations": [generation] + previous,
+                        "max_retained_generations": MAX_RETAINED_GENERATIONS,
+                        "retention_bytes": RETENTION_BYTES,
                         "gap": "history before Docker retention, deleted task files, or query TTL may be lost; query flush is asynchronous; no full-history guarantee",
                         "redaction": "known runtime and candidate values, auth headers and URL credentials; arbitrary secrets not guaranteed",
                         "untrusted": True, "sha_attribution": "only activation/build records have exact attempted SHA and attempt id; container logs may span deployments",
@@ -607,11 +760,16 @@ def publish(page, assignment, sources, secrets, now=None):
                 manifest["sources"][source].setdefault("gap",
                     "rotation is not a hard stdout cap; large records or timestamp/UTF-8 expansion may overflow")
             manifest["summary"] = summary(manifest)
+            # Immutable per-generation manifest first, then the latest pointer; a partial
+            # generation is never visible through manifest.json until both are complete.
+            write_atomic(directory, generation + "-manifest.json", json.dumps(manifest).encode())
             write_atomic(directory, "manifest.json", json.dumps(manifest).encode())
-        # Old cursors fail explicitly after refresh. Never delete unrecognized paths.
-        for child in directory.iterdir():
-            if re.fullmatch(r"[0-9a-f]{32}-[a-z-]+-\d+\.json", child.name) and not child.name.startswith(generation):
-                child.unlink()
+            committed = True
+        finally:
+            if not committed:
+                _delete_generation_files(directory, generation)
+        # Keep the new generation plus the still-readable previous ones; expire the rest.
+        _cleanup_generations(directory, manifest["retained_generations"])
         return manifest
 
 
@@ -631,7 +789,18 @@ def _collect_locked(state, assignment, project, run):
     if binding != {"assignment": assignment, "project": project}:
         raise Refused("assignment binding mismatch")
     secrets = secrets_from(state, page)
-    collected_at = dt.datetime.now(dt.timezone.utc).isoformat()
+    now = dt.datetime.now(dt.timezone.utc)
+    directory = _ensure_diagnostics_directory(page)
+    # Recover from a hard kill before any expensive collection; then decide whether a
+    # new publication is allowed without silently deleting a still-readable generation.
+    with publication_lock(directory):
+        recover_unpublished(directory)
+        if _refresh_postponed(directory, now):
+            result = dict(_read_manifest(directory) or {})
+            result["refresh"] = "postponed"
+            result["postponed_reason"] = ("previous snapshot still within its read window; "
+                                          "refresh postponed to preserve readable generations and stay within budget")
+            return result
     sources = {}
     # Resolve each Docker source only while publishing it, never retain four captures.
     for service in SERVICES:
@@ -654,7 +823,7 @@ def _collect_locked(state, assignment, project, run):
             sources[source] = {"failure": "oversized" if "oversized" in str(error) else "failed"}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         sources.update({"bi-build": None, "deploy": None})
-    return publish(page, assignment, sources, secrets, now=collected_at)
+    return publish(page, assignment, sources, secrets, now=now.isoformat())
 
 
 def main(argv=None):
@@ -663,8 +832,13 @@ def main(argv=None):
     parser.add_argument("--assignment", required=True)
     parser.add_argument("--project", required=True)
     args = parser.parse_args(argv)
+    install_signal_handlers()
     try:
         result = collect(args.state, args.assignment, args.project)
+        if result.get("refresh") == "postponed":
+            print(json.dumps({"status": "refresh_postponed", "current_generation": result.get("generation"),
+                              "reason": result.get("postponed_reason")}, sort_keys=True))
+            return 0
         outcome = summary(result)
         print(json.dumps(outcome, sort_keys=True))
         return {"complete": 0, "partial": 2, "source_failures": 3}[outcome["status"]]

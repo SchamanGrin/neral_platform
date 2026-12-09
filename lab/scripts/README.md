@@ -762,14 +762,19 @@ The CLI does not auto-fetch or claim that one filtered empty page means no error
 Legacy text-only snapshots remain readable without a period; filtering them requires refresh.
 
 Snapshots are published at `/diagnostics/manifest.json` under existing basic-auth/no-store;
-individual JSON pages and manifest are `0600`. Only named artifacts are served, not hidden
-locks/temporary files. Publication is serialized and the manifest is replaced last; only
-redacted complete pages are public. Old pages are removed after a successful refresh, so
-continuation cursors expire explicitly (retry from the new manifest). A failed publication
-leaves the old manifest readable; clients report its age. Freshness threshold is 120 seconds,
-not an unconditional promise of refresh (see B2c timeout/failure semantics). Retention is only the latest snapshot; Docker json-file is already
-10m x 3 per container. History before the retained window may be lost, and container recreation
-loses prior container logs. No live stream or complete historical coverage is promised.
+individual JSON pages and per-generation manifests are `0600`. Only named artifacts are served,
+not hidden locks/temporary files. Publication is serialized and the latest pointer is replaced
+last after the immutable generation manifest/pages are complete; only redacted complete pages
+are public. Continuation cursors are bound to the immutable manifest of their generation, so a
+refresh does NOT break in-flight pagination: the previous generation is retained for an explicit
+`read_window_seconds` (600s) with `max_retained_generations` (2) and a byte budget, and if a new
+publication would violate that window/budget the refresh is postponed with an explicit status
+instead of silently deleting a still-readable snapshot. After the window a generation is expired
+and its cursor refuses explicitly. A failed publication leaves the old manifest readable; clients
+report its age. Freshness threshold is 120 seconds, not an unconditional promise of refresh (see
+B2c timeout/failure semantics). No full-history promise: history before the retained window,
+Docker json-file 10m x 3, deleted task files or query TTL may be lost; container recreation loses
+prior container logs. No live stream or complete historical coverage is promised.
 
 Query/metadata commands remain limited to 8 MiB and 30 seconds; task total reads to 8 MiB,
 4096 entries/16 directory levels; non-Docker records to 16384/source and pages to 1024/source.
@@ -823,12 +828,15 @@ Numeric publication bounds:
   remains duplicated for legacy readers and contributes to the actual serialized cap.
 - Generation page bytes: <=1408 MiB (4 x256 MiB Docker +4 x96 MiB reserve for unchanged
   task/query/build/deploy paths), excluding the small bounded manifest/lock files.
-  During atomic refresh, old+new pages can occupy <=2816 MiB plus one temporary page;
-  raw subprocess spool adds <=64 MiB on the temporary filesystem. SIGKILL/host crash can
-  leave cleaned orphan pages until the next successful refresh; this is not a disk quota.
+  Retention keeps the latest plus the previous generation within a 600s read window
+  (`max_retained_generations=2`, byte budget <=2816 MiB); a refresh that would exceed this
+  is postponed, not a silent deletion. Raw subprocess spool adds <=64 MiB on the temporary
+  filesystem. SIGTERM cleans an unpublished generation; a SIGKILL/host crash leaves orphan
+  pages that recovery removes under the collection lock before the next collection.
 - Client: <=8192 pages/source, <=4 MiB manifest, unchanged <=512 KiB individual HTTP page.
-  Generation cursors still expire on refresh, and `next=null` ends continuation. The larger
-  manifest bound covers all four 8192-name Docker lists plus unchanged non-Docker sources.
+  Cursors are bound to an immutable per-generation manifest and survive refresh until the
+  read window expires; `next=null` ends continuation. The larger manifest bound covers all
+  four 8192-name Docker lists plus unchanged non-Docker sources.
 
 Capture/redaction/output/page bound overflow removes this source's staged pages and publishes
 `oversized` with no partial `ok`; other sources remain independently readable. The generation
@@ -852,8 +860,10 @@ acceptance. Other non-Docker sources and runtime services also consume memory.
 **Runtime risk:** the existing oneshot service still has a 45s TOTAL deadline; command I/O
 alone is allowed 30s per command. Large short-line snapshots require substantial CPU, JSON
 and filesystem work; multiple sources/slow storage can exceed 45s. No interval or refresh
-readiness is claimed without separately authorized live measurement. Timeout retains the
-old atomic snapshot and status reports failure/staleness; freshness remains 120s. No unit
+readiness is claimed without separately authorized live measurement. On SIGTERM the collector
+runs cleanup and exits non-zero (not a swallowed success); on SIGKILL recovery runs before the
+next collection, so repeated 45s timeouts do not grow the orphan disk bound. The old atomic
+snapshot is retained and status reports failure/staleness; freshness remains 120s. No unit
 timeout/memory setting was increased blindly. The bounded window is supported locally,
 not unconditional live capture of every retained record.
 

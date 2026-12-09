@@ -144,7 +144,7 @@ class SnapshotTests(unittest.TestCase):
         pages = [manifest['generation'] + '-bi-build-%d.json' % i for i in range(2)]
         source['pages'] = pages
         def paged_fetch(entry, password, name, ca=None):
-            if name == 'manifest.json':
+            if name in ('manifest.json', manifest['generation'] + '-manifest.json'):
                 return manifest
             records = [r for r in original if r['sha'] == ('a' if name == pages[0] else 'b') * 40]
             return {'text': ''.join(r['text'] for r in records), 'records': records}
@@ -265,8 +265,11 @@ class SnapshotTests(unittest.TestCase):
                                 for r in payload['records']))
         self.assertEqual(''.join(texts), raw)
         old = source['pages'][0]
-        self.publish({'bi': 'new snapshot'})
-        self.assertFalse((self.page / 'diagnostics' / old).exists())
+        refreshed = self.publish({'bi': 'new snapshot'})
+        self.assertNotEqual(refreshed['generation'], manifest['generation'])
+        # Previous generation is retained for the read window so in-flight pagination survives.
+        self.assertTrue((self.page / 'diagnostics' / old).exists())
+        self.assertTrue((self.page / 'diagnostics' / (manifest['generation'] + '-manifest.json')).exists())
 
     def test_docker_many_short_records_over_8mib_and_client_beyond_1024(self):
         line = '2026-01-01T00:00:00Z x\n'
@@ -284,7 +287,7 @@ class SnapshotTests(unittest.TestCase):
         names = ['%s-bi-%d.json' % (manifest['generation'], i) for i in range(1026)]
         source['pages'] = names
         def fetch(entry, password, name, ca=None):
-            if name == 'manifest.json':
+            if name in ('manifest.json', manifest['generation'] + '-manifest.json'):
                 return manifest
             return {'text': line, 'records': [{'source': 'bi', 'timestamp': '2026-01-01T00:00:00Z', 'text': line}]}
         with mock.patch.object(client, 'fetch', side_effect=fetch):
@@ -466,11 +469,14 @@ class SnapshotTests(unittest.TestCase):
         self.assertTrue(all(p.name.startswith(previous) for p in
                             (self.page / 'diagnostics').glob('*-bi-*.json')))
 
-    def test_refresh_removes_only_known_old_pages(self):
+    def test_refresh_retains_previous_generation_and_removes_expired_only(self):
         first = self.publish()
         second = self.publish()
         self.assertNotEqual(first["generation"], second["generation"])
-        self.assertFalse((self.page / "diagnostics" / first["sources"]["bi"]["pages"][0]).exists())
+        # Within the read window the previous generation is still readable.
+        self.assertTrue((self.page / "diagnostics" / first["sources"]["bi"]["pages"][0]).exists())
+        self.assertTrue((self.page / "diagnostics" / (first["generation"] + "-manifest.json")).exists())
+        self.assertEqual(set(second["retained_generations"]), {second["generation"], first["generation"]})
 
     def test_private_symlink_hardlink_and_oversized_refused(self):
         path = self.state / "file"
@@ -534,7 +540,10 @@ class SnapshotTests(unittest.TestCase):
             collector.docker_source("own-project", "foreign", run)
 
     def fetch_snapshot(self, entry, password, name, ca=None):
-        return json.loads((self.page / "diagnostics" / name).read_text())
+        try:
+            return json.loads((self.page / "diagnostics" / name).read_text())
+        except FileNotFoundError:
+            raise bootstrap.Refused("Snapshot unavailable or cursor expired") from None
 
     def test_client_continuation_terminal_controls_wrong_assignment(self):
         self.publish({"bi": "line\n\x1b[31m\r\x00" * 3000})
@@ -626,6 +635,8 @@ class SnapshotTests(unittest.TestCase):
             request = opener.open.call_args.args[0]
             self.assertNotIn("secret", request.full_url)
             self.assertTrue(request.get_header("Authorization").startswith("Basic "))
+            response.read.assert_called_with(client.MANIFEST_LIMIT + 1)
+            client.fetch("https://example.invalid", "secret", "a" * 32 + "-manifest.json")
             response.read.assert_called_with(client.MANIFEST_LIMIT + 1)
             response.read.return_value = json.dumps({'padding': 'x' * client.LIMIT}).encode()
             client.fetch("https://example.invalid", "secret", "manifest.json")
@@ -906,6 +917,122 @@ class SnapshotTests(unittest.TestCase):
         users = ET.parse(runtime / "users.xml").getroot()
         self.assertEqual(users.findtext("profiles/candidate_profile/log_queries"), "1")
         self.assertEqual(users.findtext("profiles/candidate_profile/log_queries_probability"), "1")
+
+    def test_pagination_survives_refresh_via_immutable_generation_manifest(self):
+        raw = '2026-01-01T00:00:00Z ' + 'x' * (collector.PAGE_BYTES * 2) + '\n'
+        first = self.publish({'bi': raw})
+        gen = first['generation']
+        with mock.patch.object(client, 'fetch', side_effect=self.fetch_snapshot):
+            page0 = client.read_page('https://example.invalid', 'secret', 'own', 'bi')
+            self.assertEqual(page0['next'], gen + ':1')
+            self.assertIn('x', page0['text'])
+        second = self.publish({'bi': 'new snapshot'})
+        self.assertNotEqual(second['generation'], gen)
+        self.assertEqual(set(second['retained_generations']), {second['generation'], gen})
+        # Continuation binds to the generation's own manifest, not the latest pointer,
+        # so the full traversal of the superseded generation stays lossless.
+        with mock.patch.object(client, 'fetch', side_effect=self.fetch_snapshot):
+            output, cursor = page0['text'], page0['next']
+            while cursor is not None:
+                page = client.read_page('https://example.invalid', 'secret', 'own', 'bi', cursor)
+                self.assertEqual(page['collected_at'], first['collected_at'])
+                output += page['text']
+                cursor = page['next']
+        self.assertEqual(output, collector.redact(raw, ['synthetic-db']))
+
+    def test_refresh_between_manifest_and_page_read_is_retained(self):
+        first = self.publish({'bi': 'first snapshot'})
+        gen = first['generation']
+        # Client read the latest manifest, then a refresh runs before the page fetch.
+        manifest = json.loads((self.page / 'diagnostics' / 'manifest.json').read_text())
+        self.publish({'bi': 'second snapshot'})
+        with mock.patch.object(client, 'fetch', side_effect=self.fetch_snapshot):
+            payload = client.fetch('https://example.invalid', 'secret', gen + '-bi-0.json')
+            self.assertIn('first snapshot', payload['text'])
+            result = client.read_page('https://example.invalid', 'secret', 'own', 'bi', cursor=gen + ':0')
+        self.assertIn('first snapshot', result['text'])
+        self.assertEqual(result['collected_at'], first['collected_at'])
+
+    def test_generation_expiry_and_unknown_generation(self):
+        first = collector.publish(self.page, 'own', {'bi': 'old data'}, ['synthetic-db'],
+                                  now='2000-01-01T00:00:00+00:00')
+        gen = first['generation']
+        second = collector.publish(self.page, 'own', {'bi': 'fresh'}, ['synthetic-db'])
+        self.assertNotIn(gen, set(second['retained_generations']))
+        self.assertFalse((self.page / 'diagnostics' / (gen + '-manifest.json')).exists())
+        with mock.patch.object(client, 'fetch', side_effect=self.fetch_snapshot):
+            with self.assertRaises(bootstrap.Refused):
+                client.read_page('https://example.invalid', 'secret', 'own', 'bi', cursor=gen + ':0')
+            with self.assertRaises(bootstrap.Refused):
+                client.read_page('https://example.invalid', 'secret', 'own', 'bi', cursor='f' * 32 + ':0')
+
+    def test_refresh_postponed_when_previous_within_window(self):
+        self.binding()
+        first = collector.publish(self.page, 'own', {'bi': 'data'}, ['synthetic-db'])
+        second = collector.publish(self.page, 'own', {'bi': 'data'}, ['synthetic-db'])
+        self.assertEqual(set(second['retained_generations']), {second['generation'], first['generation']})
+        with mock.patch.object(collector, 'docker_source', return_value='') as source, \
+             mock.patch.object(collector, 'task_source', return_value=[]), \
+             mock.patch.object(collector, 'query_source', return_value=[]), \
+             mock.patch.object(collector, 'publish') as publish:
+            result = collector.collect(self.state, 'own', 'own-project')
+        source.assert_not_called()
+        publish.assert_not_called()
+        self.assertEqual(result['refresh'], 'postponed')
+        self.assertEqual(json.loads((self.page / 'diagnostics' / 'manifest.json').read_text())['generation'],
+                         second['generation'])
+
+    def test_sigterm_cleanup_and_hardkill_recovery_bound_disk(self):
+        import subprocess
+        import time
+        first = self.publish({'bi': 'baseline'})
+        gen1 = first['generation']
+        directory = self.page / 'diagnostics'
+        script = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import collect_diagnostics as c\n"
+            "c.install_signal_handlers()\n"
+            "page = Path(sys.argv[2]) / 'page'\n"
+            "marker = Path(sys.argv[3])\n"
+            "real = c.write_atomic\n"
+            "def blocking(directory, name, data):\n"
+            "    if name == 'manifest.json':\n"
+            "        marker.write_text('ready')\n"
+            "        marker.chmod(0o600)\n"
+            "        time.sleep(60)\n"
+            "    return real(directory, name, data)\n"
+            "c.write_atomic = blocking\n"
+            "c.publish(page, 'own', {'bi': 'line\\n' * 200000}, [])\n"
+        )
+        scripts_dir = str(Path(collector.__file__).resolve().parent)
+        marker = self.state / 'marker'
+
+        def spawn():
+            marker.unlink(missing_ok=True)
+            child = subprocess.Popen([sys.executable, '-c', script, scripts_dir, str(self.state), str(marker)])
+            deadline = time.monotonic() + 20
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(marker.exists(), 'child did not reach publication commit')
+            return child
+
+        child = spawn()
+        child.terminate()
+        child.wait(timeout=20)
+        self.assertEqual(child.returncode, 143)
+        self.assertEqual(collector._generation_ids_on_disk(directory), {gen1})
+        self.assertFalse(list(directory.glob('.diagnostics-*')))
+
+        child = spawn()
+        child.kill()
+        child.wait(timeout=20)
+        self.assertNotEqual(collector._generation_ids_on_disk(directory), {gen1})
+        collector.recover_unpublished(directory)
+        self.assertEqual(collector._generation_ids_on_disk(directory), {gen1})
+        self.assertFalse(list(directory.glob('.diagnostics-*')))
+        self.assertEqual(json.loads((directory / 'manifest.json').read_text())['generation'], gen1)
 
 
 if __name__ == "__main__":
