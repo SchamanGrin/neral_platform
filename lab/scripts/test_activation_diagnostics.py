@@ -80,8 +80,7 @@ class CaptureTests(unittest.TestCase):
         with mock.patch.object(artifacts, 'LIMIT', 10):
             self.assertEqual(self.producer("print('x' * 100)"), 0)
         attempt.finish(False)
-        with self.assertRaisesRegex(collector.Refused, 'oversized'):
-            artifacts.read_sources(self.state, 'own')
+        self.assertIn('oversized', [a['capture'] for a in artifacts.read_sources(self.state, 'own')['deploy']['attempts']])
         for i in range(18):
             self.attempt().finish(False)
         self.assertEqual(len(list((self.state / 'activation-diagnostics').iterdir())), 16)
@@ -89,7 +88,7 @@ class CaptureTests(unittest.TestCase):
         destination = self.state / 'linked'
         path.rename(destination)
         path.symlink_to(destination)
-        with self.assertRaises(OSError):
+        with self.assertRaises((OSError, collector.Refused)):
             artifacts.read_sources(self.state, 'own')
         path.unlink()
         os.link(destination, path)
@@ -115,8 +114,7 @@ class CaptureTests(unittest.TestCase):
         with self.assertRaises(activation.ActivationError):
             activation._run_platform(['/no/such/fixed/synthetic-command'], {}, 1, 'health')
         self.assertEqual(attempt.doc['steps'][0]['outcome'], 'start_failed')
-        with self.assertRaisesRegex(collector.Refused, 'running'):
-            artifacts.read_sources(self.state, 'own')
+        self.assertEqual(artifacts.read_sources(self.state, 'own')['deploy']['attempts'][0]['status'], 'running')
         attempt.finish(True, 'health')
         original = (attempt.directory / (attempt.doc['attempt'] + '.json')).read_bytes()
         with mock.patch.object(collector.os, 'replace', side_effect=OSError('synthetic atomic failure')):
@@ -153,8 +151,7 @@ class CaptureTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.producer("import time; time.sleep(10)")
         attempt.finish(True)
-        with self.assertRaisesRegex(collector.Refused, 'failed'):
-            artifacts.read_sources(self.state, 'own')
+        self.assertEqual(artifacts.read_sources(self.state, 'own')['deploy']['attempts'][0]['capture'], 'failed')
 
     def test_failed_write_does_not_change_subprocess_result(self):
         attempt = self.attempt()
@@ -162,8 +159,75 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual(self.producer("print('hello')"), 0)
         self.assertEqual(attempt.doc['capture'], 'failed')
         attempt.finish(False)
+        self.assertEqual(artifacts.read_sources(self.state, 'own')['deploy']['attempts'][0]['capture'], 'failed')
+
+
+    def test_nul_raw_limit_readback_and_serialized_overflow_small_failure(self):
+        attempt = self.attempt()
+        pipe = attempt.step('bi_deploy')
+        pipe.feed('stdout', b'\0' * artifacts.LIMIT)
+        pipe.finish('exited', 0)
+        attempt.finish(False)
+        path = attempt.directory / (attempt.doc['attempt'] + '.json')
+        self.assertLessEqual(path.stat().st_size, artifacts.SERIALIZED_LIMIT)
+        self.assertEqual(artifacts.read_sources(self.state, 'own')['deploy']['records'][0]['text'], '\0' * artifacts.LIMIT)
+        attempt = self.attempt('b' * 40)
+        with mock.patch.object(artifacts, 'SERIALIZED_LIMIT', 2048):
+            pipe = attempt.step('bi_deploy')
+            pipe.feed('stdout', b'\0' * 1000)
+            pipe.finish('exited', 0)
+            attempt.finish(False)
+        path = attempt.directory / (attempt.doc['attempt'] + '.json')
+        self.assertLess(path.stat().st_size, 2048)
+        self.assertEqual(json.loads(path.read_text())['capture'], 'oversized')
+        for _ in range(artifacts.KEEP + 2):
+            self.attempt().finish(False)
+        self.assertEqual(len(list(attempt.directory.iterdir())), artifacts.KEEP)
+
+    def test_corrupted_history_recovery_and_full_ambiguous_history_refusal(self):
+        attempt = self.attempt()
+        attempt.finish(False)
+        path = attempt.directory / (attempt.doc['attempt'] + '.json')
+        path.write_text('{bad synthetic-secret')
+        for _ in range(artifacts.KEEP + 3):
+            self.attempt('b' * 40).finish(False)
+        sources = artifacts.read_sources(self.state, 'own')
+        self.assertTrue(sources['deploy']['partial'])
+        self.assertEqual(len(sources['deploy']['history_issues']), 1)
+        self.assertTrue(path.exists())
+        self.assertNotIn('synthetic-secret', json.dumps(sources))
+        self.assertEqual(len(list(attempt.directory.iterdir())), artifacts.KEEP)
+        for item in attempt.directory.iterdir():
+            item.write_text('{bad')
+        before = set(attempt.directory.iterdir())
+        with self.assertRaisesRegex(collector.Refused, 'manual recovery'):
+            self.attempt()
+        self.assertEqual(set(attempt.directory.iterdir()), before)
+
+    def test_constructor_refuses_foreign_links_and_failed_init_without_marker(self):
+        attempt = self.attempt()
+        attempt.finish(False)
+        path = attempt.directory / (attempt.doc['attempt'] + '.json')
+        doc = json.loads(path.read_text())
+        doc['assignment'] = 'other'
+        path.write_text(json.dumps(doc))
+        before = path.read_bytes()
+        with self.assertRaisesRegex(collector.Refused, 'attribution'):
+            self.attempt()
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(len(list(attempt.directory.iterdir())), 1)
+        doc['assignment'] = 'own'
+        path.write_text(json.dumps(doc))
+        with mock.patch.object(artifacts, 'write_atomic', side_effect=OSError('synthetic')):
+            with self.assertRaises(OSError):
+                self.attempt()
+        self.assertEqual(len(list(attempt.directory.iterdir())), 1)
+        destination = self.state / 'linked'
+        path.rename(destination)
+        path.symlink_to(destination)
         with self.assertRaises(collector.Refused):
-            artifacts.read_sources(self.state, 'own')
+            self.attempt()
+        self.assertTrue(path.is_symlink())
 
 
 if __name__ == '__main__':

@@ -159,6 +159,71 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(first['attempts'], second['attempts'])
         self.assertEqual({a['sha'] for a in first['attempts']}, {'b' * 40})
 
+    def test_activation_bad_attempt_isolation_same_sha_partial_cli_and_unknown_sha(self):
+        import activation_diagnostics as artifacts
+        import contextlib
+        import io
+        for problem in ('oversized', 'failed', 'running', 'interrupted'):
+            with self.subTest(problem=problem):
+                directory = self.state / 'activation-diagnostics'
+                if directory.exists():
+                    for path in directory.iterdir():
+                        path.unlink()
+                bad = artifacts.Attempt(self.state, 'own', 'a' * 40)
+                if problem in ('oversized', 'failed'):
+                    bad.doc['capture'] = problem
+                if problem == 'interrupted':
+                    pipe = bad.step('bi_deploy')
+                    pipe.feed('stdout', b'before interruption\n')
+                    pipe.finish('interrupted_or_read_failure')
+                bad.finish(True)
+                if problem == 'running':
+                    bad.doc['status'] = 'running'
+                    del bad.doc['finished_at']
+                    bad.save()
+                for sha in ('a' * 40, 'b' * 40):
+                    good = artifacts.Attempt(self.state, 'own', sha)
+                    pipe = good.step('bi_deploy')
+                    pipe.feed('stdout', b'healthy synthetic-db\n')
+                    pipe.finish('exited', 0)
+                    good.finish(False)
+                manifest = self.publish(artifacts.read_sources(self.state, 'own'))
+                self.assertTrue(manifest['sources']['deploy']['partial'])
+                def fetch(entry, password, name, ca=None):
+                    return json.loads((self.page / 'diagnostics' / name).read_text())
+                with mock.patch.object(client, 'fetch', side_effect=fetch):
+                    for service in ('deploy', 'bi-build'):
+                        clean = client.read_page('https://example.test', 'unused', 'own', service, sha='b' * 40)
+                        self.assertFalse(clean['partial'])
+                        self.assertIn('healthy', clean['text'])
+                        self.assertNotIn('synthetic-db', json.dumps(clean))
+                        partial = client.read_page('https://example.test', 'unused', 'own', service, sha='a' * 40)
+                        self.assertTrue(partial['partial'])
+                        self.assertIn('healthy', partial['text'])
+                        self.assertEqual(len(partial['attempts']), 2)
+                        with self.assertRaisesRegex(bootstrap.Refused, 'SHA unavailable'):
+                            client.read_page('https://example.test', 'unused', 'own', service, sha='c' * 40)
+                    values = {'CLICKHOUSE_URL': 'https://example.test/clickhouse/', 'PAGE_PASSWORD': 'unused'}
+                    with mock.patch.object(bootstrap, 'read_env', return_value=values), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        self.assertEqual(client.main(['--assignment', 'own', '--service', 'deploy', '--sha', 'a' * 40]), 2)
+                        self.assertEqual(client.main(['--assignment', 'own', '--service', 'deploy', '--sha', 'b' * 40]), 0)
+
+    def test_activation_only_failed_sha_is_partial_not_empty_success(self):
+        import activation_diagnostics as artifacts
+        bad = artifacts.Attempt(self.state, 'own', 'a' * 40)
+        bad.doc['capture'] = 'oversized'
+        bad.doc['provenance'] += ' synthetic-db'
+        bad.finish(False)
+        manifest = self.publish(artifacts.read_sources(self.state, 'own'))
+        def fetch(entry, password, name, ca=None):
+            return json.loads((self.page / 'diagnostics' / name).read_text())
+        with mock.patch.object(client, 'fetch', side_effect=fetch):
+            result = client.read_page('https://example.test', 'unused', 'own', 'deploy', sha='a' * 40)
+        self.assertTrue(result['partial'])
+        self.assertEqual(result['text'], '')
+        self.assertEqual(result['attempts'][0]['capture'], 'oversized')
+        self.assertNotIn('synthetic-db', json.dumps(result))
+
     def test_activation_client_malformed_attempts_fail_closed(self):
         manifest, fetch = self.activation_client_snapshot([('a' * 40, 'output\n')])
         source = manifest['sources']['deploy']
@@ -166,8 +231,8 @@ class SnapshotTests(unittest.TestCase):
         malformed = [None, {}, 'bad', [None], [{}], [dict(valid, sha=None)],
                      [dict(valid, attempt='../bad')], [dict(valid, assignment='other')],
                      [dict(valid, steps=None)], [dict(valid, steps=[None])],
-                     [dict(valid, provenance=[])], [dict(valid, status='running')],
-                     [dict(valid, capture='failed')], [dict(valid, started_at='invalid')],
+                     [dict(valid, provenance=[])], [dict(valid, status='invalid')],
+                     [dict(valid, capture='invalid')], [dict(valid, started_at='invalid')],
                      [dict(valid, steps=[dict(valid['steps'][0], outcome=None)])],
                      [dict(valid, steps=[dict(valid['steps'][0], exit_code='0')])], [valid, valid]]
         with mock.patch.object(client, 'fetch', side_effect=fetch) as reader:

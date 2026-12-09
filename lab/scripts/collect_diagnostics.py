@@ -88,7 +88,8 @@ def summary(manifest):
                     if status != 'ok' and not
                     (name in UNAVAILABLE and status == 'unavailable'))
     return {'status': 'source_failures' if failed else
-            'partial' if any(s != 'ok' for s in statuses.values()) else 'complete',
+            'partial' if any(s != 'ok' for s in statuses.values()) or
+            any(source.get('partial', False) for source in manifest['sources'].values()) else 'complete',
             'failed_sources': failed,
             'unavailable_sources': sorted(n for n, s in statuses.items() if s == 'unavailable')}
 

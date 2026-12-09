@@ -894,13 +894,25 @@ and failure-step handling is reused unchanged.
 
 Capture retains at most 8 MiB total pipe bytes per attempt, at most 16 private attempts;
 all excess output is still drained to preserve subprocess behavior, but the whole capture
-is explicitly oversized (never a truncated success). Collector also refuses retained
-history over 8 MiB as a whole; large-history streaming is a later block, not implemented.
-Raw bytes are held in bounded per-step buffers and saved privately at step completion;
-SIGKILL/crash can lose the current step bytes, leaving a running marker that refuses the
-whole source. Read/write/unsafe-link failures refuse collection rather than an empty
-success; capture write errors do not change deploy semantics. A failed initialization may
-leave no new artifact; absence of an attempt is not evidence that no deploy was attempted.
+is explicitly oversized (never a truncated success). Private serialized artifacts have a
+shared writer/reader bound of 49 MiB (8 MiB * 6 JSON escaping + 1 MiB metadata reserve).
+Serialized overflow saves a small explicit failure artifact without records/steps.
+Collector still refuses retained text over 8 MiB as a whole; large-history streaming is
+not implemented. Raw buffers/artifacts remain private and are never HTTP resources.
+Running, interrupted, oversized and failed attempts no longer disable healthy attempts:
+metadata remains visible, and selection containing incomplete captures returns partial=true
+and CLI exit 2 with any available text. A healthy SHA alone is unaffected by a bad different
+SHA; repeated attempts for one SHA are selected together. Unknown SHA is unavailable,
+not empty success. Process failure with complete pipe capture is not itself missing output.
+
+Under the existing assignment lock, retention is checked/pruned BEFORE a new running marker.
+Malformed/oversized owned private UUID artifacts are preserved, consume retention slots,
+and contribute a safe history issue (partial even for healthy selections because their SHA
+is unknown). Only validated matching completed attempts are pruned. If ambiguous/running
+artifacts occupy all 16 slots, initialization refuses before writing a marker; operator
+recovery is required. Foreign assignment, unsafe modes/links and unexpected filenames fail
+closed without deletion. Capture write failures do not change deploy semantics; failed
+initialization leaves no new marker. Absence of an attempt is not evidence of no deploy.
 Completed private history is not a guaranteed complete controller/deploy audit.
 
 Collector validates private ownership/modes/no symlink/hardlink, assignment and attempt/SHA

@@ -70,8 +70,8 @@ def activation_attempts(source, assignment, sha):
                 or not isinstance(attempt.get("attempt"), str)
                 or not re.fullmatch(r"[0-9a-f]{32}", attempt["attempt"])
                 or attempt["attempt"] in seen
-                or attempt.get("status") not in ("completed", "failed_or_unknown")
-                or attempt.get("capture") != "ok"
+                or attempt.get("status") not in ("running", "completed", "failed_or_unknown")
+                or attempt.get("capture") not in ("ok", "failed", "oversized")
                 or not isinstance(attempt.get("provenance"), str)
                 or not isinstance(attempt.get("steps"), list)):
             raise bootstrap.Refused("Invalid activation attempts")
@@ -84,7 +84,8 @@ def activation_attempts(source, assignment, sha):
         try:
             for item in [attempt] + attempt["steps"]:
                 timestamp(item["started_at"])
-                timestamp(item["finished_at"])
+                if item is not attempt or attempt["status"] != "running":
+                    timestamp(item["finished_at"])
         except (ValueError, KeyError, TypeError, AttributeError):
             raise bootstrap.Refused("Invalid activation attempts") from None
     selected = [attempt for attempt in attempts if not sha or attempt["sha"] == sha]
@@ -112,6 +113,11 @@ def read_page(entry, password, assignment, service, cursor=None, since=None, unt
         raise bootstrap.Refused("Source " + source["status"] + "; not an empty log")
     attempts = (activation_attempts(source, assignment, sha) if service in ("bi-build", "deploy")
                 else source.get("attempts", []))
+    issues = source.get("history_issues", [])
+    if not isinstance(issues, list):
+        raise bootstrap.Refused("Invalid activation history issues")
+    incomplete = bool(issues) or any(a["status"] == "running" or a["capture"] != "ok"
+        or any(step["outcome"] != "exited" for step in a["steps"]) for a in attempts)
     pages = source["pages"]
     if not isinstance(pages, list) or len(pages) > MAX_PAGES:
         raise bootstrap.Refused("Invalid snapshot pages")
@@ -157,7 +163,7 @@ def read_page(entry, password, assignment, service, cursor=None, since=None, unt
         text = "".join(record["text"] for record in selected)
     elif since or until or sha:
         raise bootstrap.Refused("Legacy snapshot has no record attribution; refresh required")
-    return {"text": text, "next": "%s:%d" % (generation, index + 1) if index + 1 < len(pages) else None,
+    return {"text": text, "partial": incomplete, "history_issues": issues, "next": "%s:%d" % (generation, index + 1) if index + 1 < len(pages) else None,
             "collected_at": manifest["collected_at"], "stale": stale,
             "retention": manifest["retention"], "gap": manifest["gap"],
             "redaction": manifest["redaction"], "redacted": source["redacted"],
@@ -195,7 +201,7 @@ def main(argv=None):
             print(json.dumps(result, ensure_ascii=True))
         else:
             print(safe_terminal(result["text"]), end="")
-        return 2 if result["stale"] else 0
+        return 2 if result["stale"] or result.get("partial", False) else 0
     except bootstrap.Refused as error:
         print("Diagnostics refused: " + str(error), file=sys.stderr)
         return 1

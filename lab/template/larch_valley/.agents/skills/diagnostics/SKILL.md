@@ -60,9 +60,15 @@ requested_period/reason и предупреждением CLI. Точного в
 Повторяйте cursor с тем же периодом и сервисом до null: отфильтрованная пустая
 страница может иметь продолжение. Старые text-only snapshots не фильтруются: нужен refresh.
 Private activation history ограничена 16 попытками; capture и суммарный опубликованный
-activation source ограничены 8 MiB. Overflow, незавершённая/crashed попытка или ошибка
-чтения дают whole-source refusal, не молча урезанный success. Отсутствие attempt не
-доказывает отсутствие попытки: это не полный audit контроллера.
+activation source ограничены 8 MiB. Running/interrupted/oversized/failed capture виден
+в attempts и не скрывает здоровые попытки других SHA. Выбранный SHA с неполной попыткой
+(включая повтор того же SHA) возвращает partial=true и CLI exit 2 с доступным текстом;
+unknown SHA даёт отказ, а не empty success. Повреждённая private history без безопасной
+SHA attribution даёт history_issues и partial для любой выборки. Если все 16 слотов
+заняты неоднозначными/running artifacts, новая capture отказывает до создания marker;
+нужен операторский recovery. Unsafe links/права/чужая attribution и суммарный overflow
+источника по-прежнему дают whole-source refusal. Отсутствие attempt не доказывает
+отсутствие попытки: это не полный audit контроллера.
 Docker stdout/stderr читаются в отдельном окне до 64 MiB и выдаются по страницам
 (до 8192 страниц, 256 MiB serialized/source). Предел очищенного текста также 64 MiB;
 рост при редактировании/UTF-8/timestamps и одна огромная запись могут дать oversized:
