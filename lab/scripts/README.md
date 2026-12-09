@@ -12,7 +12,8 @@
 | `render_page.py` | статическая страница задания `state/page/index.html`: только реквизиты кандидата из allowlist (FR-12, ADR-029; #37 блок 2a) |
 | `deploy_assignment.py` | автодеплой на `lab_ctl`: точный SHA → снимок → доставка → активация на ВМ → commit status; `poll-once` для таймера 30 с (#37 блок 2b) |
 | `lab_dispatch.py` | entrypoint ВМ задания (узкий sudo): активация release и обновление страницы задания (#37 блок 2b) |
-| `install_entry.py` | внешний HTTPS-вход задания на `lab_ctl`: рендер ssh/Caddy конфигурации и установка юнитов ([`lab/deploy/entry.md`](../deploy/entry.md); #37 блок 2c) |
+| `install_entry.py` | внешний HTTPS-вход задания на `lab_ctl`: рендер ssh/Caddy конфигурации и установка/остановка юнитов ([`lab/deploy/entry.md`](../deploy/entry.md); #37 блок 2c) |
+| `lab_lifecycle.py` | операторская сдача/проверка/удаление Lab (#42): фиксация submitted/deployed SHA, отзыв доступа, закрытие входа, STOPPED с дисками, ручные `review-start`/`destroy`, сдача по `candidate_deadline` |
 
 ## Снимок решения: `solution_snapshot.py`
 
@@ -404,6 +405,61 @@ python3 lab/scripts/activate_solution.py \
   (переход BI→без BI) остаётся блокером до `bi-reset` в B2. `partial` не обещает отката всех
   сервисов; `SIGKILL` процесса оставляет state `deploying` (сверка такого state проверена локально
   подменённым файлом, а не настоящим SIGKILL).
+
+## Сдача, проверка и удаление: `lab_lifecycle.py` (#42)
+
+Отделяет завершение работы кандидата от удаления; всё вызывается на `lab_ctl` существующими
+компонентами, без второго оркестратора:
+
+~~~bash
+python3 lab/scripts/lab_lifecycle.py finish --deploy-config <private.json> [--entry-config <entry.json>]
+python3 lab/scripts/lab_lifecycle.py review-start --deploy-config <private.json>
+python3 lab/scripts/lab_lifecycle.py destroy --deploy-config <private.json>
+python3 lab/scripts/lab_lifecycle.py status --deploy-config <private.json>
+python3 lab/scripts/lab_lifecycle.py deadline --deploy-config <private.json> [--entry-config <entry.json>]
+~~~
+
+- Все смены фазы (`finish`/`review-start`/`destroy`) идут под одним lock-ом задания — тем же, что у
+  автодеплоя: `finish`, `review-start` и `destroy` не переплетаются между собой и с деплоем; занятый
+  lock — отказ без ожидания, повтор безопасен.
+- `finish`: под lock-ом один раз фиксирует `submitted_sha` (HEAD Gitea) и `deployed_sha`
+  (последний успешный деплой) в `<state_dir>/<assignment>/lifecycle.json` (0600); затем
+  `yc_vm.py finish` (метка `awaiting_review`, STOPPED, диски сохранены), `GiteaClient.revoke`
+  (идемпотентный отзыв с ownership; cookie остаётся `unverified`) и закрытие входа: `install_entry.py
+  stop` при `--entry-config` либо read-only проверка `install_entry.verify_absent`. Ошибка любого
+  шага — не успешная сдача: фаза `finishing`, известные SHA сохранены, повтор доводит шаги.
+- Вход не считается отсутствующим по одному лишь отсутствию `--entry-config`: если файла входа нет,
+  `finish` проверяет `LoadState` юнитов `neral-lab-tunnel@<id>`/`neral-lab-entry@<id>`
+  (`systemctl show`, без прав и изменений) и отказывает, если они установлены. Ошибка запроса — тоже
+  отказ, а не «входа нет».
+- `review-start`: только по ПОДТВЕРЖДЁННОЙ сдаче (`phase=finished` и шаги: ВМ STOPPED, revoke
+  `blocked`, вход `stopped`/`absent_verified`). При `finishing` (частичный revoke или отказ
+  stop входа) запуск ВМ запрещён — иначе среда вернулась бы вместе с неостановленным туннелем.
+  Candidate-доступ (Gitea, вход/туннель, автодеплой) не возвращается; отдельного входа проверяющего в
+  MVP нет — проверка идёт операторским доступом в sandbox, это ограничение, а не выданный доступ.
+- Повторный `finish` из `review_running`/`destroyed` терминальную фазу назад не переписывает: это
+  отказ без облачных вызовов. Повтор из `finished` только подтверждает шаги и фазу не откатывает.
+- `destroy`: только после подтверждённой сдачи; `yc_vm.py destroy` с ownership, доступ кандидата не
+  восстанавливается; повтор после удаления безопасен.
+- `deadline`: штатная сдача по сроку. Читает `candidate_deadline` из state доверенного контроллера
+  `yc_vm` (`YC_VM_STATE_DIR`, запись 0600 текущего uid, вне git; чужой/небезопасный файл или другой
+  lifecycle — fail closed). До срока — `not_due` без действий; начатая (`finishing`) сдача доводится
+  каждой попыткой; после срока выполняется тот же полный `finish`. `destroy` этим путём не
+  вызывается никогда: ВМ остаётся STOPPED с сохранёнными дисками. Таймер
+  `neral-lab-lifecycle@` проверяет раз в 5 минут с `AccuracySec=30s`, поэтому отключение идёт не
+  точно в момент `candidate_deadline`, а в пределах ~5,5 минут после него; точный срок не
+  обещается.
+- После фиксации сдачи автодеплой задания закрыт: `deploy`/`poll-once` отказывают (`lifecycle`),
+  последующий push не подменяет сданную версию. Таймер `neral-lab-poll@` этим не
+  останавливается — guard дешёвый и видимый; останавливать его нужно штатной
+  `systemctl disable --now neral-lab-poll@<id>.timer` при уборке.
+- Legacy A3/A4 (без `--mode review-retained`) живёт по прежней `vm_deadline`/reaper семантике; решение
+  владельца отменяет автоудаление только для нового managed режима. Сканирование malware/prompt
+  injection в этот блок не входит и безопасность не заявляет.
+- Проверено локально (`python3 -m unittest lab.scripts.test_lab_lifecycle lab.scripts.test_install_entry`):
+  настоящие конфигурация, общий lock, фиксация SHA, guard деплоя, разбор state срока и запись
+  sudoers-строки; Gitea, `yc_vm.py`, `systemctl`/`visudo` — инертные подмены. Не проверено: живые
+  Gitea/облако/SSH/systemd, реальный `sudo -n` и настоящий timer (отдельная приёмка после ревью).
 
 ## Автодеплой: `deploy_assignment.py` и `lab_dispatch.py`
 

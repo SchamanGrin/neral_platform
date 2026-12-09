@@ -313,6 +313,134 @@ class StartUnitsTest(EntryFixture):
             self.assertIn("не выполнен", self.refusal(install_entry.start_units, self.config()))
 
 
+class StopUnitsTest(EntryFixture):
+    """Закрытие входа: root — напрямую, пользователь платформы — только `sudo -n` на точный argv."""
+
+    def setUp(self):
+        super().setUp()
+        self.mkdirs("/etc/sudoers.d", 0o755)
+        # stop читает конфигурацию входа как service_uid; в тесте uid текущий
+        self.entry_config = install_entry.load_entry_config(self.dest(CONFIG_LOGICAL), self.uid)
+
+    def test_stop_via_sudo_uses_exact_unit_names_without_wildcard(self):
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append(list(command))
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+
+        with mock.patch.object(install_entry.subprocess, "run", fake_run):
+            result = install_entry.stop_units(self.entry_config, via_sudo=True)
+        self.assertEqual(result, {"status": "stopped", "assignment_id": ASSIGNMENT})
+        self.assertEqual(calls, [[install_entry.SUDO, "-n", install_entry.SYSTEMCTL, "stop",
+                                  "neral-lab-tunnel@%s.service" % ASSIGNMENT,
+                                  "neral-lab-entry@%s.service" % ASSIGNMENT]])
+        line = install_entry.stop_sudoers_line(ASSIGNMENT)
+        self.assertNotIn("@*", line)
+        self.assertNotIn("disable", line)
+        self.assertNotIn("restart", line)
+        self.assertIn("stop neral-lab-tunnel@larch-01.service neral-lab-entry@larch-01.service", line)
+
+    def test_stop_as_root_is_direct(self):
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append(list(command))
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+
+        with mock.patch.object(install_entry.subprocess, "run", fake_run):
+            install_entry.stop_units(self.entry_config, via_sudo=False)
+        self.assertEqual(calls[0][:2], [install_entry.SYSTEMCTL, "stop"])
+        self.assertNotIn(install_entry.SUDO, calls[0])
+
+    def test_stop_refused_by_sudo_is_not_success(self):
+        with mock.patch.object(install_entry.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 1, b"", b"denied")):
+            message = self.refusal(install_entry.stop_units, self.entry_config, via_sudo=True)
+        self.assertIn("кодом 1", message)
+        self.assertNotIn("denied", message)
+
+    def test_stop_refuses_foreign_assignment_without_stopping_units(self):
+        with mock.patch.object(install_entry, "stop_units") as units:
+            message = self.refusal(install_entry.stop, CONFIG_LOGICAL, prefix=self.prefix,
+                                   service_uid=self.uid, expected_assignment_id="larch-02")
+        self.assertIn("другому заданию", message)
+        units.assert_not_called()
+
+    def test_verify_absent_requires_not_found(self):
+        with mock.patch.object(install_entry.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, b"not-found\n", b"")):
+            self.assertEqual(install_entry.verify_absent(ASSIGNMENT),
+                             {"status": "absent_verified", "assignment_id": ASSIGNMENT})
+        with mock.patch.object(install_entry.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, b"loaded\n", b"")):
+            self.assertIn("установлен", self.refusal(install_entry.verify_absent, ASSIGNMENT))
+
+    def test_verify_absent_failed_query_is_not_absence(self):
+        with mock.patch.object(install_entry.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 1, b"", b"")):
+            self.assertIn("кодом 1", self.refusal(install_entry.verify_absent, ASSIGNMENT))
+        with mock.patch.object(install_entry.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, b"", b"")):
+            self.assertIn("пусто", self.refusal(install_entry.verify_absent, ASSIGNMENT))
+
+
+class StopRightsTest(EntryFixture):
+    """Root-owned drop-in: только `systemctl stop` точных юнитов этого задания, visudo до публикации."""
+
+    def setUp(self):
+        super().setUp()
+        self.mkdirs("/etc/sudoers.d", 0o755)
+
+    def test_dropin_has_exact_commands_and_private_root_owned_mode(self):
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append(list(command))
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+
+        with mock.patch.object(install_entry.subprocess, "run", fake_run):
+            result = install_entry.install_stop_rights(CONFIG_LOGICAL, prefix=self.prefix,
+                                                       service_uid=self.uid)
+        target = self.dest(os.path.join(install_entry.SUDOERS_DIR,
+                                        install_entry.STOP_SUDOERS_PREFIX + ASSIGNMENT))
+        self.assertEqual(result["sudoers"], target)
+        with open(target, "r", encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), install_entry.stop_sudoers_line(ASSIGNMENT))
+        info = os.stat(target)
+        self.assertEqual(stat.S_IMODE(info.st_mode), 0o440)
+        self.assertEqual(info.st_uid, os.geteuid())
+        self.assertEqual(calls[0][:2], [install_entry.VISUDO, "-cf"])
+        self.assertNotEqual(calls[0][2], target, "visudo -cf проверяет временный файл до публикации")
+
+    def test_visudo_refusal_leaves_no_dropin(self):
+        with mock.patch.object(install_entry.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 1, b"", b"bad syntax")):
+            self.assertIn("visudo", self.refusal(install_entry.install_stop_rights,
+                                                 CONFIG_LOGICAL, prefix=self.prefix,
+                                                 service_uid=self.uid))
+        directory = self.dest(install_entry.SUDOERS_DIR)
+        self.assertEqual(os.listdir(directory), [])
+
+    def test_other_assignment_or_extra_arguments_are_not_authorized(self):
+        other = install_entry.stop_sudoers_line("larch-02")
+        ours = install_entry.stop_sudoers_line(ASSIGNMENT)
+        self.assertNotIn("larch-02", ours)
+        self.assertIn("larch-02", other)
+        self.assertNotIn("larch-01", other)
+        # фиксированный argv: после двух юнитов в строке ничего нет
+        self.assertTrue(ours.rstrip("\n").endswith(
+            "neral-lab-entry@larch-01.service"))
+
+    def test_dropin_refused_for_unsafe_sudoers_dir(self):
+        os.chmod(self.dest(install_entry.SUDOERS_DIR), 0o777)
+        with mock.patch.object(install_entry.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, b"", b"")):
+            self.assertIn("небезопасен", self.refusal(install_entry.install_stop_rights,
+                                                       CONFIG_LOGICAL, prefix=self.prefix,
+                                                       service_uid=self.uid))
+
+
 class CliTest(EntryFixture):
     def test_cli_requires_root_for_real_install(self):
         if os.geteuid() == 0:

@@ -66,6 +66,7 @@ PRIVATE_DIR_MODE = 0o700
 PRIVATE_FILE_MODE = 0o600
 LOCK_NAME = ".lock"
 LAST_DEPLOY_NAME = "last-deploy.json"
+LIFECYCLE_NAME = "lifecycle.json"       # сдача задания (#42): замороженные SHA и фаза review; пишет lab_lifecycle.py
 STATUS_PENDING = "деплой запущен платформой"
 STATUS_CONTEXT_LIMIT = 255
 
@@ -227,10 +228,15 @@ def read_last_deployed(config):
 
 def write_last_deployed(config, sha):
     """Записать успешный SHA атомарно; отказ деплоя эту запись не трогает."""
-    document = {"assignment_id": config.assignment_id, "deployed_sha": sha,
-                "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    _write_private_json(config, LAST_DEPLOY_NAME, {
+        "assignment_id": config.assignment_id, "deployed_sha": sha,
+        "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+
+
+def _write_private_json(config, name, document):
+    """Атомарная private-запись задания (0600): часть формата записи деплоя и сдачи."""
     raw = (json.dumps(document, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
-    path = last_deployed_path(config)
+    path = os.path.join(_assignment_dir(config), name)
     temp = path + ".tmp.%d" % os.getpid()
     try:
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -246,7 +252,40 @@ def write_last_deployed(config, sha):
             os.unlink(temp)
         except OSError:
             pass
-        raise DeployError("запись успешного деплоя не сохраняется", step="state")
+        raise DeployError("%s не сохраняется" % name, step="state")
+
+
+def read_lifecycle(config):
+    """Запись сдачи задания (None — сдача не фиксировалась); повреждённая — отказ."""
+    path = os.path.join(_assignment_dir(config), LIFECYCLE_NAME)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise DeployError("запись сдачи не читается", step="state")
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise DeployError("запись сдачи небезопасна (тип)", step="state")
+    try:
+        with open(path, "rb") as handle:
+            document = json.loads(handle.read(MAX_CONFIG_BYTES).decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        raise DeployError("запись сдачи повреждена", step="state")
+    if not isinstance(document, dict) or document.get("assignment_id") != config.assignment_id:
+        raise DeployError("запись сдачи относится к другому заданию", step="state")
+    return document
+
+
+def write_lifecycle(config, document):
+    """Записать состояние сдачи атомарно (0600); замороженные SHA не перезаписываются вызывающим."""
+    _write_private_json(config, LIFECYCLE_NAME, document)
+
+
+def ensure_open(config):
+    """Сданное задание не деплоится: submitted/deployed SHA зафиксированы, новый push их не подменяет."""
+    document = read_lifecycle(config)
+    if document is not None and document.get("frozen") is True:
+        raise DeployError("задание сдано: деплой закрыт (submitted_sha зафиксирован)", step="lifecycle")
 
 
 def page_document(config, gitea_url):
@@ -274,7 +313,9 @@ def _validate_sha(sha):
 
 
 def _deploy_locked(config, sha, client, transport=None, ssh_binary=None):
-    """Путь точного деплоя: fetch → delivery → активация на ВМ → страница; lock уже взят."""
+    """Путь точного деплоя: fetch → delivery → активация на ВМ → страница; lock уже взят.
+    Сданное задание (lifecycle.frozen) не деплоится — последующий push не подменяет сданную версию."""
+    ensure_open(config)
     assignment_id = config.assignment_id
     try:
         source = fetch_solution.GiteaSource.from_env()
@@ -344,6 +385,7 @@ def poll_once(config, client=None, transport=None, ssh_binary=None):
     if fd is None:
         return {"status": "busy", "assignment_id": config.assignment_id}
     try:
+        ensure_open(config)
         try:
             sha = client.head(config.assignment_id)
         except gitea_api.GiteaError as exc:

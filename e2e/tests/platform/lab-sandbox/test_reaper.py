@@ -1082,3 +1082,95 @@ def test_corrupted_assignment_state_exit_2_and_last_success_not_written(monkeypa
     assert cli(mod, "reap") == 2                             # JSONDecodeError на пути ВМ — код 2 без маскировки
     assert rp_state(tmp_path).get("last_success") is None
     assert_safe(shown(capsys), tmp_path)
+
+
+# --- review-retained (#42): явный opt-in, reaper не удаляет и не воскрешает среду проверки
+def review_vm(id="vm1", aid="as01", phase="awaiting_review", status="STOPPED", cd=PAST_DL, ip=PUB1):
+    """Managed Lab ВМ: срок — конец работы кандидата, контрактная метка lifecycle и фаза в облаке."""
+    vm = task_vm(id=id, aid=aid, status=status, dl=DEADLINE, ip=ip)
+    labels = vm["labels"]
+    labels.pop("vm_deadline", None)
+    labels.update({"lifecycle": "review-retained", "phase": phase, "candidate_deadline": str(cd)})
+    return vm
+
+
+def test_review_awaiting_stopped_not_started_and_not_destroyed_after_deadline(monkeypatch, tmp_path, capsys):
+    """Сданная STOPPED-среда после candidate_deadline: ни start, ни delete (решение владельца #42)."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    put(mod, cloud, review_vm(phase="awaiting_review", status="STOPPED", cd=PAST_DL))
+    assert cli(mod, "reap") == 0
+    assert not inst_cmds(cloud), "reaper не должен ни запускать, ни удалять сданную среду"
+    assert rp_state(tmp_path).get("last_success") == NOW
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_review_running_untouched(monkeypatch, tmp_path, capsys):
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    put(mod, cloud, review_vm(phase="review_running", status="RUNNING", cd=PAST_DL))
+    assert cli(mod, "reap") == 0
+    assert not inst_cmds(cloud)
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_review_active_stopped_before_candidate_deadline_started(monkeypatch, tmp_path, capsys):
+    """Фаза active: STOPPED до конца работы — прерывание провайдером, восстановление как у legacy."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    vm = put(mod, cloud, review_vm(phase="active", status="STOPPED", cd=DEADLINE))
+    set_vm_state(tmp_path, {"status": "stopped", "vm_id": "vm1", "lifecycle": "review-retained",
+                            "phase": "active", "candidate_deadline": DEADLINE})
+    assert cli(mod, "reap") == 0
+    assert len(del_calls(cloud, "start")) == 1
+    assert vm["status"] == "RUNNING"
+    assert not del_calls(cloud, "delete")
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_review_active_after_candidate_deadline_is_error_without_actions(monkeypatch, tmp_path, capsys):
+    """active и срок сдачи прошёл, controller сдачу не зафиксировал: ошибка, ВМ сохранена (без delete/start)."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    put(mod, cloud, review_vm(phase="active", status="RUNNING", cd=PAST_DL))
+    assert cli(mod, "reap") == 1
+    assert not inst_cmds(cloud)
+    assert "candidate_deadline" in shown(capsys)
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_review_unknown_phase_fail_closed(monkeypatch, tmp_path, capsys):
+    """Неизвестная фаза managed ВМ — fail closed: ни start, ни delete, ошибка в status."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    put(mod, cloud, review_vm(phase="paused", status="STOPPED"))
+    assert cli(mod, "reap") == 1
+    assert not inst_cmds(cloud)
+    assert cli(mod, "status") == 1
+    assert "неизвестна" in shown(capsys)
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_review_without_candidate_deadline_fail_closed(monkeypatch, tmp_path, capsys):
+    """Managed ВМ без разборчивого candidate_deadline: безопасного удаления нет (fail closed)."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    vm = review_vm(phase="active", status="RUNNING")
+    vm["labels"]["candidate_deadline"] = "не-время"
+    put(mod, cloud, vm)
+    assert cli(mod, "reap") == 1
+    assert not inst_cmds(cloud)
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_review_destroying_ignored_by_reaper(monkeypatch, tmp_path, capsys):
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    put(mod, cloud, review_vm(phase="destroying", status="RUNNING"))
+    assert cli(mod, "reap") == 0
+    assert not inst_cmds(cloud)
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_review_plan_keeps_retained_metadata_for_status(monkeypatch, tmp_path, capsys):
+    """status показывает retained/фазу: остановленная среда остаётся оплачиваемой, это видимо."""
+    mod, cloud = load_rp(monkeypatch, tmp_path)
+    put(mod, cloud, review_vm(phase="awaiting_review", status="STOPPED"))
+    assert cli(mod, "reap") == 0                      # успешный проход: status не считает это stale
+    assert cli(mod, "status") == 0
+    text = shown(capsys)
+    assert "phase=awaiting_review" in text and "диски сохранены" in text
+    assert_safe(text, tmp_path)

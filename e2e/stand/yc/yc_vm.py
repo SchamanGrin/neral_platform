@@ -34,12 +34,17 @@ image-id=<id>` — state фиксирует именно тот образ, из
 Команды (env: `NERAL_SANBOX_INVENTORY` → inventory.env с YC_SA_KEY_FILE/YC_FOLDER_ID/YC_CLOUD_ID,
 `YC_VM_STATE_DIR` — каталог state вне git):
 
-  create <assignment_id> <vm_deadline> [--zone ru-central1-a]   заказать ВМ; метки, preemptible,
-                                                                 2 vCPU/8 ГБ, task-vm, NAT IPv4, metadata без токенов
+  create <assignment_id> <vm_deadline> [--zone ru-central1-a] [--mode legacy|review-retained]
+                                                                  заказать ВМ; метки, preemptible,
+                                                                  2 vCPU/8 ГБ, task-vm, NAT IPv4, metadata без токенов;
+                                                                  review-retained: аргумент — конец работы
+                                                                  кандидата, автоудаления по сроку нет
   status <assignment_id>   статус ВМ (API + state), без изменений и без адреса
-  start <assignment_id>    включить STOPPED (до vm_deadline), перечитать адрес
-  destroy <assignment_id>  удалить ВМ по vm_id (или по метке), дождаться 404
-  list                     все ВМ каталога с метками и остатком до vm_deadline (reaper A4)
+  start <assignment_id>    включить STOPPED (legacy: до vm_deadline; review-retained: только phase active)
+  finish <assignment_id>   review-retained: закрыть сдачу — phase awaiting_review, ВМ STOPPED, диски сохранены
+  review-start <assignment_id>  review-retained: запустить среду проверяющего (candidate-доступ не возвращается)
+  destroy <assignment_id>  удалить ВМ по vm_id (или по метке), дождаться 404; review-retained — только после finish
+  list                     все ВМ каталога с метками и остатком до vm_deadline
 
 Коды выхода: 0 — успех; 1 — отказ без побочных эффектов; 2 — ошибка с остатками; 3 — `unknown`,
 ручная сверка (повторное создание запрещено). Ошибка не стирает state.
@@ -69,6 +74,17 @@ IMAGE_FAMILY = "ubuntu-2404-lts"        # семейство публичног�
 VM_USER = "ubuntu"
 SSH_PUBKEY_FILE = "task_vm_id_ed25519.pub"   # публичный ключ ВМ заданий, рядом со скриптом (или TASK_VM_SSH_PUBKEY)
 LABEL_LAB = "assignment"                # labels: lab=assignment, assignment_id=<id>, vm_deadline=<unix>
+# Явный opt-in жизненного цикла Lab (#42): legacy A3/A4 (срок удаления vm_deadline и reaper) не меняется;
+# review-retained живёт по candidate_deadline и фазе доверенного controller, автоудаления по сроку нет.
+MODE_LEGACY, MODE_REVIEW = "legacy", "review-retained"
+LIFECYCLE_LABEL = "lifecycle"          # labels.lifecycle=MODE_REVIEW отличает managed ВМ от legacy A3/A4
+PHASE_ACTIVE = "active"                 # кандидат работает (сдача ещё не зафиксирована)
+PHASE_AWAITING = "awaiting_review"      # сдано: ВМ STOPPED, диски сохранены, авто-старт/удаление запрещены
+PHASE_REVIEW = "review_running"         # среду запустил проверяющий (только операторский вход)
+PHASE_DESTROYING = "destroying"         # оператор удаляет вручную; reaper не вмешивается
+PHASE_DESTROYED = "destroyed"           # удаление подтверждено
+REVIEW_PHASES = (PHASE_ACTIVE, PHASE_AWAITING, PHASE_REVIEW, PHASE_DESTROYING, PHASE_DESTROYED)
+CANDIDATE_DEADLINE_LABEL = "candidate_deadline"
 SEC_GROUP = "task-vm"
 FOLDER_MUST = "neral-sanbox"            # каталог — только этот (п. 8 контракта), проверяется по имени до изменений
 ZONE_DEFAULT, ZONE_SPARE = "ru-central1-a", "ru-central1-d"
@@ -446,8 +462,43 @@ def user_data(pubkey: str) -> str:
 
 
 # --- create
+def labels_for_mode(aid: str, deadline: int, mode: str) -> dict:
+    """Метки в самом Create: legacy A3/A4 — срок **удаления** `vm_deadline`; review-retained — конец
+    работы кандидата `candidate_deadline`, контрактная метка lifecycle и начальная фаза `active`."""
+    if mode == MODE_REVIEW:
+        return {"lab": LABEL_LAB, "assignment_id": aid, LIFECYCLE_LABEL: MODE_REVIEW,
+                "phase": PHASE_ACTIVE, CANDIDATE_DEADLINE_LABEL: str(deadline)}
+    return {"lab": LABEL_LAB, "assignment_id": aid, "vm_deadline": str(deadline)}
+
+
+def vm_mode(vm: dict, st: dict) -> str:
+    """Режим ВМ: метка облака — истина для reaper; state — только когда метки еще нет."""
+    label = (vm.get("labels") or {}).get(LIFECYCLE_LABEL) or st.get("lifecycle")
+    return MODE_REVIEW if label == MODE_REVIEW else MODE_LEGACY
+
+
+def vm_phase(vm: dict, st: dict) -> str | None:
+    return (vm.get("labels") or {}).get("phase") or st.get("phase")
+
+
+def candidate_deadline_of(vm: dict, st: dict) -> int | None:
+    """Конец работы кандидата (review-retained): неразборчиво/нет — None (безопасного действия нет)."""
+    for v in ((vm.get("labels") or {}).get(CANDIDATE_DEADLINE_LABEL), st.get(CANDIDATE_DEADLINE_LABEL)):
+        if v is not None and str(v).strip().isdigit() and int(v) > 0:
+            return int(v)
+    return None
+
+
+def lifecycle_state(mode: str, deadline: int, phase: str | None = None) -> dict:
+    """Поля state, дополняющие облачные метки: review-retained — срок сдачи и фаза, legacy — vm_deadline."""
+    if mode == MODE_REVIEW:
+        out = {"lifecycle": MODE_REVIEW, CANDIDATE_DEADLINE_LABEL: deadline, "phase": phase or PHASE_ACTIVE}
+        return out
+    return {"lifecycle": MODE_LEGACY, "vm_deadline": deadline}
+
+
 def create_request(runner, home: Path, cfg: dict, aid: str, deadline: int, zone: str, name: str,
-                   pubkey: str, state_dir: Path) -> dict:
+                   pubkey: str, state_dir: Path, mode: str = MODE_LEGACY) -> dict:
     """Словарь {vm_id, operation_id, image_id, zone, name}. `name`/`labels` — в самом Create (ADR-035).
     Операция отправлена: все известные идентификаторы (vm_id и/или operation_id) — **одним** сохранением
     в state до проверки полноты ответа (без промежуточного сохранения только operation_id); неполный
@@ -472,7 +523,7 @@ def create_request(runner, home: Path, cfg: dict, aid: str, deadline: int, zone:
                 "--network-interface", f"subnet-id={ids['subnet']},security-group-ids={ids['sg']},nat-ip-version=ipv4",
                 "--metadata-from-file", f"user-data={ud_path}",
                 "--metadata-options", ",".join(f"{k}={v}" for k, v in MO_OPTS.items()),
-                "--labels", f"lab={LABEL_LAB},assignment_id={aid},vm_deadline={deadline}",
+                "--labels", ",".join(f"{k}={v}" for k, v in labels_for_mode(aid, deadline, mode).items()),
                 "--async")
     finally:
         # файл ключей удалён сразу после вызова yc (успех/ошибка/таймаут): путь существует в /tmp только во время create
@@ -518,11 +569,13 @@ def wait_ready(runner, home: Path, state_dir: Path, aid: str, vm_id: str) -> Non
         time.sleep(5)
 
 
-def cmd_create(runner, home: Path, cfg: dict, state_dir: Path, aid: str, deadline: int, zone: str) -> int:
+def cmd_create(runner, home: Path, cfg: dict, state_dir: Path, aid: str, deadline: int, zone: str,
+               mode: str = MODE_LEGACY) -> int:
     if zone not in ZONES:
         die(f"зона {zone} не из существующих подсетей default ({', '.join(ZONES)})", 2)
     if time.time() >= deadline:
-        die(f"{aid}: vm_deadline {deadline} уже истёк — Create не выполняю", 1)
+        what = "candidate_deadline (конец работы кандидата)" if mode == MODE_REVIEW else "vm_deadline"
+        die(f"{aid}: {what} {deadline} уже истёк — Create не выполняю", 1)
     name = f"task-{aid}"
     pubkey_path = Path(os.environ.get("TASK_VM_SSH_PUBKEY") or HERE / SSH_PUBKEY_FILE)
     if not pubkey_path.is_file():
@@ -534,6 +587,8 @@ def cmd_create(runner, home: Path, cfg: dict, state_dir: Path, aid: str, deadlin
     st = load_state(state_dir, aid) or {}
     if st.get("status") == "destroyed":
         die(f"{aid}: уже destroyed — создайте задание заново", 1)
+    if st.get("lifecycle") and st["lifecycle"] != mode:
+        die(f"{aid}: state уже ведётся в режиме {st['lifecycle']} — режим жизненного цикла не меняю", 1)
     # перед запросом — поиск ВМ с меткой assignment_id: найдена → усыновить, новой не создавать
     found = vm_find(runner, home, aid)
     if len(found) > 1:
@@ -552,17 +607,29 @@ def cmd_create(runner, home: Path, cfg: dict, state_dir: Path, aid: str, deadlin
             record(state_dir, aid, status="unknown",
                    last_error="ВМ с меткой assignment_id в другом каталоге — ручная сверка")
             die(f"{aid}: ВМ с меткой assignment_id в другом каталоге — не усыновляю и метки не пишу", 3)
+        if vm_mode(vm, st) != mode:
+            # ВМ другого жизненного цикла не переводится: legacy A3/A4 и review-retained несовместимы
+            record(state_dir, aid, status="unknown",
+                   last_error="ВМ с меткой assignment_id создана в другом режиме жизненного цикла")
+            die(f"{aid}: ВМ с меткой assignment_id создана в другом режиме жизненного цикла — ручная сверка", 3)
+        phase = vm_phase(vm, st)
+        if mode == MODE_REVIEW and phase not in (None, PHASE_ACTIVE):
+            # сданную/проверяемую ВМ повторный create не оживляет и candidate-доступ не возвращает
+            die(f"{aid}: ВМ в фазе {phase} — create не возвращает доступ кандидата (сверка: review-start/destroy)", 1)
         if st.get("status") == "ready":
             print(f"{aid}: уже ready — без действий")
             return 0
-        # усыновление: дописываем только НЕДОСТАЮЩИЕ метки; существующий vm_deadline ВМ не продлевается
-        # аргументом create (значение уже есть — не перезаписываем)
-        effective_dl = vm_deadline_of(vm, st, deadline)
-        need = {k: v for k, v in (("lab", LABEL_LAB), ("assignment_id", aid),
-                                  ("vm_deadline", str(effective_dl))) if labels.get(k) != v}
+        # усыновление: дописываем только НЕДОСТАЮЩИЕ метки; существующий срок ВМ не продлевается
+        # аргументом create (значение уже есть — не перезаписываем), фаза остаётся как в облаке
+        if mode == MODE_REVIEW:
+            effective_dl = candidate_deadline_of(vm, st) or deadline
+        else:
+            effective_dl = vm_deadline_of(vm, st, deadline)
+        need = {k: v for k, v in labels_for_mode(aid, effective_dl, mode).items()
+                if k != "phase" and labels.get(k) != v}
         save_state(state_dir, aid, vm_id=vm["id"], name=vm.get("name") or name, zone=vm.get("zone_id") or zone,
-                   created_at=vm.get("created_at"), vm_deadline=effective_dl,
-                   status="creating", public_ip=public_ip(vm))
+                   created_at=vm.get("created_at"), status="creating", public_ip=public_ip(vm),
+                   **lifecycle_state(mode, effective_dl, phase))
         if need:
             add_labels(runner, home, vm["id"], need)
         print(f"{aid}: усыновлена существующая ВМ")
@@ -578,11 +645,11 @@ def cmd_create(runner, home: Path, cfg: dict, state_dir: Path, aid: str, deadlin
 
     # свежий Create — только под общей блокировкой create: проверка лимита и отправка атомарны (A4)
     with create_locked(state_dir):
-        return create_fresh(runner, home, cfg, state_dir, aid, deadline, zone, name, pubkey)
+        return create_fresh(runner, home, cfg, state_dir, aid, deadline, zone, name, pubkey, mode)
 
 
 def create_fresh(runner, home: Path, cfg: dict, state_dir: Path, aid: str, deadline: int, zone: str,
-                 name: str, pubkey: str) -> int:
+                 name: str, pubkey: str, mode: str = MODE_LEGACY) -> int:
     """Свежий Create; вызывается под `create_locked` — лимит всех ВМ каталога проверяется здесь.
     Основная зона, при доказанном not enough resources — одна попытка в запасной."""
     limit = create_limit()
@@ -591,9 +658,10 @@ def create_fresh(runner, home: Path, cfg: dict, state_dir: Path, aid: str, deadl
         die(f"{aid}: ВМ в каталоге {n} при лимите {limit} — Create отклонён "
             f"(усыновление существующей своей ВМ и destroy возможны)", 1)
     for z in ((zone, ZONE_SPARE) if zone != ZONE_SPARE else (zone,)):
-        save_state(state_dir, aid, status="creating", vm_deadline=deadline, zone=z, name=name)
+        save_state(state_dir, aid, status="creating", zone=z, name=name,
+                   **lifecycle_state(mode, deadline))
         try:
-            kv = create_request(runner, home, cfg, aid, deadline, z, name, pubkey, state_dir)
+            kv = create_request(runner, home, cfg, aid, deadline, z, name, pubkey, state_dir, mode)
         except YcVmError as e:
             if "ResourceExhausted" in str(e):
                 # доказанный отказ без ВМ (запрос отвергнут) — запасная зона допустима (п. 2 контракта)
@@ -679,10 +747,22 @@ def cmd_start(runner, home: Path, cfg: dict, state_dir: Path, aid: str) -> int:
         record(state_dir, aid, status="unknown", last_error="ВМ не найдена — ручная сверка")
         die(f"{aid}: ВМ не найдена (state={'есть' if st else 'нет'}) — unknown, ручная сверка", 3)
     vm_id = vm["id"]
+    mode = vm_mode(vm, st)
+    if mode == MODE_REVIEW:
+        # review-retained: старт — только по явной операторской команде review-start, не возвращая candidate-доступ
+        phase = vm_phase(vm, st)
+        if phase != PHASE_ACTIVE:
+            die(f"{aid}: фаза {phase or '?'} — start не запускает среду проверки; используйте review-start", 1)
+        deadline = candidate_deadline_of(vm, st)
+        if deadline is None:
+            record(state_dir, aid, status="unknown", last_error="candidate_deadline неразборчив в review-retained")
+            die(f"{aid}: candidate_deadline неразборчив — start не выполняю, ручная сверка", 3)
+    else:
+        deadline = vm_deadline_of(vm, st, 0)
     save_state(state_dir, aid, vm_id=vm_id, zone=vm.get("zone_id"))
-    deadline = vm_deadline_of(vm, st, 0)
     if deadline and time.time() >= deadline:
-        die(f"{aid}: vm_deadline истёк — ВМ просрочена, start не запускаю", 1)
+        what = "candidate_deadline" if mode == MODE_REVIEW else "vm_deadline"
+        die(f"{aid}: {what} истёк — ВМ просрочена, start не запускаю", 1)
     status = vm.get("status")
     if status == "RUNNING":
         save_state(state_dir, aid, status="ready", public_ip=public_ip(vm), last_error=None)
@@ -730,6 +810,132 @@ def cmd_start(runner, home: Path, cfg: dict, state_dir: Path, aid: str) -> int:
     die(f"{aid}: start: ВМ в состоянии {vm.get('status')}", 2)
 
 
+def managed_vm(runner, home: Path, cfg: dict, state_dir: Path, aid: str) -> tuple[dict, dict, str]:
+    """Наша review-retained ВМ под ownership-проверкой: (state, vm, phase). Иначе — отказ без мутаций."""
+    st = load_state(state_dir, aid) or {}
+    if not st:
+        die(f"{aid}: state нет — сначала create в режиме {MODE_REVIEW}", 1)
+    more_than_one(runner, home, aid, state_dir, "ничего не меняю")
+    vm = vm_of_aid(runner, home, cfg, st, aid, for_change=True)
+    if vm is None:
+        record(state_dir, aid, status="unknown", last_error="ВМ не найдена — ручная сверка")
+        die(f"{aid}: ВМ не найдена — unknown, ручная сверка", 3)
+    if vm_mode(vm, st) != MODE_REVIEW:
+        die(f"{aid}: ВМ создана без lifecycle={MODE_REVIEW} — операция только для managed режима Lab", 1)
+    return st, vm, vm_phase(vm, st)
+
+
+def stop_vm(runner, home: Path, state_dir: Path, aid: str, vm_id: str) -> None:
+    """Штатный cloud stop (не docker stop): диски сохраняются; неизвестный исход — unknown, без повтора Create."""
+    try:
+        op = yc(runner, home, "compute", "instance", "stop", "--id", vm_id, "--async")
+    except YcVmError as e:
+        record(state_dir, aid, status="unknown", last_error=str(e))
+        die(f"{aid}: {e} — stop не выполнен, состояние неизвестно", 3)
+    op = op if isinstance(op, dict) else {}
+    op_id = op.get("id")
+    if not op_id:
+        record(state_dir, aid, status="unknown", last_error="stop: в ответе нет operation_id")
+        die(f"{aid}: stop: в ответе операции нет id — состояние неизвестно, ручная сверка", 3)
+    save_state(state_dir, aid, operation_id=op_id)
+    try:
+        op = op_wait(runner, home, op_id)
+    except YcVmError as e:
+        record(state_dir, aid, status="unknown", last_error=str(e))
+        die(f"{aid}: {e} — неизвестно, остановлена ли ВМ; ручная сверка", 3)
+    err = op_error(op)
+    if err:
+        record(state_dir, aid, status="unknown", last_error=err[0])
+        die(f"{aid}: {err[0]} — stop не подтверждён, ручная сверка", 2)
+    if (vm_get(runner, home, vm_id) or {}).get("status") != "STOPPED":
+        record(state_dir, aid, status="unknown", last_error="stop: ВМ не перешла в STOPPED")
+        die(f"{aid}: stop: ВМ не перешла в STOPPED — ручная сверка", 2)
+
+
+def start_vm(runner, home: Path, state_dir: Path, aid: str, vm_id: str) -> str:
+    """Запуск review-среды: RUNNING + адрес в state; используется только review-start."""
+    try:
+        op = yc(runner, home, "compute", "instance", "start", "--id", vm_id, "--async")
+    except YcVmError as e:
+        record(state_dir, aid, status="unknown", last_error=str(e))
+        die(f"{aid}: {e} — start не выполнен, состояние неизвестно", 3)
+    op = op if isinstance(op, dict) else {}
+    op_id = op.get("id")
+    if not op_id:
+        record(state_dir, aid, status="unknown", last_error="start: в ответе нет operation_id")
+        die(f"{aid}: start: в ответе операции нет id — состояние неизвестно, ручная сверка", 3)
+    save_state(state_dir, aid, operation_id=op_id)
+    try:
+        op = op_wait(runner, home, op_id)
+    except YcVmError as e:
+        record(state_dir, aid, status="unknown", last_error=str(e))
+        die(f"{aid}: {e} — неизвестно, запустилась ли ВМ; ручная сверка", 3)
+    err = op_error(op)
+    if err:
+        record(state_dir, aid, status="unknown", last_error=err[0])
+        die(f"{aid}: {err[0]} — ВМ не запущена", 2)
+    vm = vm_get(runner, home, vm_id) or {}
+    ip = public_ip(vm)
+    if vm.get("status") != "RUNNING" or not ip:
+        record(state_dir, aid, status="unknown", last_error=f"start: статус {vm.get('status')}")
+        die(f"{aid}: start: ВМ в состоянии {vm.get('status')}", 2)
+    return ip
+
+
+def cmd_finish(runner, home: Path, cfg: dict, state_dir: Path, aid: str) -> int:
+    """Закрыть сдачу review-retained: фаза awaiting_review (сначала метка, потом stop) → ВМ STOPPED,
+    диски сохранены. Повтор безопасен: awaiting_review + RUNNING допроводит stop, + STOPPED — без действий.
+    Фаза review_running/destroying/неизвестная — отказ (проверка/удаление не прерываются молча)."""
+    st, vm, phase = managed_vm(runner, home, cfg, state_dir, aid)
+    vm_id = vm["id"]
+    if phase == PHASE_ACTIVE:
+        # метка фазы — ДО остановки: reaper не перезапустит сданную ВМ даже если stop ниже не удался
+        add_labels(runner, home, vm_id, {"phase": PHASE_AWAITING})
+        save_state(state_dir, aid, phase=PHASE_AWAITING)
+    elif phase not in (PHASE_AWAITING,):
+        die(f"{aid}: фаза {phase or '?'} — finish недопустим (review-start/destroy — отдельные команды)",
+            1 if phase in REVIEW_PHASES else 3)
+    status = (vm_get(runner, home, vm_id) or {}).get("status")
+    if status == "RUNNING":
+        stop_vm(runner, home, state_dir, aid, vm_id)
+    elif status != "STOPPED":
+        record(state_dir, aid, status="unknown", last_error=f"finish: ВМ в состоянии {status}")
+        die(f"{aid}: finish: ВМ в состоянии {status} — сдача не подтверждена", 2)
+    save_state(state_dir, aid, phase=PHASE_AWAITING, status="stopped", public_ip=None, finished_at=int(time.time()))
+    print(f"{aid}: сдача закрыта (phase {PHASE_AWAITING}), ВМ STOPPED, диски сохранены")
+    return 0
+
+
+def cmd_review_start(runner, home: Path, cfg: dict, state_dir: Path, aid: str) -> int:
+    """Запуск среды проверки после сдачи: phase review_running, ВМ RUNNING. Candidate-доступ
+    (Gitea/вход/автодеплой) этой командой не возвращается — не входит в её область."""
+    st, vm, phase = managed_vm(runner, home, cfg, state_dir, aid)
+    vm_id = vm["id"]
+    if phase == PHASE_ACTIVE:
+        die(f"{aid}: кандидат ешё работает (phase {PHASE_ACTIVE}) — сначала finish", 1)
+    if phase not in (PHASE_AWAITING, PHASE_REVIEW):
+        die(f"{aid}: фаза {phase or '?'} — review-start недопустим", 1 if phase in REVIEW_PHASES else 3)
+    if phase == PHASE_AWAITING:
+        # фаза review_running — ДО start: reaper не трогает/не воскрешает начатую проверку
+        add_labels(runner, home, vm_id, {"phase": PHASE_REVIEW})
+        save_state(state_dir, aid, phase=PHASE_REVIEW)
+    status = (vm_get(runner, home, vm_id) or {}).get("status")
+    if status == "RUNNING":
+        ip = public_ip(vm_get(runner, home, vm_id) or {})
+        if not ip:
+            record(state_dir, aid, status="unknown", last_error="review-start: RUNNING без адреса")
+            die(f"{aid}: review-start: ВМ RUNNING без адреса — ручная сверка", 2)
+    elif status == "STOPPED":
+        ip = start_vm(runner, home, state_dir, aid, vm_id)
+    else:
+        record(state_dir, aid, status="unknown", last_error=f"review-start: ВМ в состоянии {status}")
+        die(f"{aid}: review-start: ВМ в состоянии {status}", 2)
+    save_state(state_dir, aid, phase=PHASE_REVIEW, status="ready", public_ip=ip, last_error=None)
+    print(f"{aid}: среда проверки запущена (phase {PHASE_REVIEW}); доступ проверяющего — только "
+          f"операторский, candidate-доступ не возвращается")
+    return 0
+
+
 def cmd_destroy(runner, home: Path, cfg: dict, state_dir: Path, aid: str) -> int:
     st = load_state(state_dir, aid) or {}
     if st.get("status") == "destroyed":
@@ -737,13 +943,28 @@ def cmd_destroy(runner, home: Path, cfg: dict, state_dir: Path, aid: str) -> int
         return 0
     more_than_one(runner, home, aid, state_dir, "ничего не удаляю")
     vm = vm_of_aid(runner, home, cfg, st, aid, for_change=True)
+    managed = st.get("lifecycle") == MODE_REVIEW or (vm is not None and vm_mode(vm, st) == MODE_REVIEW)
     if vm is None:
+        if managed and st.get("phase") in (PHASE_ACTIVE,):
+            record(state_dir, aid, status="unknown", last_error="review-retained: ВМ нет, фаза active — ручная сверка")
+            die(f"{aid}: review-retained: ВМ нет в фазе active — ручная сверка", 3)
         if st.get("vm_id"):
-            save_state(state_dir, aid, status="destroyed", public_ip=None, last_error=None)
+            save_state(state_dir, aid, status="destroyed", public_ip=None, last_error=None,
+                       **({"phase": PHASE_DESTROYED} if managed else {}))
             print(f"{aid}: ВМ уже нет — destroyed")
             return 0
         die(f"{aid}: state и ВМ по метке отсутствуют — удалять нечего", 1)
     vm_id = vm["id"]
+    if managed:
+        phase = vm_phase(vm, st)
+        if phase == PHASE_ACTIVE:
+            die(f"{aid}: кандидат ешё работает (phase {PHASE_ACTIVE}) — destroy только после finish", 1)
+        if phase in (PHASE_AWAITING, PHASE_REVIEW):
+            # метка destroying — ДО delete: reaper не воскресит наполовину удалённую среду
+            add_labels(runner, home, vm_id, {"phase": PHASE_DESTROYING})
+            save_state(state_dir, aid, phase=PHASE_DESTROYING)
+        elif phase != PHASE_DESTROYING:
+            die(f"{aid}: фаза {phase or '?'} — destroy недопустим", 1 if phase in REVIEW_PHASES else 3)
     save_state(state_dir, aid, vm_id=vm_id, status="destroying")
     try:
         op = yc(runner, home, "compute", "instance", "delete", "--id", vm_id, "--async")
@@ -770,8 +991,9 @@ def cmd_destroy(runner, home: Path, cfg: dict, state_dir: Path, aid: str) -> int
     if vm_get(runner, home, vm_id) is not None:
         record(state_dir, aid, status="destroying", last_error="ВМ не исчезла после операции delete")
         die(f"{aid}: ВМ не исчезла после delete — повторите destroy или удалите вручную", 2)
-    save_state(state_dir, aid, status="destroyed", public_ip=None, last_error=None)
-    print(f"{aid}: удалена (диски auto-delete)")
+    save_state(state_dir, aid, status="destroyed", public_ip=None, last_error=None,
+               **({"phase": PHASE_DESTROYED} if managed else {}))
+    print(f"{aid}: удалена (диски auto-delete); candidate-доступ и входы не восстанавливаются")
     return 0
 
 
@@ -784,7 +1006,12 @@ def cmd_status(runner, home: Path, cfg: dict, state_dir: Path, aid: str) -> int:
         print(f"{aid}: ВМ с меткой assignment_id — {len(found)} (unknown, ручная сверка); провайдер: не определён")
         return 3
     vm = found[0] if found else (vm_get(runner, home, st["vm_id"]) if st.get("vm_id") else None)
-    print(f"{aid}: state={st.get('status')}, провайдер={vm.get('status') if vm else 'нет'}"
+    managed = st.get("lifecycle") == MODE_REVIEW or (vm is not None and vm_mode(vm, st) == MODE_REVIEW)
+    extra = ""
+    if managed:
+        # retained/stopped видимо: диски сохранёны, автоудаления по сроку нет
+        extra = f", lifecycle={MODE_REVIEW}, phase={vm_phase(vm, st) if vm else st.get('phase') or '?'}, диски сохранены"
+    print(f"{aid}: state={st.get('status')}, провайдер={vm.get('status') if vm else 'нет'}{extra}"
           f"{' (destroyed, GET → 404)' if not vm and st.get('status') == 'destroyed' else ''}")
     return 0
 
@@ -800,6 +1027,13 @@ def cmd_list(runner, home: Path, cfg: dict) -> int:
         left = ""
         if dl and str(dl).isdigit():
             left = f", до vm_deadline {int(dl) - int(now)} с" if int(dl) > now else ", ПРОСРОЧЕНА"
+        if labels.get(LIFECYCLE_LABEL) == MODE_REVIEW:
+            cd = labels.get(CANDIDATE_DEADLINE_LABEL)
+            left = ""
+            if cd and str(cd).isdigit():
+                left = (f", candidate_deadline {int(cd) - int(now)} с" if int(cd) > now
+                        else ", candidate_deadline истёк, ВМ сохраняется")
+            left += f", lifecycle={MODE_REVIEW}, phase={labels.get('phase') or '?'} (решение reaper — по фазе)"
         print(f"ВМ {v.get('name')}: {v.get('status')}, labels.lab={lab or '—'}"
               f"{', assignment_id=' + aid if aid else ''}{left}")
         rows += 1
@@ -814,9 +1048,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     sub = p.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("create", help="заказать ВМ задания")
     c.add_argument("assignment_id")
-    c.add_argument("vm_deadline", help="unix-время (UTC) удаления ВМ")
+    c.add_argument("vm_deadline", help="unix-время (UTC): legacy — удаление ВМ, review-retained — конец работы")
     c.add_argument("--zone", default=ZONE_DEFAULT, choices=ZONES, help=f"зона (по умолчанию {ZONE_DEFAULT})")
-    for cmd in ("status", "start", "destroy"):
+    c.add_argument("--mode", default=MODE_LEGACY, choices=(MODE_LEGACY, MODE_REVIEW),
+                   help=f"жизненный цикл: {MODE_LEGACY} (A3/A4 по умолчанию) или {MODE_REVIEW} (#42)")
+    for cmd in ("status", "start", "finish", "review-start", "destroy"):
         c = sub.add_parser(cmd, help=f"{cmd} ВМ задания")
         c.add_argument("assignment_id")
     sub.add_parser("list", help="все ВМ каталога с метками (reaper A4)")
@@ -840,7 +1076,7 @@ def main(argv: list[str]) -> int:
     aid = getattr(args, "assignment_id", "")
     check_aid(aid)
     if args.cmd == "create" and not re.fullmatch(r"\d{9,12}", args.vm_deadline):
-        die("vm_deadline должен быть unix-временем (UTC) удаления ВМ", 2)
+        die("create: срок — unix-время (UTC): legacy — удаление ВМ, review-retained — конец работы кандидата", 2)
     inv_path = Path(os.environ.get("NERAL_SANBOX_INVENTORY")
                     or (HERE.parent.parent.parent / "devops" / "servers" / "neral-sanbox" / "inventory.env"))
     if not inv_path.is_file():
@@ -857,11 +1093,15 @@ def main(argv: list[str]) -> int:
             check_folder(run, home, cfg)          # каталог = neral-sanbox, до любых обращений к ВМ
             with locked(state_dir, aid):
                 if args.cmd == "create":
-                    return cmd_create(run, home, cfg, state_dir, aid, int(args.vm_deadline), args.zone)
+                    return cmd_create(run, home, cfg, state_dir, aid, int(args.vm_deadline), args.zone, args.mode)
                 if args.cmd == "status":
                     return cmd_status(run, home, cfg, state_dir, aid)
                 if args.cmd == "start":
                     return cmd_start(run, home, cfg, state_dir, aid)
+                if args.cmd == "finish":
+                    return cmd_finish(run, home, cfg, state_dir, aid)
+                if args.cmd == "review-start":
+                    return cmd_review_start(run, home, cfg, state_dir, aid)
                 if args.cmd == "destroy":
                     return cmd_destroy(run, home, cfg, state_dir, aid)
                 return cmd_list(run, home, cfg)

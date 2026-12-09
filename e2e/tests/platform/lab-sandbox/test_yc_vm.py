@@ -200,6 +200,19 @@ def load_vm(monkeypatch, tmp_path, keymod="a3_yc_vm"):
                 op["error"] = {"code": 8, "message": "quota exceeded"}
             cloud["ops"][op["id"]] = op
             return json.dumps(op)
+        if a[:3] == ["compute", "instance", "stop"]:
+            for hook in cloud.get("hooks") or []:
+                hook(mod.run, "fake-home", {"folder": FOLDER}, tmp_path, AID)
+            v = cloud["vms"][opt(a, "--id")]
+            if cloud["empty_resp"] == "stop":
+                return ""
+            v["status"] = "STOPPED"
+            op = {"id": f"op{cloud['seq'] + 3000}", "done": True}
+            if cloud["op_err"] == "stop":
+                v["status"] = "RUNNING"
+                op["error"] = {"code": 9, "message": "failed precondition"}
+            cloud["ops"][op["id"]] = op
+            return json.dumps(op)
         if a[:3] == ["compute", "instance", "delete"]:
             vid = opt(a, "--id")
             if cloud["empty_resp"] == "delete":
@@ -1393,3 +1406,105 @@ def test_limit_not_checked_on_start_and_status(monkeypatch, tmp_path, capsys):
     assert cli(mod, "status", AID) == 0
     assert cli(mod, "list") == 0
     assert_safe(shown(capsys), tmp_path)
+
+
+# --- review-retained (#42): явный opt-in lifecycle Lab, сдача/проверка/удаление
+def review_create(mod, cloud, tmp_path, cd=DEADLINE):
+    """Создать managed ВМ через CLI и вернуть её облачную запись."""
+    assert cli(mod, "create", AID, str(cd), "--mode", "review-retained") == 0
+    vm = list(cloud["vms"].values())[0]
+    return vm
+
+
+def test_create_review_retained_labels_and_state(monkeypatch, tmp_path, capsys):
+    """review-retained: candidate_deadline и фаза в самом Create; legacy-метки vm_deadline нет."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    vm = review_create(mod, cloud, tmp_path)
+    assert vm["labels"]["lifecycle"] == "review-retained"
+    assert vm["labels"]["phase"] == "active"
+    assert vm["labels"]["candidate_deadline"] == str(DEADLINE)
+    assert "vm_deadline" not in vm["labels"]
+    st = state(tmp_path)
+    assert st["lifecycle"] == "review-retained" and st["phase"] == "active"
+    assert st["candidate_deadline"] == DEADLINE
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_create_legacy_default_unchanged(monkeypatch, tmp_path, capsys):
+    """Регрессия A3/A4: create без --mode — прежние метки vm_deadline, без lifecycle."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    assert cli(mod, "create", AID, str(DEADLINE)) == 0
+    vm = list(cloud["vms"].values())[0]
+    assert vm["labels"]["vm_deadline"] == str(DEADLINE)
+    assert "lifecycle" not in vm["labels"]
+    assert state(tmp_path)["lifecycle"] == "legacy"
+
+
+def test_finish_stops_retained_disks_and_is_idempotent(monkeypatch, tmp_path, capsys):
+    """finish: фаза awaiting_review ДО stop, ВМ STOPPED, адрес убран из state; повтор без новых stop."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    vm = review_create(mod, cloud, tmp_path)
+    mark = len(cloud["calls"])
+    assert cli(mod, "finish", AID) == 0
+    changes = changing(cloud, mark)
+    kinds = [c[3] for c in changes if c[1:3] == ["compute", "instance"]]
+    assert kinds[:2] == ["add-labels", "stop"], kinds      # метка фазы раньше остановки
+    assert vm["status"] == "STOPPED"
+    st = state(tmp_path)
+    assert st["phase"] == "awaiting_review" and st["status"] == "stopped" and st["public_ip"] is None
+    mark2 = len(cloud["calls"])
+    assert cli(mod, "finish", AID) == 0                    # повтор безопасен
+    assert changing(cloud, mark2) == []
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_finish_refuses_after_review_started(monkeypatch, tmp_path, capsys):
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    review_create(mod, cloud, tmp_path)
+    assert code_of(lambda: cli(mod, "review-start", AID)) == 1   # до сдачи нельзя
+    assert cli(mod, "finish", AID) == 0
+    assert cli(mod, "review-start", AID) == 0
+    assert code_of(lambda: cli(mod, "finish", AID)) == 1    # не прерывает проверку молча
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_review_start_after_finish_keeps_candidate_access_closed(monkeypatch, tmp_path, capsys):
+    """review-start: RUNNING и фаза review_running; start/stop legacy-командой не возвращается доступ."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    vm = review_create(mod, cloud, tmp_path)
+    assert cli(mod, "finish", AID) == 0
+    mark = len(cloud["calls"])
+    assert cli(mod, "review-start", AID) == 0
+    assert [c[3] for c in changing(cloud, mark) if c[1:3] == ["compute", "instance"]] == ["add-labels", "start"]
+    assert vm["status"] == "RUNNING"
+    st = state(tmp_path)
+    assert st["phase"] == "review_running" and st["public_ip"] == PUB2
+    mark2 = len(cloud["calls"])
+    assert cli(mod, "review-start", AID) == 0               # повтор: уже RUNNING, без start
+    assert changing(cloud, mark2) == []
+    assert code_of(lambda: cli(mod, "start", AID)) == 1      # candidate-путь закрыт
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_destroy_requires_finish_and_marks_phase(monkeypatch, tmp_path, capsys):
+    """destroy: active — отказ; после finish — удаление с фазой destroying→destroyed."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    vm = review_create(mod, cloud, tmp_path)
+    assert code_of(lambda: cli(mod, "destroy", AID)) == 1
+    assert vm["status"] == "RUNNING"
+    assert cli(mod, "finish", AID) == 0
+    assert cli(mod, "destroy", AID) == 0
+    assert not cloud["vms"]
+    st = state(tmp_path)
+    assert st["status"] == "destroyed" and st["phase"] == "destroyed"
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_status_shows_retained_phase(monkeypatch, tmp_path, capsys):
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    review_create(mod, cloud, tmp_path)
+    assert cli(mod, "finish", AID) == 0
+    assert cli(mod, "status", AID) == 0
+    text = shown(capsys)
+    assert "review-retained" in text and "awaiting_review" in text and "диски сохранены" in text
+    assert_safe(text, tmp_path)
