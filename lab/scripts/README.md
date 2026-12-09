@@ -674,7 +674,7 @@ lab/runtime/lab.sh render-page \
 - Тесты — `python3 -m unittest discover -s lab/scripts -p 'test_*.py'` (синтетические фикстуры, без
   сети, Docker, БД и настоящих реквизитов).
 
-### B2 checkpoint: diagnostic snapshots (not full B2)
+### B2a: task/query diagnostic snapshots (not full B2)
 
 `collect_diagnostics.py` is delivered by `install_runtime.py`, but is NOT automatically
 started and no timer is installed in this checkpoint. The platform operator must first
@@ -700,14 +700,52 @@ No global Docker logs, arbitrary selectors or request-controlled paths/commands 
 A container label is a platform ownership convention, not protection against a compromised
 Docker administrator. The collector runs on the assignment VM, not the controller.
 
-**Missing in this checkpoint:** Airflow task files (`airflow-logs`), ClickHouse query error
-history (`system.query_log` is not explicitly configured), per-SHA BI build output,
-activation output and controller/delivery errors. Manifest source entries explicitly say
-`unavailable`; failures to read supported sources say `failed`, not successful empty logs.
-Exact SHA attribution, timestamp indexing/filtering, automatic refresh/timer and full B2
-coverage are NOT implemented. A BI container log can span several deployed SHAs.
-`--since`/`--until` in the candidate client explicitly refuse rather than silently filter
-out traceback continuations.
+Supported additional sources:
+- `airflow-task`: the exact `<project>_airflow-logs` local Docker volume, verified against
+  scheduler `/opt/airflow/logs` Mounts and volume project/name labels. No host bind mounts,
+  candidate-selected paths, container exec/tar or code execution. The host reader opens
+  every path component with dir_fd/O_NOFOLLOW, rejects hardlinks/symlinks/special files,
+  refuses changed files, and fails the whole source rather than publish an incomplete tree.
+  Only fixed `dag_id=*` task roots are traversed. Top-level `scheduler` and
+  `dag_processor_manager` are explicitly excluded in source metadata (including their
+  `latest` symlinks); file-only scheduler/parser/manager diagnostics remain an uncovered
+  B2 source, not claimed to be covered by container stdout. Unknown top-level layouts fail.
+  Structure confirmed from upstream `apache/airflow` `airflow/config_templates/config.yml`
+  at `2.9.3`: logging.log_filename_template and scheduler.child_process_log_directory /
+  logging.dag_processor_manager_log_location. Runtime does not override these defaults.
+  This requires the existing trusted VM operator's Docker/volume-read access, not new rights
+  for the candidate. A hostile Docker administrator/root is outside this boundary.
+- `clickhouse-query`: fixed candidate-only exception SELECT from `system.query_log`, with
+  query id, UTC microsecond timestamp, code and multiline exception (not loader SQL).
+  Config explicitly enables candidate query logging (probability 1), query_log flush 7500ms
+  and TTL `event_date + INTERVAL 7 DAY DELETE`. TTL deletion is asynchronous and date-based;
+  recent errors may not be flushed yet. No `SYSTEM FLUSH LOGS`/GRANT/admin user is used.
+  Query diagnostics use the verified ClickHouse container's existing candidate credential
+  through `CLICKHOUSE_PASSWORD` env, never a password argv. Fixed client sets `log_queries=0`
+  to avoid recursive collection. Env support is confirmed in upstream
+  `ClickHouse/ClickHouse`, `programs/client/Client.cpp` lines 305-307 at `v24.8.14.39-lts`;
+  no client/Docker/SQL was executed locally. Actual system.query_log permission/config/schema
+  and TLS integration still require authorized VM acceptance; query failure is `failed`, not empty.
+
+**Still missing:** per-SHA BI build output, activation output and controller/delivery errors
+(`bi-build`/`deploy` unavailable), exact SHA attribution, automatic refresh/timer and full B2.
+A BI container log can span several deployed SHAs. Query/task support does not complete B2.
+
+Pages now carry `text` plus `records` with timestamp/source/file/query_id, record number and
+continuation flag. Docker ISO timestamps and Airflow's `[date, time UTC]` are recognized;
+unrecognized/undated initial text is included with null timestamp, never silently dropped.
+Non-timestamped traceback lines inherit their preceding record's time. `--since`/`--until`
+accept timezone-aware ISO times (normalized to UTC), inclusive endpoints; inverted/naive
+ranges refuse. Task/query event filtering preserves every continuation with its record time.
+Docker timestamps represent physical lines, not reliably bounded multiline events: for these
+four sources a requested period deliberately returns the ENTIRE retained snapshot, not an
+approximate/truncated event. Machine-readable `period.requested_period`, `applied=false`,
+`reason=physical-line timestamps cannot guarantee event boundaries` and a CLI warning make
+this explicit. Exact Docker event-period filtering remains unresolved; never claim it works.
+A task/query page may be empty after
+filtering but still have `next`: follow every cursor with the same period/service until null.
+The CLI does not auto-fetch or claim that one filtered empty page means no errors.
+Legacy text-only snapshots remain readable without a period; filtering them requires refresh.
 
 Snapshots are published at `/diagnostics/manifest.json` under existing basic-auth/no-store;
 individual JSON pages and manifest are `0600`. Only named artifacts are served, not hidden
@@ -719,7 +757,9 @@ NOT a promise of refresh. Retention is only the latest snapshot; Docker json-fil
 10m x 3 per container. History before the retained window may be lost, and container recreation
 loses prior container logs. No live stream or complete historical coverage is promised.
 
-Each source is limited to 8 MiB and 30 seconds; oversized/timeouts are explicit source failures,
+Docker/query commands are limited to 8 MiB and 30 seconds; task total reads to 8 MiB,
+4096 entries/16 directory levels; records to 16384/source and pages to 1024/source.
+Oversized/timeouts/unsafe or rotated task entries are explicit whole-source failures,
 not truncated successes. Each HTTP response is bounded; pagination preserves multiline text.
 Known values from the assignment's private runtime/candidate/page credentials, auth/cookie
 headers and URL credentials are redacted; the manifest marks the policy and each source marks
@@ -728,8 +768,14 @@ encoded values, or secrets unknown to this runtime. Raw subprocess output is spo
 private unnamed temporary files, never exposed by Caddy or printed in exceptions.
 
 Exit codes: collector `0` only for complete supported manifest coverage (currently never, because
-four source categories are explicitly unavailable), `2` for a published partial snapshot,
+two source categories are explicitly unavailable), `2` for a published partial snapshot,
 `1` for refusal/publication failure. Client `0` for one fresh page (not proof of full B2), `2`
-for a stale page, `1` for source/auth/TLS/format/cursor/unsupported-period failure. Source failure
+for a stale page, `1` for source/auth/TLS/format/cursor/invalid-period failure. Source failure
 still allows reading another supported source. Caddy route assertions are static tests, not
 live TLS/auth/HTTP evidence. Lifecycle revocation remains the existing HTTPS tunnel/auth boundary.
+
+Known retained-window limitation: Docker's possible 30 MiB exceeds the 8 MiB source bound.
+Larger retained sources still fail `oversized` as a whole; no streaming solution in B2a.
+This explicit gap must be resolved separately before claiming full diagnostic coverage.
+Known-value redaction is applied before pages and across record boundaries; raw source text
+never becomes an HTTP artifact. Unknown/encoded secrets remain outside its guarantee.

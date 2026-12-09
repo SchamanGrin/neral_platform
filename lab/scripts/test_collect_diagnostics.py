@@ -94,7 +94,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertTrue(result["sources"]["bi"]["empty"])
         self.assertEqual(result["sources"]["clickhouse"]["status"], "oversized")
         self.assertEqual(result["sources"]["airflow-scheduler"]["status"], "failed")
-        self.assertEqual(result["sources"]["airflow-task"]["status"], "unavailable")
+        self.assertEqual(result["sources"]["airflow-task"]["status"], "failed")
         self.assertIn("lost", result["gap"])
         self.assertEqual(result["stale_after_seconds"], 120)
 
@@ -196,8 +196,8 @@ class SnapshotTests(unittest.TestCase):
                 client.read_page("https://example.invalid", "secret", "own", "bi", "../bad")
             with self.assertRaises(bootstrap.Refused):
                 client.read_page("https://example.invalid", "secret", "own", "airflow-task")
-            with self.assertRaises(bootstrap.Refused):
-                client.read_page("https://example.invalid", "secret", "own", "bi", since="2020-01-01T00:00:00Z")
+            filtered = client.read_page("https://example.invalid", "secret", "own", "bi", since="2020-01-01T00:00:00Z")
+            self.assertEqual(filtered["text"], first["text"])
         text = client.safe_terminal(first["text"])
         self.assertNotIn("\x1b", text)
         self.assertNotIn("\r", text)
@@ -284,6 +284,229 @@ class SnapshotTests(unittest.TestCase):
             bootstrap.NoRedirect().redirect_request(None, None, 302, "", {}, "https://foreign.invalid")
         with self.assertRaises(bootstrap.Refused):
             client.fetch("https://example.invalid", "secret", "../secret.env")
+
+    def source_runner(self, service, root=None, query=""):
+        info = {"Config": {"Labels": {"com.docker.compose.project": "own-project",
+                "com.docker.compose.service": service}},
+                "HostConfig": {"LogConfig": {"Type": "json-file", "Config": {"max-size": "10m", "max-file": "3"}}},
+                "Mounts": [{"Type": "volume", "Name": "own-project_airflow-logs",
+                    "Destination": "/opt/airflow/logs", "Source": str(root)}]}
+        volume = {"Name": "own-project_airflow-logs", "Driver": "local", "Options": None,
+                  "Labels": {"com.docker.compose.project": "own-project", "com.docker.compose.volume": "airflow-logs"},
+                  "Mountpoint": str(root)}
+        calls = []
+        def run(command):
+            calls.append(command)
+            if command[1] == "ps":
+                return "a" * 64
+            if command[1] == "inspect":
+                return json.dumps([info])
+            if command[1:3] == ["volume", "inspect"]:
+                return json.dumps([volume])
+            if command[1] == "exec":
+                return query
+            self.fail("unexpected source command")
+        return run, info, volume, calls
+
+    def test_task_hierarchy_multiline_file_metadata_and_utc(self):
+        root = self.state / "volume"
+        path = root / "dag_id=own/run_id=scheduled/task_id=test/attempt=1.log"
+        path.parent.mkdir(parents=True)
+        path.write_text("undated prefix\n[2026-12-09, 10:00:00 UTC] error\nTraceback\n  failure synthetic-db\n"
+                        "[2026-12-09T11:00:00+00:00] recovered\n")
+        run, _, _, calls = self.source_runner("airflow-scheduler", root)
+        scheduler = root / "scheduler"
+        scheduler.mkdir()
+        (scheduler / "latest").symlink_to(self.state / "outside")
+        (root / "dag_processor_manager").symlink_to(self.state / "outside")
+        records = collector.task_source("own-project", run)
+        self.assertEqual(len(records), 3)
+        self.assertIsNone(records[0]["timestamp"])
+        self.assertEqual(records[1]["timestamp"], "2026-12-09T10:00:00+00:00")
+        self.assertIn("Traceback\n  failure", records[1]["text"])
+        self.assertEqual(records[1]["file"], str(path.relative_to(root)))
+        self.assertFalse(any(c[1] == "exec" for c in calls))
+        manifest = self.publish({"airflow-task": records})
+        self.assertEqual(manifest["sources"]["airflow-task"]["status"], "ok")
+        self.assertEqual(set(manifest["sources"]["airflow-task"]["excluded"]), {"scheduler", "dag_processor_manager"})
+        with mock.patch.object(client, "fetch", side_effect=self.fetch_snapshot):
+            result = client.read_page("https://example.invalid", "secret", "own", "airflow-task",
+                                     since="2026-12-09T12:00:00+02:00", until="2026-12-09T10:30:00Z")
+        self.assertIn("undated prefix", result["text"])
+        self.assertIn("Traceback", result["text"])
+        self.assertNotIn("recovered", result["text"])
+        self.assertNotIn("synthetic-db", result["text"])
+        self.assertIn("deletion/rotation", result["source_retention"])
+
+    def test_task_refuses_unsafe_entries_mounts_and_limits(self):
+        root = self.state / "volume"
+        root.mkdir()
+        run, info, volume, _ = self.source_runner("airflow-scheduler", root)
+        dag = root / "dag_id=own"
+        dag.mkdir()
+        for kind in ("symlink", "hardlink", "fifo", "directory_symlink"):
+            with self.subTest(kind=kind):
+                path = dag / "unsafe"
+                if kind in ("symlink", "directory_symlink"):
+                    path.symlink_to(self.state if kind == "directory_symlink" else self.state / "outside")
+                elif kind == "hardlink":
+                    (self.state / "outside").write_text("no read")
+                    os.link(self.state / "outside", path)
+                else:
+                    os.mkfifo(path)
+                with self.assertRaises((collector.Refused, OSError)):
+                    collector.task_source("own-project", run)
+                path.unlink()
+        info["Mounts"][0]["Type"] = "bind"
+        with self.assertRaises(collector.Refused):
+            collector.task_source("own-project", run)
+        info["Mounts"][0]["Type"] = "volume"
+        volume["Labels"]["com.docker.compose.project"] = "foreign"
+        with self.assertRaises(collector.Refused):
+            collector.task_source("own-project", run)
+        volume["Labels"]["com.docker.compose.project"] = "own-project"
+        (dag / "big").write_text("x" * 100)
+        with mock.patch.object(collector, "LIMIT", 20), self.assertRaises(collector.Refused):
+            collector.task_source("own-project", run)
+        (dag / "big").unlink()
+        dag.rmdir()
+        self.assertEqual(collector.task_source("own-project", run), [])
+        (root / "scheduler").symlink_to(self.state / "outside")
+        self.assertEqual(collector.task_source("own-project", run), [])
+        (root / "unknown-layout").mkdir()
+        with self.assertRaises(collector.Refused):
+            collector.task_source("own-project", run)
+        (root / "unknown-layout").rmdir()
+        moved = self.state / "moved"
+        root.rename(moved)
+        root.symlink_to(moved, target_is_directory=True)
+        with self.assertRaises(OSError):
+            collector.task_source("own-project", run)
+
+    def test_query_errors_empty_malformed_ownership_and_env_only_password(self):
+        row = {"timestamp": "2026-12-09T10:00:00.123456Z", "query_id": "own-query",
+               "exception_code": 62, "exception": "Syntax error\n  SQL traceback synthetic-db"}
+        run, info, _, calls = self.source_runner("clickhouse", query=json.dumps(row))
+        records = collector.query_source("own-project", run)
+        self.assertEqual(records[0]["query_id"], "own-query")
+        self.assertEqual(records[0]["timestamp"], "2026-12-09T10:00:00.123456+00:00")
+        self.assertIn("SQL traceback", records[0]["text"])
+        command = calls[-1]
+        self.assertIn('export CLICKHOUSE_PASSWORD="$CLICKHOUSE_CANDIDATE_PASSWORD"', command[5])
+        self.assertNotIn("--password", " ".join(command))
+        self.assertIn("--log_queries=0", command[5])
+        self.assertIn("user = 'candidate'", command[-1])
+        self.assertNotIn("SELECT query,", command[-1])
+        for raw in ("", "not JSON", '{"exception":"missing fields"}', json.dumps(dict(row, timestamp="bad"))):
+            run, _, _, _ = self.source_runner("clickhouse", query=raw)
+            if raw:
+                with self.assertRaises((collector.Refused, ValueError)):
+                    collector.query_source("own-project", run)
+            else:
+                self.assertEqual(collector.query_source("own-project", run), [])
+        run, info, _, _ = self.source_runner("clickhouse", query=json.dumps(row))
+        info["Config"]["Labels"]["com.docker.compose.project"] = "foreign"
+        with self.assertRaises(collector.Refused):
+            collector.query_source("own-project", run)
+        manifest = self.publish({"clickhouse-query": records})
+        self.assertIn("7 days", manifest["sources"]["clickhouse-query"]["retention"])
+
+    def test_collect_task_and_query_failure_distinct_from_empty(self):
+        self.binding()
+        with mock.patch.object(collector, "docker_source", return_value=""), \
+             mock.patch.object(collector, "task_source", return_value=[]), \
+             mock.patch.object(collector, "query_source", side_effect=collector.Refused("synthetic-secret")):
+            result = collector.collect(self.state, "own", "own-project")
+        self.assertTrue(result["sources"]["airflow-task"]["empty"])
+        self.assertEqual(result["sources"]["clickhouse-query"]["status"], "failed")
+        self.assertNotIn("synthetic-secret", json.dumps(result))
+        self.assertEqual(result["sources"]["bi-build"]["status"], "unavailable")
+
+    def test_period_multiline_continuation_and_invalid_ranges(self):
+        raw = ("2026-12-09T09:00:00Z old\ncontinuation old\n"
+               "2026-12-09T10:00:00Z error\nTraceback\n" + " traceback detail\n" * 5000 +
+               "2026-12-09T11:00:00Z new\n")
+        self.publish({"airflow-task": collector.log_records(raw, "dag_id=own/attempt=1.log")})
+        with mock.patch.object(client, "fetch", side_effect=self.fetch_snapshot):
+            cursor, output = None, ""
+            while True:
+                result = client.read_page("https://example.invalid", "secret", "own", "airflow-task", cursor,
+                                         "2026-12-09T10:00:00Z", "2026-12-09T10:00:00Z")
+                output += result["text"]
+                cursor = result["next"]
+                if cursor is None:
+                    break
+            self.assertEqual(output, "2026-12-09T10:00:00Z error\nTraceback\n" + " traceback detail\n" * 5000)
+            for since, until in (("2026-12-09T10:00:00", None), ("bad", None),
+                                 ("2026-12-10T00:00:00Z", "2026-12-09T00:00:00Z")):
+                with self.assertRaises((bootstrap.Refused, ValueError)):
+                    client.read_page("https://example.invalid", "secret", "own", "airflow-task", since=since, until=until)
+
+    def test_docker_period_preserves_boundary_traceback_and_warns(self):
+        import contextlib
+        import io
+        raw = ("2026-12-09T09:59:59Z Traceback\n"
+               "2026-12-09T10:00:00Z   detail\n"
+               "2026-12-09T10:00:01Z RuntimeError\n")
+        self.publish({"bi": raw})
+        with mock.patch.object(client, "fetch", side_effect=self.fetch_snapshot):
+            result = client.read_page("https://example.invalid", "secret", "own", "bi",
+                                     since="2026-12-09T10:00:00Z", until="2026-12-09T10:00:00Z")
+        self.assertEqual(result["text"], raw)
+        self.assertFalse(result["period"]["applied"])
+        self.assertEqual(result["period"]["requested_period"]["since"], "2026-12-09T10:00:00+00:00")
+        self.assertIn("physical-line", result["period"]["reason"])
+        values = {"CLICKHOUSE_URL": "https://example.invalid/clickhouse/", "PAGE_PASSWORD": "private"}
+        output, errors = io.StringIO(), io.StringIO()
+        with mock.patch.object(bootstrap, "read_env", return_value=values), \
+             mock.patch.object(client, "read_page", return_value=result), \
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            self.assertEqual(client.main(["--assignment", "own", "--service", "bi"]), 0)
+        self.assertIn("period NOT applied", errors.getvalue())
+        self.assertEqual(output.getvalue(), raw)
+
+    def test_secrets_split_between_records_and_pages_are_redacted(self):
+        records = [{"timestamp": None, "file": "one", "query_id": None, "text": "prefix synthetic-"},
+                   {"timestamp": None, "file": "two", "query_id": None, "text": "db suffix\n"}]
+        result = self.publish({"airflow-task": records, "bi": "x" * (collector.PAGE_BYTES // 4 - 3) + "synthetic-db"})
+        for service in ("airflow-task", "bi"):
+            text = "".join(json.loads((self.page / "diagnostics" / name).read_text())["text"]
+                           for name in result["sources"][service]["pages"])
+            self.assertNotIn("synthetic-db", text)
+            self.assertIn("[REDACTED]", text)
+            self.assertTrue(result["sources"][service]["redacted"])
+
+    def test_query_period_and_redaction_across_record_headers(self):
+        row = {"timestamp": "2026-12-09T10:00:00.123456Z", "query_id": "synthetic-db",
+               "exception_code": 62, "exception": "Syntax error\n  continuation synthetic-db"}
+        run, _, _, _ = self.source_runner("clickhouse", query=json.dumps(row))
+        self.publish({"clickhouse-query": collector.query_source("own-project", run)})
+        with mock.patch.object(client, "fetch", side_effect=self.fetch_snapshot):
+            args = ("https://example.invalid", "private", "own", "clickhouse-query")
+            result = client.read_page(*args, since="2026-12-09T10:00:00Z", until="2026-12-09T10:00:01Z")
+            self.assertTrue(result["period"]["applied"])
+            self.assertIn("continuation", result["text"])
+            self.assertNotIn("synthetic-db", json.dumps(result))
+            self.assertEqual(result["records"][0]["query_id"], "[REDACTED]")
+            self.assertEqual(client.read_page(*args, since="2026-12-10T00:00:00Z")["text"], "")
+        records = [{"timestamp": None, "file": "one", "query_id": None, "text": "Authorization: Basic "},
+                   {"timestamp": None, "file": "two", "query_id": None, "text": "private-token\nhttps://user:"},
+                   {"timestamp": None, "file": "three", "query_id": None, "text": "private-password@host/path\n"}]
+        manifest = self.publish({"airflow-task": records})
+        serialized = "".join((self.page / "diagnostics" / name).read_text()
+                             for name in manifest["sources"]["airflow-task"]["pages"])
+        self.assertNotIn("private-token", serialized)
+        self.assertNotIn("private-password", serialized)
+
+    def test_clickhouse_xml_retention_logging_contract(self):
+        import xml.etree.ElementTree as ET
+        runtime = Path(__file__).resolve().parents[1] / "runtime/clickhouse"
+        config = ET.parse(runtime / "config.xml").getroot()
+        self.assertEqual(config.findtext("query_log/ttl"), "event_date + INTERVAL 7 DAY DELETE")
+        self.assertEqual(config.findtext("query_log/flush_interval_milliseconds"), "7500")
+        users = ET.parse(runtime / "users.xml").getroot()
+        self.assertEqual(users.findtext("profiles/candidate_profile/log_queries"), "1")
+        self.assertEqual(users.findtext("profiles/candidate_profile/log_queries_probability"), "1")
 
 
 if __name__ == "__main__":
