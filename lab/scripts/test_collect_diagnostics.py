@@ -1,5 +1,6 @@
 """Synthetic snapshots only: no Docker, sockets, secrets or candidate execution."""
 import importlib.util
+import datetime as dt
 import json
 import os
 from pathlib import Path
@@ -565,13 +566,15 @@ class SnapshotTests(unittest.TestCase):
         self.assertNotIn("\r", text)
         self.assertNotIn("\x00", text)
 
-    def test_client_stale_and_expired_cursor(self):
+    def test_client_stale_snapshot_stays_readable_in_window(self):
         first = collector.publish(self.page, "own", {"bi": "data"}, [], now="2000-01-01T00:00:00+00:00")
         with mock.patch.object(client, "fetch", side_effect=self.fetch_snapshot):
             self.assertTrue(client.read_page("https://example.invalid", "secret", "own", "bi")["stale"])
-            self.publish()
-            with self.assertRaises(bootstrap.Refused):
-                client.read_page("https://example.invalid", "secret", "own", "bi", first["generation"] + ":0")
+        # A superseded stale snapshot still gets a read window, so its cursor keeps working.
+        self.publish()
+        with mock.patch.object(client, "fetch", side_effect=self.fetch_snapshot):
+            self.assertIn("data", client.read_page("https://example.invalid", "secret", "own", "bi",
+                                                    first["generation"] + ":0")["text"])
 
     def test_no_secret_stdout_and_source_failure_exit_code(self):
         import contextlib
@@ -954,17 +957,34 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(result['collected_at'], first['collected_at'])
 
     def test_generation_expiry_and_unknown_generation(self):
-        first = collector.publish(self.page, 'own', {'bi': 'old data'}, ['synthetic-db'],
+        # A stale latest is kept for the full read window after being superseded, so an
+        # in-flight pagination survives the refresh; it expires only after retain_until.
+        raw = '2026-01-01T00:00:00Z ' + 'x' * (collector.PAGE_BYTES * 2) + '\n'
+        first = collector.publish(self.page, 'own', {'bi': raw}, ['synthetic-db'],
                                   now='2000-01-01T00:00:00+00:00')
         gen = first['generation']
-        second = collector.publish(self.page, 'own', {'bi': 'fresh'}, ['synthetic-db'])
-        self.assertNotIn(gen, set(second['retained_generations']))
+        with mock.patch.object(client, 'fetch', side_effect=self.fetch_snapshot):
+            page0 = client.read_page('https://example.invalid', 'secret', 'own', 'bi')
+            self.assertTrue(page0['stale'])
+            self.assertEqual(page0['next'], gen + ':1')
+        superseded_at = dt.datetime(2026, 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc)
+        second = collector.publish(self.page, 'own', {'bi': 'fresh'}, ['synthetic-db'],
+                                   now=superseded_at.isoformat())
+        self.assertIn(gen, set(second['retained_generations']))
+        with mock.patch.object(client, 'fetch', side_effect=self.fetch_snapshot):
+            page1 = client.read_page('https://example.invalid', 'secret', 'own', 'bi', cursor=page0['next'])
+            self.assertEqual(page1['collected_at'], first['collected_at'])
+            with self.assertRaises(bootstrap.Refused):
+                client.read_page('https://example.invalid', 'secret', 'own', 'bi', cursor='f' * 32 + ':0')
+        # After the window the superseded generation expires and its cursor refuses explicitly.
+        third = collector.publish(self.page, 'own', {'bi': 'newer'}, ['synthetic-db'],
+                                  now=(superseded_at + dt.timedelta(
+                                      seconds=collector.READ_WINDOW_SECONDS + 1)).isoformat())
+        self.assertNotIn(gen, set(third['retained_generations']))
         self.assertFalse((self.page / 'diagnostics' / (gen + '-manifest.json')).exists())
         with mock.patch.object(client, 'fetch', side_effect=self.fetch_snapshot):
             with self.assertRaises(bootstrap.Refused):
                 client.read_page('https://example.invalid', 'secret', 'own', 'bi', cursor=gen + ':0')
-            with self.assertRaises(bootstrap.Refused):
-                client.read_page('https://example.invalid', 'secret', 'own', 'bi', cursor='f' * 32 + ':0')
 
     def test_refresh_postponed_when_previous_within_window(self):
         self.binding()
@@ -981,6 +1001,77 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(result['refresh'], 'postponed')
         self.assertEqual(json.loads((self.page / 'diagnostics' / 'manifest.json').read_text())['generation'],
                          second['generation'])
+
+    def test_postponed_refresh_keeps_source_failure_exit_code(self):
+        import contextlib
+        import io
+        result = {'refresh': 'postponed', 'generation': 'a' * 32,
+                  'collected_at': '2000-01-01T00:00:00+00:00',
+                  'sources': {'bi': {'status': 'failed'},
+                              'controller-delivery': {'status': 'unavailable'}}}
+        output = io.StringIO()
+        with mock.patch.object(collector, 'collect', return_value=result), \
+             contextlib.redirect_stdout(output):
+            code = collector.main(['--state', str(self.state), '--assignment', 'own',
+                                   '--project', 'own-project'])
+        self.assertEqual(code, 3)
+        printed = json.loads(output.getvalue())
+        self.assertEqual(printed['status'], 'refresh_postponed')
+        self.assertEqual(printed['summary']['status'], 'source_failures')
+
+    def test_cleanup_refuses_unsafe_or_foreign_artifacts(self):
+        directory = self.page / 'diagnostics'
+        directory.mkdir(mode=0o700)
+        self.private(self.state / 'owned', 'data')
+        gen = 'f' * 32
+        (directory / (gen + '-bi-0.json')).symlink_to(self.state / 'owned')
+        (directory / '.diagnostics-temp').symlink_to(self.state / 'owned')
+        before = sorted(p.name for p in directory.iterdir())
+        with self.assertRaises(collector.Refused):
+            collector.recover_unpublished(directory)
+        self.assertEqual(sorted(p.name for p in directory.iterdir()), before)
+        with self.assertRaises(collector.Refused):
+            collector._cleanup_generations(directory, set())
+        self.assertEqual(sorted(p.name for p in directory.iterdir()), before)
+        # Even a valid generation marker does not authorize unlinking an unsafe page.
+        manifest = {'assignment': 'own', 'generation': gen,
+                    'collected_at': '2026-01-01T00:00:00+00:00',
+                    'sources': {'bi': {'status': 'ok', 'pages': [gen + '-bi-0.json']}}}
+        collector.write_atomic(directory, gen + '-manifest.json', json.dumps(manifest).encode())
+        before = sorted(p.name for p in directory.iterdir())
+        with self.assertRaises(collector.Refused):
+            collector._cleanup_generations(directory, set())
+        self.assertEqual(sorted(p.name for p in directory.iterdir()), before)
+
+    def test_commit_after_latest_replace_is_not_rolled_back(self):
+        import subprocess
+        directory = self.page / 'diagnostics'
+        script = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import collect_diagnostics as c\n"
+            "page = Path(sys.argv[2]) / 'page'\n"
+            "real = c.write_atomic\n"
+            "def commit_then_die(directory, name, data):\n"
+            "    if name == 'manifest.json':\n"
+            "        real(directory, name, data)\n"
+            "        raise SystemExit(143)\n"
+            "    return real(directory, name, data)\n"
+            "c.write_atomic = commit_then_die\n"
+            "c.publish(page, 'own', {'bi': 'data\\n'}, [])\n"
+        )
+        scripts_dir = str(Path(collector.__file__).resolve().parent)
+        child = subprocess.Popen([sys.executable, '-c', script, scripts_dir, str(self.state)])
+        child.wait(timeout=20)
+        self.assertEqual(child.returncode, 143)
+        manifest = json.loads((directory / 'manifest.json').read_text())
+        generation = manifest['generation']
+        self.assertTrue((directory / (generation + '-manifest.json')).exists())
+        self.assertTrue((directory / (generation + '-bi-0.json')).exists())
+        with mock.patch.object(client, 'fetch', side_effect=self.fetch_snapshot):
+            result = client.read_page('https://example.invalid', 'secret', 'own', 'bi')
+        self.assertEqual(result['collected_at'], manifest['collected_at'])
 
     def test_sigterm_cleanup_and_hardkill_recovery_bound_disk(self):
         import subprocess

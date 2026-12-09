@@ -167,6 +167,11 @@ def status(prefix='/', control=systemctl, now=None):
         raise collector.Refused('snapshot from future')
     output.update(snapshot='stale' if age > 120 else 'fresh', age_seconds=int(age),
                   summary=collector.summary(manifest))
+    persisted = collector._read_status(directory)
+    if persisted is not None:
+        output['refresh'] = persisted.get('refresh')
+        if persisted.get('postponed_reason'):
+            output['postponed_reason'] = persisted['postponed_reason']
     return output
 
 

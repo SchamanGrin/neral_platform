@@ -148,6 +148,24 @@ class SetupDiagnosticsTests(unittest.TestCase):
         manifest['sources']['bi']['status'] = 'failed'
         self.assertEqual(collector.summary(manifest)['status'], 'source_failures')
 
+    def test_status_shows_postponed_and_stale_snapshot(self):
+        self.configure()
+        now = dt.datetime.now(dt.timezone.utc)
+        manifest = collector.publish(self.state / 'page', 'assignment-1',
+                                     {s: '' for s in (*collector.SERVICES, 'airflow-task',
+                                                       'clickhouse-query', 'bi-build', 'deploy')}, [],
+                                     now=(now - dt.timedelta(seconds=200)).isoformat())
+        directory = self.state / 'page/diagnostics'
+        collector._write_status(directory, {'refresh': 'postponed',
+                                            'generation': manifest['generation'],
+                                            'collected_at': manifest['collected_at'],
+                                            'summary': collector.summary(manifest),
+                                            'postponed_reason': 'previous snapshot still within its read window'})
+        result = setup.status(str(self.root), mock.Mock(side_effect=['active', 'success']), now)
+        self.assertEqual(result['refresh'], 'postponed')
+        self.assertEqual(result['snapshot'], 'stale')
+        self.assertEqual(result['postponed_reason'], 'previous snapshot still within its read window')
+
     def test_exit_mapping_and_fixed_systemctl_commands(self):
         for status, expected in [('ok', 2), ('failed', 3)]:
             manifest = {'sources': {'bi': {'status': status},

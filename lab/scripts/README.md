@@ -766,8 +766,9 @@ individual JSON pages and per-generation manifests are `0600`. Only named artifa
 not hidden locks/temporary files. Publication is serialized and the latest pointer is replaced
 last after the immutable generation manifest/pages are complete; only redacted complete pages
 are public. Continuation cursors are bound to the immutable manifest of their generation, so a
-refresh does NOT break in-flight pagination: the previous generation is retained for an explicit
-`read_window_seconds` (600s) with `max_retained_generations` (2) and a byte budget, and if a new
+refresh does NOT break in-flight pagination: a superseded generation is retained for an explicit
+`read_window_seconds` (600s) starting at supersede time (persisted as `retained_until` in trusted
+latest metadata), with `max_retained_generations` (2) and a byte budget; if a new
 publication would violate that window/budget the refresh is postponed with an explicit status
 instead of silently deleting a still-readable snapshot. After the window a generation is expired
 and its cursor refuses explicitly. A failed publication leaves the old manifest readable; clients
@@ -789,7 +790,10 @@ private unnamed temporary files, never exposed by Caddy or printed in exceptions
 
 Exit codes: collector `0` only for complete supported manifest coverage (currently never, because
 controller delivery is explicitly unavailable), `2` for expected controller-only partial coverage, `3` for published source failures,
-`1` for refusal/publication failure. Client `0` for one fresh page (not proof of full B2), `2`
+`1` for refusal/publication failure. A postponed refresh returns the exit mapping of the current
+retained manifest (`0`/`2`/`3`), not a blanket success, and persists a machine-readable
+`status.json` (separate from the immutable manifest, never served by Caddy) so `setup_diagnostics.py status`
+reports `refresh=postponed` and snapshot staleness instead of hiding them. Client `0` for one fresh page (not proof of full B2), `2`
 for a stale page, `1` for source/auth/TLS/format/cursor/invalid-period failure. Source failure
 still allows reading another supported source. Caddy route assertions are static tests, not
 live TLS/auth/HTTP evidence. Lifecycle revocation remains the existing HTTPS tunnel/auth boundary.
@@ -828,11 +832,13 @@ Numeric publication bounds:
   remains duplicated for legacy readers and contributes to the actual serialized cap.
 - Generation page bytes: <=1408 MiB (4 x256 MiB Docker +4 x96 MiB reserve for unchanged
   task/query/build/deploy paths), excluding the small bounded manifest/lock files.
-  Retention keeps the latest plus the previous generation within a 600s read window
-  (`max_retained_generations=2`, byte budget <=2816 MiB); a refresh that would exceed this
-  is postponed, not a silent deletion. Raw subprocess spool adds <=64 MiB on the temporary
-  filesystem. SIGTERM cleans an unpublished generation; a SIGKILL/host crash leaves orphan
-  pages that recovery removes under the collection lock before the next collection.
+  Retention keeps the latest plus the previous generation for a 600s read window counted from
+  supersede time (`max_retained_generations=2`, byte budget <=2816 MiB); a refresh that would
+  exceed this is postponed, not a silent deletion. Raw subprocess spool adds <=64 MiB on the
+  temporary filesystem. SIGTERM cleans an unpublished generation; a SIGKILL/host crash leaves
+  orphan pages that recovery removes under the collection lock before the next collection,
+  only after verifying owned/private generation markers (ambiguous or foreign paths fail
+  closed, never unlink).
 - Client: <=8192 pages/source, <=4 MiB manifest, unchanged <=512 KiB individual HTTP page.
   Cursors are bound to an immutable per-generation manifest and survive refresh until the
   read window expires; `next=null` ends continuation. The larger manifest bound covers all
@@ -861,9 +867,13 @@ acceptance. Other non-Docker sources and runtime services also consume memory.
 alone is allowed 30s per command. Large short-line snapshots require substantial CPU, JSON
 and filesystem work; multiple sources/slow storage can exceed 45s. No interval or refresh
 readiness is claimed without separately authorized live measurement. On SIGTERM the collector
-runs cleanup and exits non-zero (not a swallowed success); on SIGKILL recovery runs before the
+runs cleanup and exits non-zero (not a swallowed success); rollback checks the durable latest
+pointer so a signal after the atomic latest replace never deletes an already-published snapshot.
+On SIGKILL recovery runs before the
 next collection, so repeated 45s timeouts do not grow the orphan disk bound. The old atomic
-snapshot is retained and status reports failure/staleness; freshness remains 120s. No unit
+snapshot is retained and status reports failure/staleness; freshness remains 120s. A postponed
+refresh is explicit in `status.json` and exits with the retained manifest's summary code,
+never a false success. No unit
 timeout/memory setting was increased blindly. The bounded window is supported locally,
 not unconditional live capture of every retained record.
 
