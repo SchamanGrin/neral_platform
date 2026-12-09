@@ -597,6 +597,24 @@ def _run_platform(command, env, timeout, step):
         os.set_blocking(fd, False)
     deadline = time.monotonic() + timeout
     pending = {stdout_fd, stderr_fd}
+
+    def drain_stopped_pipes():
+        if not capture:
+            return
+        # After process-group cleanup, retain bytes already buffered in both pipes.
+        for fd in tuple(pending):
+            for _ in range(64):
+                try:
+                    chunk = os.read(fd, READ_CHUNK)
+                except OSError:
+                    capture.attempt.doc["capture"] = "failed"
+                    break
+                if not chunk:
+                    break
+                capture.feed("stdout" if fd == stdout_fd else "stderr", chunk)
+            else:
+                capture.attempt.doc["capture"] = "failed"
+
     try:
         while pending:
             left = deadline - time.monotonic()
@@ -618,10 +636,12 @@ def _run_platform(command, env, timeout, step):
     except _PlatformTimeout:
         outcome = "timeout"
         _kill_group(proc)
+        drain_stopped_pipes()
         raise ActivationError("шаг %s: команда не завершилась за %g с; %s"
                               % (step, timeout, UNKNOWN_STATE), step)
     except BaseException:
         _kill_group(proc)
+        drain_stopped_pipes()
         raise
     finally:
         if capture:

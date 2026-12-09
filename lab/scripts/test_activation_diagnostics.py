@@ -96,6 +96,20 @@ class CaptureTests(unittest.TestCase):
         with self.assertRaises(collector.Refused):
             artifacts.read_sources(self.state, 'own')
 
+    def test_sigterm_exit_handler_preserves_unknown_result(self):
+        attempt = self.attempt()
+        original = signal.signal(signal.SIGTERM, activation._sigterm_to_exit)
+        try:
+            with mock.patch.object(activation.select, 'select', side_effect=lambda *args: os.kill(os.getpid(), signal.SIGTERM)):
+                with self.assertRaises(SystemExit) as caught:
+                    self.producer("import time; time.sleep(10)")
+            self.assertEqual(caught.exception.code, 143)
+        finally:
+            signal.signal(signal.SIGTERM, original)
+            attempt.finish(True)
+        self.assertEqual(attempt.doc['status'], 'failed_or_unknown')
+        self.assertEqual(attempt.doc['steps'][0]['outcome'], 'interrupted_or_read_failure')
+
     def test_start_failure_running_crash_and_atomic_failure(self):
         attempt = self.attempt()
         with self.assertRaises(activation.ActivationError):
@@ -110,6 +124,24 @@ class CaptureTests(unittest.TestCase):
                 attempt.save()
         self.assertEqual((attempt.directory / (attempt.doc['attempt'] + '.json')).read_bytes(), original)
         self.assertEqual(len(list(attempt.directory.iterdir())), 1)
+
+    def test_private_modes_and_directory_symlink_are_refused(self):
+        attempt = self.attempt()
+        attempt.finish(False)
+        path = attempt.directory / (attempt.doc['attempt'] + '.json')
+        path.chmod(0o644)
+        with self.assertRaises(collector.Refused):
+            artifacts.read_sources(self.state, 'own')
+        path.chmod(0o600)
+        attempt.directory.chmod(0o755)
+        with self.assertRaises(collector.Refused):
+            artifacts.read_sources(self.state, 'own')
+        attempt.directory.chmod(0o700)
+        destination = self.state / 'renamed'
+        attempt.directory.rename(destination)
+        attempt.directory.symlink_to(destination, target_is_directory=True)
+        with self.assertRaises(collector.Refused):
+            artifacts.read_sources(self.state, 'own')
 
     def test_failed_write_does_not_change_subprocess_result(self):
         attempt = self.attempt()

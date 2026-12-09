@@ -727,9 +727,9 @@ Supported additional sources:
   no client/Docker/SQL was executed locally. Actual system.query_log permission/config/schema
   and TLS integration still require authorized VM acceptance; query failure is `failed`, not empty.
 
-**Still missing:** per-SHA BI build output, activation output and controller/delivery errors
-(`bi-build`/`deploy` unavailable), exact SHA attribution, automatic refresh/timer and full B2.
-A BI container log can span several deployed SHAs. Query/task support does not complete B2.
+**B2b adds** per-SHA build/activation pipe capture below. Controller-only delivery errors,
+automatic refresh/timer and full B2 remain unavailable. A BI container log can span several
+deployed SHAs and never inherits the activation artifact SHA.
 
 Pages now carry `text` plus `records` with timestamp/source/file/query_id, record number and
 continuation flag. Candidate `logs.py --json` exposes this record metadata (plain text is

@@ -1999,6 +1999,45 @@ class BiDeployTest(LabShTest):
 [[ "$1" == run && " ${{*}} " == *"/platform/build.sh "* ]] && exit "${{FAKE_BUILDER_RC:-0}}"
 exit 0''')  # config-ветка остаётся из базового FAKE_DOCKER (в т.ч. FAKE_COMPOSE_CONFIG), ps/up/build.sh — здесь
 
+    def test_activation_capture_receives_actual_build_and_rollback_pipes(self):
+        """Real lab.sh, fixed synthetic Docker producers; no solution code is executed."""
+        scripts = str(HERE.parent / "scripts")
+        with mock.patch.object(sys, "path", [scripts] + sys.path):
+            import activate_solution
+            import activation_diagnostics
+            import collect_diagnostics
+        self._make_state()
+        for mode in ("success", "build-failure", "rollback-failure"):
+            with self.subTest(mode=mode):
+                self._mode_docker("ok")
+                fake = self.bindir / "docker"
+                script = fake.read_text()
+                script = script.replace(
+                    '&& exit "${FAKE_BUILDER_RC:-0}"',
+                    '&& { printf "TypeScript error\\n  continuation\\n"; printf "builder stderr\\n" >&2; exit "${FAKE_BUILDER_RC:-0}"; }')
+                script = script.replace(
+                    '&& exit "${FAKE_UP_RC:-0}"',
+                    '&& { printf "restart/rollback error\\n" >&2; exit "${FAKE_UP_RC:-0}"; }')
+                fake.write_text(script)
+                env = dict(self.env, FAKE_BUILDER_RC="1" if mode == "build-failure" else "0",
+                           FAKE_UP_RC="1" if mode == "rollback-failure" else "0")
+                attempt = activation_diagnostics.Attempt(self.state, "own", "a" * 40)
+                try:
+                    code = activate_solution._run_platform(
+                        ["bash", str(LAB_SH), "bi-deploy", str(self._solution())], env, 10, "bi_deploy")
+                finally:
+                    attempt.finish(False)
+                self.assertEqual(code, 0 if mode == "success" else 1)
+                text = "".join(record["text"] for record in attempt.doc["records"])
+                self.assertIn("TypeScript error\n  continuation\n", text)
+                self.assertIn("builder stderr", text)
+                if mode == "rollback-failure":
+                    self.assertIn("restart/rollback error", text)
+                    self.assertIn("откат:", text)
+                sources = activation_diagnostics.read_sources(self.state, "own")
+                self.assertTrue(sources["bi-build"]["records"])
+                self.assertNotIn("s3cret-candidate", text)
+
     def test_refuses_symlink_extra_files_and_package_json_before_docker(self):
         self._make_state()
         self._mode_docker("ok")

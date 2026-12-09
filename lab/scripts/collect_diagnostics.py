@@ -455,8 +455,11 @@ def collect(state, assignment, project, run=run_bounded):
         except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
             sources[source] = None
     try:
-        from activation_diagnostics import read_sources
-        sources.update(read_sources(state, assignment))
+        from activation_diagnostics import read_sources, Refused as ArtifactRefused
+        try:
+            sources.update(read_sources(state, assignment))
+        except ArtifactRefused as error:
+            raise Refused(str(error)) from None
     except Refused as error:
         for source in ("bi-build", "deploy"):
             sources[source] = {"failure": "oversized" if "oversized" in str(error) else "failed"}
