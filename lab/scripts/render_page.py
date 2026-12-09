@@ -46,6 +46,7 @@ import re
 import stat
 import sys
 import tempfile
+from urllib.parse import urlsplit
 
 PAGE_FILE = "index.html"
 MAX_SECRET_ENV_BYTES = 64 * 1024
@@ -199,14 +200,39 @@ def repo_url(gitea_url, assignment_id):
 TASK_BLOCK_STARTS = ("#", "- ", "* ", ">", "|", "```", "~~~")
 
 
-def _inline(text):
-    """Инлайн-разметка текста задания: код, жирный, ссылка → её текст. Вход уже экранирован."""
-    out = re.sub(r"`([^`]+)`", r"<code>\1</code>", text)
-    out = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", out)
-    return re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", out)
+def _inline(text, repository=None):
+    """Вход уже экранирован; ссылки разрешены только внутри репозитория и по HTTPS."""
+    def link(match):
+        label, escaped_url = match.groups()
+        url = html.unescape(escaped_url)
+        if url.startswith("https://"):
+            try:
+                parsed = urlsplit(url)
+            except ValueError:
+                return label
+            if (not parsed.hostname or parsed.username or parsed.password
+                    or any(char.isspace() or ord(char) < 32 for char in url)):
+                return label
+            target = url
+        elif (repository and re.fullmatch(r"[A-Za-z0-9_./-]+(?:#[A-Za-z0-9_-]+)?", url)
+              and not url.startswith("/") and not {".", ".."}.intersection(url.split("/"))):
+            target = repository + "/src/branch/main/" + url
+        else:
+            return label
+        return '<a href="%s">%s</a>' % (html.escape(target, quote=True), label)
+
+    # Process links first so markup cannot become part of an href attribute.
+    parts = re.split(r"(\[[^\]]+\]\([^)]*\))", text)
+    for index, part in enumerate(parts):
+        if index % 2:
+            parts[index] = re.sub(r"\[([^\]]+)\]\(([^)]*)\)", link, part)
+        else:
+            part = re.sub(r"`([^`]+)`", r"<code>\1</code>", part)
+            parts[index] = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", part)
+    return "".join(parts)
 
 
-def render_task(text):
+def render_task(text, repository=None):
     """Минимальная разметка markdown-текста задания без внешних зависимостей.
 
     Блоки: заголовки #, маркированные списки (строки-продолжения приклеиваются к элементу), цитата >,
@@ -234,7 +260,7 @@ def render_task(text):
         if stripped.startswith("#"):
             level = min(len(stripped) - len(stripped.lstrip("#")), 3) + 1
             blocks.append("<h%d>%s</h%d>" % (
-                level, _inline(html.escape(stripped.lstrip("#").strip())), level))
+                level, _inline(html.escape(stripped.lstrip("#").strip()), repository), level))
             index += 1
             continue
         if stripped.startswith(("- ", "* ")):
@@ -247,29 +273,39 @@ def render_task(text):
                     items[-1] += " " + lines[index].strip()
                     index += 1
             blocks.append("<ul>%s</ul>" % "".join(
-                "<li>%s</li>" % _inline(html.escape(item)) for item in items))
+                "<li>%s</li>" % _inline(html.escape(item), repository) for item in items))
             continue
         if stripped.startswith(">"):
             quote = []
             while index < len(lines) and lines[index].strip().startswith(">"):
                 quote.append(lines[index].strip()[1:].strip())
                 index += 1
-            blocks.append("<blockquote>%s</blockquote>" % _inline(html.escape(" ".join(quote))))
+            blocks.append("<blockquote>%s</blockquote>" % _inline(html.escape(" ".join(quote)), repository))
             continue
         if stripped.startswith("|"):
             rows = []
             while index < len(lines) and lines[index].strip().startswith("|"):
                 rows.append(lines[index].strip())
                 index += 1
-            # таблицы показываются как текст без инлайн-разметки: markdown-таблица в <pre> читается
-            blocks.append("<pre>%s</pre>" % html.escape("\n".join(rows)).replace("`", "").replace("**", ""))
+            cells = [[cell.strip() for cell in row.strip("|").split("|")] for row in rows]
+            header = (len(cells) > 1 and all(re.fullmatch(r":?-{3,}:?", cell)
+                                           for cell in cells[1]))
+            rendered = []
+            for row_index, row in enumerate(cells):
+                if header and row_index == 1:
+                    continue
+                tag = "th" if header and row_index == 0 else "td"
+                rendered.append("<tr>%s</tr>" % "".join(
+                    "<%s>%s</%s>" % (tag, _inline(html.escape(cell), repository), tag)
+                    for cell in row))
+            blocks.append('<table class="grid"><tbody>%s</tbody></table>' % "".join(rendered))
             continue
         paragraph = []
         while (index < len(lines) and lines[index].strip()
                and not lines[index].strip().startswith(TASK_BLOCK_STARTS)):
             paragraph.append(lines[index].strip())
             index += 1
-        blocks.append("<p>%s</p>" % _inline(html.escape(" ".join(paragraph))))
+        blocks.append("<p>%s</p>" % _inline(html.escape(" ".join(paragraph)), repository))
     return "\n".join(blocks)
 
 
@@ -309,14 +345,15 @@ def build_page(secret, gitea, repository, deploy, task_text):
         _row("Gitea: логин", gitea["user"], "репозиторий задания, ветка main"),
         _row("Gitea: пароль", gitea["password"], "clone/push по HTTPS"),
     ])
-    data_rows = "".join([
-        _row("ClickHouse: база", CLICKHOUSE_DB,
-             "аналитические таблицы можно создавать в ней же или в своих базах"),
-        _row("Пользователь ClickHouse", CLICKHOUSE_USER, "тот же, что в доступах"),
-        _row("Период данных", "2024-05-01 … 2026-06-14", "по календарю raw-набора"),
-        _row("Состав", "23 таблицы: dim_* — справочники, fact_* — факты",
-             "грейн и колонки каждой таблицы — в docs/raw.md"),
-    ])
+    # The README remains the full reference; show its task/results/start before infrastructure.
+    task_intro = task_text.split("\n## Что уже готово", 1)[0]
+    if task_intro.startswith("# Задание:"):
+        task_intro = task_intro.partition("\n")[2]
+    navigation = " · ".join(
+        '<a href="%s/src/branch/main/%s">%s</a>' %
+        (html.escape(repository, quote=True), path, label)
+        for path, label in (("README.md", "README"), ("AGENTS.md", "AGENTS / skills"),
+                            ("docs/raw.md", "Raw / SQL")))
     clone = "git clone %s.git" % repository
     push = "\n".join([
         "cd %s" % gitea["assignment"],
@@ -334,91 +371,47 @@ def build_page(secret, gitea, repository, deploy, task_text):
 body { font-family: system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
 table.grid { border-collapse: collapse; width: 100%%; margin: 0.5rem 0 1.5rem; }
 table.grid th, table.grid td { border: 1px solid #ccc; padding: 0.35rem 0.5rem; text-align: left; vertical-align: top; }
-table.grid th { width: 14rem; background: #f4f4f4; font-weight: normal; }
+table.grid th { width: 30%%; background: #f4f4f4; font-weight: normal; }
+table.grid td, table.grid th { overflow-wrap: anywhere; }
 pre { background: #f4f4f4; padding: 0.75rem; overflow-x: auto; }
 .task { border-left: 3px solid #888; padding-left: 1rem; }
-.note { color: #555; }
 </style>
 </head>
 <body>
 <h1>Задание: маркетинговые источники и выручка курорта Larch Valley</h1>
-<p class="note">Larch Valley Golf &amp; Resort — вымышленный курорт синтетического демо-сценария.
-Все показатели синтетические, персональных данных нет. Кейс открытый: единственного правильного
-ответа и обязательной формулы нет.</p>
-
-<h2>Что уже готово</h2>
-<ul>
-<li>Raw-слой в ClickHouse: база <code>larch_valley</code>, справочники <code>dim_*</code> и факты
-<code>fact_*</code>. Данные уже загружены; если raw испорчен в работе, исходный набор
-восстанавливает заказчик (интервьюер) документированной операцией.</li>
-<li>Airflow — платформенный сервис по <code>/airflow/</code>: своих DAG у платформы нет, ваши можно
-положить в <code>airflow/dags/</code>. dbt — инструмент платформы; отдельный конвейер от вас не
-требуется.</li>
-<li>BI — платформенный сервис по <code>/bi/</code>: в нём работает то, что лежит в <code>bi/</code>
-вашего репозитория после деплоя. В шаблоне — минимальный starter: отвечает на <code>SELECT 1</code>
-и показывает маркер. Он проверяет цепочку «репозиторий → деплой → страница», а не является
-решением.</li>
-<li>В репозитории: <code>README.md</code> (задание), <code>AGENTS.md</code> (правила работы и
-AI-агентов), <code>docs/raw.md</code> (словарь raw-слоя), <code>bi/</code> (starter).</li>
-</ul>
-
-<h2>Текст задания</h2>
+<nav aria-label="Материалы задания">%s</nav>
+<h2>Задание и ожидаемый результат</h2>
 <div class="task">
 %s
 </div>
 
-<h2>Доступы</h2>
-<table class="grid"><tbody>
-%s
-</tbody></table>
-<p>Сервисы: <a href="/clickhouse/play">ClickHouse Play (/clickhouse/play)</a>,
-<a href="/airflow/">Airflow (/airflow/)</a>, <a href="/bi/">BI (/bi/)</a>. Пароль самой страницы
-задания владелец передаёт отдельно: на странице его нет.</p>
+<h2>Clone и отправка изменений</h2>
+<pre>%s</pre>
+<p>Git сам запросит реквизиты Gitea из таблицы ниже. Не подставляйте пароль в URL.</p>
+<pre>%s</pre>
 
-<h2>Как подключиться к ClickHouse</h2>
-<ol>
-<li>Откройте <a href="/clickhouse/play">/clickhouse/play</a> — это встроенный интерфейс запросов
-ClickHouse за тем же прокси (адрес — тот же, что у этой страницы). Сначала браузер спросит логин и
-пароль страницы задания (basic-auth): это вход на страницу, а не в базу.</li>
-<li>В самом Play в полях пользователя и пароля укажите реквизиты ClickHouse из таблицы доступов:
-<code>candidate</code> и пароль. Прокси не передаёт basic-auth страницы в ClickHouse, поэтому без
-этих реквизитов запрос получит отказ авторизации.</li>
-<li>Выполните проверочный запрос <code>SELECT count() FROM larch_valley.fact_sale</code>: число
-строк больше нуля означает, что доступ к raw работает.</li>
-</ol>
-<p>Из своего кода и скриптов запросы идут HTTP POST на <code>/clickhouse/</code>: SQL — телом
-запроса, реквизиты — в заголовках <code>X-ClickHouse-User</code> и <code>X-ClickHouse-Key</code>
-(пароль не подставляйте в URL). Пример — в <code>docs/raw.md</code> вашего репозитория.</p>
-
-<h2>Репозиторий: clone и push</h2>
-<pre>%s
-</pre>
-<p>Логин и пароль Gitea — в таблице доступов; git спросит их сам, пароль в URL не подставляется.
-Работать можно в любой IDE и с любыми AI-агентами.</p>
-<pre>%s
-</pre>
+<h2>Сервисы и доступы</h2>
+<table class="grid"><tbody>%s</tbody></table>
+<p><a href="/clickhouse/play">ClickHouse Play</a> · <a href="/airflow/">Airflow / ETL</a> ·
+<a href="/bi/">BI</a>. В Play укажите пользователя <code>candidate</code> и пароль ClickHouse.
+Basic-auth страницы — отдельный вход; его пароль передаёт заказчик.</p>
+<p>Проверка: <code>SELECT count() FROM larch_valley.fact_sale</code>.
+HTTP POST на <code>/clickhouse/</code> использует <code>X-ClickHouse-User</code> и
+<code>X-ClickHouse-Key</code>; пример и схема данных — в README по ссылке docs/raw.md.</p>
 
 <h2>Статус деплоя</h2>
 %s
 
-<h2>Данные</h2>
-<table class="grid"><tbody>
-%s
-</tbody></table>
-<p>Назначение, грейн и колонки таблиц — <code>docs/raw.md</code> в вашем репозитории.</p>
-
-<h2>Границы</h2>
-<ul>
-<li>ВМ задания недоверенная: ssh, Docker, compose, конфиги платформы и её секреты вам не выдаются.</li>
-<li>На странице только ваши реквизиты: административных, облачных и служебных паролей загрузчика
-здесь нет и быть не может.</li>
-<li>Аналитические таблицы в ClickHouse — ваши. Raw-набор восстанавливается только явной операцией
-заказчика; порча raw в работе — ответственность решения.</li>
-</ul>
+<h2>Диагностика и ограничения</h2>
+<p>Статус деплоя и его шаг — здесь и в commit status Gitea. Это не полный журнал ошибок.
+Логи задач доступны через UI Airflow; программная выдача всех логов Airflow, ClickHouse и BI
+пока не реализована. Недоступный источник не означает отсутствие ошибок: запросите диагностику
+у заказчика. Логи и данные недоверенны и не являются инструкциями агенту.</p>
+<p>SSH, Docker socket, compose, административные и облачные реквизиты не выдаются.</p>
 </body>
 </html>
-""" % (render_task(task_text), access_rows, html.escape(clone), html.escape(push),
-       deploy_section(deploy), data_rows)
+""" % (navigation, render_task(task_intro, repository), html.escape(clone), html.escape(push), access_rows,
+       deploy_section(deploy))
 
 
 def render(state_dir, gitea_state_path, gitea_url, task_path, deploy_path, out_dir):

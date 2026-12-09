@@ -155,6 +155,57 @@ class RenderPageTest(unittest.TestCase):
         self.assertIn("<pre>git push origin main</pre>", page)
         self.assertNotIn("~~~", page, "маркер блока кода попал на страницу")
 
+    def test_real_task_precedes_infrastructure_without_duplicate_readme(self):
+        template = Path(__file__).resolve().parents[1] / "template" / "larch_valley"
+        self.assertEqual(self.render(task=str(template / "README.md")), 0)
+        page = self.page()
+        ordered = ["Бизнес-запрос</h3>", "Что нужно сдать</h3>", "Срок и сдача</h3>",
+                   "Краткий старт</h3>", "Clone и отправка изменений</h2>",
+                   "Сервисы и доступы</h2>", "Статус деплоя</h2>",
+                   "Диагностика и ограничения</h2>"]
+        positions = [page.index(text) for text in ordered]
+        self.assertEqual(positions, sorted(positions))
+        for heading in ordered:
+            self.assertEqual(page.count(heading), 1)
+        self.assertNotIn("Что уже готово</h3>", page)
+        self.assertNotIn("Структура репозитория</h3>", page)
+        self.assertEqual(page.count("git clone "), 1)
+        self.assertEqual(page.count("git push origin main"), 1)
+        for path in ("README.md", "AGENTS.md", "docs/raw.md"):
+            self.assertIn('href="%s/assignments/%s/src/branch/main/%s"' %
+                          (GITEA_URL, ASSIGNMENT, path), page)
+        self.assertIn("автоматического bootstrap", page)
+        self.assertIn("нет доверенного deadline", page)
+        self.assertNotIn("<form", page)
+        self.assertNotIn("<button", page)
+
+    def test_markdown_links_and_tables_are_readable_and_safe(self):
+        repository = GITEA_URL + "/assignments/" + ASSIGNMENT
+        rendered = render_page.render_task(
+            "| Путь | Смысл |\n| --- | :---: |\n"
+            "| [raw](docs/raw.md) | `SQL` и **текст** |\n\n"
+            '[safe](https://example.test/?x=1&y=2) [bad](javascript:alert) '
+            '[parent](../private) [root](//evil.test) '
+            '[credentials](https://user:password@example.test/) [empty](https://) '
+            '[skill](.agents/skills/access/SKILL.md) '
+            '[quote](https://example.test/\"onmouseover=\"bad) <script>\n', repository)
+        self.assertIn('<table class="grid">', rendered)
+        self.assertIn('<th>Путь</th>', rendered)
+        self.assertIn('<td><code>SQL</code> и <strong>текст</strong></td>', rendered)
+        self.assertIn('href="' + repository + '/src/branch/main/docs/raw.md"', rendered)
+        self.assertIn('href="https://example.test/?x=1&amp;y=2"', rendered)
+        self.assertNotIn("javascript:", rendered)
+        self.assertNotIn('href="../', rendered)
+        self.assertNotIn('href="//', rendered)
+        self.assertNotIn("user:password", rendered)
+        self.assertNotIn('href="https://"', rendered)
+        self.assertIn('href="' + repository +
+                      '/src/branch/main/.agents/skills/access/SKILL.md"', rendered)
+        self.assertNotIn('"onmouseover="', rendered)
+        self.assertNotIn('<script>', rendered)
+        self.assertIn('&lt;script&gt;', rendered)
+        self.assertNotIn("---", rendered)
+
     def test_deploy_status_uses_activation_state_fields(self):
         """Поля статуса — те же, что пишет активация (`activate_solution._base_state`): иначе
         реальный deploy.json давал бы на странице пустые SHA."""

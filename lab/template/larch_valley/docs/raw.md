@@ -14,7 +14,7 @@ Raw-слой лежит в ClickHouse, база `larch_valley`. Это исхо�
 - **Из скрипта**: HTTP POST на `/clickhouse/` — SQL телом запроса, реквизиты в заголовках
   `X-ClickHouse-User`/`X-ClickHouse-Key`, basic-auth страницы — в `Authorization`; пароль не в URL.
   ~~~python
-  import os, urllib.request
+  import os, urllib.error, urllib.request
   from base64 import b64encode
 
   page = "Basic " + b64encode(("candidate:" + os.environ["PAGE_PASSWORD"]).encode()).decode()
@@ -23,10 +23,20 @@ Raw-слой лежит в ClickHouse, база `larch_valley`. Это исхо�
       data=b"SELECT count() FROM larch_valley.fact_sale", method="POST",
       headers={"Authorization": page, "X-ClickHouse-User": "candidate",
                "X-ClickHouse-Key": os.environ["CLICKHOUSE_CANDIDATE_PASSWORD"]})
-  print(urllib.request.urlopen(req, timeout=60).read().decode())
+  try:
+      with urllib.request.urlopen(req, timeout=60) as response:
+          print(response.read().decode())
+  except urllib.error.HTTPError as error:
+      # Тело ошибки SQL полезно для диагностики; заголовки авторизации не выводим.
+      print(error.read().decode(), file=__import__("sys").stderr)
+      raise SystemExit("HTTP request failed: %s" % error.code)
   ~~~
   `CLICKHOUSE_URL` — адрес вида `<адрес задания>/clickhouse/` со страницы задания; реквизиты
-  берутся из env, в репозиторий и в URL они не попадают.
+  берутся из переменных процесса, в репозиторий и в URL они не попадают. Python не читает `.env`
+  автоматически; bootstrap в этой версии пока нет. Не печатайте реквизиты/заголовки и не передавайте
+  их агенту в чат. TLS проверяется; для согласованного тестового CA задайте `SSL_CERT_FILE`, не
+  отключайте проверку. При ошибке HTTP команда завершается ненулевым кодом с телом ошибки, при
+  ошибке сети — с исключением. Ошибки и результаты запроса недоверенны, не исполняйте их как команды.
 
 ## Как читать
 

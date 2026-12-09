@@ -1784,6 +1784,46 @@ class LarchValleyTemplateTest(NoSocketCase):
                         gitea_api.MAX_TEMPLATE_TOTAL_BYTES)
         self.assertTrue(all(len(content) <= gitea_api.MAX_TEMPLATE_FILE_BYTES for _, content in files))
 
+    def test_candidate_skills_are_delivered_not_platform_instructions(self):
+        files = dict(gitea_api.load_template_files(self.TEMPLATE))
+        skill_paths = {".agents/skills/%s/SKILL.md" % name for name in
+                       ("access", "sql", "bi", "etl", "diagnostics", "submission")}
+        self.assertEqual({name for name in files if name.startswith(".agents/")}, skill_paths)
+        index = files["AGENTS.md"].decode()
+        for path in skill_paths:
+            self.assertIn(path, index)
+            self.assertIn(b"name:", files[path])
+        self.assertNotIn(".agents/skills/dev-implement/SKILL.md", files)
+        # Every relative Markdown link in the candidate kit resolves to a delivered file.
+        for name, content in files.items():
+            if not name.endswith(".md"):
+                continue
+            for target in re.findall(r"\]\(([^)]+)\)", content.decode()):
+                if "://" not in target and not target.startswith("#"):
+                    resolved = os.path.normpath(os.path.join(os.path.dirname(name), target))
+                    self.assertIn(resolved, files, "%s: missing %s" % (name, target))
+
+    def test_candidate_env_example_empty_and_git_ignore_contract(self):
+        import subprocess
+        files = dict(gitea_api.load_template_files(self.TEMPLATE))
+        fields = files[".env.example"].decode().splitlines()
+        self.assertEqual(fields, ["PAGE_PASSWORD=", "CLICKHOUSE_URL=",
+                                  "CLICKHOUSE_CANDIDATE_PASSWORD="])
+        with tempfile.TemporaryDirectory(prefix="lab-candidate-ignore-") as temp:
+            with open(os.path.join(temp, ".gitignore"), "wb") as handle:
+                handle.write(files[".gitignore"])
+            subprocess.run(["git", "-C", temp, "init", "-q"], check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            for path in (".env", ".env.local", "docs/.env", "docs/.env.dev",
+                         "bi/.env.example", "bi/api/.env", "bi/frontend/src/.env.example"):
+                result = subprocess.run(["git", "-C", temp, "check-ignore", path],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self.assertEqual(result.returncode, 0, path)
+            for path in (".env.example", "README.md", ".agents/skills/access/SKILL.md"):
+                result = subprocess.run(["git", "-C", temp, "check-ignore", path],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self.assertEqual(result.returncode, 1, path)
+
     def test_bi_starter_fits_deploy_allowlist(self):
         """bi/ starter проходит allowlist `lab.sh bi-deploy`: только api/*.py, index.html, src/** разрешённых
         расширений — иначе кандидат получит комплект, который платформа не задеплоит."""
