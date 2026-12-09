@@ -8,6 +8,7 @@ import argparse
 import bisect
 import datetime as dt
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
@@ -251,7 +252,7 @@ def parse_timestamp(value):
 
 def log_records(text, file=None):
     records = []
-    for line in text.splitlines(keepends=True):
+    for line in io.StringIO(text):
         if len(records) >= 16384:
             raise Refused("log records oversized")
         match = re.match(r"^\[?(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d))", line)
@@ -259,11 +260,12 @@ def log_records(text, file=None):
         stamp = (parse_timestamp(match[1].replace(",", ".")) if match else
                  parse_timestamp(airflow[1] + "T" + airflow[2].replace(",", ".") + "Z") if airflow else None)
         if stamp is None and records:
-            records[-1]["text"].append(line)
+            records[-1]["text"].write(line)
         else:
-            records.append({"timestamp": stamp, "file": file, "query_id": None, "text": [line]})
+            records.append({"timestamp": stamp, "file": file, "query_id": None, "text": io.StringIO(line)})
+            records[-1]["text"].seek(0, io.SEEK_END)
     for record in records:
-        record["text"] = "".join(record["text"])
+        record["text"] = record["text"].getvalue()
     return records
 
 
@@ -284,7 +286,7 @@ def record_pages(records, source, secrets):
         boundary = bisect.bisect_right(boundaries, match.start())
         if boundary < len(boundaries) and boundaries[boundary] < match.end():
             spans.append((match.start(), match.end()))
-    pages, entries, used, cursor = [], [], 0, 0
+    pages, entries, used, cursor, encoded_size = [], [], 0, 0, 0
     redacted = redact(raw, secrets) != raw
     span_index = 0
     for number, record in enumerate(records):
@@ -316,6 +318,9 @@ def record_pages(records, source, secrets):
             entry = dict(metadata, source=source, record=number, continuation=offset > 0,
                          text=text[offset:offset + PAGE_BYTES // 4])
             size = len(json.dumps(entry).encode())
+            encoded_size += size
+            if encoded_size > LIMIT * 6:
+                raise Refused("redacted record metadata oversized")
             if entries and used + size > PAGE_BYTES:
                 pages.append({"text": "".join(e["text"] for e in entries), "records": entries})
                 entries, used = [], 0
