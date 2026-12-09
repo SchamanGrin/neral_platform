@@ -1827,7 +1827,7 @@ class LarchValleyTemplateTest(NoSocketCase):
         files = gitea_api.load_template_files(self.TEMPLATE)
         names = sorted(rel for rel, _ in files)
         for required in ("README.md", "AGENTS.md", "docs/raw.md", "bi/api/main.py",
-                         "bi/frontend/index.html", "bi/frontend/src/main.tsx"):
+                         "bi/frontend/index.html", "bi/frontend/src/main.tsx", "logs.py"):
             self.assertIn(required, names, "в комплекте нет %s" % required)
         self.assertLess(sum(len(content) for _, content in files),
                         gitea_api.MAX_TEMPLATE_TOTAL_BYTES)

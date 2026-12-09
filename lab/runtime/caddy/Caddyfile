@@ -47,6 +47,20 @@
 		root * /srv/page
 		file_server
 	}
+	# Serve only named snapshot artifacts, never locks or temporary files.
+	handle /diagnostics/* {
+		route {
+			@diagnostic_artifact path_regexp diagnostic_artifact "^/diagnostics/(manifest\.json|[0-9a-f]{32}-[a-z-]+-[0-9]+\.json)$"
+			handle @diagnostic_artifact {
+				header Content-Type "application/json"
+				root * /srv/page
+				file_server
+			}
+			handle {
+				respond 404
+			}
+		}
+	}
 	# Temporary atomic-write files must never be served, even to an authenticated client.
 	handle /.* {
 		respond 404

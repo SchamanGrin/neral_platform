@@ -523,6 +523,19 @@ class AssignmentPageTest(unittest.TestCase):
         self.assertIn('handle /candidate-credentials.json {', root_block)
         self.assertIn('handle /.* {\n\t\trespond 404', root_block)
 
+    def test_diagnostics_only_named_artifacts_under_existing_auth(self):
+        caddyfile = (HERE / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+        root_block = caddyfile.split("\n:8080 {", 1)[1].split("handle_path /clickhouse/*", 1)[0]
+        block = root_block.split("handle /diagnostics/* {", 1)[1].split("# Temporary", 1)[0]
+        self.assertIn("route {", block)
+        self.assertIn("@diagnostic_artifact path_regexp", block)
+        self.assertIn("handle @diagnostic_artifact", block)
+        self.assertIn("header Content-Type \"application/json\"", block)
+        self.assertIn("respond 404", block)
+        self.assertIn("import lab_auth", root_block)
+        self.assertIn('header Cache-Control "no-store"', root_block)
+        self.assertIn(r"^/diagnostics/(manifest\.json|[0-9a-f]{32}-[a-z-]+-[0-9]+\.json)$", block)
+
     def test_compose_mounts_page_directory_read_only(self):
         caddy = COMPOSE["services"]["caddy"]
         mounts = [v for v in caddy["volumes"] if str(v).endswith(":/srv/page:ro")]

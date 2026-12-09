@@ -673,3 +673,63 @@ lab/runtime/lab.sh render-page \
   задания; админ-токены и state Gitea целиком не передаются.
 - Тесты — `python3 -m unittest discover -s lab/scripts -p 'test_*.py'` (синтетические фикстуры, без
   сети, Docker, БД и настоящих реквизитов).
+
+### B2 checkpoint: diagnostic snapshots (not full B2)
+
+`collect_diagnostics.py` is delivered by `install_runtime.py`, but is NOT automatically
+started and no timer is installed in this checkpoint. The platform operator must first
+create `<runtime-state>/diagnostics-binding.json` as an owned regular `0600` file in the
+owned `0700` state directory, with exactly `{"assignment":"<assignment-id>","project":"<compose-project>"}`.
+Use the actual assignment and Compose project, not values supplied by the candidate.
+Then, on the assignment VM only, explicitly run the installed trusted collector:
+
+```sh
+python3 /opt/neral/lab/scripts/collect_diagnostics.py --state /opt/neral/lab/runtime/state --assignment <assignment-id> --project <compose-project>
+```
+
+This is a platform command, NOT a command for the candidate and NOT permission to run it
+on the owner's development machine. Updating old VMs requires an explicitly authorized
+platform installation and Caddy configuration reload; neither happens through candidate Git.
+New candidate repositories include `logs.py`; existing repositories/digests are not migrated.
+
+The collector verifies the private binding, runtime secret files and candidate credential
+artifact, then finds exactly one container for each fixed Compose project/service pair
+and verifies its labels before reading Docker retained logs. Sources: scheduler stdout/stderr,
+webserver stdout/stderr, ClickHouse stdout/stderr and BI stdout/stderr (API/runtime combined).
+No global Docker logs, arbitrary selectors or request-controlled paths/commands are supported.
+A container label is a platform ownership convention, not protection against a compromised
+Docker administrator. The collector runs on the assignment VM, not the controller.
+
+**Missing in this checkpoint:** Airflow task files (`airflow-logs`), ClickHouse query error
+history (`system.query_log` is not explicitly configured), per-SHA BI build output,
+activation output and controller/delivery errors. Manifest source entries explicitly say
+`unavailable`; failures to read supported sources say `failed`, not successful empty logs.
+Exact SHA attribution, timestamp indexing/filtering, automatic refresh/timer and full B2
+coverage are NOT implemented. A BI container log can span several deployed SHAs.
+`--since`/`--until` in the candidate client explicitly refuse rather than silently filter
+out traceback continuations.
+
+Snapshots are published at `/diagnostics/manifest.json` under existing basic-auth/no-store;
+individual JSON pages and manifest are `0600`. Only named artifacts are served, not hidden
+locks/temporary files. Publication is serialized and the manifest is replaced last; only
+redacted complete pages are public. Old pages are removed after a successful refresh, so
+continuation cursors expire explicitly (retry from the new manifest). A failed publication
+leaves the old manifest readable; clients report its age. Freshness threshold is 120 seconds,
+NOT a promise of refresh. Retention is only the latest snapshot; Docker json-file is already
+10m x 3 per container. History before the retained window may be lost, and container recreation
+loses prior container logs. No live stream or complete historical coverage is promised.
+
+Each source is limited to 8 MiB and 30 seconds; oversized/timeouts are explicit source failures,
+not truncated successes. Each HTTP response is bounded; pagination preserves multiline text.
+Known values from the assignment's private runtime/candidate/page credentials, auth/cookie
+headers and URL credentials are redacted; the manifest marks the policy and each source marks
+whether redaction happened. This does NOT guarantee removal of arbitrary application secrets,
+encoded values, or secrets unknown to this runtime. Raw subprocess output is spooled only to
+private unnamed temporary files, never exposed by Caddy or printed in exceptions.
+
+Exit codes: collector `0` only for complete supported manifest coverage (currently never, because
+four source categories are explicitly unavailable), `2` for a published partial snapshot,
+`1` for refusal/publication failure. Client `0` for one fresh page (not proof of full B2), `2`
+for a stale page, `1` for source/auth/TLS/format/cursor/unsupported-period failure. Source failure
+still allows reading another supported source. Caddy route assertions are static tests, not
+live TLS/auth/HTTP evidence. Lifecycle revocation remains the existing HTTPS tunnel/auth boundary.
