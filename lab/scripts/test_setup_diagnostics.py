@@ -190,7 +190,8 @@ class SetupDiagnosticsTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.configure()
         self.assertFalse((self.state / 'diagnostics-binding.json').exists())
-        self.assertFalse(list(self.state.glob('.diagnostics-*')))
+        self.assertEqual([p.name for p in self.state.glob('.diagnostics-*')],
+                         ['.diagnostics-collection.lock'])
         self.configure()
         self.write('diagnostics-binding.json', b'{"assignment": "a", "project": []}')
         with self.assertRaises(collector.Refused):
@@ -208,6 +209,60 @@ class SetupDiagnosticsTests(unittest.TestCase):
         os.link(compose, self.state.parent / 'alias')
         with self.assertRaises(collector.Refused):
             self.configure()
+
+    def test_collection_lock_between_processes(self):
+        import subprocess
+        import sys
+        source = ("import sys; from pathlib import Path; "
+                  "import collect_diagnostics as c; "
+                  "lock=c.collection_lock(Path(sys.argv[1])); lock.__enter__(); "
+                  "print('locked', flush=True); sys.stdin.readline()")
+        child = subprocess.Popen([sys.executable, '-c', source, str(self.state)],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(child.stdout.readline().strip(), 'locked')
+            with self.assertRaises(collector.Refused):
+                self.configure()
+        finally:
+            child.communicate(input='done\n', timeout=5)
+        self.assertEqual(child.returncode, 0)
+        self.configure()
+
+    def test_invalid_project_and_base_link_refused(self):
+        for value in ('../bad', 'x\nExecStart=bad', 'a%b', '/tmp', ''):
+            with self.subTest(value=value), self.assertRaises(collector.Refused):
+                self.configure(project=value)
+        base = self.state / 'base.env'
+        os.link(base, self.state / 'base-alias')
+        with self.assertRaises(collector.Refused):
+            self.configure()
+
+    def test_status_unsafe_or_malformed_snapshot_is_not_empty(self):
+        self.configure()
+        directory = self.state / 'page/diagnostics'
+        directory.mkdir(mode=0o700)
+        control = lambda *args: 'success'
+        collector.write_atomic(directory, 'manifest.json', b'{}')
+        with self.assertRaises(collector.Refused):
+            setup.status(str(self.root), control)
+        path = directory / 'manifest.json'
+        path.unlink()
+        path.symlink_to(self.state / 'base.env')
+        with self.assertRaises((collector.Refused, OSError)):
+            setup.status(str(self.root), control)
+
+    def test_successful_empty_manifest_and_collection_failure_codes(self):
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with mock.patch.object(collector, 'collect', return_value={
+                    'sources': {'bi': {'status': 'ok'}}}):
+                self.assertEqual(collector.main(['--state', str(self.state),
+                    '--assignment', 'assignment-1', '--project', 'neral-lab']), 0)
+            with mock.patch.object(collector, 'collect', side_effect=OSError('private-value')):
+                self.assertEqual(collector.main(['--state', str(self.state),
+                    '--assignment', 'assignment-1', '--project', 'neral-lab']), 1)
 
 
 if __name__ == '__main__':
