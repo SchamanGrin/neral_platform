@@ -54,6 +54,28 @@ class SnapshotTests(unittest.TestCase):
     def publish(self, sources=None):
         return collector.publish(self.page, "own", sources or {"bi": "Traceback\n  failure\nSQL error\n"}, ["synthetic-db"])
 
+    def test_activation_sha_client_selection_and_controller_gap(self):
+        import activation_diagnostics
+        for sha in ('a' * 40, 'b' * 40):
+            attempt = activation_diagnostics.Attempt(self.state, 'own', sha)
+            pipe = attempt.step('bi_deploy')
+            pipe.feed('stdout', b'TypeScript error\n')
+            pipe.feed('stderr', b'rollback failed\n')
+            pipe.finish('exited', 1)
+            attempt.finish(True, 'bi_deploy')
+        sources = activation_diagnostics.read_sources(self.state, 'own')
+        manifest = self.publish(sources)
+        self.assertEqual(manifest['sources']['controller-delivery']['status'], 'unavailable')
+        def fetch(entry, password, name, ca=None):
+            return json.loads((self.page / 'diagnostics' / name).read_text())
+        with mock.patch.object(client, 'fetch', side_effect=fetch):
+            result = client.read_page('https://example.test', 'not-used', 'own', 'bi-build', sha='b' * 40)
+            self.assertEqual({r['sha'] for r in result['records']}, {'b' * 40})
+            self.assertEqual({r['stream'] for r in result['records']}, {'stdout', 'stderr'})
+            self.assertEqual(len(result['attempts']), 2)
+            with self.assertRaises(bootstrap.Refused):
+                client.read_page('https://example.test', 'not-used', 'own', 'bi', sha='b' * 40)
+
     def test_bounded_subprocess_captures_both_streams_and_refuses_oversized(self):
         text = collector.run_bounded([sys.executable, "-c", "import sys; print('stdout'); print('stderr', file=sys.stderr)"])
         self.assertIn("stdout", text)
@@ -450,7 +472,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertTrue(result["sources"]["airflow-task"]["empty"])
         self.assertEqual(result["sources"]["clickhouse-query"]["status"], "failed")
         self.assertNotIn("synthetic-secret", json.dumps(result))
-        self.assertEqual(result["sources"]["bi-build"]["status"], "unavailable")
+        self.assertEqual(result["sources"]["bi-build"]["status"], "failed")
 
     def test_period_multiline_continuation_and_invalid_ranges(self):
         raw = ("2026-12-09T09:00:00Z old\ncontinuation old\n"

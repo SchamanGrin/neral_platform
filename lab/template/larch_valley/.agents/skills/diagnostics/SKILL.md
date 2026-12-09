@@ -30,8 +30,17 @@ endpoint означает недоступную диагностику, а не
 Query log хранится по date TTL 7 дней, flush асинхронный; только что возникшая ошибка может
 появиться позже. Task history теряется после удаления/ротации файлов. Task reader обходит
 только dag_id=*; scheduler/dag_processor_manager file logs явно excluded в metadata и пока
-не покрыты (stdout — отдельные источники). Неизвестная структура отказывает. Это НЕ полный B2:
-`bi-build`, `deploy` явно unavailable; точная привязка к SHA ещё отсутствует.
+не покрыты (stdout — отдельные источники). Неизвестная структура отказывает.
+`deploy` содержит доступные platform activation stdout/stderr и outcomes шагов; `bi-build` —
+вывод шага bi_deploy (включая сборку, переключение и откат). Для этих двух источников есть
+точный attempted SHA, уникальный attempt id даже для повторного SHA, step и stream:
+`python3 logs.py --assignment <assignment-id> --service bi-build --sha <full-40-hex-sha> --json`.
+Повторяйте SHA при продолжении. Metadata attempts содержит также шаги с пустым выводом.
+Docker build/rollback stdout и stderr уже объединены lab.sh: stream=stdout здесь означает
+platform pipe, а не оригинальный поток builder. Время record — начало platform шага,
+не точное время события в выводе; фильтр периода выбирает по этому времени. Контейнерным
+логам нельзя приписывать этот SHA. `controller-delivery` явно unavailable: fetch/доставка
+контроллера не попадают на VM. Это НЕ полный B2; автоматического refresh пока нет.
 UI Airflow остаётся отдельным способом просмотра task/import ошибок, SQL HTTP-ответ сохраняйте
 сразу. За недоступными источниками обращайтесь к заказчику с SHA/временем/сервисом.
 
@@ -49,6 +58,10 @@ traceback task/query сохраняются с временем первой с�
 requested_period/reason и предупреждением CLI. Точного выбора периода Docker пока нет.
 Повторяйте cursor с тем же периодом и сервисом до null: отфильтрованная пустая
 страница может иметь продолжение. Старые text-only snapshots не фильтруются: нужен refresh.
+Private activation history ограничена 16 попытками; capture и суммарный опубликованный
+activation source ограничены 8 MiB. Overflow, незавершённая/crashed попытка или ошибка
+чтения дают whole-source refusal, не молча урезанный success. Отсутствие attempt не
+доказывает отсутствие попытки: это не полный audit контроллера.
 Каждый источник ограничен 8 MiB; большие retained Docker logs пока целиком oversized, а не
 молча урезаны. Не делайте вывод «ошибок нет» по пустому
 статусу, неполному snapshot или ошибке CLI. Сохраняйте страницы и метаданные вместе.

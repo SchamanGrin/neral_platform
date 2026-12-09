@@ -769,7 +769,7 @@ encoded values, or secrets unknown to this runtime. Raw subprocess output is spo
 private unnamed temporary files, never exposed by Caddy or printed in exceptions.
 
 Exit codes: collector `0` only for complete supported manifest coverage (currently never, because
-two source categories are explicitly unavailable), `2` for a published partial snapshot,
+controller delivery is explicitly unavailable), `2` for a published partial snapshot,
 `1` for refusal/publication failure. Client `0` for one fresh page (not proof of full B2), `2`
 for a stale page, `1` for source/auth/TLS/format/cursor/invalid-period failure. Source failure
 still allows reading another supported source. Caddy route assertions are static tests, not
@@ -780,3 +780,51 @@ Larger retained sources still fail `oversized` as a whole; no streaming solution
 This explicit gap must be resolved separately before claiming full diagnostic coverage.
 Known-value redaction is applied before pages and across record boundaries; raw source text
 never becomes an HTTP artifact. Unknown/encoded secrets remain outside its guarantee.
+
+### B2b: private per-attempt activation/build diagnostics (not full B2)
+
+`activate_solution.py` now captures its actual platform subprocess pipes, not offsets in
+mixed `lab.log`. Artifacts are stored ONLY in `<runtime-state>/activation-diagnostics/`
+(owned 0700, regular 0600, atomic replace), outside the HTTP page tree. Installation includes
+`activation_diagnostics.py`; no new service, privileges or automatic collector refresh.
+The existing assignment activation lock serializes attempts. A new random attempt id is
+allocated even for a repeated SHA, with exact assignment/attempted SHA, UTC start/end,
+step, stream, exit code and timeout/start-failure/interruption outcome. Failed prechecks
+have attempt metadata/failure_step even with no subprocess output. Activation state,
+unknown-result, process-group cleanup and rollback semantics are unchanged.
+
+`deploy` publishes the available activation pipes and step metadata. `bi-build` is the
+`bi_deploy` pipe subset: it contains storage/build/snapshot/restart AND rollback messages,
+not a falsely isolated builder-only log. The existing lab.sh builder and rollback
+`2>&1 | mask | tee` pipelines already forward their complete available output to activation
+stdout. Original Docker stdout vs stderr identity and exact cross-stream interleaving are
+NOT recoverable. Other platform pipe stdout/stderr are distinguished; order is per stream.
+No code from logs or candidate files is executed by capture/collector/client.
+
+Records expose `sha`, `attempt`, `step`, `stream`; manifest source `attempts` also lists
+empty-output steps, outcomes and provenance. Container/task/query logs are NOT assigned
+this SHA. `logs.py --service bi-build --sha <full-40-hex-sha> --json` selects matching
+records; repeat service/SHA/period on every continuation until next=null. Attempt metadata
+remains visible even when selected records are empty. Activation timestamps are STEP START
+times, not timestamps of individual output events; period selection is by that attribution.
+`controller-delivery` remains explicitly unavailable: controller-only fetch/SSH/delivery
+errors are not transported to this VM; existing dispatch/controller attempted/deployed SHA
+and failure-step handling is reused unchanged.
+
+Capture retains at most 8 MiB total pipe bytes per attempt, at most 16 private attempts;
+all excess output is still drained to preserve subprocess behavior, but the whole capture
+is explicitly oversized (never a truncated success). Collector also refuses retained
+history over 8 MiB as a whole; large-history streaming is a later block, not implemented.
+Raw bytes are held in bounded per-step buffers and saved privately at step completion;
+SIGKILL/crash can lose the current step bytes, leaving a running marker that refuses the
+whole source. Read/write/unsafe-link failures refuse collection rather than an empty
+success; capture write errors do not change deploy semantics. A failed initialization may
+leave no new artifact; absence of an attempt is not evidence that no deploy was attempted.
+Completed private history is not a guaranteed complete controller/deploy audit.
+
+Collector validates private ownership/modes/no symlink/hardlink, assignment and attempt/SHA
+consistency, redacts the complete records (including chunk-boundary secrets) BEFORE atomic
+HTTP publication. It never serves raw artifacts. Unknown/encoded secrets remain outside the
+known-value policy. No real build/Docker/rollback/TLS/HTTP or installation has been tested by
+this block; synthetic tests alone are not integration evidence. B2c binding/refresh,
+large-source streaming, file-only scheduler/manager and live acceptance remain outstanding.

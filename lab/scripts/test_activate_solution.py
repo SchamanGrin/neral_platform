@@ -812,6 +812,27 @@ class StateAndBoundaryTest(Fixture):
         self.assertIn("принадлежит не контейнеру", str(caught.exception))
         self.assertEqual(self.lab_calls(), [])
 
+    def test_attempt_diagnostics_failure_and_repeat_have_exact_sha(self):
+        self.make_release(SHA, self.full_files())
+        self.configure_lab({"bi-deploy": {"exit": 1}})
+        with self.assertRaises(activate_solution.ActivationError):
+            self.activate()
+        import activation_diagnostics
+        sources = activation_diagnostics.read_sources(self.lab_state, ASSIGNMENT)
+        failed = sources["deploy"]["attempts"][0]
+        self.assertEqual(failed["sha"], SHA)
+        self.assertEqual(failed["failure_step"], "bi_deploy")
+        self.assertEqual(failed["status"], "failed_or_unknown")
+        self.assertEqual(failed["steps"][-1]["exit_code"], 1)
+        self.configure_lab({})
+        self.activate()
+        sources = activation_diagnostics.read_sources(self.lab_state, ASSIGNMENT)
+        attempts = sources["deploy"]["attempts"]
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual({a["sha"] for a in attempts}, {SHA})
+        self.assertEqual(len({a["attempt"] for a in attempts}), 2)
+        self.assertEqual({a["status"] for a in attempts}, {"completed", "failed_or_unknown"})
+
     def test_platform_timeout_kills_process_group_and_marks_failed(self):
         self.make_release(SHA, {"airflow/dags/etl.py": "print(1)\n"})
         self.configure_lab({"health": {"spawn": True, "sleep": 30}})

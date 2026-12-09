@@ -23,8 +23,7 @@ LIMIT = 8 * 1024 * 1024
 PAGE_BYTES = 64 * 1024
 SERVICES = ("airflow-scheduler", "airflow-webserver", "clickhouse", "bi")
 UNAVAILABLE = {
-    "bi-build": "build output is mixed into lab.log; no per-SHA build artifact yet",
-    "deploy": "activation output and controller delivery diagnostics are not collected",
+    "controller-delivery": "controller-only fetch/delivery errors unavailable on assignment VM",
 }
 IDENTIFIER = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 
@@ -81,6 +80,16 @@ def redact(text, secrets):
                   r"\1[REDACTED]", text)
     return re.sub(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/@]+(?::[^\s/@]*)?@",
                   r"\1[REDACTED]@", text)
+
+
+def redact_metadata(value, secrets):
+    if isinstance(value, str):
+        return redact(value, secrets)
+    if isinstance(value, list):
+        return [redact_metadata(item, secrets) for item in value]
+    if isinstance(value, dict):
+        return {key: redact_metadata(item, secrets) for key, item in value.items()}
+    return value
 
 
 def run_bounded(command):
@@ -363,11 +372,16 @@ def publish(page, assignment, sources, secrets, now=None):
                     "stale_after_seconds": 120, "retention": "latest snapshot only; Docker json-file 10m x 3",
                     "gap": "history before Docker retention, deleted task files, or query TTL may be lost; query flush is asynchronous; no full-history guarantee",
                     "redaction": "known runtime and candidate values, auth headers and URL credentials; arbitrary secrets not guaranteed",
-                    "untrusted": True, "sha_attribution": "unavailable; container logs may span deployments",
+                    "untrusted": True, "sha_attribution": "only activation/build records have exact attempted SHA and attempt id; container logs may span deployments",
                     "time_filtering": "task/query event timestamps UTC; undated included; Docker period not applied (physical line boundaries)",
                     "sources": {}}
-        for source in (*SERVICES, "airflow-task", "clickhouse-query", *UNAVAILABLE):
+        for source in (*SERVICES, "airflow-task", "clickhouse-query", "bi-build", "deploy", *UNAVAILABLE):
             value = sources.get(source)
+            metadata = {}
+            if isinstance(value, dict) and "records" in value:
+                metadata = {k: v for k, v in value.items() if k != "records"}
+                metadata = redact_metadata(metadata, secrets)
+                value = value["records"]
             if isinstance(value, (str, list)):
                 if len(json.dumps(value).encode()) > LIMIT * 6:
                     manifest["sources"][source] = {"status": "oversized", "pages": []}
@@ -399,11 +413,12 @@ def publish(page, assignment, sources, secrets, now=None):
                     "retention": "query_log TTL 7 days, asynchronous flush" if source == "clickhouse-query"
                         else "current task volume; no history after deletion/rotation" if source == "airflow-task"
                         else "Docker json-file 10m x 3"}
+                manifest["sources"][source].update(metadata)
             else:
                 status = (value.get("failure", "failed") if isinstance(value, dict) else
                           "unavailable" if source in UNAVAILABLE else "failed")
                 manifest["sources"][source] = {"status": status,
-                    "reason": UNAVAILABLE.get(source, "source read failed/unsafe/rotated or bounded limit exceeded; not an empty log"), "pages": []}
+                    "reason": UNAVAILABLE.get(source, "source read failed/unsafe/rotated, missing capture, or bounded limit exceeded; not an empty log"), "pages": []}
         write_atomic(directory, "manifest.json", json.dumps(manifest).encode())
         # Old cursors fail explicitly after refresh. Never delete unrecognized paths.
         for child in directory.iterdir():
@@ -439,6 +454,14 @@ def collect(state, assignment, project, run=run_bounded):
             sources[source] = {"failure": "oversized" if "oversized" in str(error) else "failed"}
         except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
             sources[source] = None
+    try:
+        from activation_diagnostics import read_sources
+        sources.update(read_sources(state, assignment))
+    except Refused as error:
+        for source in ("bi-build", "deploy"):
+            sources[source] = {"failure": "oversized" if "oversized" in str(error) else "failed"}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        sources.update({"bi-build": None, "deploy": None})
     return publish(page, assignment, sources, secrets, now=collected_at)
 
 
