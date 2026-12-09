@@ -15,7 +15,7 @@ description: Диагностика и deploy для задания Larch Valley
 python3 logs.py --assignment <assignment-id> --service bi
 python3 logs.py --assignment <assignment-id> --service bi --cursor <next-from-stderr>
 python3 logs.py --assignment <assignment-id> --service airflow-task --since 2026-12-09T10:00:00Z --until 2026-12-09T11:00:00Z
-python3 logs.py --assignment <assignment-id> --service clickhouse-query
+python3 logs.py --assignment <assignment-id> --service clickhouse-query --json
 ```
 
 ID задания сообщает заказчик; пароль читается из приватного bootstrap `.env`, не выводите его.
@@ -36,6 +36,8 @@ UI Airflow остаётся отдельным способом просмотр
 сразу. За недоступными источниками обращайтесь к заказчику с SHA/временем/сервисом.
 
 CLI выводит одну полную страницу, next cursor/collected_at/stale/retention/gap/redaction — в stderr.
+`--json` выводит JSON страницы вместе с records timestamp/source/file/query_id/continuation;
+используйте его, чтобы сохранить привязку task-файла или query id (секреты уже отредактированы).
 Повторяйте с cursor до `next: null`; snapshot refresh делает старый cursor недействительным.
 Код 0 — свежая страница одного источника, 2 — устаревшая (>120s), 1 — отказ/недоступность.
 Это не live stream: автоматического refresh нет; хранится только последний snapshot и

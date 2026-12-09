@@ -732,7 +732,8 @@ Supported additional sources:
 A BI container log can span several deployed SHAs. Query/task support does not complete B2.
 
 Pages now carry `text` plus `records` with timestamp/source/file/query_id, record number and
-continuation flag. Docker ISO timestamps and Airflow's `[date, time UTC]` are recognized;
+continuation flag. Candidate `logs.py --json` exposes this record metadata (plain text is
+still the default); JSON encoding escapes terminal controls. Docker ISO timestamps and Airflow's `[date, time UTC]` are recognized;
 unrecognized/undated initial text is included with null timestamp, never silently dropped.
 Non-timestamped traceback lines inherit their preceding record's time. `--since`/`--until`
 accept timezone-aware ISO times (normalized to UTC), inclusive endpoints; inverted/naive

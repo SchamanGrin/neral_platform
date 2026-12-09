@@ -489,6 +489,16 @@ class SnapshotTests(unittest.TestCase):
             self.assertNotIn("synthetic-db", json.dumps(result))
             self.assertEqual(result["records"][0]["query_id"], "[REDACTED]")
             self.assertEqual(client.read_page(*args, since="2026-12-10T00:00:00Z")["text"], "")
+        import contextlib
+        import io
+        output, errors = io.StringIO(), io.StringIO()
+        values = {"CLICKHOUSE_URL": "https://example.invalid/clickhouse/", "PAGE_PASSWORD": "private"}
+        with mock.patch.object(bootstrap, "read_env", return_value=values), \
+             mock.patch.object(client, "read_page", return_value=result), \
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            self.assertEqual(client.main(["--assignment", "own", "--service", "clickhouse-query", "--json"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["records"][0]["query_id"], "[REDACTED]")
+        self.assertNotIn("synthetic-db", output.getvalue())
         records = [{"timestamp": None, "file": "one", "query_id": None, "text": "Authorization: Basic "},
                    {"timestamp": None, "file": "two", "query_id": None, "text": "private-token\nhttps://user:"},
                    {"timestamp": None, "file": "three", "query_id": None, "text": "private-password@host/path\n"}]

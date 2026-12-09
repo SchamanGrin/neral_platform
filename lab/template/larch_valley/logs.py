@@ -130,6 +130,7 @@ def main(argv=None):
     parser.add_argument("--since")
     parser.add_argument("--until")
     parser.add_argument("--ca")
+    parser.add_argument("--json", action="store_true", help="Include record/file/query-id metadata as JSON")
     args = parser.parse_args(argv)
     try:
         values = bootstrap.read_env(args.env)
@@ -142,7 +143,10 @@ def main(argv=None):
             print("WARNING: period NOT applied to Docker physical lines; full retained snapshot returned",
                   file=sys.stderr)
         print(json.dumps({key: value for key, value in result.items() if key not in ("text", "records")}), file=sys.stderr)
-        print(safe_terminal(result["text"]), end="")
+        if args.json:
+            print(json.dumps(result, ensure_ascii=True))
+        else:
+            print(safe_terminal(result["text"]), end="")
         return 2 if result["stale"] else 0
     except bootstrap.Refused as error:
         print("Diagnostics refused: " + str(error), file=sys.stderr)
