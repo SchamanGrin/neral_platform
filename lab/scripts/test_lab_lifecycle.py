@@ -19,6 +19,7 @@ import unittest
 from unittest import mock
 
 import deploy_assignment
+import fetch_solution
 import gitea_api
 import install_entry
 import lab_lifecycle
@@ -213,6 +214,66 @@ class LifecycleTest(unittest.TestCase):
         with self.assertRaises(lab_lifecycle.LifecycleError):
             lab_lifecycle.review_start(self.config, yc=self.yc())
 
+    def test_snapshot_submission_uses_fetch_snapshot_submission_mode(self):
+        # C1a круг1 defect 1: production call обязан звать существующий
+        # fetch_snapshot(..., submission=True), а не несуществующий fetch_submission_snapshot
+        # (AttributeError до fetch/архива).
+        source = object()
+
+        def fake_fetch(source_arg, assignment_id, sha, output_parent, submission=None):
+            self.assertIs(source_arg, source)
+            self.assertEqual(assignment_id, self.config.assignment_id)
+            self.assertEqual(sha, SHA2)
+            self.assertEqual(output_parent, self.config.submission_snapshot_parent)
+            self.assertEqual(submission, True)
+            return {"destination": os.path.join(self.config.submission_snapshot_parent,
+                                                self.config.assignment_id, SHA2),
+                    "manifest": {"assignment_id": self.config.assignment_id, "commit": SHA2,
+                                 "kind": "submission", "files": [], "total_files": 0,
+                                 "total_bytes": 0},
+                    "reused": False}
+
+        with mock.patch.object(lab_lifecycle.fetch_solution, "fetch_snapshot",
+                               side_effect=fake_fetch):
+            result = self._snapshot_submission(self.config, SHA2, source=source)
+
+        self.assertEqual(result["status"], lab_lifecycle.SNAPSHOT_ARCHIVED)
+        self.assertEqual(result["assignment_id"], self.config.assignment_id)
+        self.assertEqual(result["commit"], SHA2)
+        self.assertEqual(result["destination"],
+                         os.path.join(self.config.submission_snapshot_parent,
+                                      self.config.assignment_id, SHA2))
+        self.assertIn("manifest_sha256", result)
+
+    def test_snapshot_source_config_error_is_snapshot_step(self):
+        # C1a круг1 defect 1: ошибка конфигурации источника тоже внутри snapshot-step.
+        with mock.patch.object(lab_lifecycle.fetch_solution.GiteaSource, "from_env",
+                               side_effect=fetch_solution.FetchError("GITEA_URL не задан")):
+            with self.assertRaises(lab_lifecycle.LifecycleError) as raised:
+                self._snapshot_submission(self.config, SHA2)
+        self.assertEqual(raised.exception.step, "snapshot")
+
+    # --- C1a круг1 defect 3: повторная ошибка снимка после сдачи не откатывает подтверждённые шаги
+    def test_snapshot_failure_after_finished_preserves_steps_and_revalidation(self):
+        self.finished()
+        self.assertEqual(self.document()["phase"], lab_lifecycle.PHASE_FINISHED)
+        self.assertEqual(self.document()["steps"]["snapshot"]["status"],
+                         lab_lifecycle.SNAPSHOT_ARCHIVED)
+        self.assertTrue(lab_lifecycle.finish_confirmed(self.document()))
+        lab_lifecycle._snapshot_submission = self.snapshot_fail
+        with self.assertRaises(lab_lifecycle.LifecycleError) as raised:
+            lab_lifecycle.finish(self.config, client=FakeGitea(), yc=self.yc())
+        self.assertEqual(raised.exception.step, "snapshot")
+        document = self.document()
+        self.assertEqual(document["phase"], lab_lifecycle.PHASE_FINISHED)
+        self.assertEqual(document["steps"]["snapshot"]["status"], lab_lifecycle.SNAPSHOT_ARCHIVED)
+        self.assertEqual(document["steps"]["vm"]["status"], "stopped")
+        self.assertEqual(document["steps"]["revoke"]["blocked"], True)
+        self.assertEqual(document["steps"]["entry"]["status"], "absent_verified")
+        self.assertTrue(any("revalidation" in problem for problem in document["problems"]))
+        # не создаёт противоречивый terminal success: сдача остаётся подтверждённой
+        self.assertTrue(lab_lifecycle.finish_confirmed(document))
+
     def test_frozen_assignment_refuses_new_deploy(self):
         self.finished()
         with self.assertRaises(deploy_assignment.DeployError) as raised:
@@ -379,6 +440,40 @@ class LifecycleTest(unittest.TestCase):
         with self.assertRaises(lab_lifecycle.LifecycleError):
             lab_lifecycle.review_start(self.config, yc=self.yc())
         self.assertNotIn(["review-start", "larch-01"], self.yc_calls)
+
+    # --- C1a круг1 defect 2: подтверждённая сдача обязана иметь заархивированный снимок
+    def test_finish_confirmed_requires_archived_snapshot(self):
+        self.finished()
+        document = self.document()
+        self.assertTrue(lab_lifecycle.finish_confirmed(document))
+        # старый terminal lifecycle без снимка (создан до C1a) не подтверждается и не запускает review
+        steps = dict(document["steps"])
+        steps.pop("snapshot")
+        deploy_assignment.write_lifecycle(self.config, dict(document, steps=steps))
+        self.assertFalse(lab_lifecycle.finish_confirmed(self.document()))
+        with self.assertRaises(lab_lifecycle.LifecycleError):
+            lab_lifecycle.review_start(self.config, yc=self.yc())
+        self.assertNotIn(["review-start", "larch-01"], self.yc_calls)
+
+    def test_finish_confirmed_refuses_foreign_or_mismatched_snapshot(self):
+        self.finished()
+        base = self.document()
+        overrides = (
+            {"status": "failed"},
+            {"assignment_id": "larch-02"},
+            {"commit": SHA1},
+            {"manifest_sha256": "не-hex"},
+            {"manifest_sha256": "abc"},
+            {"destination": ""},
+        )
+        for override in overrides:
+            snapshot = dict(base["steps"]["snapshot"])
+            snapshot.update(override)
+            steps = dict(base["steps"])
+            steps["snapshot"] = snapshot
+            self.assertFalse(
+                lab_lifecycle.finish_confirmed(dict(base, steps=steps)),
+                "не должен подтверждаться снимок: %r" % override)
 
     def test_repeat_finish_from_review_does_not_regress_phase(self):
         self.finished()

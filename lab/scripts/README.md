@@ -424,7 +424,7 @@ python3 lab/scripts/lab_lifecycle.py deadline --deploy-config <private.json> [--
   lock — отказ без ожидания, повтор безопасен.
 - `finish`: под lock-ом один раз фиксирует `submitted_sha` (HEAD Gitea) и `deployed_sha`
   (последний успешный деплой) в `<state_dir>/<assignment>/lifecycle.json` (0600); затем
-  **immutable снимок кода сдачи** (`fetch_solution.fetch_submission_snapshot` в
+  **immutable снимок кода сдачи** (`fetch_solution.fetch_snapshot(..., submission=True)` в
   `submission_snapshot_parent`) — ДО любых stop/revoke/close_entry, затем `yc_vm.py finish`
   (метка `awaiting_review`, STOPPED, диски сохранены), `GiteaClient.revoke` (идемпотентный отзыв с
   ownership; cookie остаётся `unverified`) и закрытие входа: `install_entry.py stop` при
@@ -440,13 +440,20 @@ python3 lab/scripts/lab_lifecycle.py deadline --deploy-config <private.json> [--
   `finish` проверяет `LoadState` юнитов `neral-lab-tunnel@<id>`/`neral-lab-entry@<id>`
   (`systemctl show`, без прав и изменений) и отказывает, если они установлены. Ошибка запроса — тоже
   отказ, а не «входа нет».
-- `review-start`: только по ПОДТВЕРЖДЁННОЙ сдаче (`phase=finished` и шаги: ВМ STOPPED, revoke
-  `blocked`, вход `stopped`/`absent_verified`). При `finishing` (частичный revoke или отказ
+- `review-start`: только по ПОДТВЕРЖДЁННОЙ сдаче (`phase=finished` и шаги: снимок заархивирован
+  и относится к этому заданию/SHA с валидной ссылкой и каноническим manifest digest, ВМ STOPPED,
+  revoke `blocked`, вход `stopped`/`absent_verified`). При `finishing` (частичный revoke или отказ
   stop входа) запуск ВМ запрещён — иначе среда вернулась бы вместе с неостановленным туннелем.
+  Старая terminal-запись без снимка (созданная до C1a) подтверждённой НЕ считается: `review-start`
+  отказывает, а не молча обходит обязательный архив — такой записи нужен повторный `finish`, чтобы
+  заархивировать снимок и перепроверить шаги.
   Candidate-доступ (Gitea, вход/туннель, автодеплой) не возвращается; отдельного входа проверяющего в
   MVP нет — проверка идёт операторским доступом в sandbox, это ограничение, а не выданный доступ.
 - Повторный `finish` из `review_running`/`destroyed` терминальную фазу назад не переписывает: это
-  отказ без облачных вызовов. Повтор из `finished` только подтверждает шаги и фазу не откатывает.
+  отказ без облачных вызовов. Повтор из `finished` только подтверждает шаги и фазу не откатывает;
+  если при таком повторе повторная сверка снимка не удалась, подтверждённые прежние шаги
+  (снимок/ВМ/revoke/вход) сохраняются и фиксируется явная ошибка `snapshot revalidation` —
+  противоречивый terminal success с «пустыми» шагами не создаётся.
 - `destroy`: только после подтверждённой сдачи; `yc_vm.py destroy` с ownership, доступ кандидата не
   восстанавливается; повтор после удаления безопасен.
 - `deadline`: штатная сдача по сроку. Читает `candidate_deadline` из state доверенного контроллера

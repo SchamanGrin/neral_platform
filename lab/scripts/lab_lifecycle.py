@@ -36,6 +36,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -167,17 +168,22 @@ def close_entry(assignment_id, entry_config=None):
 def _snapshot_submission(config, submitted_sha, source=None, fetch=None):
     """Immutable снимок кода/материалов сдачи вне ВМ ДО stop/revoke; запись без секретов.
 
-    Использует проверенный `fetch_solution.fetch_submission_snapshot` (без checkout/hooks/submodules
-    и исполнения кандидата): существующий снимок того же SHA переиспользуется с реальной сверкой
-    manifest/файлов против объектов commit; чужой/повреждённый/другого типа — отказ. В lifecycle
-    фиксируются только ссылка (destination), commit, размеры и канонический manifest hash — без
-    содержимого файлов и секретов.
+    Использует проверенный `fetch_solution.fetch_snapshot(..., submission=True)` (без
+    checkout/hooks/submodules и исполнения кандидата): существующий снимок того же SHA
+    переиспользуется с реальной сверкой manifest/файлов против объектов commit;
+    чужой/повреждённый/другого типа — отказ. В lifecycle фиксируются только ссылка (destination),
+    commit, размеры и канонический manifest hash — без содержимого файлов и секретов.
     """
     if source is None:
-        source = fetch_solution.GiteaSource.from_env()
-    fetch = fetch or fetch_solution.fetch_submission_snapshot
+        try:
+            source = fetch_solution.GiteaSource.from_env()
+        except fetch_solution.FetchError as exc:
+            raise LifecycleError("конфигурация источника снимка недействительна: %s" % exc,
+                                 step="snapshot") from None
+    fetch = fetch or fetch_solution.fetch_snapshot
     try:
-        result = fetch(source, config.assignment_id, submitted_sha, config.submission_snapshot_parent)
+        result = fetch(source, config.assignment_id, submitted_sha,
+                       config.submission_snapshot_parent, submission=True)
     except (fetch_solution.FetchError, gitea_api.GiteaError) as exc:
         raise LifecycleError("снимок сдачи %s не сохранён: %s" % (submitted_sha[:12], exc),
                              step="snapshot") from None
@@ -198,14 +204,41 @@ def _snapshot_submission(config, submitted_sha, source=None, fetch=None):
     }
 
 
+def _snapshot_confirmed(document):
+    """Снимок сдачи в записи — заархивирован и относится к этому заданию/SHA с валидной ссылкой.
+
+    Отсутствие/отказ/чужой/несовпадающий снимок не подтверждает сдачу: старые terminal-записи без
+    снимка (созданные до C1a) не проходят `finish_confirmed` и не разрешают `review-start`.
+    """
+    snapshot = ((document or {}).get("steps") or {}).get("snapshot") or {}
+    if snapshot.get("status") != SNAPSHOT_ARCHIVED:
+        return False
+    submitted = document.get("submitted_sha")
+    if not isinstance(submitted, str) or not submitted:
+        return False
+    if snapshot.get("assignment_id") != document.get("assignment_id"):
+        return False
+    if snapshot.get("commit") != submitted:
+        return False
+    digest = snapshot.get("manifest_sha256")
+    if not isinstance(digest, str) or not re.match(r"^[0-9a-f]{64}$", digest):
+        return False
+    destination = snapshot.get("destination")
+    if not isinstance(destination, str) or not destination or "\x00" in destination:
+        return False
+    return True
+
+
 def finish_confirmed(document):
-    """Подтверждённая сдача: зафиксирована, ВМ STOPPED, revoke и закрытие входа доказаны.
+    """Подтверждённая сдача: зафиксирована, снимок заархивирован, ВМ STOPPED, revoke и вход доказаны.
 
     Только по такой записи разрешён `review-start`: иначе запуск среды мог бы вернуть кандидату
-    доступ вместе с неостановленным туннелем.
+    доступ вместе с неостановленным туннелем, либо обойти обязательный immutable-архив сдачи.
     """
     if document is None or document.get("frozen") is not True or \
             document.get("phase") not in TERMINAL_PHASES:
+        return False
+    if not _snapshot_confirmed(document):
         return False
     steps = document.get("steps") or {}
     vm = steps.get("vm") or {}
@@ -244,8 +277,17 @@ def finish(config, client=None, yc=run_yc, entry_config=None, close=None, snapsh
                 steps["snapshot"] = _snapshot_submission(config, document["submitted_sha"],
                                                           source=source, fetch=fetch)
         except LifecycleError as exc:
-            steps["snapshot"] = {"status": SNAPSHOT_FAILED, "step": exc.step}
-            problems.append("snapshot: %s" % exc)
+            previous = document.get("steps") or {}
+            steps = dict(previous)
+            if previous.get("snapshot", {}).get("status") == SNAPSHOT_ARCHIVED:
+                # Архив сдачи уже был подтверждён; повторная сверка не удалась. Сохраняем прежние
+                # подтверждённые шаги (vm/revoke/entry/snapshot) и фиксируем явную ошибку
+                # revalidation, не создавая противоречивый terminal success с «пустыми» шагами.
+                steps["snapshot"] = dict(previous["snapshot"], revalidation_error=str(exc))
+                problems.append("snapshot revalidation: %s" % exc)
+            else:
+                steps["snapshot"] = {"status": SNAPSHOT_FAILED, "step": exc.step}
+                problems.append("snapshot: %s" % exc)
             target = PHASE_FINISHING
             if document.get("phase") == PHASE_FINISHED:
                 # уже подтверждённая сдача повторной проверкой не откатывается
