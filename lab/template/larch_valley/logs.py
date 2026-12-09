@@ -16,6 +16,8 @@ import urllib.request
 import bootstrap
 
 LIMIT = 512 * 1024
+MANIFEST_LIMIT = 4 * 1024 * 1024
+MAX_PAGES = 8192
 SERVICES = ("airflow-scheduler", "airflow-webserver", "airflow-task", "clickhouse",
             "clickhouse-query", "bi", "bi-build", "deploy", "controller-delivery")
 
@@ -32,8 +34,9 @@ def fetch(entry, password, name, ca=None):
         with opener.open(request, timeout=30) as response:
             if response.status != 200 or response.headers.get_content_type() != "application/json":
                 raise bootstrap.Refused("Unexpected diagnostics response")
-            raw = response.read(LIMIT + 1)
-            if len(raw) > LIMIT:
+            limit = MANIFEST_LIMIT if name == "manifest.json" else LIMIT
+            raw = response.read(limit + 1)
+            if len(raw) > limit:
                 raise bootstrap.Refused("Diagnostics response oversized")
         return json.loads(raw, object_pairs_hook=bootstrap.unique_object)
     except urllib.error.HTTPError as error:
@@ -110,14 +113,14 @@ def read_page(entry, password, assignment, service, cursor=None, since=None, unt
     attempts = (activation_attempts(source, assignment, sha) if service in ("bi-build", "deploy")
                 else source.get("attempts", []))
     pages = source["pages"]
-    if not isinstance(pages, list) or len(pages) > 1024:
+    if not isinstance(pages, list) or len(pages) > MAX_PAGES:
         raise bootstrap.Refused("Invalid snapshot pages")
     for number, name in enumerate(pages):
         if name != "%s-%s-%d.json" % (generation, service, number):
             raise bootstrap.Refused("Invalid snapshot page")
     index = 0
     if cursor:
-        match = re.fullmatch(r"([0-9a-f]{32}):(\d{1,4})", cursor)
+        match = re.fullmatch(r"([0-9a-f]{32}):(\d{1,5})", cursor)
         if not match or match[1] != generation:
             raise bootstrap.Refused("Cursor expired or invalid")
         index = int(match[2])
@@ -159,6 +162,7 @@ def read_page(entry, password, assignment, service, cursor=None, since=None, unt
             "retention": manifest["retention"], "gap": manifest["gap"],
             "redaction": manifest["redaction"], "redacted": source["redacted"],
             "source_retention": source.get("retention", manifest["retention"]),
+            "source_bounds": source.get("bounds"), "source_gap": source.get("gap"),
             "excluded": source.get("excluded", {}), "period": period,
             "attempts": attempts, "provenance": source.get("provenance"), "requested_sha": sha,
             "undated_policy": "included; cannot attribute time", "records": selected if records is not None else None}

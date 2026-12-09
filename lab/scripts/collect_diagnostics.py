@@ -22,6 +22,13 @@ import uuid
 
 LIMIT = 8 * 1024 * 1024
 PAGE_BYTES = 64 * 1024
+# Separate Docker capture window; json-file rotation is not a hard stdout cap.
+DOCKER_LIMIT = 64 * 1024 * 1024
+DOCKER_REDACTED_LIMIT = 64 * 1024 * 1024
+DOCKER_OUTPUT_LIMIT = 256 * 1024 * 1024
+DOCKER_MAX_PAGES = 8192
+GENERATION_LIMIT = 4 * DOCKER_OUTPUT_LIMIT + 4 * LIMIT * 12
+HTTP_PAGE_LIMIT = 256 * 1024
 SERVICES = ("airflow-scheduler", "airflow-webserver", "clickhouse", "bi")
 UNAVAILABLE = {
     "controller-delivery": "controller-only fetch/delivery errors unavailable on assignment VM",
@@ -123,29 +130,43 @@ def redact_metadata(value, secrets):
     return value
 
 
-def run_bounded(command):
-    # Spool to a private unnamed file; a chatty container must not exhaust RAM.
-    with tempfile.TemporaryFile() as output:
-        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output,
+def run_bounded(command, limit=None):
+    limit = LIMIT if limit is None else limit
+    # Read bounded chunks to an unnamed private spool, never an unbounded file sink.
+    import selectors
+    import time
+    with tempfile.TemporaryFile() as output, selectors.DefaultSelector() as selector:
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT)
+        size = 0
         try:
-            import time
+            selector.register(proc.stdout, selectors.EVENT_READ)
             deadline = time.monotonic() + 30
-            while proc.poll() is None:
-                if os.fstat(output.fileno()).st_size > LIMIT or time.monotonic() > deadline:
-                    raise Refused("source timeout or oversized")
-                time.sleep(0.02)
+            while selector.get_map():
+                if time.monotonic() > deadline:
+                    raise Refused("source timeout")
+                for key, _ in selector.select(min(0.1, max(0, deadline - time.monotonic()))):
+                    chunk = os.read(key.fileobj.fileno(), 65536)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        continue
+                    size += len(chunk)
+                    if size > limit:
+                        raise Refused("source oversized")
+                    output.write(chunk)
+            try:
+                proc.wait(timeout=max(0.001, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                raise Refused("source timeout") from None
             if proc.returncode != 0:
                 raise Refused("source command failed")
             output.seek(0)
-            data = output.read(LIMIT + 1)
-            if len(data) > LIMIT:
-                raise Refused("source oversized")
-            return data.decode("utf-8", errors="replace")
+            return output.read().decode("utf-8", errors="replace")
         finally:
             if proc.poll() is None:
                 proc.kill()
             proc.wait()
+            proc.stdout.close()
 
 
 def container_info(project, service, run=run_bounded):
@@ -170,7 +191,8 @@ def container_info(project, service, run=run_bounded):
 
 def docker_source(project, service, run=run_bounded):
     identity, _ = container_info(project, service, run)
-    return run(["docker", "logs", "--timestamps", identity])
+    command = ["docker", "logs", "--timestamps", identity]
+    return run(command, limit=DOCKER_LIMIT) if run is run_bounded else run(command)
 
 
 # No candidate-controlled SQL, selectors or shell fragments enter this command.
@@ -371,6 +393,104 @@ def record_pages(records, source, secrets):
     return pages, redacted
 
 
+def docker_redact(text, secrets):
+    # Sequential policy matches redact(), without re.sub's per-match fragment list.
+    # Bound expansion at every pass, including millions of short known-value matches.
+    patterns = [(re.escape(value), "[REDACTED]") for value in secrets]
+    patterns += [(r"(?im)((?:authorization|proxy-authorization|x-clickhouse-key|cookie|set-cookie)\s*[:=]\s*)[^\r\n]+",
+                  lambda m: m[1] + "[REDACTED]"),
+                 (r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/@]+(?::[^\s/@]*)?@",
+                  lambda m: m[1] + "[REDACTED]@")]
+    changed = False
+    for pattern, replacement in patterns:
+        output, position, size, matched = io.StringIO(), 0, 0, False
+        for match in re.finditer(pattern, text):
+            matched = changed = True
+            for part in (text[position:match.start()],
+                         replacement(match) if callable(replacement) else replacement):
+                size += len(part.encode("utf-8"))
+                if size > DOCKER_REDACTED_LIMIT:
+                    raise Refused("Docker redaction expansion oversized")
+                output.write(part)
+            position = match.end()
+        if matched:
+            tail = text[position:]
+            if size + len(tail.encode("utf-8")) > DOCKER_REDACTED_LIMIT:
+                raise Refused("Docker redaction expansion oversized")
+            output.write(tail)
+            text = output.getvalue()
+        output.close()
+    return text, changed
+
+
+def docker_pages(raw, source, secrets):
+    """Bound whole-text redaction, then iterate records/pages, not a dict per line.
+
+    Redact before splitting so known values and arbitrarily long auth headers
+    crossing capture/page boundaries cannot leak. No raw text is written to HTTP.
+    """
+    if len(raw.encode("utf-8")) > DOCKER_LIMIT:
+        raise Refused("Docker capture oversized")
+    text, changed = docker_redact(raw, secrets)
+    del raw
+    entries, used = [], 0
+    record, start, stamp = -1, 0, None
+    pattern = re.compile(r"^\[?(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d))", re.M)
+
+    def fragments(lo, hi, timestamp, number):
+        for offset in range(lo, hi, PAGE_BYTES // 4):
+            yield dict(timestamp=timestamp, file=None, query_id=None, source=source,
+                       record=number, continuation=offset > lo,
+                       text=text[offset:min(hi, offset + PAGE_BYTES // 4)])
+
+    def records():
+        nonlocal record, start, stamp
+        for match in pattern.finditer(text):
+            if match.start() > start:
+                yield from fragments(start, match.start(), stamp, max(record, 0))
+                if record < 0:
+                    record = 0
+            record += 1
+            start, stamp = match.start(), parse_timestamp(match[1].replace(",", "."))
+        if start < len(text):
+            yield from fragments(start, len(text), stamp, max(record, 0))
+
+    for entry in records():
+        size = len(json.dumps(entry, ensure_ascii=True).encode())
+        if entries and used + size > PAGE_BYTES:
+            yield {"text": "".join(e["text"] for e in entries), "records": entries}, changed
+            entries, used = [], 0
+        entries.append(entry)
+        used += size
+    if entries:
+        yield {"text": "".join(e["text"] for e in entries), "records": entries}, changed
+
+
+def publish_docker(directory, generation, source, value, secrets, budget):
+    names, total, redacted = [], 0, False
+    try:
+        for payload, changed in docker_pages(value, source, secrets):
+            data = json.dumps(payload, ensure_ascii=True).encode()
+            total += len(data)
+            if (total > DOCKER_OUTPUT_LIMIT or total > budget
+                    or len(names) >= DOCKER_MAX_PAGES or len(data) > HTTP_PAGE_LIMIT):
+                raise Refused("Docker serialized output oversized")
+            name = "%s-%s-%d.json" % (generation, source, len(names))
+            write_atomic(directory, name, data)
+            names.append(name)
+            redacted = redacted or changed
+    except Refused:
+        for name in names:
+            (directory / name).unlink()
+        return {"status": "oversized", "pages": [], "reason": "Docker capture or serialized output bound exceeded; no partial success"}, 0
+    return {"status": "ok", "pages": names, "empty": not value, "redacted": redacted,
+            "retention": "current container json-file 10m x 3, retained within explicit capture bound",
+            "bounds": {"capture_bytes": DOCKER_LIMIT, "redacted_utf8_bytes": DOCKER_REDACTED_LIMIT,
+                       "serialized_bytes": DOCKER_OUTPUT_LIMIT,
+                       "max_pages": DOCKER_MAX_PAGES, "page_bytes": HTTP_PAGE_LIMIT},
+            "gap": "rotation is not a hard stdout cap; large records or timestamp/UTF-8 expansion may overflow"}, total
+
+
 def write_atomic(directory, name, data):
     fd, temporary = tempfile.mkstemp(prefix=".diagnostics-", dir=directory)
     try:
@@ -383,6 +503,16 @@ def write_atomic(directory, name, data):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+@contextlib.contextmanager
+def unpublished_generation(directory, generation):
+    try:
+        yield
+    except BaseException:
+        for path in directory.glob(generation + "-*.json"):
+            path.unlink()
+        raise
 
 
 def publish(page, assignment, sources, secrets, now=None):
@@ -398,60 +528,81 @@ def publish(page, assignment, sources, secrets, now=None):
             raise Refused("unsafe publication lock")
         fcntl.flock(lock, fcntl.LOCK_EX)
         generation = uuid.uuid4().hex
-        manifest = {"assignment": assignment, "generation": generation,
-                    "collected_at": now or dt.datetime.now(dt.timezone.utc).isoformat(),
-                    "stale_after_seconds": 120, "retention": "latest snapshot only; Docker json-file 10m x 3",
-                    "gap": "history before Docker retention, deleted task files, or query TTL may be lost; query flush is asynchronous; no full-history guarantee",
-                    "redaction": "known runtime and candidate values, auth headers and URL credentials; arbitrary secrets not guaranteed",
-                    "untrusted": True, "sha_attribution": "only activation/build records have exact attempted SHA and attempt id; container logs may span deployments",
-                    "time_filtering": "task/query event timestamps UTC; undated included; Docker period not applied (physical line boundaries)",
-                    "sources": {}}
-        for source in (*SERVICES, "airflow-task", "clickhouse-query", "bi-build", "deploy", *UNAVAILABLE):
-            value = sources.get(source)
-            metadata = {}
-            if isinstance(value, dict) and "records" in value:
-                metadata = {k: v for k, v in value.items() if k != "records"}
-                metadata = redact_metadata(metadata, secrets)
-                value = value["records"]
-            if isinstance(value, (str, list)):
-                if len(json.dumps(value).encode()) > LIMIT * 6:
-                    manifest["sources"][source] = {"status": "oversized", "pages": []}
+        with unpublished_generation(directory, generation):
+            manifest = {"assignment": assignment, "generation": generation,
+                        "collected_at": now or dt.datetime.now(dt.timezone.utc).isoformat(),
+                        "stale_after_seconds": 120, "retention": "latest snapshot only; Docker json-file 10m x 3",
+                        "gap": "history before Docker retention, deleted task files, or query TTL may be lost; query flush is asynchronous; no full-history guarantee",
+                        "redaction": "known runtime and candidate values, auth headers and URL credentials; arbitrary secrets not guaranteed",
+                        "untrusted": True, "sha_attribution": "only activation/build records have exact attempted SHA and attempt id; container logs may span deployments",
+                        "generation_serialized_bytes_limit": GENERATION_LIMIT,
+                        "time_filtering": "task/query event timestamps UTC; undated included; Docker period not applied (physical line boundaries)",
+                        "sources": {}}
+            generation_bytes = 0
+            for source in (*SERVICES, "airflow-task", "clickhouse-query", "bi-build", "deploy", *UNAVAILABLE):
+                value = sources.get(source)
+                if callable(value):
+                    try:
+                        value = value()
+                    except Refused as error:
+                        value = {"failure": "oversized" if "oversized" in str(error) else "failed"}
+                    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
+                        value = None
+                if source in SERVICES and isinstance(value, str):
+                    result, size = publish_docker(directory, generation, source, value, secrets,
+                                                  GENERATION_LIMIT - generation_bytes)
+                    manifest["sources"][source] = result
+                    generation_bytes += size
+                    del value
                     continue
-                source_size = (len(value.encode()) if isinstance(value, str) else
-                               sum(len(record["text"].encode()) for record in value))
-                if source_size > LIMIT:
-                    manifest["sources"][source] = {"status": "oversized", "pages": []}
-                    continue
-                try:
-                    records = log_records(value) if isinstance(value, str) else value
-                    payloads, redacted = record_pages(records, source, secrets)
-                except Refused:
-                    manifest["sources"][source] = {"status": "oversized", "pages": []}
-                    continue
-                if len(payloads) > 1024:
-                    manifest["sources"][source] = {"status": "oversized", "pages": []}
-                    continue
-                pages = []
-                for payload in payloads:
-                    name = "%s-%s-%d.json" % (generation, source, len(pages))
-                    write_atomic(directory, name, json.dumps(payload, ensure_ascii=True).encode())
-                    pages.append(name)
-                manifest["sources"][source] = {"status": "ok", "pages": pages,
-                    "empty": not records, "redacted": redacted,
-                    "excluded": {"scheduler": "file-only parser/scheduler diagnostics not collected; stdout separate",
-                                 "dag_processor_manager": "file-only manager diagnostics not collected; stdout separate"}
-                                if source == "airflow-task" else {},
-                    "retention": "query_log TTL 7 days, asynchronous flush" if source == "clickhouse-query"
-                        else "current task volume; no history after deletion/rotation" if source == "airflow-task"
-                        else "Docker json-file 10m x 3"}
-                manifest["sources"][source].update(metadata)
-            else:
-                status = (value.get("failure", "failed") if isinstance(value, dict) else
-                          "unavailable" if source in UNAVAILABLE else "failed")
-                manifest["sources"][source] = {"status": status,
-                    "reason": UNAVAILABLE.get(source, "source read failed/unsafe/rotated, missing capture, or bounded limit exceeded; not an empty log"), "pages": []}
-        manifest["summary"] = summary(manifest)
-        write_atomic(directory, "manifest.json", json.dumps(manifest).encode())
+                metadata = {}
+                if isinstance(value, dict) and "records" in value:
+                    metadata = {k: v for k, v in value.items() if k != "records"}
+                    metadata = redact_metadata(metadata, secrets)
+                    value = value["records"]
+                if isinstance(value, (str, list)):
+                    if len(json.dumps(value).encode()) > LIMIT * 6:
+                        manifest["sources"][source] = {"status": "oversized", "pages": []}
+                        continue
+                    source_size = (len(value.encode()) if isinstance(value, str) else
+                                   sum(len(record["text"].encode()) for record in value))
+                    if source_size > LIMIT:
+                        manifest["sources"][source] = {"status": "oversized", "pages": []}
+                        continue
+                    try:
+                        records = log_records(value) if isinstance(value, str) else value
+                        payloads, redacted = record_pages(records, source, secrets)
+                    except Refused:
+                        manifest["sources"][source] = {"status": "oversized", "pages": []}
+                        continue
+                    if len(payloads) > 1024:
+                        manifest["sources"][source] = {"status": "oversized", "pages": []}
+                        continue
+                    pages = []
+                    for payload in payloads:
+                        name = "%s-%s-%d.json" % (generation, source, len(pages))
+                        data = json.dumps(payload, ensure_ascii=True).encode()
+                        generation_bytes += len(data)
+                        if generation_bytes > GENERATION_LIMIT:
+                            raise Refused("generation oversized")
+                        write_atomic(directory, name, data)
+                        pages.append(name)
+                    manifest["sources"][source] = {"status": "ok", "pages": pages,
+                        "empty": not records, "redacted": redacted,
+                        "excluded": {"scheduler": "file-only parser/scheduler diagnostics not collected; stdout separate",
+                                     "dag_processor_manager": "file-only manager diagnostics not collected; stdout separate"}
+                                    if source == "airflow-task" else {},
+                        "retention": "query_log TTL 7 days, asynchronous flush" if source == "clickhouse-query"
+                            else "current task volume; no history after deletion/rotation" if source == "airflow-task"
+                            else "Docker json-file 10m x 3"}
+                    manifest["sources"][source].update(metadata)
+                else:
+                    status = (value.get("failure", "failed") if isinstance(value, dict) else
+                              "unavailable" if source in UNAVAILABLE else "failed")
+                    manifest["sources"][source] = {"status": status,
+                        "reason": UNAVAILABLE.get(source, "source read failed/unsafe/rotated, missing capture, or bounded limit exceeded; not an empty log"), "pages": []}
+            manifest["summary"] = summary(manifest)
+            write_atomic(directory, "manifest.json", json.dumps(manifest).encode())
         # Old cursors fail explicitly after refresh. Never delete unrecognized paths.
         for child in directory.iterdir():
             if re.fullmatch(r"[0-9a-f]{32}-[a-z-]+-\d+\.json", child.name) and not child.name.startswith(generation):
@@ -477,13 +628,9 @@ def _collect_locked(state, assignment, project, run):
     secrets = secrets_from(state, page)
     collected_at = dt.datetime.now(dt.timezone.utc).isoformat()
     sources = {}
+    # Resolve each Docker source only while publishing it, never retain four captures.
     for service in SERVICES:
-        try:
-            sources[service] = docker_source(project, service, run)
-        except Refused as error:
-            sources[service] = {"failure": "oversized" if "oversized" in str(error) else "failed"}
-        except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
-            sources[service] = None
+        sources[service] = lambda service=service: docker_source(project, service, run)
     for source, reader in (("airflow-task", task_source), ("clickhouse-query", query_source)):
         try:
             sources[source] = reader(project, run)

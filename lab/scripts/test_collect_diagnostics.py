@@ -184,6 +184,111 @@ class SnapshotTests(unittest.TestCase):
             with self.assertRaisesRegex(bootstrap.Refused, 'Invalid activation attempts'):
                 client.read_page('https://example.test', 'unused', 'own', 'deploy', sha='a' * 40)
 
+    def test_docker_over_8mib_lossless_long_line_and_atomic_refresh(self):
+        raw = '2026-01-01T00:00:00Z ' + 'x' * (9 * 1024 * 1024) + '\nTraceback\n  final\n'
+        manifest = self.publish({'bi': raw})
+        source = manifest['sources']['bi']
+        self.assertEqual(source['status'], 'ok')
+        self.assertEqual(source['bounds']['capture_bytes'], 64 * 1024 * 1024)
+        texts = []
+        for name in source['pages']:
+            path = self.page / 'diagnostics' / name
+            self.assertLessEqual(path.stat().st_size, collector.HTTP_PAGE_LIMIT)
+            payload = json.loads(path.read_text())
+            texts.append(payload['text'])
+            self.assertTrue(all(r['timestamp'] == '2026-01-01T00:00:00+00:00'
+                                for r in payload['records']))
+        self.assertEqual(''.join(texts), raw)
+        old = source['pages'][0]
+        self.publish({'bi': 'new snapshot'})
+        self.assertFalse((self.page / 'diagnostics' / old).exists())
+
+    def test_docker_many_short_records_over_8mib_and_client_beyond_1024(self):
+        line = '2026-01-01T00:00:00Z x\n'
+        count = (9 * 1024 * 1024) // len(line)
+        manifest = self.publish({'bi': line * count})
+        source = manifest['sources']['bi']
+        self.assertEqual(source['status'], 'ok')
+        seen = 0
+        for name in source['pages']:
+            payload = json.loads((self.page / 'diagnostics' / name).read_text())
+            seen += len(payload['records'])
+            self.assertEqual(payload['text'], line * len(payload['records']))
+        self.assertEqual(seen, count)
+        # Exercise client schema/continuation independently of page packing density.
+        names = ['%s-bi-%d.json' % (manifest['generation'], i) for i in range(1026)]
+        source['pages'] = names
+        def fetch(entry, password, name, ca=None):
+            if name == 'manifest.json':
+                return manifest
+            return {'text': line, 'records': [{'source': 'bi', 'timestamp': '2026-01-01T00:00:00Z', 'text': line}]}
+        with mock.patch.object(client, 'fetch', side_effect=fetch):
+            result = client.read_page('', '', 'own', 'bi', manifest['generation'] + ':1024',
+                                      since='2027-01-01T00:00:00Z')
+            self.assertEqual(result['text'], line)
+            self.assertFalse(result['period']['applied'])
+            self.assertEqual(result['next'], manifest['generation'] + ':1025')
+            self.assertEqual(result['source_bounds']['capture_bytes'], collector.DOCKER_LIMIT)
+
+    def test_docker_redaction_before_page_chunks_and_long_headers(self):
+        raw = ('x' * (collector.PAGE_BYTES // 4 - 3) + 'synthetic-db\n'
+               + 'Authorization: Bearer ' + 'a' * (3 * collector.PAGE_BYTES) + '\n'
+               + 'https://user:password@example.test\n2026-01-01T00:00:00Z traceback\n  continuation\n')
+        result = self.publish({'bi': raw})
+        text = ''.join(json.loads((self.page / 'diagnostics' / n).read_text())['text']
+                       for n in result['sources']['bi']['pages'])
+        self.assertEqual(text, collector.redact(raw, ['synthetic-db']))
+        self.assertNotIn('synthetic-db', text)
+        self.assertNotIn('user:password', text)
+        self.assertTrue(result['sources']['bi']['redacted'])
+
+    def test_docker_capture_serialized_page_and_generation_overflow_no_partial_success(self):
+        for setting, limit in [('DOCKER_LIMIT', 100), ('DOCKER_OUTPUT_LIMIT', 100),
+                               ('DOCKER_MAX_PAGES', 1), ('GENERATION_LIMIT', 100),
+                               ('HTTP_PAGE_LIMIT', 100)]:
+            with self.subTest(setting=setting), mock.patch.object(collector, setting, limit):
+                result = self.publish({'bi': 'x' * (collector.PAGE_BYTES * 3)})
+                self.assertEqual(result['sources']['bi']['status'], 'oversized')
+                self.assertEqual(result['sources']['bi']['pages'], [])
+                self.assertEqual(list((self.page / 'diagnostics').glob(result['generation'] + '-bi-*.json')), [])
+        with mock.patch.object(collector, 'DOCKER_REDACTED_LIMIT', 100):
+            result = collector.publish(self.page, 'own', {'bi': 's' * 50}, ['s'])
+            self.assertEqual(result['sources']['bi']['status'], 'oversized')
+        # Global output budget includes preceding successful sources.
+        with mock.patch.object(collector, 'GENERATION_LIMIT', 600):
+            result = self.publish({'bi': 'x' * 200, 'clickhouse': 'x' * 200})
+            self.assertEqual(result['sources']['clickhouse']['status'], 'ok')
+            self.assertEqual(result['sources']['bi']['status'], 'oversized')
+
+    def test_docker_reader_uses_separate_bound_and_sources_are_lazy(self):
+        with mock.patch.object(collector, 'container_info', return_value=('a' * 12, {})), \
+             mock.patch.object(collector, 'run_bounded') as run:
+            collector.docker_source('own-project', 'bi', run)
+            run.assert_called_once_with(['docker', 'logs', '--timestamps', 'a' * 12], limit=collector.DOCKER_LIMIT)
+        self.binding()
+        with mock.patch.object(collector, 'docker_source') as read, \
+             mock.patch.object(collector, 'task_source', return_value=[]), \
+             mock.patch.object(collector, 'query_source', return_value=[]), \
+             mock.patch.object(collector, 'publish') as publish:
+            collector.collect(self.state, 'own', 'own-project')
+            read.assert_not_called()
+            self.assertTrue(all(callable(publish.call_args.args[2][s]) for s in collector.SERVICES))
+
+    def test_bounded_pipe_strict_spool_overflow_timeout_and_failure(self):
+        with tempfile.TemporaryFile() as spool, \
+             mock.patch.object(collector.tempfile, 'TemporaryFile', return_value=spool):
+            with self.assertRaisesRegex(collector.Refused, 'oversized'):
+                collector.run_bounded([sys.executable, '-c', "import sys; sys.stdout.write('x'*200000)"], limit=100)
+            # File has been closed by the context manager even on overflow.
+            self.assertTrue(spool.closed)
+        with self.assertRaisesRegex(collector.Refused, 'command failed'):
+            collector.run_bounded([sys.executable, '-c', "import sys; print('error',file=sys.stderr);sys.exit(1)"])
+        import time
+        clock = time.monotonic
+        with mock.patch.object(time, 'monotonic', side_effect=[clock(), clock() + 31]):
+            with self.assertRaisesRegex(collector.Refused, 'timeout'):
+                collector.run_bounded([sys.executable, '-c', 'import time; time.sleep(2)'])
+
     def test_bounded_subprocess_captures_both_streams_and_refuses_oversized(self):
         text = collector.run_bounded([sys.executable, "-c", "import sys; print('stdout'); print('stderr', file=sys.stderr)"])
         self.assertIn("stdout", text)
@@ -219,7 +324,8 @@ class SnapshotTests(unittest.TestCase):
         self.assertTrue(manifest["sources"]["bi"]["redacted"])
 
     def test_empty_failure_oversized_and_unavailable_differ(self):
-        result = self.publish({"bi": "", "clickhouse": "x" * (collector.LIMIT + 1)})
+        with mock.patch.object(collector, "DOCKER_LIMIT", 100):
+            result = self.publish({"bi": "", "clickhouse": "x" * 101})
         self.assertEqual(result["sources"]["bi"]["status"], "ok")
         self.assertTrue(result["sources"]["bi"]["empty"])
         self.assertEqual(result["sources"]["clickhouse"]["status"], "oversized")
