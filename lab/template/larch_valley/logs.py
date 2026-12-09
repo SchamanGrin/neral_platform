@@ -55,6 +55,41 @@ def timestamp(value):
     return parsed.astimezone(dt.timezone.utc)
 
 
+def activation_attempts(source, assignment, sha):
+    attempts = source.get("attempts")
+    if not isinstance(attempts, list):
+        raise bootstrap.Refused("Invalid activation attempts")
+    seen = set()
+    for attempt in attempts:
+        if (not isinstance(attempt, dict) or attempt.get("assignment") != assignment
+                or not isinstance(attempt.get("sha"), str)
+                or not re.fullmatch(r"[0-9a-f]{40}", attempt["sha"])
+                or not isinstance(attempt.get("attempt"), str)
+                or not re.fullmatch(r"[0-9a-f]{32}", attempt["attempt"])
+                or attempt["attempt"] in seen
+                or attempt.get("status") not in ("completed", "failed_or_unknown")
+                or attempt.get("capture") != "ok"
+                or not isinstance(attempt.get("provenance"), str)
+                or not isinstance(attempt.get("steps"), list)):
+            raise bootstrap.Refused("Invalid activation attempts")
+        seen.add(attempt["attempt"])
+        for step in attempt["steps"]:
+            if (not isinstance(step, dict) or not isinstance(step.get("step"), str)
+                    or not isinstance(step.get("outcome"), str)
+                    or (step.get("exit_code") is not None and type(step["exit_code"]) is not int)):
+                raise bootstrap.Refused("Invalid activation attempts")
+        try:
+            for item in [attempt] + attempt["steps"]:
+                timestamp(item["started_at"])
+                timestamp(item["finished_at"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise bootstrap.Refused("Invalid activation attempts") from None
+    selected = [attempt for attempt in attempts if not sha or attempt["sha"] == sha]
+    if sha and not selected:
+        raise bootstrap.Refused("SHA unavailable or not retained; not an empty log")
+    return selected
+
+
 def read_page(entry, password, assignment, service, cursor=None, since=None, until=None, ca=None, sha=None):
     if sha and (not re.fullmatch(r"[0-9a-f]{40}", sha) or service not in ("bi-build", "deploy")):
         raise bootstrap.Refused("SHA selection requires build/deploy and full commit SHA")
@@ -72,6 +107,8 @@ def read_page(entry, password, assignment, service, cursor=None, since=None, unt
         if source["status"] not in ("unavailable", "failed", "oversized"):
             raise bootstrap.Refused("Invalid source status")
         raise bootstrap.Refused("Source " + source["status"] + "; not an empty log")
+    attempts = (activation_attempts(source, assignment, sha) if service in ("bi-build", "deploy")
+                else source.get("attempts", []))
     pages = source["pages"]
     if not isinstance(pages, list) or len(pages) > 1024:
         raise bootstrap.Refused("Invalid snapshot pages")
@@ -115,15 +152,15 @@ def read_page(entry, password, assignment, service, cursor=None, since=None, unt
             if docker_period or stamp is None or ((since is None or stamp >= since) and (until is None or stamp <= until)):
                 selected.append(record)
         text = "".join(record["text"] for record in selected)
-    elif since or until:
-        raise bootstrap.Refused("Legacy snapshot has no record timestamps; refresh required")
+    elif since or until or sha:
+        raise bootstrap.Refused("Legacy snapshot has no record attribution; refresh required")
     return {"text": text, "next": "%s:%d" % (generation, index + 1) if index + 1 < len(pages) else None,
             "collected_at": manifest["collected_at"], "stale": stale,
             "retention": manifest["retention"], "gap": manifest["gap"],
             "redaction": manifest["redaction"], "redacted": source["redacted"],
             "source_retention": source.get("retention", manifest["retention"]),
             "excluded": source.get("excluded", {}), "period": period,
-            "attempts": source.get("attempts", []), "provenance": source.get("provenance"), "requested_sha": sha,
+            "attempts": attempts, "provenance": source.get("provenance"), "requested_sha": sha,
             "undated_policy": "included; cannot attribute time", "records": selected if records is not None else None}
 
 

@@ -72,9 +72,117 @@ class SnapshotTests(unittest.TestCase):
             result = client.read_page('https://example.test', 'not-used', 'own', 'bi-build', sha='b' * 40)
             self.assertEqual({r['sha'] for r in result['records']}, {'b' * 40})
             self.assertEqual({r['stream'] for r in result['records']}, {'stdout', 'stderr'})
-            self.assertEqual(len(result['attempts']), 2)
+            self.assertEqual([a['sha'] for a in result['attempts']], ['b' * 40])
             with self.assertRaises(bootstrap.Refused):
                 client.read_page('https://example.test', 'not-used', 'own', 'bi', sha='b' * 40)
+
+    def activation_client_snapshot(self, outputs):
+        import activation_diagnostics
+        for sha, text in outputs:
+            attempt = activation_diagnostics.Attempt(self.state, 'own', sha)
+            attempt.doc['provenance'] += '; synthetic SHA ' + sha
+            pipe = attempt.step('bi_deploy')
+            pipe.feed('stdout', text.encode())
+            pipe.finish('exited', 0)
+            attempt.finish(False)
+        manifest = self.publish(activation_diagnostics.read_sources(self.state, 'own'))
+        def fetch(entry, password, name, ca=None):
+            if name == 'manifest.json':
+                return manifest
+            return json.loads((self.page / 'diagnostics' / name).read_text())
+        return manifest, fetch
+
+    def test_activation_client_unknown_sha_refused_before_pages_and_cli_nonzero(self):
+        import contextlib
+        import io
+        _, fetch = self.activation_client_snapshot([('a' * 40, 'output\n')])
+        with mock.patch.object(client, 'fetch', side_effect=fetch) as reader:
+            for service in ('bi-build', 'deploy'):
+                reader.reset_mock()
+                with self.assertRaisesRegex(bootstrap.Refused, 'SHA unavailable or not retained'):
+                    client.read_page('https://example.test', 'unused', 'own', service, sha='b' * 40)
+                self.assertEqual(reader.call_count, 1)
+            values = {'CLICKHOUSE_URL': 'https://example.test/clickhouse/', 'PAGE_PASSWORD': 'unused'}
+            output, errors = io.StringIO(), io.StringIO()
+            with mock.patch.object(bootstrap, 'read_env', return_value=values), \
+                 contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                self.assertEqual(client.main(['--assignment', 'own', '--service', 'bi-build',
+                                              '--sha', 'b' * 40]), 1)
+            self.assertEqual(output.getvalue(), '')
+            self.assertIn('SHA unavailable or not retained', errors.getvalue())
+
+    def test_activation_client_empty_output_and_repeated_sha_metadata_isolation(self):
+        import contextlib
+        import io
+        _, fetch = self.activation_client_snapshot([('a' * 40, 'other\n'), ('b' * 40, ''), ('b' * 40, '')])
+        with mock.patch.object(client, 'fetch', side_effect=fetch):
+            result = client.read_page('https://example.test', 'unused', 'own', 'deploy', sha='b' * 40)
+        self.assertEqual(result['text'], '')
+        self.assertIsNone(result['next'])
+        self.assertEqual(len(result['attempts']), 2)
+        self.assertNotIn('a' * 40, json.dumps(result))
+        self.assertEqual({a['sha'] for a in result['attempts']}, {'b' * 40})
+        self.assertEqual(len({a['attempt'] for a in result['attempts']}), 2)
+        for attempt in result['attempts']:
+            self.assertEqual(attempt['steps'][0]['outcome'], 'exited')
+            self.assertEqual(attempt['steps'][0]['exit_code'], 0)
+            self.assertIn('subprocess pipes', attempt['provenance'])
+        values = {'CLICKHOUSE_URL': 'https://example.test/clickhouse/', 'PAGE_PASSWORD': 'unused'}
+        output, errors = io.StringIO(), io.StringIO()
+        with mock.patch.object(client, 'fetch', side_effect=fetch), \
+             mock.patch.object(bootstrap, 'read_env', return_value=values), \
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            self.assertEqual(client.main(['--assignment', 'own', '--service', 'deploy',
+                                          '--sha', 'b' * 40]), 0)
+        self.assertEqual(output.getvalue(), '')
+        self.assertNotIn('a' * 40, errors.getvalue())
+
+    def test_activation_client_matching_sha_on_later_page(self):
+        manifest, fetch = self.activation_client_snapshot([('a' * 40, 'other\n'), ('b' * 40, 'selected\n')])
+        source = manifest['sources']['bi-build']
+        original = fetch('', '', source['pages'][0])['records']
+        pages = [manifest['generation'] + '-bi-build-%d.json' % i for i in range(2)]
+        source['pages'] = pages
+        def paged_fetch(entry, password, name, ca=None):
+            if name == 'manifest.json':
+                return manifest
+            records = [r for r in original if r['sha'] == ('a' if name == pages[0] else 'b') * 40]
+            return {'text': ''.join(r['text'] for r in records), 'records': records}
+        with mock.patch.object(client, 'fetch', side_effect=paged_fetch):
+            first = client.read_page('https://example.test', 'unused', 'own', 'bi-build', sha='b' * 40)
+            self.assertEqual(first['text'], '')
+            self.assertIsNotNone(first['next'])
+            second = client.read_page('https://example.test', 'unused', 'own', 'bi-build',
+                                      cursor=first['next'], sha='b' * 40)
+        self.assertEqual(second['text'], 'selected\n')
+        self.assertIsNone(second['next'])
+        self.assertEqual(first['attempts'], second['attempts'])
+        self.assertEqual({a['sha'] for a in first['attempts']}, {'b' * 40})
+
+    def test_activation_client_malformed_attempts_fail_closed(self):
+        manifest, fetch = self.activation_client_snapshot([('a' * 40, 'output\n')])
+        source = manifest['sources']['deploy']
+        valid = source['attempts'][0]
+        malformed = [None, {}, 'bad', [None], [{}], [dict(valid, sha=None)],
+                     [dict(valid, attempt='../bad')], [dict(valid, assignment='other')],
+                     [dict(valid, steps=None)], [dict(valid, steps=[None])],
+                     [dict(valid, provenance=[])], [dict(valid, status='running')],
+                     [dict(valid, capture='failed')], [dict(valid, started_at='invalid')],
+                     [dict(valid, steps=[dict(valid['steps'][0], outcome=None)])],
+                     [dict(valid, steps=[dict(valid['steps'][0], exit_code='0')])], [valid, valid]]
+        with mock.patch.object(client, 'fetch', side_effect=fetch) as reader:
+            for attempts in malformed:
+                with self.subTest(attempts=attempts):
+                    source['attempts'] = attempts
+                    reader.reset_mock()
+                    for sha in ('a' * 40, None):
+                        reader.reset_mock()
+                        with self.assertRaisesRegex(bootstrap.Refused, 'Invalid activation attempts'):
+                            client.read_page('https://example.test', 'unused', 'own', 'deploy', sha=sha)
+                        self.assertEqual(reader.call_count, 1)
+            del source['attempts']
+            with self.assertRaisesRegex(bootstrap.Refused, 'Invalid activation attempts'):
+                client.read_page('https://example.test', 'unused', 'own', 'deploy', sha='a' * 40)
 
     def test_bounded_subprocess_captures_both_streams_and_refuses_oversized(self):
         text = collector.run_bounded([sys.executable, "-c", "import sys; print('stdout'); print('stderr', file=sys.stderr)"])
