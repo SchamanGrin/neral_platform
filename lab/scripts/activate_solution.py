@@ -639,7 +639,9 @@ def _run_platform(command, env, timeout, step):
         drain_stopped_pipes()
         raise ActivationError("шаг %s: команда не завершилась за %g с; %s"
                               % (step, timeout, UNKNOWN_STATE), step)
-    except BaseException:
+    except BaseException as exc:
+        if capture and isinstance(exc, OSError):
+            capture.attempt.doc["capture"] = "failed"
         _kill_group(proc)
         drain_stopped_pipes()
         raise

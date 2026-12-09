@@ -143,6 +143,19 @@ class CaptureTests(unittest.TestCase):
         with self.assertRaises(collector.Refused):
             artifacts.read_sources(self.state, 'own')
 
+    def test_empty_directory_and_read_failure_never_publish_empty_success(self):
+        directory = self.state / 'activation-diagnostics'
+        directory.mkdir(mode=0o700)
+        with self.assertRaisesRegex(collector.Refused, 'unavailable'):
+            artifacts.read_sources(self.state, 'own')
+        attempt = self.attempt()
+        with mock.patch.object(activation.select, 'select', side_effect=OSError('synthetic read failure')):
+            with self.assertRaises(OSError):
+                self.producer("import time; time.sleep(10)")
+        attempt.finish(True)
+        with self.assertRaisesRegex(collector.Refused, 'failed'):
+            artifacts.read_sources(self.state, 'own')
+
     def test_failed_write_does_not_change_subprocess_result(self):
         attempt = self.attempt()
         with mock.patch.object(attempt, 'save', side_effect=OSError('synthetic')):

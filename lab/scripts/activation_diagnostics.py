@@ -87,6 +87,8 @@ def read_sources(state, assignment):
     directory = Path(state) / 'activation-diagnostics'
     private_dir(directory)
     files = list(directory.iterdir())
+    if not files:
+        raise Refused('activation history unavailable')
     if len(files) > KEEP:
         raise Refused('activation history oversized')
     records, builds, attempts = [], [], []
