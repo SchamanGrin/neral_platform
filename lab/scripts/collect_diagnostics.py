@@ -485,10 +485,7 @@ def publish_docker(directory, generation, source, value, secrets, budget):
         return {"status": "oversized", "pages": [], "reason": "Docker capture or serialized output bound exceeded; no partial success"}, 0
     return {"status": "ok", "pages": names, "empty": not value, "redacted": redacted,
             "retention": "current container json-file 10m x 3, retained within explicit capture bound",
-            "bounds": {"capture_bytes": DOCKER_LIMIT, "redacted_utf8_bytes": DOCKER_REDACTED_LIMIT,
-                       "serialized_bytes": DOCKER_OUTPUT_LIMIT,
-                       "max_pages": DOCKER_MAX_PAGES, "page_bytes": HTTP_PAGE_LIMIT},
-            "gap": "rotation is not a hard stdout cap; large records or timestamp/UTF-8 expansion may overflow"}, total
+            }, total
 
 
 def write_atomic(directory, name, data):
@@ -601,6 +598,13 @@ def publish(page, assignment, sources, secrets, now=None):
                               "unavailable" if source in UNAVAILABLE else "failed")
                     manifest["sources"][source] = {"status": status,
                         "reason": UNAVAILABLE.get(source, "source read failed/unsafe/rotated, missing capture, or bounded limit exceeded; not an empty log"), "pages": []}
+            for source in SERVICES:
+                manifest["sources"][source].setdefault("bounds", {
+                    "capture_bytes": DOCKER_LIMIT, "redacted_utf8_bytes": DOCKER_REDACTED_LIMIT,
+                    "serialized_bytes": DOCKER_OUTPUT_LIMIT, "max_pages": DOCKER_MAX_PAGES,
+                    "page_bytes": HTTP_PAGE_LIMIT})
+                manifest["sources"][source].setdefault("gap",
+                    "rotation is not a hard stdout cap; large records or timestamp/UTF-8 expansion may overflow")
             manifest["summary"] = summary(manifest)
             write_atomic(directory, "manifest.json", json.dumps(manifest).encode())
         # Old cursors fail explicitly after refresh. Never delete unrecognized paths.

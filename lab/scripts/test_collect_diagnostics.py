@@ -274,6 +274,55 @@ class SnapshotTests(unittest.TestCase):
             read.assert_not_called()
             self.assertTrue(all(callable(publish.call_args.args[2][s]) for s in collector.SERVICES))
 
+    def test_docker_manifest_capacity_and_page_count_bound(self):
+        manifest = self.publish({'bi': ''})
+        generation = manifest['generation']
+        for source in collector.SERVICES:
+            manifest['sources'][source] = dict(manifest['sources']['bi'], pages=[
+                '%s-%s-%d.json' % (generation, source, i) for i in range(collector.DOCKER_MAX_PAGES)])
+        # Include the four unchanged source page lists in the HTTP capacity calculation.
+        for source in ('airflow-task', 'clickhouse-query', 'bi-build', 'deploy'):
+            manifest['sources'][source]['pages'] = [
+                '%s-%s-%d.json' % (generation, source, i) for i in range(1024)]
+        self.assertLess(len(json.dumps(manifest).encode()), client.MANIFEST_LIMIT)
+        manifest['sources']['bi']['pages'].append(generation + '-bi-8192.json')
+        with mock.patch.object(client, 'fetch', return_value=manifest):
+            with self.assertRaisesRegex(bootstrap.Refused, 'Invalid snapshot pages'):
+                client.read_page('', '', 'own', 'bi')
+        self.assertEqual(self.publish({'bi': {'failure': 'oversized'}})['sources']['bi']['bounds']['capture_bytes'],
+                         collector.DOCKER_LIMIT)
+
+    def test_docker_unicode_controls_and_large_trusted_pipe(self):
+        command = [sys.executable, '-c',
+                   "import os; os.write(1,b'x'*(9*1024*1024));os.write(2,b'\\nerror\\xff\\n')"]
+        text = collector.run_bounded(command, limit=collector.DOCKER_LIMIT)
+        self.assertEqual(len(text), 9 * 1024 * 1024 + 8)
+        self.assertTrue(text.endswith('error\ufffd\n'))
+        raw = '2026-01-01T00:00:00Z ' + ('\x00\U0001f600\n' * 20000)
+        manifest = self.publish({'bi': raw})
+        self.assertEqual(manifest['sources']['bi']['status'], 'ok')
+        recovered = []
+        for name in manifest['sources']['bi']['pages']:
+            data = (self.page / 'diagnostics' / name).read_bytes()
+            self.assertLessEqual(len(data), collector.HTTP_PAGE_LIMIT)
+            recovered.append(json.loads(data)['text'])
+        self.assertEqual(''.join(recovered), raw)
+        self.assertIn('\\u0000', client.safe_terminal(raw))
+
+    def test_docker_publication_failure_removes_unpublished_pages(self):
+        previous = self.publish({'bi': 'old'})
+        real = collector.write_atomic
+        def fail(directory, name, data):
+            if name.endswith('-bi-1.json'):
+                raise OSError('synthetic disk failure')
+            return real(directory, name, data)
+        with mock.patch.object(collector, 'write_atomic', side_effect=fail):
+            with self.assertRaises(OSError):
+                self.publish({'bi': 'x' * (collector.PAGE_BYTES * 3)})
+        directory = self.page / 'diagnostics'
+        self.assertEqual(json.loads((directory / 'manifest.json').read_text()), previous)
+        self.assertTrue(all(p.name.startswith(previous['generation']) for p in directory.glob('*-bi-*.json')))
+
     def test_bounded_pipe_strict_spool_overflow_timeout_and_failure(self):
         with tempfile.TemporaryFile() as spool, \
              mock.patch.object(collector.tempfile, 'TemporaryFile', return_value=spool):
@@ -348,6 +397,9 @@ class SnapshotTests(unittest.TestCase):
                 self.publish({"bi": "new"})
         self.assertEqual(path.read_bytes(), old)
         self.assertFalse(list((self.page / "diagnostics").glob(".diagnostics-*")))
+        previous = json.loads(old)['generation']
+        self.assertTrue(all(p.name.startswith(previous) for p in
+                            (self.page / 'diagnostics').glob('*-bi-*.json')))
 
     def test_refresh_removes_only_known_old_pages(self):
         first = self.publish()
@@ -509,7 +561,13 @@ class SnapshotTests(unittest.TestCase):
             request = opener.open.call_args.args[0]
             self.assertNotIn("secret", request.full_url)
             self.assertTrue(request.get_header("Authorization").startswith("Basic "))
+            response.read.assert_called_with(client.MANIFEST_LIMIT + 1)
+            response.read.return_value = json.dumps({'padding': 'x' * client.LIMIT}).encode()
+            client.fetch("https://example.invalid", "secret", "manifest.json")
             response.read.return_value = b"x" * (client.LIMIT + 1)
+            with self.assertRaises(bootstrap.Refused):
+                client.fetch("https://example.invalid", "secret", "a" * 32 + "-bi-0.json")
+            response.read.return_value = b"x" * (client.MANIFEST_LIMIT + 1)
             with self.assertRaises(bootstrap.Refused):
                 client.fetch("https://example.invalid", "secret", "manifest.json")
             opener.open.side_effect = urllib.error.HTTPError("url", 401, "secret", {}, None)

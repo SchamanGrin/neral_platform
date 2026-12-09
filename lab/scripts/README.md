@@ -771,8 +771,9 @@ not an unconditional promise of refresh (see B2c timeout/failure semantics). Ret
 10m x 3 per container. History before the retained window may be lost, and container recreation
 loses prior container logs. No live stream or complete historical coverage is promised.
 
-Docker/query commands are limited to 8 MiB and 30 seconds; task total reads to 8 MiB,
-4096 entries/16 directory levels; records to 16384/source and pages to 1024/source.
+Query/metadata commands remain limited to 8 MiB and 30 seconds; task total reads to 8 MiB,
+4096 entries/16 directory levels; non-Docker records to 16384/source and pages to 1024/source.
+Docker log capture has a separate bounded window (see B2d below), not the query/capture limit.
 Oversized/timeouts/unsafe or rotated task entries are explicit whole-source failures,
 not truncated successes. Each HTTP response is bounded; pagination preserves multiline text.
 Known values from the assignment's private runtime/candidate/page credentials, auth/cookie
@@ -788,11 +789,78 @@ for a stale page, `1` for source/auth/TLS/format/cursor/invalid-period failure. 
 still allows reading another supported source. Caddy route assertions are static tests, not
 live TLS/auth/HTTP evidence. Lifecycle revocation remains the existing HTTPS tunnel/auth boundary.
 
-Known retained-window limitation: Docker's possible 30 MiB exceeds the 8 MiB source bound.
-Larger retained sources still fail `oversized` as a whole; no streaming solution in B2a.
-This explicit gap must be resolved separately before claiming full diagnostic coverage.
+Docker snapshots above 8 MiB are supported by the separate B2d path below. Retention is
+still bounded, not unlimited history; overflow remains an explicit source failure.
 Known-value redaction is applied before pages and across record boundaries; raw source text
 never becomes an HTTP artifact. Unknown/encoded secrets remain outside its guarantee.
+
+### B2d: large Docker snapshots, explicit bounded window (not full B2)
+
+Only `docker logs --timestamps` has a **64 MiB combined stdout/stderr capture bound**.
+The verified project/service/container/json-file 10m x 3 ownership checks are unchanged.
+30 MiB of ordinary retained json-file text fits with headroom for timestamps; this is NOT
+a mathematical guarantee for every retained file: max-size rotation is not a hard cap on
+one huge record, timestamps expand physical lines, and invalid UTF-8 is replaced. Such
+expansion can exceed the explicit window and is `oversized`, never silently tailed/truncated.
+Container records do not acquire a deployment SHA. Docker periods still return the entire
+snapshot with `applied=false`: physical timestamps cannot prove traceback event boundaries.
+
+Implementation is **bounded whole-text redaction, not streaming raw redaction**. The
+subprocess uses a pipe drained in <=64 KiB reads into a private unnamed temporary file,
+with strict file size <=64 MiB (other commands <=8 MiB). It merges stderr, enforces the
+existing 30s command deadline, kills/waits on failure/timeout, and closes the spool on every
+exit. Raw spool is never in the HTTP tree. Docker sources are fetched and published one at
+a time, not four retained strings. Whole-text secret/header/URL redaction precedes record
+splitting, so page/chunk boundaries and arbitrarily long auth headers cannot leak known
+values. Each redaction pass is bounded to **64 MiB UTF-8 output**, including expansion;
+regex matches are iterated rather than collected into a list. Timestamp records and pages
+are generators, with no 16384-line limit or millions of retained dicts. Only current page
+entries, the current capture/redacted strings, and page filenames remain in memory.
+
+Numeric publication bounds:
+- Docker: <=256 MiB serialized JSON/source, <=8192 pages/source, <=256 KiB/page.
+  Page packing targets 64 KiB record metadata, with <=16 Ki-character fragments; `text`
+  remains duplicated for legacy readers and contributes to the actual serialized cap.
+- Generation page bytes: <=1408 MiB (4 x256 MiB Docker +4 x96 MiB reserve for unchanged
+  task/query/build/deploy paths), excluding the small bounded manifest/lock files.
+  During atomic refresh, old+new pages can occupy <=2816 MiB plus one temporary page;
+  raw subprocess spool adds <=64 MiB on the temporary filesystem. SIGKILL/host crash can
+  leave cleaned orphan pages until the next successful refresh; this is not a disk quota.
+- Client: <=8192 pages/source, <=4 MiB manifest, unchanged <=512 KiB individual HTTP page.
+  Generation cursors still expire on refresh, and `next=null` ends continuation. The larger
+  manifest bound covers all four 8192-name Docker lists plus unchanged non-Docker sources.
+
+Capture/redaction/output/page bound overflow removes this source's staged pages and publishes
+`oversized` with no partial `ok`; other sources remain independently readable. The generation
+budget is checked before each page write. Publication I/O/manifest failure keeps the previous
+manifest and removes unpublished cleaned pages on handled exceptions. Known ownership/private
+mode, atomic manifest-last publication, terminal escaping and no raw error-body output remain.
+`source.bounds`, `source.gap`, and the generation budget are machine readable; the CLI returns
+source bounds/gap metadata. Raw/decoded/working strings may coexist: for 64 MiB input, Python
+four-byte Unicode storage may use ~256 MiB per full string, with additional temporary copies.
+This is not a 64 MiB RAM promise, and no new systemd MemoryMax was guessed.
+
+Synthetic Linux `resource.getrusage(RUSAGE_SELF).ru_maxrss` measurements (separate Python3
+process per case, `publish()` with only one synthetic Docker source, no Docker/network):
+64 MiB ASCII long line => 1366 pages /128.6 MiB serialized /143.5 MiB peak RSS;
+30 MiB short timestamped lines =>2575 pages /193.7 MiB serialized /75.4 MiB peak;
+32 MiB repeated known-secret text =>1073 pages /101.0 MiB serialized /147.4 MiB peak;
+64 MiB almost-ASCII plus one non-BMP character =>1366 pages /128.6 MiB serialized /
+335.3 MiB peak. These are measured examples, NOT a worst-case upper bound or service-load
+acceptance. Other non-Docker sources and runtime services also consume memory.
+
+**Runtime risk:** the existing oneshot service still has a 45s TOTAL deadline; command I/O
+alone is allowed 30s per command. Large short-line snapshots require substantial CPU, JSON
+and filesystem work; multiple sources/slow storage can exceed 45s. No interval or refresh
+readiness is claimed without separately authorized live measurement. Timeout retains the
+old atomic snapshot and status reports failure/staleness; freshness remains 120s. No unit
+timeout/memory setting was increased blindly. The bounded window is supported locally,
+not unconditional live capture of every retained record.
+
+Remaining B2 gaps are unchanged: task/query/activation 8 MiB limits and their own record/page
+limits, file-only scheduler/manager exclusions, controller-delivery unavailable, unknown or
+encoded secret policy limits, exact Docker event-period filtering, and live Docker/Caddy/
+TLS/systemd/load/revocation acceptance. B2 is not closed by this block.
 
 ### B2b: private per-attempt activation/build diagnostics (not full B2)
 
