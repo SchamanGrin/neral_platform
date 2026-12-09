@@ -39,6 +39,8 @@ RETENTION_BYTES = 2 * GENERATION_LIMIT
 GENERATION_NAME = re.compile(r"[0-9a-f]{32}\Z")
 GENERATION_PAGE = re.compile(r"([0-9a-f]{32})-[a-z-]+-\d+\.json\Z")
 GENERATION_MANIFEST = re.compile(r"([0-9a-f]{32})-manifest\.json\Z")
+GENERATION_STAGING = re.compile(r"([0-9a-f]{32})-staging\.json\Z")
+STAGING_PROVENANCE = "unpublished diagnostic generation staging marker"
 SERVICES = ("airflow-scheduler", "airflow-webserver", "clickhouse", "bi")
 UNAVAILABLE = {
     "controller-delivery": "controller-only fetch/delivery errors unavailable on assignment VM",
@@ -583,6 +585,11 @@ def _generation_manifest_id(name):
     return match.group(1) if match else None
 
 
+def _generation_staging_id(name):
+    match = GENERATION_STAGING.fullmatch(name)
+    return match.group(1) if match else None
+
+
 def _owned_regular_file(path):
     info = path.lstat()
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
@@ -593,13 +600,15 @@ def _owned_regular_file(path):
 def _generation_file_targets(directory, generation):
     return [child for child in directory.iterdir()
             if (_generation_page_id(child.name) == generation
-                or _generation_manifest_id(child.name) == generation)]
+                or _generation_manifest_id(child.name) == generation
+                or _generation_staging_id(child.name) == generation)]
 
 
 def _generation_ids_on_disk(directory):
     ids = set()
     for child in directory.iterdir():
-        gen = _generation_page_id(child.name) or _generation_manifest_id(child.name)
+        gen = (_generation_page_id(child.name) or _generation_manifest_id(child.name)
+               or _generation_staging_id(child.name))
         if gen:
             ids.add(gen)
     return ids
@@ -613,7 +622,7 @@ def _delete_generation_files(directory, generation):
         target.unlink()
 
 
-def _generation_manifest(directory, generation):
+def _generation_manifest(directory, generation, assignment):
     try:
         data = read_private(directory / (generation + "-manifest.json"), LIMIT)
     except FileNotFoundError:
@@ -624,14 +633,48 @@ def _generation_manifest(directory, generation):
         manifest = json.loads(data)
     except (ValueError, UnicodeError):
         raise Refused("snapshot generation manifest malformed") from None
-    if not isinstance(manifest, dict) or manifest.get("generation") != generation:
+    if (not isinstance(manifest, dict) or manifest.get("generation") != generation
+            or manifest.get("assignment") != assignment):
         raise Refused("snapshot generation manifest mismatch")
     return manifest
 
 
-def _require_generation_marker(directory, generation):
-    if _generation_manifest(directory, generation) is None:
-        raise Refused("ambiguous diagnostic generation; manual recovery required")
+def _read_generation_staging(directory, generation, assignment):
+    try:
+        data = read_private(directory / (generation + "-staging.json"), LIMIT)
+    except FileNotFoundError:
+        return None
+    except (OSError, Refused):
+        raise Refused("snapshot generation staging marker unsafe") from None
+    try:
+        marker = json.loads(data)
+    except (ValueError, UnicodeError):
+        raise Refused("snapshot generation staging marker malformed") from None
+    if (not isinstance(marker, dict) or marker.get("generation") != generation
+            or marker.get("assignment") != assignment
+            or marker.get("provenance") != STAGING_PROVENANCE):
+        raise Refused("snapshot generation staging marker mismatch")
+    return marker
+
+
+def _generation_marker(directory, generation, assignment):
+    """Trusted proof of ownership for a generation being removed: staging marker first,
+    then the immutable generation manifest. UUID/pages alone are never sufficient."""
+    staging = _read_generation_staging(directory, generation, assignment)
+    if staging is not None:
+        return staging
+    manifest = _generation_manifest(directory, generation, assignment)
+    if manifest is not None:
+        return manifest
+    raise Refused("ambiguous diagnostic generation; manual recovery required")
+
+
+def _delete_staging_marker(directory, generation):
+    try:
+        _owned_regular_file(directory / (generation + "-staging.json"))
+    except FileNotFoundError:
+        return
+    (directory / (generation + "-staging.json")).unlink()
 
 
 def _parse_deadline(value):
@@ -703,10 +746,10 @@ def _supersede_retention(directory, now):
              for generation, deadline in retained})
 
 
-def _delete_generation_targets(directory, generations, temps):
+def _delete_generation_targets(directory, generations, temps, assignment):
     """Validate every candidate before unlinking anything; one ambiguous path fails closed."""
     for generation in generations:
-        _require_generation_marker(directory, generation)
+        _generation_marker(directory, generation, assignment)
         for target in _generation_file_targets(directory, generation):
             _owned_regular_file(target)
     for target in temps:
@@ -718,21 +761,22 @@ def _delete_generation_targets(directory, generations, temps):
         target.unlink()
 
 
-def _cleanup_generations(directory, keep_generations):
+def _cleanup_generations(directory, keep_generations, assignment):
     keep = set(keep_generations)
     remove = [generation for generation in _generation_ids_on_disk(directory)
               if generation not in keep]
     temps = [child for child in directory.iterdir()
              if child.name.startswith(".diagnostics-")]
-    _delete_generation_targets(directory, remove, temps)
+    _delete_generation_targets(directory, remove, temps, assignment)
 
 
-def recover_unpublished(directory):
+def recover_unpublished(directory, assignment):
     """Under collection lock, remove orphaned unpublished generations/temp files left by a hard kill.
 
     Only owned, verifiable generation artifacts not listed as committed in the latest manifest
     are removed; all manifests/pages of retained snapshots and ambiguous/foreign paths fail
-    closed instead of being unlinked.
+    closed instead of being unlinked. UUID/pages alone are never enough: a generation must
+    carry a matching staging marker or immutable generation manifest for its assignment.
     """
     if not directory.exists():
         return
@@ -742,7 +786,7 @@ def recover_unpublished(directory):
               if generation not in keep]
     temps = [child for child in directory.iterdir()
              if child.name.startswith(".diagnostics-")]
-    _delete_generation_targets(directory, remove, temps)
+    _delete_generation_targets(directory, remove, temps, assignment)
 
 
 def _refresh_postponed(directory, now):
@@ -783,6 +827,13 @@ def publish(page, assignment, sources, secrets, now=None):
                         "generation_serialized_bytes_limit": GENERATION_LIMIT,
                         "time_filtering": "task/query event timestamps UTC; undated included; Docker period not applied (physical line boundaries)",
                         "sources": {}}
+            # Trusted private staging marker written before the first page so a hard kill
+            # during publication leaves a verifiable unpublished generation. It is outside
+            # the Caddy /diagnostics/* allowlist and removed after commit.
+            staging = {"assignment": assignment, "generation": generation,
+                       "provenance": STAGING_PROVENANCE}
+            write_atomic(directory, generation + "-staging.json",
+                         json.dumps(staging, sort_keys=True).encode())
             generation_bytes = 0
             for source in (*SERVICES, "airflow-task", "clickhouse-query", "bi-build", "deploy", *UNAVAILABLE):
                 value = sources.get(source)
@@ -860,7 +911,11 @@ def publish(page, assignment, sources, secrets, now=None):
             write_atomic(directory, "manifest.json", json.dumps(manifest).encode())
             committed = True
         finally:
-            if not committed:
+            if committed:
+                # Marker cleanup after commit is safe; the durable latest/retained pages
+                # keep their own immutable generation manifest.
+                _delete_staging_marker(directory, generation)
+            else:
                 # A signal may arrive after the latest pointer is replaced but before the
                 # committed flag is set; only roll back when the durable latest does not
                 # reference this generation.
@@ -871,7 +926,7 @@ def publish(page, assignment, sources, secrets, now=None):
                 if durable is None or durable.get("generation") != generation:
                     _delete_generation_files(directory, generation)
         # Keep the new generation plus the still-readable previous ones; expire the rest.
-        _cleanup_generations(directory, manifest["retained_generations"])
+        _cleanup_generations(directory, manifest["retained_generations"], assignment)
         return manifest
 
 
@@ -896,7 +951,7 @@ def _collect_locked(state, assignment, project, run):
     # Recover from a hard kill before any expensive collection; then decide whether a
     # new publication is allowed without silently deleting a still-readable generation.
     with publication_lock(directory):
-        recover_unpublished(directory)
+        recover_unpublished(directory, assignment)
         if _refresh_postponed(directory, now):
             result = dict(_read_manifest(directory) or {})
             result["refresh"] = "postponed"

@@ -1028,10 +1028,10 @@ class SnapshotTests(unittest.TestCase):
         (directory / '.diagnostics-temp').symlink_to(self.state / 'owned')
         before = sorted(p.name for p in directory.iterdir())
         with self.assertRaises(collector.Refused):
-            collector.recover_unpublished(directory)
+            collector.recover_unpublished(directory, 'own')
         self.assertEqual(sorted(p.name for p in directory.iterdir()), before)
         with self.assertRaises(collector.Refused):
-            collector._cleanup_generations(directory, set())
+            collector._cleanup_generations(directory, set(), 'own')
         self.assertEqual(sorted(p.name for p in directory.iterdir()), before)
         # Even a valid generation marker does not authorize unlinking an unsafe page.
         manifest = {'assignment': 'own', 'generation': gen,
@@ -1040,7 +1040,7 @@ class SnapshotTests(unittest.TestCase):
         collector.write_atomic(directory, gen + '-manifest.json', json.dumps(manifest).encode())
         before = sorted(p.name for p in directory.iterdir())
         with self.assertRaises(collector.Refused):
-            collector._cleanup_generations(directory, set())
+            collector._cleanup_generations(directory, set(), 'own')
         self.assertEqual(sorted(p.name for p in directory.iterdir()), before)
 
     def test_commit_after_latest_replace_is_not_rolled_back(self):
@@ -1120,10 +1120,129 @@ class SnapshotTests(unittest.TestCase):
         child.kill()
         child.wait(timeout=20)
         self.assertNotEqual(collector._generation_ids_on_disk(directory), {gen1})
-        collector.recover_unpublished(directory)
+        collector.recover_unpublished(directory, 'own')
         self.assertEqual(collector._generation_ids_on_disk(directory), {gen1})
         self.assertFalse(list(directory.glob('.diagnostics-*')))
         self.assertEqual(json.loads((directory / 'manifest.json').read_text())['generation'], gen1)
+
+    def test_early_sigkill_before_generation_manifest_recovers_unpublished(self):
+        import subprocess
+        import sys
+        first = self.publish({'bi': 'baseline\n'})
+        gen1 = first['generation']
+        directory = self.page / 'diagnostics'
+        script = (
+            "import os, signal, sys\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import collect_diagnostics as c\n"
+            "page = Path(sys.argv[2]) / 'page'\n"
+            "real = c.write_atomic\n"
+            "def kill_after_first_page(directory, name, data):\n"
+            "    real(directory, name, data)\n"
+            "    if name.endswith('-bi-0.json'):\n"
+            "        os.kill(os.getpid(), signal.SIGKILL)\n"
+            "c.write_atomic = kill_after_first_page\n"
+            "c.publish(page, 'own', {'bi': 'line\\n' * 100000}, [])\n"
+        )
+        scripts_dir = str(Path(collector.__file__).resolve().parent)
+        child = subprocess.Popen([sys.executable, '-c', script, scripts_dir, str(self.state)])
+        child.wait(timeout=20)
+        self.assertLess(child.returncode, 0)
+        ids = collector._generation_ids_on_disk(directory)
+        self.assertNotEqual(ids, {gen1})
+        orphan = (ids - {gen1}).pop()
+        self.assertTrue((directory / (orphan + '-staging.json')).exists())
+        self.assertFalse((directory / (orphan + '-manifest.json')).exists())
+        collector.recover_unpublished(directory, 'own')
+        self.assertEqual(collector._generation_ids_on_disk(directory), {gen1})
+        self.assertEqual(sorted(p.name for p in directory.glob('*-staging.json')), [])
+        self.assertFalse(list(directory.glob('.diagnostics-*')))
+        self.assertEqual(json.loads((directory / 'manifest.json').read_text())['generation'], gen1)
+
+    def test_early_sigkill_next_collect_continues_and_bounds_disk(self):
+        import activation_diagnostics
+        import subprocess
+        import sys
+        self.binding()
+        first = collector.publish(self.page, 'own', {'bi': 'baseline\n'}, ['synthetic-db'])
+        gen1 = first['generation']
+        directory = self.page / 'diagnostics'
+        script = (
+            "import os, signal, sys\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import collect_diagnostics as c\n"
+            "page = Path(sys.argv[2]) / 'page'\n"
+            "real = c.write_atomic\n"
+            "def kill_after_first_page(directory, name, data):\n"
+            "    real(directory, name, data)\n"
+            "    if name.endswith('-bi-0.json'):\n"
+            "        os.kill(os.getpid(), signal.SIGKILL)\n"
+            "c.write_atomic = kill_after_first_page\n"
+            "c.publish(page, 'own', {'bi': 'line\\n' * 100000}, [])\n"
+        )
+        scripts_dir = str(Path(collector.__file__).resolve().parent)
+        child = subprocess.Popen([sys.executable, '-c', script, scripts_dir, str(self.state)])
+        child.wait(timeout=20)
+        self.assertLess(child.returncode, 0)
+        orphan = (collector._generation_ids_on_disk(directory) - {gen1}).pop()
+        for _ in range(2):
+            with mock.patch.object(collector, 'docker_source', return_value=''), \
+                 mock.patch.object(collector, 'task_source', return_value=[]), \
+                 mock.patch.object(collector, 'query_source', return_value=[]), \
+                 mock.patch.object(activation_diagnostics, 'read_sources', return_value={}):
+                result = collector.collect(self.state, 'own', 'own-project')
+            self.assertEqual(result['assignment'], 'own')
+            ids = collector._generation_ids_on_disk(directory)
+            self.assertNotIn(orphan, ids)
+            self.assertLessEqual(len(ids), collector.MAX_RETAINED_GENERATIONS)
+            self.assertEqual(sorted(p.name for p in directory.glob('*-staging.json')), [])
+            self.assertFalse(list(directory.glob('.diagnostics-*')))
+
+    def test_foreign_assignment_and_unsafe_staging_markers_fail_closed(self):
+        directory = self.page / 'diagnostics'
+        directory.mkdir(mode=0o700)
+        self.private(self.state / 'owned', 'data')
+        gen = 'a' * 32
+        self.private(directory / (gen + '-staging.json'),
+                     json.dumps({'assignment': 'foreign', 'generation': gen,
+                                 'provenance': collector.STAGING_PROVENANCE}))
+        self.private(directory / (gen + '-bi-0.json'), '{"text":"x"}')
+        before = sorted(p.name for p in directory.iterdir())
+        with self.assertRaises(collector.Refused):
+            collector.recover_unpublished(directory, 'own')
+        self.assertEqual(sorted(p.name for p in directory.iterdir()), before)
+        # Foreign generation manifest without a staging marker.
+        (directory / (gen + '-staging.json')).unlink()
+        manifest = {'assignment': 'foreign', 'generation': gen,
+                    'collected_at': '2026-01-01T00:00:00+00:00',
+                    'sources': {'bi': {'status': 'ok', 'pages': [gen + '-bi-0.json']}}}
+        collector.write_atomic(directory, gen + '-manifest.json', json.dumps(manifest).encode())
+        before = sorted(p.name for p in directory.iterdir())
+        with self.assertRaises(collector.Refused):
+            collector._cleanup_generations(directory, set(), 'own')
+        self.assertEqual(sorted(p.name for p in directory.iterdir()), before)
+
+    def test_symlink_and_hardlink_staging_markers_fail_closed(self):
+        directory = self.page / 'diagnostics'
+        directory.mkdir(mode=0o700)
+        self.private(self.state / 'owned', 'data')
+        gen = 'b' * 32
+        link = directory / (gen + '-staging.json')
+        link.symlink_to(self.state / 'owned')
+        with self.assertRaises(collector.Refused):
+            collector.recover_unpublished(directory, 'own')
+        self.assertTrue(link.is_symlink())
+        link.unlink()
+        marker = directory / (gen + '-staging.json')
+        self.private(marker, json.dumps({'assignment': 'own', 'generation': gen,
+                                         'provenance': collector.STAGING_PROVENANCE}))
+        os.link(marker, self.state / 'alias')
+        with self.assertRaises(collector.Refused):
+            collector.recover_unpublished(directory, 'own')
+        self.assertEqual(marker.stat().st_nlink, 2)
+        self.assertTrue(marker.exists())
 
 
 if __name__ == "__main__":
