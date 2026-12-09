@@ -216,6 +216,48 @@ class SnapshotTestCase(unittest.TestCase):
         self.assertEqual(empty["manifest"]["files"], [])
         self.assertTrue((Path(empty["destination"]) / "manifest.json").is_file())
 
+    def test_submission_snapshot_includes_inert_materials_and_keeps_deploy_allowlist(self):
+        self.repo.write("README.md", "readme\n")
+        self.repo.write("AGENTS.md", "agents\n")
+        self.repo.write("docs/raw.md", "raw\n")
+        self.repo.write("sql/analysis.sql", "select 1\n")
+        self.repo.write(".agents/skills/bi/SKILL.md", "skill\n")
+        self.repo.write("bi/api/main.py", "app = None\n")
+        self.repo.write("dbt/models/m.sql", "select 1\n")
+        self.repo.write("docker-compose.yml", "services: {}\n")
+        self.repo.write(".gitignore", "*.env\n")
+        sha = self.repo.commit()
+        sub_parent = self.tmp / "sub"
+        sub_parent.mkdir(mode=0o700)
+        deploy_parent = self.tmp / "deploy"
+        deploy_parent.mkdir(mode=0o700)
+
+        submission = solution_snapshot.create_submission_snapshot(
+            str(self.repo.path), ASSIGNMENT, sha, str(sub_parent))
+        self.assertEqual(submission["manifest"]["kind"], solution_snapshot.KIND_SUBMISSION)
+        self.assertEqual(sorted(item["path"] for item in submission["manifest"]["files"]),
+                         [".agents/skills/bi/SKILL.md", "AGENTS.md", "README.md",
+                          "bi/api/main.py", "dbt/models/m.sql", "docs/raw.md",
+                          "sql/analysis.sql"])
+        self.assertFalse((Path(submission["destination"]) / "docker-compose.yml").exists())
+
+        deploy = solution_snapshot.create_snapshot(str(self.repo.path), ASSIGNMENT, sha,
+                                                   str(deploy_parent))
+        self.assertEqual(deploy["manifest"]["kind"], solution_snapshot.KIND_DEPLOYMENT)
+        self.assertEqual(sorted(item["path"] for item in deploy["manifest"]["files"]),
+                         ["bi/api/main.py", "dbt/models/m.sql"])
+
+    def test_submission_snapshot_is_not_reused_as_deploy_snapshot(self):
+        self.repo.write("bi/api/main.py", "app = None\n")
+        self.repo.write("README.md", "readme\n")
+        sha = self.repo.commit()
+        solution_snapshot.create_submission_snapshot(str(self.repo.path), ASSIGNMENT, sha,
+                                                     str(self.parent))
+        with self.assertRaises(solution_snapshot.SnapshotError) as caught:
+            solution_snapshot.create_snapshot(str(self.repo.path), ASSIGNMENT, sha,
+                                              str(self.parent))
+        self.assertIn("другого типа", str(caught.exception))
+
     def test_bare_mirror_is_supported(self):
         self.repo.write("bi/api/main.py", "app = None\n")
         sha = self.repo.commit()

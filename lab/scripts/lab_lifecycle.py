@@ -4,9 +4,10 @@
 Сдача отделена от удаления и не возвращает кандидату доступ:
 
   finish        зафиксировать `submitted_sha` (HEAD Gitea) и фактически развёрнутый `deployed_sha`
-                один раз (повтор не перезаписывает), закрыть автодеплой задания, отозвать Gitea-доступ,
-                остановить вход/туннель задания (или доказать его отсутствие), перевести ВМ в
-                `awaiting_review` и STOPPED с дисками;
+                один раз (повтор не перезаписывает), сохранить immutable снимок кода/материалов сдачи
+                вне ВМ ДО закрытия, закрыть автодеплой задания, отозвать Gitea-доступ, остановить
+                вход/туннель задания (или доказать его отсутствие), перевести ВМ в `awaiting_review`
+                и STOPPED с дисками;
   review-start  вручную запустить среду проверки (`review_running`) — только после ПОДТВЕРЖДЁННОГО
                 finish (все шаги: ВМ STOPPED, revoke подтверждён, вход закрыт/доказано отсутствие);
   destroy       вручную удалить ВМ после сдачи; кандидатский доступ не восстанавливается;
@@ -32,6 +33,7 @@ Gitea этим путём не доказан — результат остаё�
 """
 
 import argparse
+import hashlib
 import json
 import os
 import stat
@@ -44,6 +46,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 import deploy_assignment  # noqa: E402  — конфигурация/lock/записи автодеплоя и guard сдачи
+import fetch_solution  # noqa: E402  — получение точного commit и immutable снимок сдачи
 import gitea_api  # noqa: E402  — единственный клиент admin API
 import install_entry  # noqa: E402  — закрытие/проверка отсутствия входа и туннеля задания
 
@@ -59,6 +62,8 @@ TERMINAL_PHASES = (PHASE_FINISHED, PHASE_REVIEW, PHASE_DESTROYED)
 MODE_REVIEW_RETAINED = "review-retained"
 DEFAULT_YC_VM_STATE_DIR = "~/.local/state/neral-yc-vm"
 MAX_STATE_BYTES = 64 * 1024
+SNAPSHOT_ARCHIVED = "archived"     # immutable снимок кода сдачи сохранён вне ВМ и сверен
+SNAPSHOT_FAILED = "failed"
 
 
 class LifecycleError(Exception):
@@ -159,6 +164,40 @@ def close_entry(assignment_id, entry_config=None):
     return install_entry.verify_absent(assignment_id)
 
 
+def _snapshot_submission(config, submitted_sha, source=None, fetch=None):
+    """Immutable снимок кода/материалов сдачи вне ВМ ДО stop/revoke; запись без секретов.
+
+    Использует проверенный `fetch_solution.fetch_submission_snapshot` (без checkout/hooks/submodules
+    и исполнения кандидата): существующий снимок того же SHA переиспользуется с реальной сверкой
+    manifest/файлов против объектов commit; чужой/повреждённый/другого типа — отказ. В lifecycle
+    фиксируются только ссылка (destination), commit, размеры и канонический manifest hash — без
+    содержимого файлов и секретов.
+    """
+    if source is None:
+        source = fetch_solution.GiteaSource.from_env()
+    fetch = fetch or fetch_solution.fetch_submission_snapshot
+    try:
+        result = fetch(source, config.assignment_id, submitted_sha, config.submission_snapshot_parent)
+    except (fetch_solution.FetchError, gitea_api.GiteaError) as exc:
+        raise LifecycleError("снимок сдачи %s не сохранён: %s" % (submitted_sha[:12], exc),
+                             step="snapshot") from None
+    manifest = result.get("manifest") or {}
+    if manifest.get("assignment_id") != config.assignment_id or manifest.get("commit") != submitted_sha:
+        raise LifecycleError("снимок сдачи не относится к этому заданию/SHA", step="snapshot")
+    manifest_digest = hashlib.sha256(
+        json.dumps(manifest, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    return {
+        "status": SNAPSHOT_ARCHIVED,
+        "assignment_id": config.assignment_id,
+        "commit": submitted_sha,
+        "destination": result.get("destination"),
+        "total_files": manifest.get("total_files"),
+        "total_bytes": manifest.get("total_bytes"),
+        "manifest_sha256": manifest_digest,
+        "reused": result.get("reused"),
+    }
+
+
 def finish_confirmed(document):
     """Подтверждённая сдача: зафиксирована, ВМ STOPPED, revoke и закрытие входа доказаны.
 
@@ -176,12 +215,14 @@ def finish_confirmed(document):
             entry.get("status") in ("stopped", "absent_verified"))
 
 
-def finish(config, client=None, yc=run_yc, entry_config=None, close=None):
-    """Сдача: SHA → закрытие автодеплоя/доступа/входов → ВМ STOPPED с сохранёнными дисками.
+def finish(config, client=None, yc=run_yc, entry_config=None, close=None, snapshot=None,
+           source=None, fetch=None):
+    """Сдача: immutable снимок кода → SHA → закрытие автодеплоя/доступа/входов → ВМ STOPPED.
 
-    Вся смена фазы идёт под одним lock-ом задания. Ошибка любого шага — не успешная сдача: известные
-    SHA и state остаются, повтор доводит шаги. Повтор из `review_running`/`destroyed` терминальную
-    фазу назад не переписывает (отказ без облачных вызовов).
+    Снимок сдачи (код/материалы репозитория) сохраняется вне ВМ ДО любых stop/revoke/close_entry.
+    Ошибка снимка — не сдача: stop/revoke/close не выполняются, фаза `finishing` с шагом
+    snapshot failed; повтор доводит шаги и переиспользует сохранённый снимок того же SHA. Повтор из
+    `review_running`/`destroyed` терминальную фазу назад не переписывает (отказ без облачных вызовов).
     """
     fd = _lock(config)
     try:
@@ -195,6 +236,23 @@ def finish(config, client=None, yc=run_yc, entry_config=None, close=None):
         document = _freeze_locked(config, client)
         problems = []
         steps = {}
+        # 0. immutable снимок кода/материалов сдачи вне ВМ — до любого stop/revoke/close_entry.
+        try:
+            if snapshot is not None:
+                steps["snapshot"] = snapshot(config, document["submitted_sha"])
+            else:
+                steps["snapshot"] = _snapshot_submission(config, document["submitted_sha"],
+                                                          source=source, fetch=fetch)
+        except LifecycleError as exc:
+            steps["snapshot"] = {"status": SNAPSHOT_FAILED, "step": exc.step}
+            problems.append("snapshot: %s" % exc)
+            target = PHASE_FINISHING
+            if document.get("phase") == PHASE_FINISHED:
+                # уже подтверждённая сдача повторной проверкой не откатывается
+                target = PHASE_FINISHED
+            document = dict(document, steps=steps, problems=problems, phase=target)
+            deploy_assignment.write_lifecycle(config, document)
+            raise LifecycleError("; ".join(problems), step="snapshot")
         # 1. среда кандидата: метка awaiting_review в облаке, затем STOPPED (диски сохраняются)
         code, _, err = yc(["finish", config.assignment_id])
         steps["vm"] = {"status": "stopped" if code == 0 else "failed", "exit": code}
@@ -338,7 +396,7 @@ def candidate_deadline(assignment_id, state_dir=None):
 
 
 def deadline(config, now=None, yc=run_yc, client=None, entry_config=None, close=None,
-             yc_state_dir=None):
+             yc_state_dir=None, snapshot=None, source=None, fetch=None):
     """Штатная сдача по сроку: до `candidate_deadline` — ничего, после — полный `finish`.
 
     Уже начатая (`finishing`) сдача доводится каждой попыткой независимо от времени; терминальные
@@ -354,7 +412,8 @@ def deadline(config, now=None, yc=run_yc, client=None, entry_config=None, close=
     if phase != PHASE_FINISHING and now < due:
         return {"status": "not_due", "action": "none", "deadline": due, "left_s": due - now}
     try:
-        result = finish(config, client=client, yc=yc, entry_config=entry_config, close=close)
+        result = finish(config, client=client, yc=yc, entry_config=entry_config, close=close,
+                        snapshot=snapshot, source=source, fetch=fetch)
     except LifecycleError as exc:
         raise LifecycleError("сдача по candidate_deadline не завершена: %s" % exc,
                              step="deadline")

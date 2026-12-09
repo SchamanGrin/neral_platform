@@ -127,6 +127,7 @@ HTTPS-вход (TLS/`curl`, 401/200). Значительная часть это
      "assignment_id": "larch-01",
      "components": ["bi"],
      "snapshot_parent": "/var/lib/neral-lab/snapshots",
+     "submission_snapshot_parent": "/var/lib/neral-lab/submission-snapshots",
      "assignment_state": "/var/lib/neral-lab/a3/larch-01.json",
      "ssh_key": "/var/lib/neral-lab/ssh/larch-01",
      "known_hosts": "/var/lib/neral-lab/ssh/known_hosts",
@@ -138,6 +139,8 @@ HTTPS-вход (TLS/`curl`, 401/200). Значительная часть это
 
    - `components` — явный выбор; аналитическое задание разворачивает `bi`, `dags`/`dbt` только если
      задание их действительно использует;
+   - `submission_snapshot_parent` (0700) — защищённый каталог вне ВМ/HTTP для immutable снимка кода
+     сдачи до stop/revoke (`lab_lifecycle.py finish`, блок C1a);
    - `assignment_state` — защищённый A3-кэш (`assignment_id`, `vm_id`, `public_ip`, `status: ready`),
      который читает доставка. На стенде A2 это явно настроенный **фиксированный** endpoint из private
      state — не живой refresh A3 (перечитывание адреса после `start` прерываемой ВМ — следующий

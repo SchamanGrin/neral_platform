@@ -60,6 +60,7 @@ class LifecycleTest(unittest.TestCase):
             "assignment_id": "larch-01",
             "components": ["bi"],
             "snapshot_parent": os.path.join(root, "snapshots"),
+            "submission_snapshot_parent": os.path.join(root, "submission-snapshots"),
             "assignment_state": os.path.join(root, "a3.json"),
             "ssh_key": os.path.join(root, "key"),
             "known_hosts": os.path.join(root, "known_hosts"),
@@ -82,10 +83,25 @@ class LifecycleTest(unittest.TestCase):
         install_entry.stop = self.stopped
         self.addCleanup(setattr, install_entry, "stop", self._install_entry_stop)
         self.entry_calls = []
+        # По умолчанию immutable снимок сдачи успешен; отдельные тесты подменяют на отказ.
+        self._snapshot_submission = lab_lifecycle._snapshot_submission
+        lab_lifecycle._snapshot_submission = self.snapshot_ok
+        self.addCleanup(setattr, lab_lifecycle, "_snapshot_submission", self._snapshot_submission)
 
     # --- helpers
     def deploy_sha(self, sha=SHA1):
         deploy_assignment.write_last_deployed(self.config, sha)
+
+    def snapshot_ok(self, config, sha, source=None, fetch=None):
+        return {"status": lab_lifecycle.SNAPSHOT_ARCHIVED, "assignment_id": config.assignment_id,
+                "commit": sha,
+                "destination": os.path.join(config.submission_snapshot_parent,
+                                           config.assignment_id, sha),
+                "total_files": 0, "total_bytes": 0, "manifest_sha256": "0" * 64,
+                "reused": False}
+
+    def snapshot_fail(self, config, sha, source=None, fetch=None):
+        raise lab_lifecycle.LifecycleError("снимок сдачи не сохранён", step="snapshot")
 
     def yc(self, code=0, err=""):
         def run(arguments):
@@ -152,6 +168,50 @@ class LifecycleTest(unittest.TestCase):
         self.assertIsNone(result["deployed_sha"])
         self.assertEqual(result["submitted_sha"], SHA2)
         self.assertEqual(result["phase"], lab_lifecycle.PHASE_FINISHED)
+
+    # --- immutable снимок сдачи до stop/revoke (#45 C1a) ---
+    def test_finish_records_snapshot_and_repeat_reuses_same_frozen_sha(self):
+        self.deploy_sha(SHA1)
+        calls = []
+
+        def snapshot(config, sha):
+            calls.append(sha)
+            return {"status": lab_lifecycle.SNAPSHOT_ARCHIVED,
+                    "assignment_id": config.assignment_id, "commit": sha,
+                    "destination": os.path.join(config.submission_snapshot_parent,
+                                               config.assignment_id, sha),
+                    "total_files": 0, "total_bytes": 0, "manifest_sha256": "0" * 64,
+                    "reused": len(calls) > 1}
+
+        first = lab_lifecycle.finish(self.config, client=FakeGitea(head_sha=SHA2), yc=self.yc(),
+                                     snapshot=snapshot)
+        self.assertEqual(first["steps"]["snapshot"]["status"], lab_lifecycle.SNAPSHOT_ARCHIVED)
+        self.assertEqual(first["steps"]["snapshot"]["commit"], SHA2)
+        self.assertFalse(first["steps"]["snapshot"]["reused"])
+        again = lab_lifecycle.finish(self.config, client=FakeGitea(head_sha=SHA3), yc=self.yc(),
+                                     snapshot=snapshot)
+        self.assertEqual(again["submitted_sha"], SHA2)
+        self.assertEqual(calls, [SHA2, SHA2], "повтор не переписывает снимок новым SHA")
+        self.assertTrue(again["steps"]["snapshot"]["reused"])
+
+    def test_snapshot_failure_prevents_stop_revoke_and_keeps_finishing(self):
+        self.deploy_sha(SHA1)
+        lab_lifecycle._snapshot_submission = self.snapshot_fail
+        client = FakeGitea()
+        with self.assertRaises(lab_lifecycle.LifecycleError) as raised:
+            lab_lifecycle.finish(self.config, client=client, yc=self.yc())
+        self.assertEqual(raised.exception.step, "snapshot")
+        document = self.document()
+        self.assertEqual(document["phase"], lab_lifecycle.PHASE_FINISHING)
+        self.assertEqual(document["steps"]["snapshot"]["status"], lab_lifecycle.SNAPSHOT_FAILED)
+        self.assertIn("snapshot", document["problems"][0])
+        self.assertTrue(document["frozen"])
+        self.assertEqual(document["submitted_sha"], SHA2)
+        self.assertEqual(self.yc_calls, [], "stop ВМ не выполнялся до снимка")
+        self.assertEqual(client.revoked, 0, "доступ не отзывался до снимка")
+        self.assertEqual(self.entry_calls, [], "вход не закрывался до снимка")
+        with self.assertRaises(lab_lifecycle.LifecycleError):
+            lab_lifecycle.review_start(self.config, yc=self.yc())
 
     def test_frozen_assignment_refuses_new_deploy(self):
         self.finished()

@@ -37,6 +37,13 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 # Поддерживаемые верхние пути решения (body #11, lab/docs/architecture.md). BI дополнительно
 # ограничивает `lab.sh bi-deploy`; здесь правило runtime не ослабляется и не дублируется.
 SOLUTION_PATHS = ("airflow/dags", "dbt", "bi")
+# Immutable снимок сдачи (#45, C1a): те же каталоги решения плюс инертные материалы репозитория
+# (README/AGENTS/документация/SQL/навыки агента). Это отдельный явно ограниченный allowlist —
+# deploy-allowlist `SOLUTION_PATHS` НЕ ослабляется, submission-снимок никогда не доставляется на ВМ.
+SUBMISSION_DIRS = ("airflow/dags", "dbt", "bi", "docs", "sql", ".agents/skills")
+SUBMISSION_FILES = ("README.md", "AGENTS.md")
+KIND_DEPLOYMENT = "deployment"
+KIND_SUBMISSION = "submission"
 NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 MANIFEST_NAME = "manifest.json"
 STAGING_PREFIX = ".staging-"
@@ -198,19 +205,26 @@ def _run_git_bounded(repo, args, env, limit, timeout):
     return out
 
 
-def _check_relative_path(path):
-    """Разрешённый относительный путь внутри allowlist или отказ (traversal, управляющие имена)."""
+def _check_relative_path(path, dirs=SOLUTION_PATHS, files=()):
+    """Разрешённый относительный путь внутри allowlist или отказ (traversal, управляющие имена).
+
+    `dirs` — каталоги (1 или 2 сегмента); путь обязан лежать строго внутри каталога (`len(parts)>1`),
+    поэтому top-level файл с именем каталога (`bi`, `dbt`) в снимок НЕ попадает. `files` — точные
+    top-level файлы (`README.md`, `AGENTS.md`) — только в submission-режиме.
+    """
     if not isinstance(path, str) or not path or path.startswith("/") or path.endswith("/"):
         raise SnapshotError("недопустимый путь в снимке: %r" % (path,))
     parts = path.split("/")
-    if len(parts) < 2:
-        raise SnapshotError("путь вне поддерживаемых каталогов: %r" % (path,))
     for part in parts:
         if part in (".", "..") or part == ".git" or not NAME_RE.match(part):
             raise SnapshotError("опасное или неоднозначное имя пути: %r" % (path,))
-    top = "/".join(parts[:2]) if parts[0] == "airflow" else parts[0]
-    if not any(top == allowed for allowed in SOLUTION_PATHS):
-        raise SnapshotError("путь вне allowlist решения: %r" % (path,))
+    if len(parts) == 1:
+        if parts[0] in files:
+            return path
+        raise SnapshotError("путь вне allowlist снимка: %r" % (path,))
+    top = parts[0] if parts[0] in dirs else "/".join(parts[:2])
+    if top not in dirs:
+        raise SnapshotError("путь вне allowlist снимка: %r" % (path,))
     return path
 
 
@@ -274,9 +288,9 @@ def _commit_object_id(repo, sha, env, timeout):
     return sha
 
 
-def _list_entries(repo, sha, env, limits, timeout):
-    """Записи дерева решений: только blob 100644/100755; symlink и gitlink — отказ."""
-    raw = _run_git_bounded(repo, ["ls-tree", "-r", "-z", sha, "--"] + list(SOLUTION_PATHS),
+def _list_entries(repo, sha, env, limits, timeout, dirs=SOLUTION_PATHS, files=()):
+    """Записи дерева снимка: только blob 100644/100755; symlink и gitlink — отказ."""
+    raw = _run_git_bounded(repo, ["ls-tree", "-r", "-z", sha, "--"] + list(dirs) + list(files),
                            env, MAX_TREE_LIST_BYTES, timeout)
     entries = []
     seen = {}
@@ -292,7 +306,7 @@ def _list_entries(repo, sha, env, limits, timeout):
             path = path_raw.decode("utf-8")
         except UnicodeDecodeError:
             raise SnapshotError("имя файла решения не в UTF-8: отказ")
-        path = _check_relative_path(path)
+        path = _check_relative_path(path, dirs, files)
         mode = mode_b.decode("ascii")
         kind = kind_b.decode("ascii")
         oid = oid_b.decode("ascii")
@@ -502,10 +516,11 @@ def _scan_snapshot(root):
     return found
 
 
-def _manifest_bytes(assignment_id, sha, files, total):
+def _manifest_bytes(assignment_id, sha, files, total, kind=KIND_DEPLOYMENT):
     manifest = {
         "assignment_id": assignment_id,
         "commit": sha,
+        "kind": kind,
         "files": files,
         "total_bytes": total,
         "total_files": len(files),
@@ -535,7 +550,7 @@ def _load_manifest(snapshot):
     return doc
 
 
-def _verify_existing(snapshot, assignment_id, sha, files, total):
+def _verify_existing(snapshot, assignment_id, sha, files, total, kind=KIND_DEPLOYMENT):
     """Снимок принимается, только если manifest и файлы совпадают с объектами этого commit.
 
     Независимая сверка идёт с блобами текущего commit (`files`/`total`), а не с самосогласованным
@@ -551,6 +566,8 @@ def _verify_existing(snapshot, assignment_id, sha, files, total):
     doc = _load_manifest(snapshot)
     if doc.get("assignment_id") != assignment_id or doc.get("commit") != sha:
         raise SnapshotError("destination занят снимком другого задания/SHA: %s" % snapshot)
+    if doc.get("kind", KIND_DEPLOYMENT) != kind:
+        raise SnapshotError("destination занят снимком другого типа: %s" % snapshot)
     manifest = {}
     for item in doc["files"]:
         if not isinstance(item, dict):
@@ -611,8 +628,14 @@ def _publish_snapshot(staging, snapshot):
     raise SnapshotError("не удалось опубликовать снимок: %s" % os.strerror(code))
 
 
-def create_snapshot(repo, assignment_id, sha, output_parent, limits=None, git_timeout=GIT_TIMEOUT):
-    """Подготовить снимок; повтор того же задания/SHA безопасен, повреждённое не выдаётся готовым."""
+def create_snapshot(repo, assignment_id, sha, output_parent, limits=None, git_timeout=GIT_TIMEOUT,
+                    dirs=SOLUTION_PATHS, files=(), kind=KIND_DEPLOYMENT):
+    """Подготовить снимок; повтор того же задания/SHA безопасен, повреждённое не выдаётся готовым.
+
+    `dirs`/`files`/`kind` различают deploy-снимок (по умолчанию, `SOLUTION_PATHS`) и
+    submission-снимок сдачи (`SUBMISSION_DIRS` + `SUBMISSION_FILES`, `kind=submission`):
+    deploy-allowlist при этом не ослабляется.
+    """
     limits = limits or Limits()
     repo_real, parent = _validate_args(repo, assignment_id, sha, output_parent)
     tmp_home = tempfile.mkdtemp(prefix="solution-snapshot-git-")
@@ -620,13 +643,13 @@ def create_snapshot(repo, assignment_id, sha, output_parent, limits=None, git_ti
     try:
         env = _git_env(tmp_home)
         _commit_object_id(repo_real, sha, env, git_timeout)
-        entries = _list_entries(repo_real, sha, env, limits, git_timeout)
+        entries = _list_entries(repo_real, sha, env, limits, git_timeout, dirs, files)
         contents, files, total = _git_contents(repo_real, entries, limits, env, git_timeout)
         assignment_dir = os.path.join(parent, assignment_id)
         _private_dir(assignment_dir)
         snapshot = os.path.join(assignment_dir, sha)
         if os.path.lexists(snapshot):
-            doc = _verify_existing(snapshot, assignment_id, sha, files, total)
+            doc = _verify_existing(snapshot, assignment_id, sha, files, total, kind)
             return {"destination": snapshot, "manifest": doc, "reused": True}
         staging = tempfile.mkdtemp(dir=assignment_dir, prefix=STAGING_PREFIX)
         os.chmod(staging, PRIVATE_MODE)
@@ -635,7 +658,7 @@ def create_snapshot(repo, assignment_id, sha, output_parent, limits=None, git_ti
         expected = {item["path"]: (item["size"], item["sha256"]) for item in files}
         if scanned != expected:
             raise SnapshotError("staging не совпал с прочитанными объектами: публикация отменена")
-        manifest_raw = _manifest_bytes(assignment_id, sha, files, total)
+        manifest_raw = _manifest_bytes(assignment_id, sha, files, total, kind)
         _write_private(os.path.join(staging, MANIFEST_NAME), manifest_raw)
         doc = json.loads(manifest_raw.decode("utf-8"))
         try:
@@ -643,7 +666,7 @@ def create_snapshot(repo, assignment_id, sha, output_parent, limits=None, git_ti
         except FileExistsError:
             # Параллельная подготовка успела занять destination: чужой каталог не перетираем и не
             # удаляем, принимаем только снимок, совпавший с объектами commit.
-            doc = _verify_existing(snapshot, assignment_id, sha, files, total)
+            doc = _verify_existing(snapshot, assignment_id, sha, files, total, kind)
             return {"destination": snapshot, "manifest": doc, "reused": True}
         staging = None
         return {"destination": snapshot, "manifest": doc, "reused": False}
@@ -651,6 +674,18 @@ def create_snapshot(repo, assignment_id, sha, output_parent, limits=None, git_ti
         if staging is not None and os.path.lexists(staging):
             shutil.rmtree(staging, ignore_errors=True)
         shutil.rmtree(tmp_home, ignore_errors=True)
+
+
+def create_submission_snapshot(repo, assignment_id, sha, output_parent, limits=None,
+                               git_timeout=GIT_TIMEOUT):
+    """Immutable снимок сдачи: решение + инертные материалы репозитория вне ВМ до stop/revoke.
+
+    Отдельный явно ограниченный режим (`SUBMISSION_DIRS` + `SUBMISSION_FILES`): никогда не
+    доставляется на ВМ и не исполняется, deploy-allowlist `SOLUTION_PATHS` остаётся прежним.
+    """
+    return create_snapshot(repo, assignment_id, sha, output_parent, limits=limits,
+                           git_timeout=git_timeout, dirs=SUBMISSION_DIRS, files=SUBMISSION_FILES,
+                           kind=KIND_SUBMISSION)
 
 
 def main(argv=None):

@@ -424,10 +424,18 @@ python3 lab/scripts/lab_lifecycle.py deadline --deploy-config <private.json> [--
   lock — отказ без ожидания, повтор безопасен.
 - `finish`: под lock-ом один раз фиксирует `submitted_sha` (HEAD Gitea) и `deployed_sha`
   (последний успешный деплой) в `<state_dir>/<assignment>/lifecycle.json` (0600); затем
-  `yc_vm.py finish` (метка `awaiting_review`, STOPPED, диски сохранены), `GiteaClient.revoke`
-  (идемпотентный отзыв с ownership; cookie остаётся `unverified`) и закрытие входа: `install_entry.py
-  stop` при `--entry-config` либо read-only проверка `install_entry.verify_absent`. Ошибка любого
-  шага — не успешная сдача: фаза `finishing`, известные SHA сохранены, повтор доводит шаги.
+  **immutable снимок кода сдачи** (`fetch_solution.fetch_submission_snapshot` в
+  `submission_snapshot_parent`) — ДО любых stop/revoke/close_entry, затем `yc_vm.py finish`
+  (метка `awaiting_review`, STOPPED, диски сохранены), `GiteaClient.revoke` (идемпотентный отзыв с
+  ownership; cookie остаётся `unverified`) и закрытие входа: `install_entry.py stop` при
+  `--entry-config` либо read-only проверка `install_entry.verify_absent`. Ошибка снимка — не сдача:
+  stop/revoke/close не выполняются, фаза `finishing` с шагом snapshot failed; повтор доводит шаги и
+  переиспользует уже сохранённый снимок того же SHA с реальной сверкой manifest/файлов.
+- Снимок сдачи включает каталоги решения (`airflow/dags`, `dbt`, `bi`) и инертные материалы
+  репозитория (`README.md`, `AGENTS.md`, `docs/`, `sql/`, `.agents/skills/`) как отдельный
+  ограниченный allowlist; deploy-allowlist (`airflow/dags`/`dbt`/`bi`) не ослабляется, submission-
+  снимок на ВМ не доставляется и не исполняется. В lifecycle фиксируются ссылка/commit/размеры и
+  канонический manifest hash без содержимого файлов и секретов.
 - Вход не считается отсутствующим по одному лишь отсутствию `--entry-config`: если файла входа нет,
   `finish` проверяет `LoadState` юнитов `neral-lab-tunnel@<id>`/`neral-lab-entry@<id>`
   (`systemctl show`, без прав и изменений) и отказывает, если они установлены. Ошибка запроса — тоже
@@ -480,8 +488,9 @@ python3 lab/scripts/deploy_assignment.py poll-once --config <private.json>
   цикл получает `busy`. Отказ кода/доставки/активации не становится `success`, а локальная запись
   успешного SHA при отказе не меняется.
 - Конфигурация — private JSON (0600) с фиксированным набором полей: `assignment_id`, `components`,
-  `snapshot_parent`, `assignment_state`, `ssh_key`, `known_hosts`, `gitea_state`, `task_file`,
-  `state_dir`. Это не registry: одно задание — один файл в защищённом state `lab_ctl`; Gitea-доступы —
+  `snapshot_parent`, `submission_snapshot_parent`, `assignment_state`, `ssh_key`, `known_hosts`,
+  `gitea_state`, `task_file`, `state_dir`. Это не registry: одно задание — один файл в защищённом
+  state `lab_ctl`; Gitea-доступы —
   env-файл сервиса (`GITEA_URL`, `GITEA_ADMIN_TOKEN`, `GITEA_DEPLOY_USER`,
   `GITEA_DEPLOY_TOKEN_FILE`). На страницу уходит только документ allowlist (реквизиты кандидата +
   текст задания + адрес Gitea), admin-токен и state Gitea целиком — никогда.
