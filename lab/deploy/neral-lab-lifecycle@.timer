@@ -1,0 +1,13 @@
+[Unit]
+Description=BI Lab: проверка candidate_deadline задания %i раз в 5 минут (#42)
+
+[Timer]
+# Проверка дешёвая и до срока ничего не делает; после срока — полный finish. Повтор при ошибке
+# (занятый lock, отказ Gitea/systemd) — следующим тиком, не чаще; ограничение — StartLimit в unit.
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=neral-lab-lifecycle@%i.service
+
+[Install]
+WantedBy=timers.target

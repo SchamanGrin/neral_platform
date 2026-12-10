@@ -671,6 +671,28 @@ class FetchTestCase(unittest.TestCase):
         self.assertNotIn(SECRET, json.dumps(result))
         self.assert_workdirs_cleaned()
 
+    def test_submission_fetch_includes_inert_materials(self):
+        repo = Repo(self.tmp / "src")
+        repo.write("README.md", "readme\n")
+        repo.write("docs/raw.md", "raw\n")
+        repo.write("sql/analysis.sql", "select 1\n")
+        repo.write(".agents/skills/bi/SKILL.md", "skill\n")
+        repo.write("bi/api/main.py", "app = None\n")
+        repo.write("docker-compose.yml", "ignored\n")
+        sha = repo.commit()
+        transport = self.local_transport(self.origin(repo))
+
+        result = fetch_solution.fetch_snapshot(self.source(), ASSIGNMENT, sha, str(self.parent),
+                                               transport=transport, submission=True)
+
+        self.assertEqual(result["manifest"]["kind"],
+                         fetch_solution.solution_snapshot.KIND_SUBMISSION)
+        self.assertEqual(sorted(item["path"] for item in result["manifest"]["files"]),
+                         [".agents/skills/bi/SKILL.md", "README.md", "bi/api/main.py",
+                          "docs/raw.md", "sql/analysis.sql"])
+        self.assertFalse((Path(result["destination"]) / "docker-compose.yml").exists())
+        self.assert_workdirs_cleaned()
+
     def test_repeat_of_same_commit_is_reused(self):
         repo = Repo(self.tmp / "src")
         repo.write("dbt/models/m.sql", "select 1\n")

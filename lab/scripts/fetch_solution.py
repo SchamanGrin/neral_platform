@@ -643,7 +643,7 @@ def _validate_inputs(assignment_id, sha):
 
 
 def _fetch_and_snapshot(source, transport, assignment_id, sha, output_parent, workdir, timeout,
-                        limits=DEFAULT_LIMITS):
+                        limits=DEFAULT_LIMITS, submission=False):
     template = os.path.join(workdir, TEMPLATE_NAME)
     os.mkdir(template, 0o700)
     mirror = _create_mirror(workdir)
@@ -672,8 +672,12 @@ def _fetch_and_snapshot(source, transport, assignment_id, sha, output_parent, wo
     except _LimitStop as exc:
         raise FetchError(str(exc)) from None
     try:
-        result = solution_snapshot.create_snapshot(mirror, assignment_id, sha, output_parent,
-                                                   git_timeout=timeout)
+        if submission:
+            result = solution_snapshot.create_submission_snapshot(
+                mirror, assignment_id, sha, output_parent, git_timeout=timeout)
+        else:
+            result = solution_snapshot.create_snapshot(mirror, assignment_id, sha, output_parent,
+                                                       git_timeout=timeout)
     except solution_snapshot.SnapshotError as exc:
         raise FetchError(str(exc)) from None
     return {
@@ -687,7 +691,7 @@ def _fetch_and_snapshot(source, transport, assignment_id, sha, output_parent, wo
 
 
 def fetch_snapshot(source, assignment_id, sha, output_parent, transport=None,
-                   git_timeout=GIT_TIMEOUT, limits=None):
+                   git_timeout=GIT_TIMEOUT, limits=None, submission=False):
     """Получить точный commit задания и подготовить снимок; повтор того же SHA безопасен.
 
     `limits` — границы недоверенного получения; production-вызов их не задаёт (DEFAULT_LIMITS).
@@ -705,7 +709,7 @@ def fetch_snapshot(source, assignment_id, sha, output_parent, transport=None,
     result = error = cleanup_error = None
     try:
         result = _fetch_and_snapshot(source, transport, assignment_id, sha, output_parent,
-                                     workdir, git_timeout, limits)
+                                     workdir, git_timeout, limits, submission)
     except FetchError as exc:
         error = exc
     except OSError as exc:

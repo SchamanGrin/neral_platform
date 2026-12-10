@@ -85,6 +85,10 @@ TLS_CERT = "cert.pem"
 TLS_KEY = "key.pem"
 SSH_HOST_ALIAS = "lab-tunnel"
 SYSTEMCTL = "/usr/bin/systemctl"
+SUDO = "/usr/bin/sudo"
+SUDOERS_DIR = "/etc/sudoers.d"
+VISUDO = "/usr/sbin/visudo"
+STOP_SUDOERS_PREFIX = "neral-lab-stop-"   # root-owned drop-in: только stop точных юнитов задания
 TIMEOUTS = {"systemctl": 120}
 PEM_BEGIN = b"-----BEGIN CERTIFICATE-----"
 PEM_END = b"-----END CERTIFICATE-----"
@@ -440,18 +444,26 @@ def install(config_path, source_root, prefix="/", service_uid=None, service_gid=
     }
 
 
-def _systemctl(arguments):
-    """Один вызов `systemctl` с безопасным текстом отказа (аргумент и код, без stderr в вывод)."""
-    command = [SYSTEMCTL] + list(arguments)
+def unit_instance_names(assignment_id):
+    """Точные имена юнитов этого задания (без wildcard: они же идут в sudoers и в stop)."""
+    return ("%s@%s.service" % (TUNNEL_UNIT.split("@")[0], assignment_id),
+            "%s@%s.service" % (ENTRY_UNIT.split("@")[0], assignment_id))
+
+
+def _run(command, label, step):
+    """Один вызов с безопасным текстом отказа (метка и код, без stderr и сырых аргументов)."""
     try:
         result = subprocess.run(command, capture_output=True, timeout=TIMEOUTS["systemctl"],
                                 check=False)
     except (OSError, subprocess.SubprocessError):
-        raise EntryError("systemctl %s не выполнен" % arguments[0], step="start")
+        raise EntryError("%s не выполнен" % label, step=step)
     if result.returncode != 0:
-        raise EntryError("systemctl %s завершился с кодом %d" % (arguments[0], result.returncode),
-                         step="start")
+        raise EntryError("%s завершился с кодом %d" % (label, result.returncode), step=step)
     return result
+
+
+def _systemctl(arguments, step="start"):
+    return _run([SYSTEMCTL] + list(arguments), "systemctl %s" % arguments[0], step)
 
 
 def start_units(config):
@@ -461,9 +473,7 @@ def start_units(config):
     старому описанию: сначала перечитываем юниты, потом запускаем.
     """
     _systemctl(["daemon-reload"])
-    _systemctl(["enable", "--now",
-                "%s@%s.service" % (TUNNEL_UNIT.split("@")[0], config.assignment_id),
-                "%s@%s.service" % (ENTRY_UNIT.split("@")[0], config.assignment_id)])
+    _systemctl(["enable", "--now"] + list(unit_instance_names(config.assignment_id)))
     return {"status": "started", "assignment_id": config.assignment_id}
 
 
@@ -474,6 +484,118 @@ def start(config_path, prefix="/", service_uid=None):
     if prefix != "/":
         raise EntryError("запуск юнитов допустим только для настоящего systemd", step="start")
     return start_units(config)
+
+
+def stop_units(config, via_sudo=None):
+    """Закрыть вход задания: остановить ЕГО юниты туннеля и входа. Остановленный туннель
+    закрывает и будущие forward-ы; candidate-доступ этим шагом не возвращается.
+
+    root останавливает напрямую; пользователь платформы — только `sudo -n` ровно на эти два
+    юнита (drop-in `neral-lab-stop-<id>`, ставит `install-stop-rights` от root). Никакого
+    `disable`/`restart`/wildcard здесь нет: набор argv фиксирован."""
+    names = list(unit_instance_names(config.assignment_id))
+    if via_sudo is None:
+        via_sudo = os.geteuid() != 0
+    if via_sudo:
+        _run([SUDO, "-n", SYSTEMCTL, "stop"] + names, "sudo systemctl stop", "stop")
+    else:
+        _systemctl(["stop"] + names, step="stop")
+    return {"status": "stopped", "assignment_id": config.assignment_id}
+
+
+def verify_absent(assignment_id, prefix="/"):
+    """Доказать отсутствие входа задания read-only запросом systemd: юнитов обоих экземпляров
+    нет (`LoadState=not-found`). Ошибка запроса и любой другой LoadState — не отсутствие, а
+    отказ. Ни прав, ни изменений не нужно: `systemctl show` доступен и пользователю платформы."""
+    if prefix != "/":
+        raise EntryError("проверка отсутствия входа допустима только для настоящего systemd",
+                         step="stop")
+    for unit in unit_instance_names(assignment_id):
+        result = _systemctl(["show", "-p", "LoadState", "--value", unit], step="stop")
+        state = result.stdout.decode("utf-8", "replace").strip()
+        if state != "not-found":
+            raise EntryError("вход задания установлен (%s, LoadState=%s) — закройте его "
+                             "--entry-config или уберите юниты" % (unit, state or "пусто"),
+                             step="stop")
+    return {"status": "absent_verified", "assignment_id": assignment_id}
+
+
+def stop_sudoers_line(assignment_id):
+    """Ровно одна строка sudoers: только `systemctl stop` точных юнитов, без wildcard/SETENV."""
+    return "lab ALL=(root) NOPASSWD: %s stop %s\n" % (
+        SYSTEMCTL, " ".join(unit_instance_names(assignment_id)))
+
+
+def _visudo_check(path):
+    try:
+        result = subprocess.run([VISUDO, "-cf", path], capture_output=True,
+                                timeout=TIMEOUTS["systemctl"], check=False)
+    except (OSError, subprocess.SubprocessError):
+        raise EntryError("visudo не выполнен", step="sudoers")
+    if result.returncode != 0:
+        raise EntryError("sudoers не прошёл visudo -cf", step="sudoers")
+
+
+def install_stop_rights(config_path, prefix="/", service_uid=None):
+    """Root-owned drop-in `/etc/sudoers.d/neral-lab-stop-<id>` (0440): пользователь `lab` может
+    остановить только эти два юнита. `visudo -cf` проверяет содержимое до публикации; чужой
+    файл/dir не перезаписывается молча. Удаление — `rm` этого файла (описано в документации)."""
+    uid = os.geteuid() if service_uid is None else service_uid
+    config = load_entry_config(_dest(prefix, config_path), uid)
+    directory = _dest(prefix, SUDOERS_DIR)
+    try:
+        info = os.lstat(directory)
+    except OSError:
+        raise EntryError("каталог sudoers не найден", step="sudoers")
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise EntryError("каталог sudoers небезопасен (тип)", step="sudoers")
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o022:
+        raise EntryError("каталог sudoers небезопасен (владелец/права)", step="sudoers")
+    target = os.path.join(directory, STOP_SUDOERS_PREFIX + config.assignment_id)
+    temp = target + ".tmp.%d" % os.getpid()
+    raw = stop_sudoers_line(config.assignment_id).encode("utf-8")
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o440)
+        try:
+            os.write(fd, raw)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _visudo_check(temp)
+        os.replace(temp, target)
+    except OSError:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise EntryError("sudoers не установлен", step="sudoers")
+    except EntryError:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+    os.chmod(target, 0o440)
+    return {"status": "installed", "assignment_id": config.assignment_id,
+            "sudoers": target, "commands": [SYSTEMCTL, "stop"] +
+            list(unit_instance_names(config.assignment_id))}
+
+
+def stop(config_path, prefix="/", service_uid=None, expected_assignment_id=None):
+    """Остановить юниты входа задания (живое действие `lab_ctl`: настоящие systemd).
+
+    `expected_assignment_id` — assignment текущего lifecycle: конфигурация входа обязана относиться
+    к нему же. Несовпадение — отказ ДО `systemctl`/`sudo`, ни один чужой unit не останавливается."""
+    uid = os.geteuid() if service_uid is None else service_uid
+    config = load_entry_config(_dest(prefix, config_path), uid)
+    if expected_assignment_id is not None and config.assignment_id != expected_assignment_id:
+        raise EntryError("конфигурация входа относится к другому заданию (%s), а не %s: юниты не "
+                         "останавливаются" % (config.assignment_id, expected_assignment_id),
+                         step="stop")
+    if prefix != "/":
+        raise EntryError("остановка юнитов допустима только для настоящего systemd", step="stop")
+    return stop_units(config)
 
 
 def _service_ids():
@@ -488,7 +610,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="install_entry.py",
         description="Внешний HTTPS-вход задания на lab_ctl: рендер конфигурации и установка юнитов.")
-    parser.add_argument("command", choices=("install",), help="install — установить вход задания")
+    parser.add_argument("command", choices=("install", "stop", "install-stop-rights"),
+                        help="install — установить вход задания; stop — закрыть его юниты; "
+                             "install-stop-rights — root-owned sudoers drop-in на stop этих юнитов")
     parser.add_argument("--config", required=True,
                         help="private JSON входа (/var/lib/neral-lab/entry/<id>/entry.json, 0600)")
     parser.add_argument("--source-root", default=None,
@@ -496,16 +620,22 @@ def main(argv=None):
     parser.add_argument("--start", action="store_true",
                         help="сразу включить и запустить оба юнита (живое действие стенда)")
     args = parser.parse_args(argv)
-    if os.geteuid() != 0:
-        print("отказ: установка входа выполняется от root на lab_ctl", file=sys.stderr)
+    if args.command != "stop" and os.geteuid() != 0:
+        print("отказ: установка входа, sudoers drop-in и остановка юнитов от root на lab_ctl",
+              file=sys.stderr)
         return 2
     source_root = args.source_root or os.path.abspath(
         os.path.join(_SCRIPT_DIR, os.pardir, os.pardir))
     try:
         uid, gid = _service_ids()
-        result = install(args.config, source_root, service_uid=uid, service_gid=gid)
-        if args.start:
-            result = dict(result, **start(args.config, service_uid=uid))
+        if args.command == "stop":
+            result = stop(args.config, service_uid=uid)
+        elif args.command == "install-stop-rights":
+            result = install_stop_rights(args.config, service_uid=uid)
+        else:
+            result = install(args.config, source_root, service_uid=uid, service_gid=gid)
+            if args.start:
+                result = dict(result, **start(args.config, service_uid=uid))
     except EntryError as exc:
         print("отказ: %s" % exc, file=sys.stderr)
         return 2

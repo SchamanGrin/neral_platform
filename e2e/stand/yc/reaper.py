@@ -242,7 +242,8 @@ class VmPlan:
     """Что делать с ВМ этого прохода (action: start/destroy/none/error) и что показывать в status."""
 
     __slots__ = ("action", "reason", "aid", "vm_id", "status", "deadline", "left_s",
-                 "stop_streak", "stopped_seen", "restarts", "hook_ip", "hook_err", "unavailable")
+                 "stop_streak", "stopped_seen", "restarts", "hook_ip", "hook_err", "unavailable",
+                 "phase", "retained")
 
     def __init__(self, action: str, reason: str, aid: str | None = None, vm_id: str | None = None):
         self.action = action
@@ -258,6 +259,53 @@ class VmPlan:
         self.hook_ip = None           # адрес, требующий доставки хуком (из state reaper)
         self.hook_err = None          # последняя ошибка хука в state reaper
         self.unavailable = False      # серия неудачных start достигла порога (диагностика status)
+        self.phase = None             # review-retained: фаза доверенного controller из меток облака
+        self.retained = False         # review-retained: диски сохранёны, автоудаления по сроку нет
+
+
+def review_plan(vm: dict, now: int, labels: dict) -> VmPlan:
+    """Явный opt-in жизненный цикл Lab (#42): решение только по метке lifecycle и фазе в облаке.
+    STOPPED в фазах awaiting_review/review_running не стартует; после candidate_deadline нет удаления;
+    неизвестная фаза/срок — ошибка без действия (fail closed). Legacy A3/A4 сюда не попадает."""
+    aid = labels.get("assignment_id")
+    pc = VmPlan("none", "", aid=aid if valid_aid(aid) else None, vm_id=vm.get("id"))
+    pc.status = vm.get("status")
+    pc.retained = True
+    phase = labels.get("phase")
+    pc.phase = phase
+    cd = yc_vm.candidate_deadline_of(vm, {})
+    if cd is not None:
+        pc.deadline = cd
+        pc.left_s = cd - now
+    if not aid:
+        return VmPlan("error", "метка lifecycle=review-retained без assignment_id")
+    if not valid_aid(aid):
+        return VmPlan("error", "assignment_id в метках review-retained недопустим (ограничения имени ВМ YC)",
+                      vm_id=vm.get("id"))
+    if phase not in yc_vm.REVIEW_PHASES:
+        return VmPlan("error", f"review-retained: фаза {phase or '—'} неизвестна — безопасного действия нет",
+                      aid=aid, vm_id=vm.get("id"))
+    if phase == yc_vm.PHASE_DESTROYED:
+        return VmPlan("error", "review-retained: ВМ в фазе destroyed существует — ручная сверка",
+                      aid=aid, vm_id=vm.get("id"))
+    if phase in (yc_vm.PHASE_AWAITING, yc_vm.PHASE_REVIEW):
+        pc.reason = ("сдано, ожидает проверки: авто-старт и удаление не выполняются"
+                     if phase == yc_vm.PHASE_AWAITING else "идёт проверка: reaper не вмешивается")
+        return pc
+    if phase == yc_vm.PHASE_DESTROYING:
+        pc.reason = "удаление выполняет оператор: reaper не вмешивается"
+        return pc
+    # phase == active: кандидат работает; срок — конец его работы, не удаление
+    if cd is None:
+        return VmPlan("error", "review-retained: candidate_deadline неразборчив — безопасного действия нет",
+                      aid=aid, vm_id=vm.get("id"))
+    if now >= cd:
+        return VmPlan("error", "review-retained: candidate_deadline истёк, фаза active — сдача не зафиксирована; "
+                               "ВМ сохранена, автоудаления нет", aid=aid, vm_id=vm.get("id"))
+    pc.reason = "фaза active до candidate_deadline"
+    if vm.get("status") == "STOPPED":
+        pc.action, pc.reason = "start", "STOPPED до candidate_deadline (фаза active)"
+    return pc
 
 
 def plan_for(vm: dict, now: int, rs: dict) -> VmPlan:
@@ -267,6 +315,12 @@ def plan_for(vm: dict, now: int, rs: dict) -> VmPlan:
     и молодые остатки — не трогаем."""
     labels = vm.get("labels") or {}
     aid = labels.get("assignment_id")
+    if labels.get(yc_vm.LIFECYCLE_LABEL) is not None:
+        # managed review-retained: только фазовая логика; TTL/автоудаление legacy сюда не применяются
+        if labels.get("lab") != yc_vm.LABEL_LAB:
+            return VmPlan("error", "метка lifecycle без lab=assignment — чужая ВМ, не трогаю",
+                          vm_id=vm.get("id"))
+        return review_plan(vm, now, labels)
     if labels.get("lab") == yc_vm.LABEL_LAB:
         if not aid:
             return VmPlan("error", "метка lab=assignment без assignment_id")
@@ -458,9 +512,16 @@ def reap_vm(runner, home, cfg, state_dir, vm: dict, p: VmPlan) -> None:
         if fresh is None or fresh.get("id") != vm.get("id"):
             # ВМ исчезла/заменилась между list и действием — не угадываем, повтор в следующем цикле
             raise ReaperError(f"{aid}: ВМ изменилась между list и действием — пропуск цикла", 1)
-        fresh_dl = unix_of((fresh.get("labels") or {}).get("vm_deadline"))
+        fresh_labels = fresh.get("labels") or {}
+        fresh_dl = (yc_vm.candidate_deadline_of(fresh, {}) if p.retained
+                    else unix_of(fresh_labels.get("vm_deadline")))
         if fresh_dl != p.deadline:
-            raise ReaperError(f"{aid}: vm_deadline изменился между list и действием ({p.deadline} → {fresh_dl}) — пропуск цикла", 1)
+            what = "candidate_deadline" if p.retained else "vm_deadline"
+            raise ReaperError(f"{aid}: {what} изменился между list и действием ({p.deadline} → {fresh_dl}) — пропуск цикла", 1)
+        if p.retained and fresh_labels.get("phase") != p.phase:
+            # фаза — часть того же доверенного контракта: смена между list и действием — не угадываем
+            raise ReaperError(f"{aid}: фаза review-retained изменилась между list и действием "
+                              f"({p.phase} → {fresh_labels.get('phase')}) — пропуск цикла", 1)
         if p.action == "destroy":
             # deadline из списка наступил; время движется только вперёд — под lock правило не меняется
             # (свежесть метки vm_deadline уже проверена выше)
@@ -588,6 +649,9 @@ def status(runner, home, cfg, state_dir) -> int:
         parts = [f"ВМ {name}: {vm.get('status')}"]
         if p.aid:
             parts.append(f"assignment_id={p.aid}")
+            if p.phase:
+                parts.append(f"lifecycle=review-retained, phase={p.phase}")
+                parts.append("диски сохранены: автоудаления по сроку нет")
             parts.append(human_left(p.left_s))
             if p.unavailable:
                 parts.append(f"stopped_unavailable (серия неудачных start: {p.stop_streak})")

@@ -40,6 +40,8 @@ HTTPS-вход (TLS/`curl`, 401/200). Значительная часть это
 | `lab/scripts/lab_dispatch.py` | entrypoint на ВМ задания (root через узкую строку sudoers): активация + страница |
 | `lab/scripts/install_entry.py` | установка внешнего входа на `lab_ctl` (`lab/deploy/entry.md`) |
 | `neral-lab-poll@.service`, `neral-lab-poll@.timer` | один цикл; экземпляр на задание (`%i` = assignment id) |
+| `neral-lab-lifecycle@.service`, `neral-lab-lifecycle@.timer` | сдача по `candidate_deadline` (#42): проверка раз в 5 минут, после срока — полный `finish`; удаления нет |
+| `/etc/sudoers.d/neral-lab-stop-<id>` | root-owned drop-in: `lab` может только `systemctl stop` точных юнитов этого задания |
 
 ## Стендовая подготовка (до включения таймера)
 
@@ -57,7 +59,7 @@ HTTPS-вход (TLS/`curl`, 401/200). Значительная часть это
 
    ~~~bash
    sudo install -d -m 0755 /opt/neral/lab/scripts /opt/neral/lab/template
-   sudo install -m 0755 lab/scripts/{deploy_assignment,fetch_solution,deliver_solution,gitea_api,render_page,solution_snapshot,install_entry}.py /opt/neral/lab/scripts/
+   sudo install -m 0755 lab/scripts/{deploy_assignment,fetch_solution,deliver_solution,gitea_api,render_page,solution_snapshot,install_entry,lab_lifecycle}.py /opt/neral/lab/scripts/
    sudo cp -a lab/template/larch_valley /opt/neral/lab/template/
    ~~~
 
@@ -125,6 +127,7 @@ HTTPS-вход (TLS/`curl`, 401/200). Значительная часть это
      "assignment_id": "larch-01",
      "components": ["bi"],
      "snapshot_parent": "/var/lib/neral-lab/snapshots",
+     "submission_snapshot_parent": "/var/lib/neral-lab/submission-snapshots",
      "assignment_state": "/var/lib/neral-lab/a3/larch-01.json",
      "ssh_key": "/var/lib/neral-lab/ssh/larch-01",
      "known_hosts": "/var/lib/neral-lab/ssh/known_hosts",
@@ -136,6 +139,8 @@ HTTPS-вход (TLS/`curl`, 401/200). Значительная часть это
 
    - `components` — явный выбор; аналитическое задание разворачивает `bi`, `dags`/`dbt` только если
      задание их действительно использует;
+   - `submission_snapshot_parent` (0700) — защищённый каталог вне ВМ/HTTP для immutable снимка кода
+     сдачи до stop/revoke (`lab_lifecycle.py finish`, блок C1a);
    - `assignment_state` — защищённый A3-кэш (`assignment_id`, `vm_id`, `public_ip`, `status: ready`),
      который читает доставка. На стенде A2 это явно настроенный **фиксированный** endpoint из private
      state — не живой refresh A3 (перечитывание адреса после `start` прерываемой ВМ — следующий
@@ -199,6 +204,56 @@ sudo bash -c 'set -a; . /etc/neral-lab/gitea.env; set +a; exec sudo -u lab --pre
 
 `deploy` — деплой точного SHA без commit status; `poll-once` — один цикл опроса, он же ставит статус.
 Обе команды пишут в stdout одну JSON-строку итога; отказ — код 2 и безопасный текст в stderr.
+
+## Сдача по сроку: `neral-lab-lifecycle@` (#42)
+
+Доверенный срок (`candidate_deadline`) — конец работы кандидата. Штатная сдача по нему —
+per-assignment юнит на том же `lab_ctl`, без общего демона и без участия reaper:
+
+~~~bash
+cd <checkout платформы>
+# 1. узкое право: только `systemctl stop` двух юнитов этого задания (root, visudo -cf до публикации)
+sudo python3 -I lab/scripts/install_entry.py install-stop-rights \
+  --config /var/lib/neral-lab/entry/larch-01/entry.json
+# 2. юниты проверки срока (те же на все задания, экземпляр — assignment id)
+sudo install -m 0644 lab/deploy/neral-lab-lifecycle@.service lab/deploy/neral-lab-lifecycle@.timer \
+  /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now neral-lab-lifecycle@larch-01.timer
+systemctl list-timers 'neral-lab-lifecycle@*'
+journalctl -u neral-lab-lifecycle@larch-01 -n 50
+~~~
+
+- Юнит работает от `lab` (тот же `/etc/neral-lab/gitea.env` и state, что у `neral-lab-poll@`);
+  путь к `yc_vm.py`/inventory/state — необязательный `/etc/neral-lab/lifecycle.env` (0600 `lab`),
+  иначе — умолчания `yc_vm.py` из `/opt/neral/e2e/stand/yc` (`YC_VM_STATE_DIR` по умолчанию
+  `~lab/.local/state/neral-yc-vm`; срок читается из этой записи).
+- Каждые 5 минут `lab_lifecycle.py deadline`: до `candidate_deadline` — `not_due` без действий;
+  начатая (`finishing`) сдача доводится; после срока — полный `finish` (STOPPED, диски сохранены,
+  Gitea-доступ отозван, вход закрыт). `destroy` по сроку НЕ вызывается никогда. Точность —
+  `OnUnitActiveSec=5min` + `AccuracySec=30s`: отключение идёт не в момент `candidate_deadline`, а
+  в пределах ~5,5 минут после него; точный срок не обещается (уточнение таймера — отдельная
+  оптимизация, а не блокер сдачи). Это ориентир при нормальной работе: ошибки fetch/cloud/revoke
+  и retry могут увеличить задержку; диски оплачиваются до ручного destroy.
+- `finish` без `--entry-config` не считает вход отсутствующим: юнит передаёт канонический путь
+  входа, а если файла нет — выполняется read-only `systemctl show` (`verify_absent`); установленные
+  юниты — отказ, а не успешная сдача.
+- Отказ (занятый lock, Gitea/systemd, недоверенный state срока) — код 2 и строка в journal; повтор —
+  следующим тиком. Ограничение — `StartLimitBurst=12`/час в юните: после него systemd перестаёт
+  запускать и это видно в `systemctl status neral-lab-lifecycle@<id>`.
+- При штатной сдаче таймер остаётся включённым и дальше тикает без действий (`finished`); при уборке
+  задания он выключается руками (ниже). Таймер `neral-lab-poll@<id>` при сдаче не останавливается —
+  `poll-once` отказывает по guard-у `lifecycle`; останавливать его нужно явно при уборке.
+- Удаление private-прав и drop-in при уборке задания:
+
+  ~~~bash
+  sudo systemctl disable --now neral-lab-lifecycle@larch-01.timer
+  sudo rm -f /etc/sudoers.d/neral-lab-stop-larch-01
+  # шаблонные юниты neral-lab-lifecycle@.* — общие для всех заданий: не удалять
+  ~~~
+
+- Legacy A3/A4 (без `--mode review-retained`) этим путём не живёт: у них прежняя `vm_deadline`-
+  семантика reaper. Живая проверка юнита/`sudo -n`/timer — отдельная облачная приёмка.
 
 ## Кандидатский вход
 
