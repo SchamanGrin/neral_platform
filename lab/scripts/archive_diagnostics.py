@@ -286,6 +286,15 @@ def redact_data(value, secrets):
     return value
 
 
+def _require_identity_preserved(before, after):
+    """Очистка не должна менять идентификаторы, по которым строится путь архива."""
+    if before.get("generation") != after.get("generation"):
+        raise ArchiveError("очистка изменила generation manifest", "format")
+    for name in SOURCES:
+        if (before["sources"][name].get("pages") or []) != (after["sources"][name].get("pages") or []):
+            raise ArchiveError("очистка изменила имена страниц", "format")
+
+
 def validate_manifest(manifest, assignment, generation=None):
     """Схема manifest поколения: assignment/generation/время/источники/страницы по allowlist.
     Имена страниц принимаются только фиксированной формы; никаких иных путей нет."""
@@ -575,6 +584,9 @@ def archive_generation(transport, credentials, assignment, submitted_sha, output
         cleaned[name] = _canonical(redact_data(_load_json(raw), secrets))
     cleaned_manifest = redact_data(upstream, secrets)
     validate_manifest(cleaned_manifest, assignment)
+    # Повторная очистка меняет только значения-строки. Имена поколений/страниц определяют пути
+    # файлов: если известное значение совпало с ними, архив был бы внутренне противоречив — отказ.
+    _require_identity_preserved(upstream, cleaned_manifest)
     collected = _parse_stamp(cleaned_manifest["collected_at"])
     stale = (now - collected).total_seconds() > cleaned_manifest["stale_after_seconds"]
     status = evidence_status(cleaned_manifest)

@@ -477,6 +477,16 @@ class ArchiveTests(unittest.TestCase):
         # запись о повторной очистке — в manifest
         self.assertIn("re-redacted", document["redaction_note"])
 
+    def test_secret_equal_to_generation_or_page_name_refuses_instead_of_corrupting_paths(self):
+        # Известное значение, совпавшее с идентификатором поколения/страницы, сделало бы архив
+        # внутренне противоречив (имена файлов строятся из них): явный отказ, а не «очищенный» путь.
+        manifest = self.publish()
+        generation = manifest["generation"]
+        transport = FakeTransport(self.page / "diagnostics")
+        with self.assertRaises(archiver.ArchiveError) as raised:
+            self.run_archive(transport, secrets=(generation,))
+        self.assertEqual(raised.exception.category, "format")
+        self.assert_nothing_archived()
     def test_terminal_control_characters_in_text_are_preserved_as_data(self):
         self.publish({"bi": "line\x1b[31mred\x1b[0m\n"})
         result = self.run_archive(FakeTransport(self.page / "diagnostics"))

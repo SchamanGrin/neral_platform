@@ -385,7 +385,8 @@ def finish(config, client=None, yc=run_yc, entry_config=None, close=None, snapsh
             previous = document.get("steps") or {}
             if previous.get("diagnostics", {}).get("status") == DIAGNOSTICS_ARCHIVED:
                 # Архив уже был подтверждён; повторная сверка не удалась — прежние подтверждённые шаги
-                # сохраняются, фиксируется явная ошибка revalidation.
+                # (снимок/ВМ/revoke/вход) сохраняются целиком, фиксируется явная ошибка revalidation.
+                steps = dict(previous)
                 steps["diagnostics"] = dict(previous["diagnostics"], revalidation_error=str(exc))
                 problems.append("diagnostics revalidation: %s" % exc)
             else:

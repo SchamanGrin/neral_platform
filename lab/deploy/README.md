@@ -128,6 +128,8 @@ HTTPS-вход (TLS/`curl`, 401/200). Значительная часть это
      "components": ["bi"],
      "snapshot_parent": "/var/lib/neral-lab/snapshots",
      "submission_snapshot_parent": "/var/lib/neral-lab/submission-snapshots",
+     "diagnostics_archive_parent": "/var/lib/neral-lab/diagnostics-archives",
+     "diagnostics_credentials": "/var/lib/neral-lab/diagnostics/larch-01.json",
      "assignment_state": "/var/lib/neral-lab/a3/larch-01.json",
      "ssh_key": "/var/lib/neral-lab/ssh/larch-01",
      "known_hosts": "/var/lib/neral-lab/ssh/known_hosts",
@@ -141,6 +143,17 @@ HTTPS-вход (TLS/`curl`, 401/200). Значительная часть это
      задание их действительно использует;
    - `submission_snapshot_parent` (0700) — защищённый каталог вне ВМ/HTTP для immutable снимка кода
      сдачи до stop/revoke (`lab_lifecycle.py finish`, блок C1a);
+   - `diagnostics_archive_parent` (0700) — защищённый каталог вне ВМ/HTTP для immutable архива
+     очищенной диагностики сдачи до stop/revoke (`lab_lifecycle.py finish` + `archive_diagnostics.py`,
+     блок C1b). Структура `<parent>/<assignment>/<generation>/` (0700/0600);
+   - `diagnostics_credentials` — private JSON 0600 `lab:lab` источника диагностики этого задания,
+     ровно три ключа: `origin` (`https://<entry-host>[:port]` входа задания — без path/credentials),
+     `ca_file` (сертификат CA тестового TLS входа, ADR-032) и `password_file` (обычный файл 0600
+     с паролем basic-auth страницы). Значение пароля в конфиге не принимается — только путь.
+     Пароль страницы генерируется на ВМ (`lab.sh init`) и передаётся кандидату владельцем (ADR-029),
+     поэтому `lab_ctl` должен получить свою копию через защищённый операторский канал; это НЕ
+     candidate `.env`, НЕ Gitea state и не argv. Существующие конфиги заданий нужно дополнить
+     обоими полями явно: finish без них отказывает (`config`), silent legacy-обхода нет;
    - `assignment_state` — защищённый A3-кэш (`assignment_id`, `vm_id`, `public_ip`, `status: ready`),
      который читает доставка. На стенде A2 это явно настроенный **фиксированный** endpoint из private
      state — не живой refresh A3 (перечитывание адреса после `start` прерываемой ВМ — следующий

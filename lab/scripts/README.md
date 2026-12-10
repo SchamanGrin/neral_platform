@@ -431,6 +431,34 @@ python3 lab/scripts/lab_lifecycle.py deadline --deploy-config <private.json> [--
   `--entry-config` либо read-only проверка `install_entry.verify_absent`. Ошибка снимка — не сдача:
   stop/revoke/close не выполняются, фаза `finishing` с шагом snapshot failed; повтор доводит шаги и
   переиспользует уже сохранённый снимок того же SHA с реальной сверкой manifest/файлов.
+- **Архив очищенной диагностики** (#45 C1b, `archive_diagnostics.py`): сразу после снимка кода и
+  тоже ДО любых stop/revoke/close_entry `lab_ctl` читает одно доступное поколение очищенной
+  диагностики с существующего HTTPS basic-auth входа задания и сохраняет его immutable вне ВМ в
+  `diagnostics_archive_parent/<assignment>/<generation>/` (0700/0600). Последовательность: latest
+  `manifest.json` один раз → immutable `<generation>-manifest.json` того же поколения → только
+  имена страниц из этого manifest. Refresh на ВМ во время скачивания не меняет выбранное поколение;
+  если поколение истекло до фиксации ссылки — ограниченный повтор (3) на новое поколение, страницы
+  разных поколений не смешиваются. Источник недоверенный: фиксированные имена, лимиты manifest
+  4 MiB / страница 256 KiB / суммарно 64 MiB и 512 файлов, без redirect/proxy, TLS с явным CA, без
+  путей из payload. Уже известные `lab_ctl` значения (пароль входа, реквизиты кандидата из
+  `gitea_state`) повторно исключаются ДО записи; произвольные неизвестные секреты не гарантированы.
+  В `archive-manifest.json`: `assignment_id`/`submitted_sha` (привязка архива к сдаче), `generation`,
+  `collected_at`, `stale`, `evidence_status` (`complete`/`partial`/`source_failures`),
+  `evidence_partial`, статусы/причины/bounds источников, `gap`/`retention`/`redaction`/`limits`
+  и sha256 каждого файла. Attempted SHA есть только у записей активации (`sha_attribution`):
+  архив НЕ приписывает Docker stdout сданному SHA. Это НЕ дамп ClickHouse/таблиц/runtime-файлов
+  и НЕ гарантия полных логов.
+- Ошибка архива (auth/TLS/сеть/небезопасный/целостность/истёкшее поколение) — не сдача:
+  stop/revoke/close не выполняются, шаг `diagnostics failed`, повтор доводит шаги. Partial/stale
+  поколение (в т. ч. всегда недоступный `controller-delivery`) сохраняется с явным
+  `evidence_partial=true` и НЕ блокирует finish — известный пробел не превращается ни в «все логи
+  собраны», ни в вечный блокер. Повтор того же поколения reuse с реальной сверкой байтов каждого
+  файла; подмена/чужой/повреждённый архив — отказ без перезаписи. После уже подтверждённой сдачи
+  повторная неудачная сверка сохраняет прежние шаги и фиксирует `diagnostics revalidation`.
+  `review-start`/`destroy`, как и для снимка кода, требуют архивированный архив этого задания/SHA.
+- Конфигурация источника — поле `diagnostics_credentials` конфига задания (см. `lab/deploy/README.md`):
+  private JSON 0600 `origin`/`ca_file`/`password_file`; значение пароля только из отдельного файла
+  0600. Forced refresh API/нового сервера нет: читается только то, что уже опубликовано.
 - Снимок сдачи включает каталоги решения (`airflow/dags`, `dbt`, `bi`) и инертные материалы
   репозитория (`README.md`, `AGENTS.md`, `docs/`, `sql/`, `.agents/skills/`) как отдельный
   ограниченный allowlist; deploy-allowlist (`airflow/dags`/`dbt`/`bi`) не ослабляется, submission-
@@ -476,12 +504,15 @@ python3 lab/scripts/lab_lifecycle.py deadline --deploy-config <private.json> [--
   sudoers-строки; Gitea, `yc_vm.py`, `systemctl`/`visudo` — инертные подмены. Не проверено: живые
   Gitea/облако/SSH/systemd, реальный `sudo -n` и настоящий timer (отдельная приёмка после ревью).
 
-Ограничения интеграции #42/C1a: runtime logs, таблицы/дампы БД, веб-сдача и scanner не входят
-в снимок и не реализованы этим операторским путём. State reference и manifest digest не заменяют
-повторную реальную integrity verify перед безопасной проверкой (#44). Диски retained оплачиваются
-до ручного удаления. Для существующих конфигов нужно явно добавить обязательный
-`submission_snapshot_parent` (абсолютный private путь 0700 вне Git и HTTP); silent legacy finish
-без архива не поддерживается.
+Ограничения интеграции #42/C1a/C1b: таблицы/дампы БД и все runtime-файлы, веб-сдача и scanner
+не входят в снимок/архив и не реализованы этим операторским путём. State reference и manifest digest
+не заменяют повторную реальную integrity verify перед безопасной проверкой (#44). Диски retained
+оплачиваются до ручного удаления. Для существующих конфигов нужно явно добавить обязательные
+`submission_snapshot_parent` и `diagnostics_archive_parent`/`diagnostics_credentials` (абсолютные
+private пути вне Git и HTTP); silent legacy finish без архива не поддерживается. Архив диагностики
+сохраняет только уже очищенное поколение в своих bounds; file-only scheduler/manager logs,
+`controller-delivery` и точный Docker event-period остаются пробелами collector-а. Живые TLS/auth/
+refresh/revoke входа и реальная длительность скачивания этим блоком не проверялись.
 
 ADR-041 сохраняется: кандидатская выдача требует отдельного DNS и публично доверенного HTTPS.
 Остановка tunnel/entry закрывает транспорт, но этот CLI не создаёт/удаляет DNS-записи и не управляет
@@ -507,7 +538,8 @@ python3 lab/scripts/deploy_assignment.py poll-once --config <private.json>
   цикл получает `busy`. Отказ кода/доставки/активации не становится `success`, а локальная запись
   успешного SHA при отказе не меняется.
 - Конфигурация — private JSON (0600) с фиксированным набором полей: `assignment_id`, `components`,
-  `snapshot_parent`, `submission_snapshot_parent`, `assignment_state`, `ssh_key`, `known_hosts`,
+  `snapshot_parent`, `submission_snapshot_parent`, `diagnostics_archive_parent`,
+  `diagnostics_credentials`, `assignment_state`, `ssh_key`, `known_hosts`,
   `gitea_state`, `task_file`, `state_dir`. Это не registry: одно задание — один файл в защищённом
   state `lab_ctl`; Gitea-доступы —
   env-файл сервиса (`GITEA_URL`, `GITEA_ADMIN_TOKEN`, `GITEA_DEPLOY_USER`,
