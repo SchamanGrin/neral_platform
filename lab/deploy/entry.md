@@ -1,3 +1,8 @@
+> Требование кандидатской выдачи — ADR-041: отдельное имя задания, публично доверенный HTTPS
+> и автопродление. Ниже описан также исторический тестовый вход с самоподписанным TLS;
+> это не целевая выдача кандидату. Lifecycle закрывает tunnel/entry, но не автоматизирует
+> создание/удаление DNS и ACME. DNS убирается адресно отдельно и не заменяет revoke.
+
 # Внешний HTTPS-вход задания на `lab_ctl` (#37 блок 2c)
 
 Один внешний origin задания: `https://<адрес lab_ctl>:<8443–8452>/`. За ним — существующие страница
@@ -21,7 +26,7 @@ X11 и remote-команды выключены, `LocalForward` слушает �
 
 | Файл | Роль |
 | --- | --- |
-| `lab/scripts/install_entry.py` | `install`: проверка private state, рендер ssh/Caddy конфигурации, установка юнитов |
+| `lab/scripts/install_entry.py` | `install`: проверка private state, рендер ssh/Caddy конфигурации, установка юнитов; `stop`: закрыть юниты задания; `install-stop-rights`: root-owned sudoers drop-in на `systemctl stop` точных юнитов |
 | `lab/deploy/neral-lab-tunnel@.service` | `ssh -F …/ssh_config -N lab-tunnel`, перезапуск systemd, exit-on-forward-failure |
 | `lab/deploy/neral-lab-entry@.service` | Caddy входа (платформенный образ, тот же тег, что runtime ВМ) на порту задания |
 
@@ -94,6 +99,15 @@ systemctl status neral-lab-tunnel@larch-01.service neral-lab-entry@larch-01.serv
 journalctl -u neral-lab-tunnel@larch-01 -u neral-lab-entry@larch-01 -n 50
 ss -ltnp | grep -E ':(8443|18443)\b'    # 8443 — все интерфейсы, 18443 — только 127.0.0.1
 ~~~
+
+Остановка входа при сдаче задания (#42) выполняется пользователем `lab` (не root): строка sudoers
+`/etc/sudoers.d/neral-lab-stop-<assignment>` (0440 root, ставится от root через
+`install_entry.py install-stop-rights --config <entry.json>`, проверяется `visudo -cf` до публикации)
+разрешает ровно `/usr/bin/systemctl stop neral-lab-tunnel@<assignment>.service
+neral-lab-entry@<assignment>.service` — без wildcard, `disable`, `restart` и лишних аргументов.
+Без файла входа `finish` доказывает отсутствие юнитов read-only `systemctl show` (`LoadState=not-found`);
+установленный вход без `--entry-config`, как и неудачный `sudo -n`, — отказ сдачи, а не успех. При
+уборке задания drop-in удаляется: `sudo rm -f /etc/sudoers.d/neral-lab-stop-<assignment>`.
 
 Отпечаток сертификата (`sha256:…` в stdout установки) — открытое значение: его можно сверить при
 первом открытии страницы. Сертификат самоподписанный (ADR-032): браузер без него покажет

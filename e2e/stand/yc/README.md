@@ -8,11 +8,13 @@ A3, эпик BI Lab (#1). `yc_vm.py` — минимальный клиент о�
 ## Команды
 
 ```bash
-python3 -I yc_vm.py create <assignment_id> <vm_deadline> [--zone ru-central1-a]   # заказать ВМ
+python3 -I yc_vm.py create <assignment_id> <vm_deadline> [--zone ru-central1-a] [--mode legacy|review-retained]
 python3 -I yc_vm.py status <assignment_id>    # статус (state + API), без изменений, без адреса в выводе
-python3 -I yc_vm.py start <assignment_id>     # включить STOPPED до vm_deadline, перечитать адрес
-python3 -I yc_vm.py destroy <assignment_id>   # удалить ВМ, дождаться 404; повтор безопасен
-python3 -I yc_vm.py list                      # все ВМ каталога с метками и остатком до vm_deadline
+python3 -I yc_vm.py start <assignment_id>     # legacy: STOPPED до vm_deadline; review: только phase active
+python3 -I yc_vm.py finish <assignment_id>    # review: сдача — awaiting_review, STOPPED, диски сохранены
+python3 -I yc_vm.py review-start <assignment_id>  # review: запуск среды проверки (без candidate-доступа)
+python3 -I yc_vm.py destroy <assignment_id>   # удалить ВМ, дождаться 404; review: только после finish
+python3 -I yc_vm.py list                      # все ВМ каталога с метками и остатком
 ```
 
 - `assignment_id` — 1–57 символов `[a-z0-9-]` (строчными), начинается и кончается буквой/цифрой: имя ВМ
@@ -25,6 +27,23 @@ python3 -I yc_vm.py list                      # все ВМ каталога с 
 - Имя ВМ — `task-<assignment_id>`, атомарно с созданием вместе с метками
   `lab=assignment`, `assignment_id=<id>`, `vm_deadline=<unix>` (в YC `name`/`labels` идут в `Instance.Create`;
   подход A2 с постфактум-метками здесь не переносится).
+
+## Сдача и проверка: managed `review-retained` (#42)
+
+Явный opt-in для Lab: `create ... --mode review-retained` (legacy A3/A4 без флага не меняется). В этом
+режиме аргумент create — `candidate_deadline` (конец работы кандидата), а не срок удаления; в метках
+облака `lifecycle=review-retained`, `phase`, `candidate_deadline` (доверенный controller — источник
+истины для reaper, состояние внутри sandbox не учитывается).
+
+- `finish` — сдача: сначала метка `awaiting_review`, затем STOPPED (диски сохраняются, публичный адрес
+  убирается из state). Повтор безопасен: `awaiting_review` + RUNNING допроводит остановку.
+  `review_running`/`destroying`/неизвестная фаза — отказ, среда не прерывается молча.
+- `review-start` — только после сдачи: метка `review_running`, затем START; candidate-доступ эта
+  команда не возвращает (Gitea/вход/автодеплой закрыты отдельно, в `lab/scripts/lab_lifecycle.py`).
+- `destroy` — отдельная ручная команда после сдачи: метка `destroying` → delete → `destroyed`; в фазе
+  `active` отказ. Доступ кандидата не восстанавливается.
+- `start` (legacy-команда) для managed ВМ допустим только в фазе `active` (восстановление после
+  прерывания); иначе — только `review-start`.
 
 ## Неоднозначные состояния (код 3, `unknown`)
 
@@ -167,7 +186,15 @@ deadline — при подозрении пара перевыпускается
   `check_aid` A3) **до** формирования путей state/lock; недопустимый id с `lab=assignment` — ошибка
   `status`/`reap` (код 1), ВМ не трогается;
 - наши метки с неразборчивым `vm_deadline`/`created_at` — ошибка в `status`/`reap` (код 1),
-  безопасного удаления нет.
+  безопасного удаления нет;
+- `lifecycle=review-retained` (managed, #42): решение только по метке и фазе облака. `awaiting_review`,
+  `review_running`, `destroying` — reaper ничего не делает (не стартует STOPPED, не удаляет по сроку);
+  `active` до `candidate_deadline` — STOPPED восстанавливается как прерывание провайдера; `active`
+  после срока — ошибка без удаления и без start; неизвестная/отсутствующая фаза или неразборчивый
+  `candidate_deadline` — fail closed (код 1, ВМ сохранена). Сдачу по сроку выполняет не reaper, а
+  per-assignment timer `neral-lab-lifecycle@` на `lab_ctl` (`lab_lifecycle.py deadline`: полный `finish`,
+  stop с сохранением дисков, никогда delete; ошибки — journal и повтор тиком ограниченно). Legacy-ВМ
+  без метки `lifecycle` идут по прежним правилам `vm_deadline`.
 
 `reaper.py status`: все ВМ каталога, остаток до deadline, счётчики наблюдённых STOPPED/рестартов
 (ручной stop не доказывает прерывание провайдером — ISO-01 проверяется отдельно), ошибки, последний

@@ -1,0 +1,29 @@
+[Unit]
+Description=BI Lab: сдача задания %i по candidate_deadline (#42)
+Documentation=file:///opt/neral/lab/deploy/README.md
+Wants=network-online.target
+After=network-online.target
+# Ограниченные повторы штатным systemd: таймер запускает проверку срока каждые 5 минут; после
+# 12 неудач за час unit перестаёт стартовать, отказ виден в `systemctl status` и journal.
+StartLimitIntervalSec=3600
+StartLimitBurst=12
+
+[Service]
+Type=oneshot
+# Сдача выполняется от `lab` (тот же state/Gitea-env, что у neral-lab-poll@): секреты и private state
+# не передаются root-процессу. Остановка юнитов входа — только через narrow drop-in
+# /etc/sudoers.d/neral-lab-stop-%i (install_entry.py install-stop-rights, root); сам lifecycle root
+# не запускается. Доверенный срок читается из state yc_vm (YC_VM_STATE_DIR).
+User=lab
+Group=lab
+EnvironmentFile=/etc/neral-lab/gitea.env
+# Необязательные пути контроллера (YC_VM_STATE_DIR, NERAL_SANBOX_INVENTORY, TASK_VM_SSH_PUBKEY,
+# NERAL_YC_VM) — в отдельном private env-файле; без него действуют умолчания yc_vm.py.
+EnvironmentFile=-/etc/neral-lab/lifecycle.env
+# Вход задания — канонический путь экземпляра. Если файла нет, finish не считает вход отсутствующим:
+# он выполняет read-only проверку systemd (verify_absent) и отказывает при установленных юнитах.
+ExecStart=/usr/bin/python3 -I /opt/neral/lab/scripts/lab_lifecycle.py deadline --deploy-config /var/lib/neral-lab/assignments/%i.json --entry-config /var/lib/neral-lab/entry/%i/entry.json
+# yc_vm.py + изолированный API-клиент: операции и ожидания ограничены своими таймаутами.
+TimeoutStartSec=1800
+Nice=10
+SyslogIdentifier=neral-lab-lifecycle
