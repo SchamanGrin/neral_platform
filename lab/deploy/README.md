@@ -39,6 +39,7 @@ HTTPS-вход (TLS/`curl`, 401/200). Значительная часть это
 | `lab/scripts/deploy_assignment.py` | `deploy --config <json> --sha <40hex>` и `poll-once --config <json>` |
 | `lab/scripts/lab_dispatch.py` | entrypoint на ВМ задания (root через узкую строку sudoers): активация + страница |
 | `lab/scripts/install_entry.py` | установка внешнего входа на `lab_ctl` (`lab/deploy/entry.md`) |
+| `lab/scripts/examiner_review.py` | операторский туннель просмотра сданного решения после `review-start` (#49; `lab/scripts/README.md`, «Просмотр сданного решения») |
 | `neral-lab-poll@.service`, `neral-lab-poll@.timer` | один цикл; экземпляр на задание (`%i` = assignment id) |
 | `neral-lab-lifecycle@.service`, `neral-lab-lifecycle@.timer` | сдача по `candidate_deadline` (#42): проверка раз в 5 минут, после срока — полный `finish`; удаления нет |
 | `/etc/sudoers.d/neral-lab-stop-<id>` | root-owned drop-in: `lab` может только `systemctl stop` точных юнитов этого задания |
@@ -59,7 +60,7 @@ HTTPS-вход (TLS/`curl`, 401/200). Значительная часть это
 
    ~~~bash
    sudo install -d -m 0755 /opt/neral/lab/scripts /opt/neral/lab/template
-   sudo install -m 0755 lab/scripts/{deploy_assignment,fetch_solution,deliver_solution,gitea_api,render_page,solution_snapshot,install_entry,lab_lifecycle}.py /opt/neral/lab/scripts/
+   sudo install -m 0755 lab/scripts/{deploy_assignment,fetch_solution,deliver_solution,gitea_api,render_page,solution_snapshot,install_entry,lab_lifecycle,examiner_review}.py /opt/neral/lab/scripts/
    sudo cp -a lab/template/larch_valley /opt/neral/lab/template/
    ~~~
 
@@ -157,7 +158,8 @@ HTTPS-вход (TLS/`curl`, 401/200). Значительная часть это
      candidate `.env`, НЕ Gitea state и не argv. Существующие конфиги заданий нужно дополнить
      обоими полями явно: finish без них отказывает (`config`), silent legacy-обхода нет;
    - `assignment_state` — защищённый A3-кэш (`assignment_id`, `vm_id`, `public_ip`, `status: ready`),
-     который читает доставка. На стенде A2 это явно настроенный **фиксированный** endpoint из private
+     который читает доставка. Для просмотра экзаменатора (#49) он служит только источником pinned
+     host key ВМ: актуальный адрес после `review-start` читается из state контроллера `yc_vm`. На стенде A2 это явно настроенный **фиксированный** endpoint из private
      state — не живой refresh A3 (перечитывание адреса после `start` прерываемой ВМ — следующий
      блок);
    - `ssh_key` (0600) и `known_hosts` (0600) — SSH-ключ ВМ задания и закреплённый host key: без pin
