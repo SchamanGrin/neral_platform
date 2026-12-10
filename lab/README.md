@@ -2,7 +2,9 @@
 
 Code-first, AI-native BI playground for skills assessment, training and experimentation.
 
-Статус: MVP v0.3 (2026-12-01), план работ — эпик [neral_platform#1](https://github.com/SchamanGrin/neral_platform/issues/1) и его issues. BI Lab — функциональный модуль Neral Platform. Реализованы стенд и `lab-ctl` (трек A, A0–A2), кейс данных B1 (слит в main) и минимальный комплект кандидата B3 (`lab/template/`, материалы); платформенный runtime — задача B2, реальная пробная сдача — после B2.
+Статус на 2026-12-08: BI Lab — функциональный модуль Neral Platform. Трек A: A0–A4 закрыты, A5/E03 закрыта административно, технически не доказана; кейс данных B1 реализован, платформенный runtime B2 прошёл локальную Docker-приёмку L2. Задача [#37](https://github.com/SchamanGrin/neral_platform/issues/37) (рабочее задание larch_valley, push → автодеплой) — функциональный тест **принят 2026-12-08** (блок R): одно реальное задание прошло candidate push → таймер → точный SHA → внешний браузер (4 PASS, 0 ошибок) → revoke → destroy/API. Задача #37 не закрыта до публикации по AGENTS; полная изоляция, C6/ISO и внешний пилот не приняты, изменения документации локальны.
+
+Проверенные версии разделены: L — `0ea6393`, E0/E1/R — код `06c9ad6` в ветке `feature/lab-autodeploy-live`, дальше только документационные коммиты; в `main` сейчас `08eff0d` (merge PR #38), этих коммитов там нет. Принятие feature-ветки не переносится на `main`. L2 — внутренний origin задания (`http://caddy:8080`), а не внешний вход. R (2026-12-08) принят по первичным логам: внешний HTTPS browser-прогон 4 PASS/0 ошибок, push `27a0c91…` → таймер → deployed SHA за ≈42 с, cleanup тем же SA/folder подтверждён API (instances/disks/addresses 0/0/0). Стоимость ≈2–3 ₽ по публичному тарифу (биллинг не читался); платных остатков нет. E1 — датированный сбой без внешнего browser-лога: его старый SSH-блокер и возможный платный остаток сняты сверкой R. Внешний пилот/ISO/C6 не приняты. Issues #37, #11 и #13 открыты. План работ — эпик [neral_platform#1](https://github.com/SchamanGrin/neral_platform/issues/1); фактические статусы — [roadmap.md](docs/roadmap.md).
 
 ## Назначение
 
@@ -27,15 +29,20 @@ Sandbox (Untrusted Runtime) — профиль общего инфраструк
 - dbt Core + dbt-clickhouse — трансформации и тесты данных.
 - Python — загрузка и генерация данных, управляющие скрипты.
 - Docker Compose платформы и закреплённые образы на ВМ задания, Caddy со страницей задания.
-- BI (существующий FastAPI/React или Evidence) и минимальный CLI `lab` — решения MVP, проверяются в работе.
+- BI — FastAPI + React + TypeScript (платформенный образ `runtime/bi`, ADR-014; Evidence отклонён) и минимальный CLI `lab` — решения MVP, проверяются в работе.
 
 GitHub — хостинг исходного кода самой платформы; Gitea — сервис для репозиториев кандидатов.
 
-Проверки `lab/gen/`: локальный unit-check — `cd lab/gen && python3 -m unittest test_retail_small`
+Проверки `lab/gen/`: локальный unit-check — `cd lab/gen && python3 -m unittest test_retail_small test_larch_valley`
 (без docker и сети). Живой ClickHouse проверялся ранее отдельным прогоном на временной ВМ стенда
-(загрузчик, замена seed1→seed2 без остатков, типизация native-INSERT); новой облачной приёмки у
-задачи нет, при необходимости живая проверка — отдельным согласованным запуском на стенде
-`e2e/stand/a2` (общий рецепт lab — лёгкий unit-check).
+(загрузчик, замена seed1→seed2 без остатков, типизация native-INSERT), а в живом L (`0ea6393`)
+загрузка Larch дала 23 таблицы и `fact_sale` 260317 (по отчёту L, подтверждено вживую в R); внешняя
+браузерная приёмка принята в R на одном задании. Повторная живая проверка — отдельным согласованным
+запуском на стенде `e2e/stand/a2` (общий рецепт lab — unittest `lab/gen` и `lab/runtime`).
+Платформенный runtime задания (compose,
+закреплённые версии, `lab.sh init/start/health/reset-raw/stop`) — [`lab/runtime/`](runtime/README.md), B2 (#9):
+код и локальная Docker-приёмка L2 приняты (`d8576b4`, внутренний origin); живой прогон runtime на ВМ
+задания входил в L (`0ea6393`) и подтверждён в R (`06c9ad6`); внешняя браузерная проверка принята в R.
 
 ## Документация
 
@@ -43,6 +50,9 @@ GitHub — хостинг исходного кода самой платфор�
 - [Кейс B1: открытый кейс ROMI — бизнес-запрос, данные, заменяемый raw](docs/case.md)
 - [Набор данных retail_small: платформенная инструкция](docs/dataset.md)
 - [Комплект кандидата B3 и порядок выдачи](docs/handout-b3.md) — allowlist, инструкции оператору, внутренний прогон
+- [Raw-набор Larch Valley (demo) для Lab: подготовка и загрузка](docs/larch-dataset.md)
+- [Кандидатский комплект задания Larch Valley](template/larch_valley/README.md) — задание, правила для агентов, словарь raw, BI starter
+- [Платформенный runtime ВМ задания (B2): compose, версии, команды](runtime/README.md) — в том числе статическая страница задания (`lab.sh render-page`, Caddy на `:8080`) и локальный рецепт [local-run.md](runtime/local-run.md)
 - [Sandbox: границы доверия и контракт](docs/sandbox.md)
 - [Архитектура и стек](docs/architecture.md)
 - [Реестр решений](docs/decisions.md)

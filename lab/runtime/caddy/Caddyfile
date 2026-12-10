@@ -1,0 +1,99 @@
+# Caddy ВМ задания (B2): единая точка входа — basic-auth, дальше reverse_proxy на сервисы.
+# TLS терминирует lab-ctl (самоподписанный на тестовом этапе, ADR-032); здесь — только HTTP на
+# 127.0.0.1 (публикуется compose). Пользователь/хеш basic-auth — из env (генерирует lab.sh init).
+# Страницу задания (статический файл, FR-12/ADR-029) отдаёт корень 8080 из каталога state, который
+# compose монтирует read-only как /srv/page: файл собирает `lab.sh render-page`
+# (lab/scripts/render_page.py) после создания задания в Gitea. До первой сборки файла нет — корень
+# отвечает 404 (страницы ещё нет), это явное состояние, а не подмена.
+#
+# Airflow: UI доступен по /airflow на обоих портах Caddy. Префикс входит в AIRFLOW__WEBSERVER__BASE_URL,
+# поэтому Caddy его НЕ снимает и не добавляет: Airflow 2.9.3 монтирует приложение по пути base_url и сам
+# строит URL и редиректы с префиксом. Порт 8081 — тот же UI по тому же пути (технический резерв, без
+# панели ClickHouse, BI и страницы задания; без префикса Airflow там не отвечает). Authorization после
+# проверки basic-auth снимается (header_up -Authorization), чтобы Airflow не путал его со своим login.
+#
+# КОНТРАКТ ПУТИ (установлено живым run7 на A2, до этого run6 получил 404 без причины): при base_url без
+# пути Airflow строит абсолютный редирект от base_url. GET :8080/airflow/login с basic-auth отдавал
+# `308 Location: http://127.0.0.1:8080/login/` — без префикса; клиент уходил на /login/ корня Caddy и
+# получал 404 страницы задания (C1), а 404 на :8081 был не тем же отказом, а неверным адресом теста
+# (/airflow/login при base_url без пути — не маршрут Airflow). Поэтому снимать префикс нельзя — только
+# `handle` (без path): upstream получает /airflow/login, а редирект /airflow/login → /airflow/login/
+# остаётся внутри префикса.
+#
+# BI (/bi/*): платформенный сервис визуализации (FastAPI + React/TS, ADR-014). Authorization страницы
+# задания (basic-auth) BI НЕ передаётся — реквизит доступа кандидата не должен утекать в недоверенный
+# контур. Внутри одной ВМ задания страница задания и BI живут на одном origin (:8080): отдельного
+# origin для BI внутри задания не требуется — границу держат разные ВМ заданий и отдельный порт
+# lab-ctl на задание (docs/sandbox.md, «Сети»), а не разделение путей внутри гостя.
+
+{
+	admin off
+	auto_https off
+}
+
+(lab_auth) {
+	basic_auth {
+		{$LAB_BASIC_AUTH_USER} {$LAB_BASIC_AUTH_HASH}
+	}
+}
+
+:8080 {
+	import lab_auth
+	# страница задания — статический index.html из state (монтируется как /srv/page:ro). root +
+	# file_server, а не фиксированный ответ: содержимое готовит `lab.sh render-page`, Caddy только отдаёт
+	# файл под тем же basic-auth. Каталога/файла нет — 404 от file_server (страница ещё не собрана).
+	handle {
+		root * /srv/page
+		file_server
+	}
+	# ClickHouse HTTP (в т. ч. /play — встроенный интерфейс запросов: технический пример без решения).
+	# Authorization basic-auth (пароль страницы задания) в ClickHouse НЕ передаётся: реквизиты кандидата
+	# к ClickHouse — только X-ClickHouse-User/Key. Иначе ClickHouse 24.8 видит оба вида авторизации
+	# одновременно и отвечает 516 AUTHENTICATION_FAILED (живой прогон B2 на A2).
+	handle_path /clickhouse/* {
+		reverse_proxy clickhouse:8123 {
+			header_up -Authorization
+		}
+	}
+	# Airflow UI за префиксом /airflow: префикс НЕ снимается — он входит в base_url Airflow (см. выше),
+	# иначе редирект /login → /login/ уводит клиента за пределы префикса.
+	#
+	# Схема внешнего входа: TLS терминирует Caddy на lab_ctl и присылает X-Forwarded-Proto: https через
+	# SSH-туннель (lab/scripts/install_entry.py), а соединение до этой Caddy — простой HTTP, поэтому
+	# без явной передачи схемы Airflow (ENABLE_PROXY_FIX) строил бы абсолютные 308 на http://.
+	# Схема https ставится только запросу от входа — по path + входному X-Forwarded-Proto: https
+	# (значение ставит внешний Caddy на lab_ctl). IP-матчер здесь ложный: туннель приходит на
+	# опубликованный 127.0.0.1:8080 хоста гостя, а внутри контейнера Caddy видит bridge gateway /
+	# docker-proxy, не 127.0.0.1, поэтому remote_ip не совпал бы и схема снова стала бы http.
+	# Доверенность гостя этим матчером не обосновывается: ВМ недоверенная целиком, а прямые запросы
+	# без заголовка (проверки e2e, отладка) идут fallback-маршрутом ниже и получают свой http-редирект.
+	@airflow_via_entry {
+		path /airflow/*
+		header X-Forwarded-Proto https
+	}
+	handle @airflow_via_entry {
+		reverse_proxy airflow-webserver:8080 {
+			header_up -Authorization
+			header_up X-Forwarded-Proto https
+		}
+	}
+	handle /airflow/* {
+		reverse_proxy airflow-webserver:8080 {
+			header_up -Authorization
+		}
+	}
+	# BI за префиксом /bi: префикс снимается (handle_path), сервис получает /api/…, /assets/… — фронтенд
+	# собран с base /bi/ и ходит в API тем же префиксом. Authorization не передаётся.
+	handle_path /bi/* {
+		reverse_proxy bi:8090 {
+			header_up -Authorization
+		}
+	}
+}
+
+:8081 {
+	import lab_auth
+	reverse_proxy airflow-webserver:8080 {
+		header_up -Authorization
+	}
+}

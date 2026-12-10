@@ -1,0 +1,11 @@
+[Unit]
+Description=BI Lab: опрос Gitea раз в 30 с для задания %i (#37)
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=1s
+Unit=neral-lab-poll@%i.service
+
+[Install]
+WantedBy=timers.target

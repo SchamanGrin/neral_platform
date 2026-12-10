@@ -1,0 +1,15 @@
+# Gitea тестового этапа BI Lab: единственный публичный вход — HTTPS 443 (neral_platform#12).
+# Адрес сайта — catch-all с явной схемой (`https://:443`): пустой host соответствует любому Host/IP, поэтому
+# маршрут совпадает с любым GITEA_HOST (ROOT_URL и SAN сертификата задаёт setup.sh). Подтверждено по исходникам
+# Caddy 2.10.2 caddyconfig/httpcaddyfile/addresses.go (https + порт 443, пустой host = catch-all). Сертификат самоподписанный, certs/ вне git (setup.sh).
+# Gitea доступна Caddy только по внутренней сети compose (gitea:3000); снаружи только 443.
+{
+	admin off
+	auto_https off
+}
+
+https://:443 {
+	tls /certs/gitea.crt /certs/gitea.key
+	encode zstd gzip
+	reverse_proxy gitea:3000
+}

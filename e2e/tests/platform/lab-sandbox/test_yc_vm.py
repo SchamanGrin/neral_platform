@@ -35,6 +35,9 @@
   tempfile 600 (yc-парсер обрезает `--metadata` по newline) — fake читает файл во время вызова,
   отвергает флаг `--metadata`, тесты проверяют содержимое cloud-config/ключа и удаление файла
   после успешного и неудачного Create;
+- регрессия PR #27 (блок 4, облако): явная запись `users:` без `default` не наследует sudo образа —
+  гость не мог выполнить `shutdown -c`; `user_data` содержит `sudo: ALL=(ALL) NOPASSWD:ALL`,
+  `groups: [sudo]`, `lock_passwd: true` для платформенного `ubuntu`, публичный ключ передаётся целиком;
 - `--help` и разбор аргументов — до inventory/облака (завершается 0 без ключей); assignment_id —
   ограничения имени ВМ YC (lowercase [a-z0-9-], длина с префиксом task- до 63).
 """
@@ -46,6 +49,7 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -334,6 +338,63 @@ def test_create_success_and_idempotent(monkeypatch, tmp_path, capsys):
     assert cli(mod, "create", AID, str(DEADLINE)) == 0
     assert not changing(cloud, n)
     assert shown(capsys).splitlines()[-1] == f"{AID}: уже ready — без действий"
+    assert_safe(shown(capsys), tmp_path)
+
+
+# --- user_data: административный вход платформенного пользователя (PR #27, блок 4 — гость без sudo)
+def cloud_config_user(ud: str) -> dict:
+    """Разбирает единственную запись `users:` cloud-config по строкам (без PyYAML в зависимостях):
+    `{поле: значение}` для скалярных полей, `ssh_authorized_keys` — список элементов."""
+    assert ud.startswith("#cloud-config\n")
+    lines = ud.splitlines()[1:]
+    assert lines[0] == "users:" and lines[1].startswith("  - name: ")
+    user = {"name": lines[1].split(": ", 1)[1]}
+    keys = []
+    for ln in lines[2:]:
+        assert ln.startswith("      - ") or (ln.startswith("    ") and not ln.startswith("     ")), ln
+        if ln.startswith("      - "):
+            keys.append(ln[8:])                     # элемент списка под ssh_authorized_keys
+            continue
+        k, _, v = ln.strip().partition(":")
+        if k == "ssh_authorized_keys":            # заголовок списка, значение — элементы ниже
+            assert v == ""
+            continue
+        assert v.startswith(" "), f"поле {k} без значения"
+        user[k] = v[1:]
+    user["ssh_authorized_keys"] = keys
+    return user
+
+
+def test_user_data_platform_user_has_sudo_groups_lock_passwd(monkeypatch, tmp_path):
+    """Регрессия блока 4 (PR #27): явная запись users: без `default` не наследует sudo образа — гость не мог
+    выполнить `shutdown -c`. Платформенный ubuntu получает sudo NOPASSWD, группу sudo, заблокированный
+    пароль; других пользователей, runcmd, ключа кандидата и секретов в cloud-config нет."""
+    mod, _ = load_vm(monkeypatch, tmp_path)
+    ud = mod.user_data("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPUBSTUB task-vm")
+    user = cloud_config_user(ud)
+    assert user["name"] == mod.VM_USER == "ubuntu"
+    assert user["sudo"] == "ALL=(ALL) NOPASSWD:ALL"
+    assert user["groups"] == "[sudo]"
+    assert user["lock_passwd"] == "true"
+    assert set(user) == {"name", "sudo", "groups", "lock_passwd", "ssh_authorized_keys"}
+    assert user["ssh_authorized_keys"] == ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPUBSTUB task-vm"]
+    for forbidden in ("runcmd", "default", "password", "chpasswd", "service_account", "PRIVATE", "\n\n"):
+        assert forbidden not in ud
+
+
+def test_create_user_data_keeps_full_pubkey_with_admin_fields(monkeypatch, tmp_path, capsys):
+    """Файл user-data в реальном Create содержит те же административные поля, а публичный ключ передан
+    целиком (тип, тело, комментарий) одной строкой — обрезания/переноса ключа нет."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    assert cli(mod, "create", AID, str(DEADLINE)) == 0
+    pub = (tmp_path / "task_vm.pub").read_text().strip()
+    ud = cloud["user_data"]
+    user = cloud_config_user(ud)
+    assert user["ssh_authorized_keys"] == [pub]                     # полный ключ, ровно один
+    assert pub.split() == ["ssh-ed25519", "AAAAC3NzaC1lZDI1NTE5AAAAIPUBSTUB", "task-vm"]
+    assert user["sudo"] == "ALL=(ALL) NOPASSWD:ALL" and user["groups"] == "[sudo]"
+    assert user["lock_passwd"] == "true" and user["name"] == "ubuntu"
+    assert ud == mod.user_data(pub)
     assert_safe(shown(capsys), tmp_path)
 
 
@@ -1220,6 +1281,24 @@ def test_state_dir_existing_unsafe_rejected_no_chmod(monkeypatch, tmp_path, caps
     assert code_of(lambda: cli(mod, "status", AID)) == 1
 
 
+def test_state_dir_created_700_without_touching_umask(monkeypatch, tmp_path):
+    """Ревью efec160: umask процесса не меняется (он глобален для потоков); новый каталог и его
+    недостающие родители всё равно 700 (не открыты group/other ни при каком umask)."""
+    mod, _ = load_vm(monkeypatch, tmp_path)
+    old = os.umask(0)
+    try:
+        for mask in (0o022, 0o077, 0o000):
+            os.umask(mask)
+            sd = tmp_path / f"sd{mask:o}" / "deep" / "state"
+            mod.secure_state_dir(sd)
+            assert os.umask(0) == mask                       # umask не изменён вызовом
+            assert stat.S_IMODE(sd.stat().st_mode) == 0o700
+            for p in (sd.parent, sd.parent.parent):
+                assert stat.S_IMODE(p.stat().st_mode) & 0o077 == 0  # родители не открыты group/other
+    finally:
+        os.umask(old)
+
+
 def test_run_timeout_raises_not_hang(monkeypatch, tmp_path):
     """subprocess-таймаут run: исключение, а не зависание; сообщение без деталей."""
     mod, _ = load_vm(monkeypatch, tmp_path, keymod="a3_yc_vm_run_timeout")
@@ -1240,3 +1319,77 @@ def test_run_timeout_raises_not_hang(monkeypatch, tmp_path):
     except real_mod.YcVmError as e:
         raised = e.code == 3 and "yc не ответил" in str(e)
     assert raised
+
+
+# --- лимит всех ВМ каталога (A4, #6): свежий create под общей блокировкой create
+
+def test_limit_default_and_env_variable(monkeypatch, tmp_path, capsys):
+    """YC_VM_MAX_INSTANCES — конфигурация без правки кода: по умолчанию 3; мусор/ноль отклоняются до облака."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    assert mod.create_limit() == 3
+    monkeypatch.setenv("YC_VM_MAX_INSTANCES", "5")
+    assert mod.create_limit() == 5
+    monkeypatch.setenv("YC_VM_MAX_INSTANCES", " 4 ")
+    assert mod.create_limit() == 4
+    monkeypatch.setenv("YC_VM_MAX_INSTANCES", "")
+    assert mod.create_limit() == 3
+    for bad in ("abc", "0", "-1", "3.5"):
+        monkeypatch.setenv("YC_VM_MAX_INSTANCES", bad)
+        assert code_of(lambda: mod.create_limit()) == 2, bad
+    assert not cloud["calls"]
+
+
+def test_limit_rejects_fresh_create_allows_adopt_and_destroy(monkeypatch, tmp_path, capsys):
+    """Считаются ВСЕ ВМ каталога (чужие тоже): при лимите 3 и полной каталоге свежий create чужого
+    assignment — отказ код 1 без Create; усыновление своей ВМ и destroy не проверяют лимит."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    cloud["vms"]["vm-g1"] = fakevm("vm-g1", "gitea-1", labels={"role": "gitea"})
+    cloud["vms"]["vm-g2"] = fakevm("vm-g2", "gitea-2", labels={"role": "gitea"})
+    cloud["vms"]["vm-our"] = fakevm("vm-our", f"task-{AID}", status="RUNNING", ip=PUB1,
+                                     labels={"lab": "assignment", "assignment_id": AID, "vm_deadline": str(DEADLINE)})
+    assert code_of(lambda: cli(mod, "create", AID, str(DEADLINE))) == 0        # усыновление — без лимита
+    assert not any(c[1:4] == ["compute", "instance", "create"] for c in cloud["calls"])
+    # чужое задание при полной каталоге: отказ до Create (код 1, без побочных эффектов)
+    assert code_of(lambda: cli(mod, "create", "as02", str(DEADLINE))) == 1
+    assert not any(c[1:4] == ["compute", "instance", "create"] for c in cloud["calls"])
+    assert "лимите" in shown(capsys)
+    # после destroy одной ВМ create проходит
+    assert code_of(lambda: cli(mod, "destroy", "as02")) == 1   # своей ВМ нет — destroy без побочных эффектов
+    cloud["vms"].pop("vm-g2")
+    assert cli(mod, "create", "as02", str(DEADLINE)) == 0
+    assert len([c for c in cloud["calls"] if c[1:4] == ["compute", "instance", "create"]]) == 1
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_limit_concurrent_different_assignments_serialized(monkeypatch, tmp_path, capsys):
+    """Конкурентные create разных assignment (реальные потоки/блокировки): общая блокировка create —
+    проверка лимита и Create атомарны, успешных create не больше лимита (обход параллельностью невозможен)."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    monkeypatch.setenv("YC_VM_MAX_INSTANCES", "1")
+    results = {}
+
+    def worker(aid):
+        results[aid] = code_of(lambda: cli(mod, "create", aid, str(DEADLINE)))
+
+    ts = [threading.Thread(target=worker, args=(a,)) for a in ("aa1", "aa2")]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(60)
+    assert sorted(results.values()) == [0, 1]        # ровно один прошёл, второй — отказ по лимиту
+    creates = [c for c in cloud["calls"] if c[1:4] == ["compute", "instance", "create"]]
+    assert len(creates) == 1 and len(cloud["vms"]) == 1
+    assert_safe(shown(capsys), tmp_path)
+
+
+def test_limit_not_checked_on_start_and_status(monkeypatch, tmp_path, capsys):
+    """Лимит — только для свежего create: start/status/list работают при полной каталоге."""
+    mod, cloud = load_vm(monkeypatch, tmp_path)
+    monkeypatch.setenv("YC_VM_MAX_INSTANCES", "1")
+    assert cli(mod, "create", AID, str(DEADLINE)) == 0
+    v = next(iter(cloud["vms"].values()))
+    v["status"] = "STOPPED"
+    assert cli(mod, "start", AID) == 0               # start — не create: лимит не проверяется
+    assert cli(mod, "status", AID) == 0
+    assert cli(mod, "list") == 0
+    assert_safe(shown(capsys), tmp_path)

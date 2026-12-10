@@ -1,0 +1,19 @@
+[Unit]
+Description=BI Lab: SSH-туннель внешнего входа задания %i (#37 блок 2c)
+Documentation=file:///opt/neral/lab/deploy/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# Доверенный процесс ssh с фиксированной политикой из private state (генерирует install_entry.py):
+# ключ и закреплённый host key ВМ задания, BatchMode, без agent forward, X11 и remote-команды;
+# LocalForward слушает только 127.0.0.1 (не 0.0.0.0) — наружу открыт порт Caddy входа на lab_ctl.
+# ExitOnForwardFailure в ssh_config: занятый/недоступный forward — выход процесса, а не «живой»
+# туннель без проброса; systemd перезапускает его.
+User=lab
+Group=lab
+ExecStart=/usr/bin/ssh -F /var/lib/neral-lab/entry/%i/ssh_config -N lab-tunnel
+Restart=always
+RestartSec=5
+TimeoutStopSec=15

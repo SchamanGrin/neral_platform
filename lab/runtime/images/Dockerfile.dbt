@@ -1,0 +1,31 @@
+# Платформенный образ dbt (B2): python 3.12 + dbt Core закреплённой версии + dbt-clickhouse.
+# Сборка — только на стенде (рецепт e2e/stand/a2/recipes/lab.sh, шаг build) или на ВМ задания
+# при bootstrap (C1), НЕ при деплое решения: зависимостей при деплое нет (ADR-026).
+# База — тот же python:3.12-slim, что у загрузчика и runtime-stage BI (есть в реестре, тянется шагом pull).
+# Прежний ghcr.io/dbt-labs/dbt-core:1.8.4 не существует upstream — первый живой прогон A2 (neral_platform#9,
+# build.log) упал на нём с `not found`; версии dbt поэтому закреплены здесь явно, обе ставятся при сборке.
+FROM python:3.12-slim
+
+# dbt-core и dbt-clickhouse закреплены (одна версия адаптера и ядра); ставятся при сборке образа, не в рантайме
+USER root
+RUN python -m pip install --no-cache-dir "dbt-core==1.8.4" "dbt-clickhouse==1.8.4" \
+    # git — обязательная зависимость `dbt debug` (проверка Required dependencies): без него команда
+    # завершается кодом 1, хотя подключение к ClickHouse в порядке (живой run6 на A2). Пакет ставится
+    # при сборке образа, до USER dbt; в рантайме установок нет (ADR-026).
+    && apt-get update && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/* \
+    # непривилегированный пользователь образа: группа и пользователь создаются явно, как в Dockerfile.loader
+    # (в python:3.12-slim пользователя dbt нет; без `|| … &&` — приоритет операторов не влияет на результат)
+    && groupadd --system dbt \
+    && useradd --system --gid dbt --home-dir /home/dbt --shell /bin/bash dbt \
+    && mkdir -p /home/dbt /platform /solution && chown -R dbt:dbt /home/dbt /solution
+# минимальный технический проект (без моделей): dbt debug без dbt_project.yml падает
+COPY --chown=dbt:dbt runtime/dbt/dbt_project.yml /platform/dbt_project.yml
+USER dbt
+ENV HOME=/home/dbt DBT_PROFILES_DIR=/platform
+WORKDIR /platform
+# Однозначный entrypoint платформы: compose `command: [dbt, debug]` (lab.sh dbt -- debug) даёт ровно
+# `dbt debug` независимо от ENTRYPOINT/CMD базового образа (иначе могло получиться `dbt dbt debug`).
+# Опции контейнера (docker compose run --rm …) — перед командой, аргументы dbt — после `dbt`.
+ENTRYPOINT []
+CMD ["dbt", "--help"]

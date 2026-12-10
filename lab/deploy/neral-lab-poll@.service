@@ -1,0 +1,18 @@
+[Unit]
+Description=BI Lab: один цикл автодеплоя задания %i (#37)
+Documentation=file:///opt/neral/lab/deploy/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Недоверенный код кандидата здесь не исполняется: процесс получает точный SHA из Gitea, готовит
+# снимок, доставляет его и вызывает фиксированный entrypoint ВМ. Секреты — только в env-файле 0600
+# пользователя lab и в его защищённом state (/var/lib/neral-lab).
+User=lab
+Group=lab
+EnvironmentFile=/etc/neral-lab/gitea.env
+ExecStart=/usr/bin/python3 -I /opt/neral/lab/scripts/deploy_assignment.py poll-once --config /var/lib/neral-lab/assignments/%i.json
+# Активация с техническими проверками длится минуты: таймаут start больше суммы шагов активации.
+TimeoutStartSec=1800
+Nice=10

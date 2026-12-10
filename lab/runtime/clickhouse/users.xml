@@ -1,0 +1,57 @@
+<?xml version="1.0"?>
+<!-- Пользователи ClickHouse ВМ задания (B2). Пароли — из env контейнера (from_env), в git их нет.
+     Кандидат (candidate): полный read/write данных своей ВМ, включая raw — порча raw ответственность
+     решения (ADR-030/ADR-040); без управления пользователями и правами: access_management=0 —
+     CREATE USER/GRANT недоступны, как у default без этого флага. Профиль ограничивает память,
+     время и потоки на запрос.
+     Платформа (lab_loader): загрузчик B1; отличать его от кандидата нужно, чтобы реквизиты
+     кандидата со страницы задания не подходили к команде reset-raw. Область загрузчика — только
+     база retail — обеспечивается самим загрузчиком (DDL по schema.TABLES, _quote_ident), а не
+     профилем: секция <databases> в users.xml — фильтр видимости SHOW DATABASES, не права.
+     Пользователь default (пустой пароль) закрыт: сети нигде.
+     Проверено только синтаксически (XML); живая проверка — интеграционный прогон B2 на A2. -->
+<clickhouse>
+    <profiles>
+        <candidate_profile>
+            <max_memory_usage>2000000000</max_memory_usage>
+            <max_execution_time>60</max_execution_time>
+            <max_threads>2</max_threads>
+            <readonly>0</readonly>
+            <allow_ddl>1</allow_ddl>
+        </candidate_profile>
+        <lab_loader_profile>
+            <max_memory_usage>2000000000</max_memory_usage>
+            <max_execution_time>600</max_execution_time>
+            <max_threads>2</max_threads>
+            <readonly>0</readonly>
+            <allow_ddl>1</allow_ddl>
+        </lab_loader_profile>
+    </profiles>
+
+    <users>
+        <candidate>
+            <password from_env="CLICKHOUSE_CANDIDATE_PASSWORD"/>
+            <profile>candidate_profile</profile>
+            <networks>
+                <ip>::/0</ip>
+            </networks>
+            <access_management>0</access_management>
+            <named_collection_control>0</named_collection_control>
+        </candidate>
+        <lab_loader>
+            <password from_env="CLICKHOUSE_LOADER_PASSWORD"/>
+            <profile>lab_loader_profile</profile>
+            <networks>
+                <ip>::/0</ip>
+            </networks>
+            <access_management>0</access_management>
+            <named_collection_control>0</named_collection_control>
+        </lab_loader>
+        <default>
+            <password/>
+            <networks>
+                <ip>::/128</ip>
+            </networks>
+        </default>
+    </users>
+</clickhouse>

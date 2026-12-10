@@ -49,10 +49,10 @@ Runtime: отдельная ВМ Intel Ice Lake 2 vCPU / 8 ГБ на задан�
 | Трансформации | dbt Core + dbt-clickhouse | принят |
 | Runtime | Docker Compose платформы, ВМ на задание в Яндекс Облаке (каталог `neral-sanbox`), preemptible 2/8 | принят 2026-12-01, размер уточнён 2026-12-02 (ADR-039); сеть — авто-`default` каталога + группа `task-vm` ([sandbox.md](sandbox.md)) |
 | Deploy | опрос Gitea раз в 30 с с `lab-ctl`, выгрузка каталогов решения по ssh | принят |
-| Вход кандидата | Caddy на ВМ задания, страница задания под паролем | принят; на тесте — самоподписанный сертификат |
+| Вход кандидата | Отдельное имя `<assignment-id>.lab.neral.tech` → `lab-ctl` → Caddy ВМ задания, страница под паролем | ADR-041: A-запись на задание и публично доверенный HTTPS с автопродлением; в #40 проверено одно общее имя, уникальные имена/lifecycle ещё не реализованы |
 | CLI | Python, `lab` поверх `a2.py` и скриптов `lab/scripts` | предложение |
 | State | SQLite на `lab-ctl` | предложение |
-| BI | существующий FastAPI/React из `demo/web` или Evidence | гипотеза, выбор в B2 |
+| BI | FastAPI + React + TypeScript, платформенный образ `lab/runtime/bi` (ADR-014); публикуется Caddy по префиксу `/bi/`, отдельный внешний origin — контракт C1 | принято в B2 (код), живая проверка на A2 — следующий блок |
 | Данные | генератор `lab/gen` → CSV + `manifest.json` → ClickHouse raw (детерминированный seed, полная замена загрузчиком) | принято в B1 (retail_small, ADR-040) |
 | Источники | FastAPI (после raw-пилота) | позже |
 | Проверка | pytest/SQL на `lab-ctl`, dbt tests, Playwright в одноразовом контейнере | предложение |
@@ -86,7 +86,11 @@ CLI: `lab create --candidate ID --template retail --role fullstack --level middl
 - `lab/docs/experiments/` — отчёты опытов.
 - Lifecycle и reaper — клиент Яндекс Облака рядом с `e2e/stand/a2/` (точное место — задача A3); паспорта машин и каталога — `devops/servers/{lab-ctl,neral-sanbox}/`.
 
-Шаблон кандидата (минимальный комплект B3, [neral_platform#10](https://github.com/SchamanGrin/neral_platform/issues/10); runtime-пути и предлагаемые слои — опциональны): `README.md` и `AGENTS.md` (контекст, инструкции, правила зависимостей), текст и словарь кейса ([case.md](case.md)), инструкция каталога данных; сами файлы набора выдаёт оператор при выдаче (handout-b3) — в git шаблона они не коммитятся. Инструменты и структура решения не предписаны: Airflow/dbt/BI не обязательны, готовых витрин, формул ROMI, DAG и дашборда решения в среде нет (B2, [neral_platform#9](https://github.com/SchamanGrin/neral_platform/issues/9)). Предметных автоматических проверок в шаблоне нет: эталона и генератора шаблона нет (ADR-040); конфигурация платформы, секреты и приватные памятки интервьюера в шаблон не попадают.
+Шаблон кандидата (`lab/template/larch_valley/`, #37): `README.md` (задание), `AGENTS.md` (правила и AI-агенты),
+`docs/raw.md` (словарь raw-слоя), `bi/` (минимальный starter: `api/main.py`, `frontend/index.html`, `frontend/src/**`).
+`airflow/dags/` и `dbt/` кандидат добавляет сам, если они нужны: обязательного конвейера нет. Без `docker-compose.yml`: кандидат работает со своей ВМ через страницу задания, локальный стек не нужен. Конфигурация платформы, секреты и приватные памятки интервьюера в шаблон не попадают; готовых витрин, формул ROMI, DAG и дашборда решения в среде нет (B2, [neral_platform#9](https://github.com/SchamanGrin/neral_platform/issues/9)).
+
+Отдельный минимальный комплект B3 для retail_small (`lab/template/README.md`, `AGENTS.md`, `assignment/`, `dataset/`) описан в [handout-b3.md](handout-b3.md). Это не замена шаблона Larch Valley; CSV выдаются отдельно оператором, приватные материалы и генератор кандидату не передаются.
 
 ## Открытые вопросы
 

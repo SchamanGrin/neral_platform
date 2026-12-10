@@ -1,4 +1,11 @@
-"""Контроль датасета перед разрушающей заменой raw в ClickHouse."""
+"""Контроль датасета перед разрушающей заменой raw в ClickHouse.
+
+Модуль контракта (набор таблиц, типов, грейна и DDL) передаётся параметром
+`contract`: по умолчанию retail_small (lab/gen/schema.py), для набора Larch Valley —
+lab/gen/larch_valley.py. Предметные проверки розницы (ссылочность заказов, период)
+касаются только retail_small: у Larch Valley ссылки и ограничения проверяет
+model.checks исходной модели до экспорта.
+"""
 
 import csv
 import hashlib
@@ -7,14 +14,18 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import schema
-from schema import GRAIN, TABLES, csv_name, report_check
 
 REQUIRED_MANIFEST_KEYS = ("case", "seed", "generator_version", "period", "tables")
 GRACE_DAYS = 7  # допустимый выход оплат/возвратов за конец периода (horizon_gap)
 
 
-def load_manifest(dataset_dir: Path) -> dict:
-    """Читает manifest.json и проверяет структуру; ошибку оформляет явно."""
+def load_manifest(dataset_dir: Path, contract=None) -> dict:
+    """Читает manifest.json и проверяет структуру; ошибку оформляет явно.
+
+    Без contract проверяются только обязательные ключи: контракт выбирается по
+    manifest.case уже после чтения (loader.contract_for), и состав таблиц набора
+    сверяется с этим контрактом в verify_files.
+    """
     path = dataset_dir / "manifest.json"
     if not path.is_file():
         raise ValueError(f"нет manifest.json в {dataset_dir}")
@@ -25,17 +36,20 @@ def load_manifest(dataset_dir: Path) -> dict:
     missing = [k for k in REQUIRED_MANIFEST_KEYS if k not in manifest]
     if missing:
         raise ValueError(f"в manifest нет ключей: {', '.join(missing)}")
-    missing_tables = [t for t in TABLES if t not in manifest.get("tables", {})]
-    if missing_tables:
-        raise ValueError(f"в manifest нет таблиц: {', '.join(missing_tables)}")
+    if contract is not None:
+        missing_tables = [t for t in contract.TABLES if t not in manifest.get("tables", {})]
+        if missing_tables:
+            raise ValueError(f"в manifest нет таблиц: {', '.join(missing_tables)}")
     return manifest
 
 
-def verify_files(dataset_dir: Path, manifest: dict) -> None:
+def verify_files(dataset_dir: Path, manifest: dict, contract=schema) -> None:
     """Сверяет CSV с manifest: наличие, число строк, sha256."""
-    for name in TABLES:
+    for name in contract.TABLES:
+        if name not in manifest["tables"]:
+            raise ValueError(f"в manifest нет таблицы {name} (набор {manifest['case']})")
         info = manifest["tables"][name]
-        path = dataset_dir / csv_name(name)
+        path = dataset_dir / contract.csv_name(name)
         if not path.is_file():
             raise ValueError(f"{name}: файла нет на диске")
         if _sha256(path) != info["sha256"]:
@@ -45,7 +59,7 @@ def verify_files(dataset_dir: Path, manifest: dict) -> None:
             raise ValueError(f"{name}: строк на диске {rows}, в manifest {info['rows']}")
 
 
-def preflight_checks(dataset_dir: Path, manifest: dict) -> list[str]:
+def preflight_checks(dataset_dir: Path, manifest: dict, contract=schema) -> list[str]:
     """Открытые базовые проверки содержимого CSV; возвращает список проблем.
 
     Служебная проверка платформы перед заменой raw; в кандидатский комплект не входит
@@ -54,20 +68,21 @@ def preflight_checks(dataset_dir: Path, manifest: dict) -> list[str]:
     уникальности грейна рекламы: задвоенная строка затрат — намеренная проблема кейса,
     не порча (см. _check_keys).
     """
-    rows = {name: _read_csv(dataset_dir / csv_name(name)) for name in TABLES}
+    rows = {name: _read_csv(dataset_dir / contract.csv_name(name)) for name in contract.TABLES}
     problems: list[str] = []
 
-    problems += _check_counts(rows, manifest)
-    problems += _check_keys(rows)
-    problems += _check_value_formats(rows)
-    problems += _check_order_refs(rows)
-    problems += _check_period(rows, manifest)
+    problems += _check_counts(rows, manifest, contract)
+    problems += _check_keys(rows, contract)
+    problems += _check_value_formats(rows, contract)
+    if contract.CASE == "retail_small":
+        problems += _check_order_refs(rows)
+        problems += _check_period(rows, manifest)
     return problems
 
 
-def _check_counts(rows, manifest) -> list[str]:
+def _check_counts(rows, manifest, contract) -> list[str]:
     problems = []
-    for name in TABLES:
+    for name in contract.TABLES:
         actual = len(rows[name])
         expected = manifest["tables"][name]["rows"]
         if actual != expected:
@@ -75,8 +90,8 @@ def _check_counts(rows, manifest) -> list[str]:
     return problems
 
 
-def _check_keys(rows) -> list[str]:
-    """Уникальность обязательных ключей таблиц — из schema.GRAIN.
+def _check_keys(rows, contract) -> list[str]:
+    """Уникальность обязательных ключей таблиц — из contract.GRAIN.
 
     Грейн рекламы (день × канал × кампания) на уникальность не проверяется:
     задвоенная строка расхода того же дня/канала/кампании — намеренная
@@ -85,10 +100,10 @@ def _check_keys(rows) -> list[str]:
     мешает; обработать её по своей методике — работа кандидата.
     """
     problems = []
-    for name, grain in GRAIN.items():
-        if name == "raw_ad_spend":
+    for name, grain in contract.GRAIN.items():
+        if name == "raw_ad_spend":  # только retail_small: намеренный дубль грейна рекламы
             continue
-        dup = report_check(name, grain, rows[name])
+        dup = contract.report_check(name, grain, rows[name])
         if dup:
             problems.append(
                 f"{name}: дубли ключа ({', '.join(grain)}), пример {dup[0]}"
@@ -96,8 +111,8 @@ def _check_keys(rows) -> list[str]:
     return problems
 
 
-def _check_value_formats(rows) -> list[str]:
-    """Все поля всех колонок разбираются schema.read_row — той же функцией,
+def _check_value_formats(rows, contract) -> list[str]:
+    """Все поля всех колонок разбираются contract.read_row — той же функцией,
     которой loader типизирует строки перед INSERT.
 
     Единый разбор гарантирует: preflight ловит ровно то, что отклонил бы INSERT
@@ -107,12 +122,12 @@ def _check_value_formats(rows) -> list[str]:
     считается только первая плохая строка каждой таблицы.
     """
     problems = []
-    for name in TABLES:
+    for name in contract.TABLES:
         first_bad = None
         bad_count = 0
         for row in rows[name]:
             try:
-                schema.read_row(name, row)
+                contract.read_row(name, row)
             except ValueError as e:
                 bad_count += 1
                 if first_bad is None:

@@ -10,6 +10,8 @@ DDL и разбор значений CSV в типы Python для clickhouse-dr
 from datetime import date, datetime
 from decimal import Decimal
 
+CASE = "retail_small"  # имя набора; по нему loader выбирает контракт (см. loader.contract_for)
+
 # (колонка, тип ClickHouse) в порядке CSV; Nullable — единственное место, где
 # в CSV допустима пустая строка.
 COLUMN_TYPES = {
@@ -103,7 +105,12 @@ GRAIN = {
 
 def report_check(name: str, cols: list[str], rows: list[list[str]]) -> list[list[str]]:
     """Строки CSV с дубликатами ключа (cols) для проверок verify."""
-    idx = [TABLES[name].index(c) for c in cols]
+    return report_check_with(TABLES, name, cols, rows)
+
+
+def report_check_with(tables: dict, name: str, cols: list[str], rows: list[list[str]]) -> list[list[str]]:
+    """report_check для произвольного контракта колонок (другой набор — larch_valley)."""
+    idx = [tables[name].index(c) for c in cols]
     seen = set()
     dup = []
     for row in rows:
@@ -121,8 +128,23 @@ def csv_name(table: str) -> str:
 
 
 TS_FORMAT = "%Y-%m-%d %H:%M:%S"
-_UINT_MAX = {"UInt8": 255, "UInt16": 65535, "UInt32": 4294967295}
+# диапазоны целых типов контракта: значение вне диапазона не вставляется
+_INT_RANGES = {
+    "UInt8": (0, 255),
+    "UInt16": (0, 65535),
+    "UInt32": (0, 4294967295),
+    "Int16": (-32768, 32767),
+    "Int32": (-2147483648, 2147483647),
+    "Int64": (-9223372036854775808, 9223372036854775807),
+}
 _STRING_TYPES = ("String", "LowCardinality(String)")
+_BOOL_VALUES = {"true": True, "false": False}
+
+
+def decimal_shape(col_type: str) -> tuple[int, int]:
+    """(precision, scale) из типа Decimal(P, S)."""
+    precision, scale = (int(x) for x in col_type[len("Decimal("):-1].split(","))
+    return precision, scale
 
 
 def parse_column(col_type: str, value: str):
@@ -138,11 +160,17 @@ def parse_column(col_type: str, value: str):
         return parse_column(col_type[len("Nullable("):-1], value)
     if col_type in _STRING_TYPES:
         return value
-    if col_type in _UINT_MAX:
+    if col_type in _INT_RANGES:
+        lo, hi = _INT_RANGES[col_type]
         n = int(value)
-        if not 0 <= n <= _UINT_MAX[col_type]:
+        if not lo <= n <= hi:
             raise ValueError(f"значение {value!r} вне диапазона {col_type}")
         return n
+    if col_type == "Bool":
+        try:
+            return _BOOL_VALUES[value]
+        except KeyError:
+            raise ValueError(f"значение {value!r} не Bool (контракт: true | false)") from None
     if col_type == "Date":
         if len(value) != 10:
             raise ValueError(f"значение {value!r} не в формате YYYY-MM-DD")
@@ -155,14 +183,15 @@ def parse_column(col_type: str, value: str):
             raise ValueError(f"значение {value!r} не в формате YYYY-MM-DD HH:MM:SS")
         return datetime.strptime(value, TS_FORMAT)
     if col_type.startswith("Decimal("):
+        precision, scale = decimal_shape(col_type)
         try:
             d = Decimal(value)
         except ArithmeticError as e:  # InvalidOperation: NaN-подобные, мусор
             raise ValueError(f"значение {value!r} не подходит под {col_type}") from e
-        # деньги контракта — копейки; NaN/Inf, больший масштаб и переполнение
-        # целой части Decimal(12, 2) (значения ≥ 10^10) не вставляются
-        if not d.is_finite() or -d.as_tuple().exponent > 2 \
-                or d.copy_abs() >= Decimal(10) ** 10:
+        # денежная точность контракта; NaN/Inf, больший масштаб и переполнение
+        # целой части Decimal(P, S) (значения ≥ 10^(P−S)) не вставляются
+        if not d.is_finite() or -d.as_tuple().exponent > scale \
+                or d.copy_abs() >= Decimal(10) ** (precision - scale):
             raise ValueError(f"значение {value!r} не подходит под {col_type}")
         return d
     raise ValueError(f"неизвестный тип колонки: {col_type}")
@@ -175,7 +204,12 @@ def read_row(name: str, row: list[str]) -> list:
     перед заменой проверяет ровно то, что потом уйдёт в БД. Ошибка — ValueError
     с именем таблицы, колонкой и значением.
     """
-    cols = COLUMN_TYPES[name]
+    return read_row_with(COLUMN_TYPES, name, row)
+
+
+def read_row_with(column_types: dict, name: str, row: list[str]) -> list:
+    """read_row для произвольного контракта колонок (другой набор — larch_valley)."""
+    cols = column_types[name]
     if len(row) != len(cols):
         raise ValueError(
             f"{name}: колонок {len(row)}, в контракте {len(cols)}"
@@ -185,3 +219,53 @@ def read_row(name: str, row: list[str]) -> list:
     except ValueError as e:
         col = cols[min(len(row), len(cols)) - 1][0]
         raise ValueError(f"{name}, колонка {col}: {e}") from e
+
+
+def _as_date(value) -> date:
+    """date или datetime (в т.ч. pandas.Timestamp) → date; иначе ошибка."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    raise ValueError(f"значение {value!r} — не дата")
+
+
+def format_value(col_type: str, value) -> str:
+    """Значение модели → строка CSV по контракту: обратная операция к parse_column.
+
+    Нужна экспорту подготовленного набора (lab/gen/larch_valley.py: DataFrame модели →
+    CSV). None допустим только в Nullable (пустая строка). Значения не подгоняются
+    молча: дата в другом виде, лишний масштаб Decimal или выход за диапазон типа —
+    ValueError, а не округление в CSV.
+    """
+    if value is None:
+        if col_type.startswith("Nullable("):
+            return ""
+        raise ValueError(f"None в не-Nullable колонке {col_type}")
+    if col_type.startswith("Nullable("):
+        return format_value(col_type[len("Nullable("):-1], value)
+    if col_type in _STRING_TYPES:
+        if not isinstance(value, str):
+            raise ValueError(f"значение {value!r} — не строка для {col_type}")
+        return value
+    if col_type == "Bool":
+        if value not in (True, False):
+            raise ValueError(f"значение {value!r} не Bool")
+        return "true" if value else "false"
+    if col_type in _INT_RANGES:
+        lo, hi = _INT_RANGES[col_type]
+        n = int(value)
+        if not lo <= n <= hi:
+            raise ValueError(f"значение {value!r} вне диапазона {col_type}")
+        return str(n)
+    if col_type == "Date":
+        return _as_date(value).isoformat()
+    if col_type.startswith("Decimal("):
+        _precision, scale = decimal_shape(col_type)
+        d = value if isinstance(value, Decimal) else Decimal(str(value))
+        if not d.is_finite() or -d.as_tuple().exponent > scale:
+            raise ValueError(f"значение {value!r} не подходит под {col_type}")
+        text = format(d, f".{scale}f")
+        parse_column(col_type, text)  # диапазон целой части Decimal(P, S)
+        return text
+    raise ValueError(f"неизвестный тип колонки: {col_type}")

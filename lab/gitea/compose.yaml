@@ -1,0 +1,42 @@
+# Gitea тестового этапа BI Lab (neral_platform#12). Поднимается только скриптом setup.sh этого каталога
+# на отдельной ВМ `gitea` (A2, проект Neral_test); на машине разработки compose не запускается.
+#
+# Образы закреплены по тегу и digest (см. README, «Закрепление образов»): gitea/gitea:28.4.0-rootless
+# (тег v28.4.0 go-gitea/gitea) и caddy:2.10.2-alpine.
+#
+# Публично открыт только tcp 443 (Caddy, HTTPS). Gitea публикует порт только на 127.0.0.1 хоста —
+# для проверки готовности и backup; Caddy ходит в gitea по сети compose. Git SSH выключен (порт не
+# публикуется, ENABLE_SSH-ключи используются только для API-приёмки revoke). Конфигурация Gitea
+# (app.ini) и администратор создаются setup.sh ДО/после первого старта; регистрация, Actions и
+# webhooks отключены в app.ini. ENABLE_BASIC_AUTHENTICATION=true нужен revoke PAT (gitea_api.py).
+services:
+  gitea:
+    image: gitea/gitea:28.4.0-rootless
+    container_name: gitea
+    restart: unless-stopped
+    environment:
+      USER_UID: "1000"
+      USER_GID: "1000"
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./data:/var/lib/gitea
+      - ./config:/etc/gitea
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+
+  caddy:
+    image: caddy:2.10.2-alpine
+    container_name: gitea-caddy
+    restart: unless-stopped
+    ports:
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - ./certs:/certs:ro
+    depends_on:
+      - gitea
+
+volumes:
+  caddy_data:

@@ -1,0 +1,16 @@
+[Unit]
+Description=Neral yc reaper: запуск раз в минуту (A4)
+
+[Timer]
+# Monotonic-таймер: раз в минуту после предыдущего запуска; выравнивание на минуту календаря не требуется.
+OnUnitActiveSec=60
+# Первый запуск: без отсчёта от boot/активации таймера одному OnUnitActiveSec не от чего считать next —
+# после старта машины NEXT не назначался (lab-ctl, 2026-12-07), проходы не шли до ручного `systemctl start`.
+OnBootSec=60
+OnActiveSec=60
+# Persistent учитывается только календарными таймерами (OnCalendar) — оставлен без изменений.
+Persistent=true
+Unit=neral-yc-reaper.service
+
+[Install]
+WantedBy=timers.target
