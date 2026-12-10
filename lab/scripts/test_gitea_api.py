@@ -726,6 +726,22 @@ class CreateAssignmentTest(StateDirCase):
         self.assertNotIn(TOKEN, json.dumps(out))
         self.assertNotEqual(user["password"], ADMIN_BASIC["GITEA_ADMIN_PASSWORD"])
 
+    def test_persistent_submission_link_is_delivered_and_frozen(self):
+        fake = FakeGitea()
+        client = make_client(fake)
+        template = make_template_dir(self)
+        url = "https://submit.example.test/submission"
+        client.create_assignment("hw-01", template, state_dir=self.state_dir, submission_url=url)
+        readme = base64.b64decode(fake.repos["assignments/hw-01"]["files"]["README.md"]["content"]).decode()
+        self.assertIn(url, readme)
+        first = len(fake.requests)
+        client.create_assignment("hw-01", template, state_dir=self.state_dir, submission_url=url)
+        self.assertEqual(writes(fake, first), [])
+        with self.assertRaises(gitea_api.GiteaError):
+            client.create_assignment("hw-01", template, state_dir=self.state_dir,
+                                     submission_url="https://other.test/submission")
+        self.assertEqual(writes(fake, first), [])
+
     def test_explicit_entry_url_is_initial_template_intention(self):
         fake = FakeGitea()
         client = make_client(fake)

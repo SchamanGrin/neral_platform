@@ -493,7 +493,8 @@ class GiteaClient:
             raise GiteaError("gitea did not confirm write-only collaborator access for %s" % username)
         return {"permission": "write"}
 
-    def create_assignment(self, assignment_id, template_dir, state_dir=None, entry_url=None):
+    def create_assignment(self, assignment_id, template_dir, state_dir=None, entry_url=None,
+                          submission_url=None):
         """Создаёт/использует org, кандидата и приватный repo, доставляет шаблон в main, даёт
         кандидату write только в этот repo. Намерение (пароль, исходный шаблон) записывается в
         state ДО мутаций; повтор завершённого create не доставляет шаблон заново; существующие
@@ -525,6 +526,22 @@ class GiteaClient:
                                   "credentials_url": origin + "/candidate-credentials.json"})
             files = [(rel, data) for rel, data in files if rel != "assignment-context.json"]
             files.append(("assignment-context.json", (context + "\n").encode()))
+        if submission_url is not None:
+            # This URL is an explicit operator input, never inferred from candidate content.
+            from archive_diagnostics import _validate_origin, ArchiveError
+            try:
+                parsed = urllib.parse.urlsplit(submission_url)
+                if parsed.path != "/submission" or parsed.query or parsed.fragment:
+                    raise ArchiveError("invalid submission path")
+                origin = _validate_origin(urllib.parse.urlunsplit(
+                    (parsed.scheme, parsed.netloc, "", "", "")))
+            except (ValueError, ArchiveError):
+                raise GiteaError("submission URL must be HTTPS origin + /submission") from None
+            link = origin + "/submission"
+            files = [(rel, content + ("\n\n## Сдача задания\n\n"
+                      "Срок, подтверждение сдачи и статус после остановки среды: "
+                      "[Я закончил](%s). Вход — candidate и пароль страницы задания.\n" % link).encode()
+                      if rel == "README.md" else content) for rel, content in files]
         digests = {rel: hashlib.sha256(content).hexdigest() for rel, content in files}
         state = self._load_state(assignment_id, state_dir)
         if state is None:
@@ -1199,6 +1216,7 @@ def build_parser():
     p_create = sub.add_parser("create-assignment", help="org, кандидат, приватный repo из шаблона, write доступ")
     p_create.add_argument("assignment")
     p_create.add_argument("--entry-url", help="explicit HTTPS origin of the assignment")
+    p_create.add_argument("--submission-url", help="installed persistent HTTPS /submission URL")
     p_create.add_argument("--template-dir", required=True, help="доверенный локальный каталог шаблона (без исполнения)")
     p_deploy = sub.add_parser("prepare-deploy",
                               help="read-only deploy-пользователь и PAT для git fetch repo задания")
@@ -1227,7 +1245,10 @@ def main(argv=None, environ=None, stdout=None, stderr=None):
         elif args.command == "set-status":
             _print_json(client.set_status(args.assignment, args.sha, args.state, args.text), stdout)
         elif args.command == "create-assignment":
-            _print_json(client.create_assignment(args.assignment, args.template_dir, entry_url=args.entry_url), stdout)
+            options = {"entry_url": args.entry_url}
+            if args.submission_url is not None:
+                options["submission_url"] = args.submission_url
+            _print_json(client.create_assignment(args.assignment, args.template_dir, **options), stdout)
         elif args.command == "prepare-deploy":
             _print_json(client.prepare_deploy_access(args.assignment), stdout)
         elif args.command == "revoke":
