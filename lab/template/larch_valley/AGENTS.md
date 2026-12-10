@@ -35,13 +35,41 @@ AI-агенты и собственные IDE разрешены без огра
 3. `/healthz` в API должен отвечать 200 без обращения к базе: по нему проверяется готовность сервиса.
 4. Каталоги `airflow/dags/`, `dbt/`, `bi/` доставляются платформой; всё остальное в репозитории — текст и
    материалы анализа.
-5. Секреты не коммитятся: реквизиты выдаются страницей задания.
+5. Секреты не коммитятся: реквизиты выдаются страницей задания. `.env` и `.env.*` игнорируются,
+   кроме пустого `.env.example`. В `bi/` запрещены любые `.env*`, в том числе образец.
+
+## Skills по необходимости
+
+Открывайте только нужный `.agents/skills/<name>/SKILL.md`, не загружайте все инструкции сразу:
+
+- [Подключение и реквизиты](.agents/skills/access/SKILL.md) — безопасный запрос к ClickHouse.
+- [SQL и качество данных](.agents/skills/sql/SKILL.md) — схема, грейн, проверка расчётов.
+- [BI-разработка](.agents/skills/bi/SKILL.md) — доступные зависимости и проверки.
+- [ETL и Airflow](.agents/skills/etl/SKILL.md) — необязательные DAG и ограничения dbt.
+- [Диагностика и deploy](.agents/skills/diagnostics/SKILL.md) — SHA, доступные ошибки и пробелы.
+- [Сдача](.agents/skills/submission/SKILL.md) — артефакты и передача итогового SHA.
 
 ## Проверки перед push
 
-- `bi/api/main.py` импортируется без ошибок и содержит `app`; `GET /api/ping` отвечает `{"ok": true}`;
-- frontend собирается без `package.json`: только `index.html` + `src/**` (TypeScript, React из образа);
-- синтаксис SQL-моделей проверен на реальной базе `larch_valley` — расчёт можно повторить.
+Локально, без установки пакетов и исполнения API, проверьте синтаксис Python (Python 3):
+
+~~~bash
+python3 - <<'PYTHON'
+import ast
+from pathlib import Path
+for path in Path("bi/api").glob("*.py"):
+    ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+print("Python syntax OK")
+PYTHON
+git diff --check
+git status --short
+~~~
+
+Это не проверяет импорты, наличие `app` и сборку frontend. Их проверяет платформа после push;
+сверьте deployed SHA на странице, откройте `/bi/healthz` и `/bi/api/ping` (starter возвращает
+`{"ok": true}`), проверьте интерфейс `/bi/`. Реальные SQL проверяйте на своей базе через
+`/clickhouse/play` или HTTP по примеру `docs/raw.md`; запишите команды воспроизведения в README.
+Не утверждайте, что сборка или запрос прошли, если проверяли только синтаксис.
 
 ## Границы
 

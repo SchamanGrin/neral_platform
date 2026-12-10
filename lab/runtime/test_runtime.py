@@ -518,7 +518,23 @@ class AssignmentPageTest(unittest.TestCase):
         self.assertIn("import lab_auth", root_block, "страница задания не под basic-auth")
         self.assertIn("root * /srv/page", root_block, "корень Caddy не смотрит в каталог страницы")
         self.assertIn("file_server", root_block, "корень Caddy не отдаёт файл страницы")
-        self.assertNotIn("respond 404", caddyfile, "корень :8080 всё ещё отвечает фиксированным 404")
+        self.assertIn("handle {\n\t\troot * /srv/page\n\t\tfile_server", root_block)
+        self.assertIn('header Cache-Control "no-store"', root_block)
+        self.assertIn('handle /candidate-credentials.json {', root_block)
+        self.assertIn('handle /.* {\n\t\trespond 404', root_block)
+
+    def test_diagnostics_only_named_artifacts_under_existing_auth(self):
+        caddyfile = (HERE / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+        root_block = caddyfile.split("\n:8080 {", 1)[1].split("handle_path /clickhouse/*", 1)[0]
+        block = root_block.split("handle /diagnostics/* {", 1)[1].split("# Temporary", 1)[0]
+        self.assertIn("route {", block)
+        self.assertIn("@diagnostic_artifact path_regexp", block)
+        self.assertIn("handle @diagnostic_artifact", block)
+        self.assertIn("header Content-Type \"application/json\"", block)
+        self.assertIn("respond 404", block)
+        self.assertIn("import lab_auth", root_block)
+        self.assertIn('header Cache-Control "no-store"', root_block)
+        self.assertIn(r"^/diagnostics/(manifest\.json|[0-9a-f]{32}-manifest\.json|[0-9a-f]{32}-[a-z-]+-[0-9]+\.json)$", block)
 
     def test_compose_mounts_page_directory_read_only(self):
         caddy = COMPOSE["services"]["caddy"]
@@ -1032,6 +1048,15 @@ class LabShTest(unittest.TestCase):
             self.assertNotIn(secret, page, "платформенный секрет на странице кандидата")
             self.assertNotIn(secret, r.stdout + r.stderr, "секрет напечатан")
         self.assertEqual(stat.S_IMODE((self.state / "page" / "index.html").stat().st_mode), 0o600)
+        credentials = self.state / "page" / "candidate-credentials.json"
+        artifact = json.loads(credentials.read_text())
+        self.assertEqual(set(artifact), {"CLICKHOUSE_CANDIDATE_PASSWORD", "AIRFLOW_USERNAME",
+                                       "AIRFLOW_PASSWORD", "GITEA_USERNAME", "GITEA_PASSWORD",
+                                       "GITEA_REPOSITORY_URL"})
+        self.assertEqual(artifact["GITEA_PASSWORD"], "gw-synthetic")
+        self.assertEqual(stat.S_IMODE(credentials.stat().st_mode), 0o600)
+        for secret in ("s3cret-loader", "pw-postgres-s3cret", "fk-s3cret", "page-pw-synthetic"):
+            self.assertNotIn(secret, credentials.read_text())
         self.assertEqual(self.argv_calls(), [], "рендерер страницы не должен вызывать docker")
 
     def test_init_dataset_is_readable_by_loader_uid_without_publishing_state(self):
@@ -1973,6 +1998,45 @@ class BiDeployTest(LabShTest):
 [[ "$1" == compose && " ${{*}} " == *" up "* ]] && exit "${{FAKE_UP_RC:-0}}"
 [[ "$1" == run && " ${{*}} " == *"/platform/build.sh "* ]] && exit "${{FAKE_BUILDER_RC:-0}}"
 exit 0''')  # config-ветка остаётся из базового FAKE_DOCKER (в т.ч. FAKE_COMPOSE_CONFIG), ps/up/build.sh — здесь
+
+    def test_activation_capture_receives_actual_build_and_rollback_pipes(self):
+        """Real lab.sh, fixed synthetic Docker producers; no solution code is executed."""
+        scripts = str(HERE.parent / "scripts")
+        with mock.patch.object(sys, "path", [scripts] + sys.path):
+            import activate_solution
+            import activation_diagnostics
+            import collect_diagnostics
+        self._make_state()
+        for mode in ("success", "build-failure", "rollback-failure"):
+            with self.subTest(mode=mode):
+                self._mode_docker("ok")
+                fake = self.bindir / "docker"
+                script = fake.read_text()
+                script = script.replace(
+                    '&& exit "${FAKE_BUILDER_RC:-0}"',
+                    '&& { printf "TypeScript error\\n  continuation\\n"; printf "builder stderr\\n" >&2; exit "${FAKE_BUILDER_RC:-0}"; }')
+                script = script.replace(
+                    '&& exit "${FAKE_UP_RC:-0}"',
+                    '&& { printf "restart/rollback error\\n" >&2; exit "${FAKE_UP_RC:-0}"; }')
+                fake.write_text(script)
+                env = dict(self.env, FAKE_BUILDER_RC="1" if mode == "build-failure" else "0",
+                           FAKE_UP_RC="1" if mode == "rollback-failure" else "0")
+                attempt = activation_diagnostics.Attempt(self.state, "own", "a" * 40)
+                try:
+                    code = activate_solution._run_platform(
+                        ["bash", str(LAB_SH), "bi-deploy", str(self._solution())], env, 10, "bi_deploy")
+                finally:
+                    attempt.finish(False)
+                self.assertEqual(code, 0 if mode == "success" else 1)
+                text = "".join(record["text"] for record in attempt.doc["records"])
+                self.assertIn("TypeScript error\n  continuation\n", text)
+                self.assertIn("builder stderr", text)
+                if mode == "rollback-failure":
+                    self.assertIn("restart/rollback error", text)
+                    self.assertIn("откат:", text)
+                sources = activation_diagnostics.read_sources(self.state, "own")
+                self.assertTrue(sources["bi-build"]["records"])
+                self.assertNotIn("s3cret-candidate", text)
 
     def test_refuses_symlink_extra_files_and_package_json_before_docker(self):
         self._make_state()

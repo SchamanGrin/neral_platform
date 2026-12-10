@@ -60,6 +60,7 @@ symlink: подменённый entry — явный отказ, а не зап�
 """
 
 import argparse
+import activation_diagnostics
 import fcntl
 import hashlib
 import json
@@ -578,19 +579,42 @@ def _wait_bounded(proc, deadline):
 
 def _run_platform(command, env, timeout, step):
     """Ограниченный вызов платформенной команды: своя process group, deadline, без сырого вывода."""
+    attempt = activation_diagnostics.ACTIVE.get()
+    capture = attempt.step(step) if attempt else None
     try:
         proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, env=env, bufsize=0,
                                 start_new_session=True)
     except OSError as exc:
+        if capture:
+            capture.finish("start_failed")
         raise ActivationError("шаг %s: команда не запустилась (%s)"
                               % (step, exc.strerror or exc.__class__.__name__), step)
+    outcome, code = "interrupted_or_read_failure", None
     stdout_fd = proc.stdout.fileno()
     stderr_fd = proc.stderr.fileno()
     for fd in (stdout_fd, stderr_fd):
         os.set_blocking(fd, False)
     deadline = time.monotonic() + timeout
     pending = {stdout_fd, stderr_fd}
+
+    def drain_stopped_pipes():
+        if not capture:
+            return
+        # After process-group cleanup, retain bytes already buffered in both pipes.
+        for fd in tuple(pending):
+            for _ in range(64):
+                try:
+                    chunk = os.read(fd, READ_CHUNK)
+                except OSError:
+                    capture.attempt.doc["capture"] = "failed"
+                    break
+                if not chunk:
+                    break
+                capture.feed("stdout" if fd == stdout_fd else "stderr", chunk)
+            else:
+                capture.attempt.doc["capture"] = "failed"
+
     try:
         while pending:
             left = deadline - time.monotonic()
@@ -604,15 +628,26 @@ def _run_platform(command, env, timeout, step):
                     continue
                 if not chunk:
                     pending.discard(fd)
-        return _wait_bounded(proc, deadline)
+                elif capture:
+                    capture.feed("stdout" if fd == stdout_fd else "stderr", chunk)
+        code = _wait_bounded(proc, deadline)
+        outcome = "exited"
+        return code
     except _PlatformTimeout:
+        outcome = "timeout"
         _kill_group(proc)
+        drain_stopped_pipes()
         raise ActivationError("шаг %s: команда не завершилась за %g с; %s"
                               % (step, timeout, UNKNOWN_STATE), step)
-    except BaseException:
+    except BaseException as exc:
+        if capture and isinstance(exc, OSError):
+            capture.attempt.doc["capture"] = "failed"
         _kill_group(proc)
+        drain_stopped_pipes()
         raise
     finally:
+        if capture:
+            capture.finish(outcome, code)
         for stream in (proc.stdout, proc.stderr):
             try:
                 stream.close()
@@ -926,7 +961,12 @@ def activate_release(assignment_id, sha, release_root, runtime_dir, lab_state, s
     docker = docker_binary if docker_binary is not None else shutil.which("docker")
 
     lock_fd = _lock_assignment(state_dir, assignment_id)
+    diagnostic_attempt = None
     try:
+        try:
+            diagnostic_attempt = activation_diagnostics.Attempt(lab_state, assignment_id, sha)
+        except (OSError, ValueError, KeyError, activation_diagnostics.Refused):
+            pass  # Diagnostics must not change activation/unknown-result semantics.
         _assignment_dir, state_path = _state_paths(state_dir, assignment_id)
         previous = _load_state(state_path, assignment_id)
         try:
@@ -1105,6 +1145,12 @@ def activate_release(assignment_id, sha, release_root, runtime_dir, lab_state, s
             "components": component_state,
         }
     finally:
+        if diagnostic_attempt:
+            try:
+                diagnostic_attempt.finish(sys.exc_info()[0] is not None,
+                                          getattr(sys.exc_info()[1], "step", None))
+            except (OSError, ValueError, activation_diagnostics.Refused):
+                pass
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
         finally:

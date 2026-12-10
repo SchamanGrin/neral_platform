@@ -1,0 +1,19 @@
+# Separate persistent controller origin; do NOT put this behind the VM tunnel.
+# Set SUBMISSION_HOST and SUBMISSION_PORT in the proxy process environment.
+# The controller operator must configure DNS/public TLS before candidate handout.
+{$SUBMISSION_HOST} {
+    @submission path /submission /submission/status
+    handle @submission {
+        reverse_proxy 127.0.0.1:{$SUBMISSION_PORT} {
+            transport http {
+                response_header_timeout 30m
+            }
+        }
+    }
+    handle {
+        respond 404
+    }
+    header Cache-Control "no-store"
+    header Referrer-Policy "no-referrer"
+    # No access log: request queries may contain mistakenly entered credentials.
+}

@@ -18,6 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 import activate_solution  # noqa: E402
@@ -93,6 +94,32 @@ class RenderPageTest(unittest.TestCase):
     def page(self):
         return (self.out / render_page.PAGE_FILE).read_text(encoding="utf-8")
 
+    def test_separate_credential_artifact_is_private_and_allowlisted(self):
+        self.assertEqual(self.render(), 0)
+        path = self.out / "candidate-credentials.json"
+        credentials = json.loads(path.read_text())
+        self.assertEqual(set(credentials), set(render_page.SECRET_FIELDS) |
+                         {"GITEA_USERNAME", "GITEA_PASSWORD", "GITEA_REPOSITORY_URL"})
+        self.assertEqual(credentials["GITEA_PASSWORD"], GITEA_PW)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        for value in (LOADER_PW, POSTGRES_PW, FERNET, SECRET_KEY, BCRYPT, PAGE_PASSWORD):
+            self.assertNotIn(value, path.read_text())
+        caddy = (Path(__file__).resolve().parents[1] / "runtime/caddy/Caddyfile").read_text()
+        self.assertIn(':8080 {\n\timport lab_auth', caddy)
+        self.assertIn('handle /candidate-credentials.json {', caddy)
+        self.assertIn('header Cache-Control "no-store"', caddy)
+        self.assertNotIn('candidate-credentials', caddy.split(':8081 {')[1])
+
+    def test_failed_credential_publication_preserves_previous_private_file(self):
+        self.assertEqual(self.render(), 0)
+        path = self.out / "candidate-credentials.json"
+        previous = path.read_bytes()
+        with mock.patch.object(render_page.os, "replace", side_effect=OSError("synthetic")):
+            self.assertEqual(self.render(), 2)
+        self.assertEqual(path.read_bytes(), previous)
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()),
+                         ["candidate-credentials.json", render_page.PAGE_FILE])
+
     def test_page_has_candidate_credentials_links_and_database(self):
         self.assertEqual(self.render(), 0)
         page = self.page()
@@ -114,7 +141,8 @@ class RenderPageTest(unittest.TestCase):
         self.assertIn("<li>выручка</li>", page, "список задания не отрендерен")
         # файл страницы — 0600, атомарная замена (временных файлов не осталось)
         self.assertEqual(stat.S_IMODE((self.out / render_page.PAGE_FILE).stat().st_mode), 0o600)
-        self.assertEqual([p.name for p in self.out.iterdir()], [render_page.PAGE_FILE])
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()),
+                         ["candidate-credentials.json", render_page.PAGE_FILE])
 
     def test_platform_secrets_and_page_password_never_reach_page_or_stdout(self):
         """Отрицательная проверка по фактическим значениям: на странице только реквизиты кандидата."""
@@ -154,6 +182,57 @@ class RenderPageTest(unittest.TestCase):
         self.assertIn("<li>второй пункт</li>", page)
         self.assertIn("<pre>git push origin main</pre>", page)
         self.assertNotIn("~~~", page, "маркер блока кода попал на страницу")
+
+    def test_real_task_precedes_infrastructure_without_duplicate_readme(self):
+        template = Path(__file__).resolve().parents[1] / "template" / "larch_valley"
+        self.assertEqual(self.render(task=str(template / "README.md")), 0)
+        page = self.page()
+        ordered = ["Бизнес-запрос</h3>", "Что нужно сдать</h3>", "Срок и сдача</h3>",
+                   "Краткий старт</h3>", "Clone и отправка изменений</h2>",
+                   "Сервисы и доступы</h2>", "Статус деплоя</h2>",
+                   "Диагностика и ограничения</h2>"]
+        positions = [page.index(text) for text in ordered]
+        self.assertEqual(positions, sorted(positions))
+        for heading in ordered:
+            self.assertEqual(page.count(heading), 1)
+        self.assertNotIn("Что уже готово</h3>", page)
+        self.assertNotIn("Структура репозитория</h3>", page)
+        self.assertEqual(page.count("git clone "), 1)
+        self.assertEqual(page.count("git push origin main"), 1)
+        for path in ("README.md", "AGENTS.md", "docs/raw.md"):
+            self.assertIn('href="%s/assignments/%s/src/branch/main/%s"' %
+                          (GITEA_URL, ASSIGNMENT, path), page)
+        self.assertIn("python3 bootstrap.py", page)
+        self.assertIn("нет доверенного deadline", page)
+        self.assertNotIn("<form", page)
+        self.assertNotIn("<button", page)
+
+    def test_markdown_links_and_tables_are_readable_and_safe(self):
+        repository = GITEA_URL + "/assignments/" + ASSIGNMENT
+        rendered = render_page.render_task(
+            "| Путь | Смысл |\n| --- | :---: |\n"
+            "| [raw](docs/raw.md) | `SQL` и **текст** |\n\n"
+            '[safe](https://example.test/?x=1&y=2) [bad](javascript:alert) '
+            '[parent](../private) [root](//evil.test) '
+            '[credentials](https://user:password@example.test/) [empty](https://) '
+            '[skill](.agents/skills/access/SKILL.md) '
+            '[quote](https://example.test/\"onmouseover=\"bad) <script>\n', repository)
+        self.assertIn('<table class="grid">', rendered)
+        self.assertIn('<th>Путь</th>', rendered)
+        self.assertIn('<td><code>SQL</code> и <strong>текст</strong></td>', rendered)
+        self.assertIn('href="' + repository + '/src/branch/main/docs/raw.md"', rendered)
+        self.assertIn('href="https://example.test/?x=1&amp;y=2"', rendered)
+        self.assertNotIn("javascript:", rendered)
+        self.assertNotIn('href="../', rendered)
+        self.assertNotIn('href="//', rendered)
+        self.assertNotIn("user:password", rendered)
+        self.assertNotIn('href="https://"', rendered)
+        self.assertIn('href="' + repository +
+                      '/src/branch/main/.agents/skills/access/SKILL.md"', rendered)
+        self.assertNotIn('"onmouseover="', rendered)
+        self.assertNotIn('<script>', rendered)
+        self.assertIn('&lt;script&gt;', rendered)
+        self.assertNotIn("---", rendered)
 
     def test_deploy_status_uses_activation_state_fields(self):
         """Поля статуса — те же, что пишет активация (`activate_solution._base_state`): иначе

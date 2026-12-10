@@ -10,6 +10,7 @@ push их заменить; ошибка отзыва, stop ВМ или закр
 закрывает задание по candidate_deadline и никогда не удаляет ВМ.
 """
 
+import hashlib
 import json
 import os
 import stat
@@ -18,6 +19,7 @@ import time
 import unittest
 from unittest import mock
 
+import archive_diagnostics
 import deploy_assignment
 import fetch_solution
 import gitea_api
@@ -62,6 +64,8 @@ class LifecycleTest(unittest.TestCase):
             "components": ["bi"],
             "snapshot_parent": os.path.join(root, "snapshots"),
             "submission_snapshot_parent": os.path.join(root, "submission-snapshots"),
+            "diagnostics_archive_parent": os.path.join(root, "diagnostics-archives"),
+            "diagnostics_credentials": os.path.join(root, "diagnostics-credentials.json"),
             "assignment_state": os.path.join(root, "a3.json"),
             "ssh_key": os.path.join(root, "key"),
             "known_hosts": os.path.join(root, "known_hosts"),
@@ -88,10 +92,32 @@ class LifecycleTest(unittest.TestCase):
         self._snapshot_submission = lab_lifecycle._snapshot_submission
         lab_lifecycle._snapshot_submission = self.snapshot_ok
         self.addCleanup(setattr, lab_lifecycle, "_snapshot_submission", self._snapshot_submission)
+        # По умолчанию архив диагностики успешен (граница сети подменена — сокеты в тестах запрещены);
+        # отдельные тесты подменяют на отказ или проверяют настоящий архивный модуль с fake transport.
+        self.archive_calls = []
+        self._archive_diagnostics = lab_lifecycle._archive_diagnostics
+        lab_lifecycle._archive_diagnostics = self.archive_ok
+        self.addCleanup(setattr, lab_lifecycle, "_archive_diagnostics", self._archive_diagnostics)
 
     # --- helpers
     def deploy_sha(self, sha=SHA1):
         deploy_assignment.write_last_deployed(self.config, sha)
+
+    def archive_ok(self, config, sha, archive=None, credentials=None, frozen=None):
+        self.archive_calls.append(sha)
+        return {"status": lab_lifecycle.DIAGNOSTICS_ARCHIVED,
+                "assignment_id": config.assignment_id, "submitted_sha": sha,
+                "generation": "d" * 32,
+                "destination": os.path.join(config.diagnostics_archive_parent,
+                                             config.assignment_id, "d" * 32),
+                "collected_at": "2026-12-10T09:00:00+00:00", "stale": False,
+                "evidence_status": "complete", "evidence_partial": False,
+                "source_statuses": {}, "total_files": 0, "total_bytes": 0,
+                "manifest_sha256": "1" * 64, "reused": False}
+
+    def archive_fail(self, config, sha, archive=None, credentials=None, frozen=None):
+        self.archive_calls.append(sha)
+        raise lab_lifecycle.LifecycleError("архив диагностики не сохранён", step="diagnostics")
 
     def snapshot_ok(self, config, sha, source=None, fetch=None):
         return {"status": lab_lifecycle.SNAPSHOT_ARCHIVED, "assignment_id": config.assignment_id,
@@ -341,6 +367,474 @@ class LifecycleTest(unittest.TestCase):
         self.assertTrue(any("revalidation" in problem for problem in document["problems"]))
         # не создаёт противоречивый terminal success: сдача остаётся подтверждённой
         self.assertTrue(lab_lifecycle.finish_confirmed(document))
+        # архив диагностики при сбое ПОВТОРНОЙ сверки снимка не вызывался: шаги идут по порядку
+        self.assertEqual(self.archive_calls, [SHA2])
+
+    # --- C1b: архив очищенной диагностики вне ВМ до stop/revoke
+    def test_finish_orders_code_snapshot_then_diagnostics_then_stop_revoke_entry(self):
+        self.deploy_sha(SHA1)
+        events = []
+
+        def snapshot(config, sha, **kwargs):
+            events.append("code-snapshot")
+            return self.snapshot_ok(config, sha)
+
+        def archive(config, sha, archive=None, credentials=None, frozen=None):
+            events.append("diagnostics-archive")
+            return self.archive_ok(config, sha)
+
+        def revoke(assignment_id):
+            events.append("revoke")
+            return FakeGitea().revoke(assignment_id)
+
+        def yc(arguments):
+            events.append("stop")
+            return 0, "", ""
+
+        def close():
+            events.append("entry")
+            return self.absent(self.config.assignment_id)
+
+        lab_lifecycle._snapshot_submission = snapshot
+        lab_lifecycle._archive_diagnostics = archive
+        client = FakeGitea()
+        client.revoke = revoke
+        result = lab_lifecycle.finish(self.config, client=client, yc=yc, close=close)
+        self.assertEqual(events, ["code-snapshot", "diagnostics-archive", "stop", "revoke", "entry"])
+        step = result["steps"]["diagnostics"]
+        self.assertEqual(step["status"], lab_lifecycle.DIAGNOSTICS_ARCHIVED)
+        self.assertEqual(step["submitted_sha"], SHA2)
+        self.assertEqual(step["assignment_id"], "larch-01")
+        self.assertEqual(result["phase"], lab_lifecycle.PHASE_FINISHED)
+        self.assertTrue(lab_lifecycle.finish_confirmed(result))
+        # в записи lifecycle — только ссылка/поколение/статусы, без содержимого и секретов
+        recorded = json.dumps(self.document()["steps"]["diagnostics"], sort_keys=True)
+        self.assertIn("\"destination\":", recorded)
+        self.assertIn("\"evidence_partial\": false", recorded)
+        self.assertNotIn("password", recorded.lower())
+
+    def test_diagnostics_archive_failure_prevents_stop_revoke_and_keeps_finishing(self):
+        self.deploy_sha(SHA1)
+        lab_lifecycle._archive_diagnostics = self.archive_fail
+        client = FakeGitea()
+        with self.assertRaises(lab_lifecycle.LifecycleError) as raised:
+            lab_lifecycle.finish(self.config, client=client, yc=self.yc())
+        self.assertEqual(raised.exception.step, "diagnostics")
+        document = self.document()
+        self.assertEqual(document["phase"], lab_lifecycle.PHASE_FINISHING)
+        self.assertEqual(document["steps"]["snapshot"]["status"], lab_lifecycle.SNAPSHOT_ARCHIVED)
+        self.assertEqual(document["steps"]["diagnostics"]["status"], lab_lifecycle.DIAGNOSTICS_FAILED)
+        self.assertEqual(document["steps"]["diagnostics"]["step"], "diagnostics")
+        self.assertNotIn("vm", document["steps"], "stop ВМ не выполнялся до архива")
+        self.assertEqual(self.yc_calls, [], "stop ВМ не выполнялся до архива")
+        self.assertEqual(client.revoked, 0, "доступ не отзывался до архива")
+        self.assertEqual(self.entry_calls, [], "вход не закрывался до архива")
+        self.assertFalse(lab_lifecycle.finish_confirmed(document))
+        with self.assertRaises(lab_lifecycle.LifecycleError):
+            lab_lifecycle.review_start(self.config, yc=self.yc())
+        # повтор доводит шаги: архив того же SHA + stop/revoke/entry
+        lab_lifecycle._archive_diagnostics = self.archive_ok
+        result = lab_lifecycle.finish(self.config, client=FakeGitea(), yc=self.yc())
+        self.assertEqual(result["phase"], lab_lifecycle.PHASE_FINISHED)
+        self.assertEqual(result["steps"]["diagnostics"]["status"], lab_lifecycle.DIAGNOSTICS_ARCHIVED)
+        self.assertEqual(self.archive_calls, [SHA2, SHA2])
+
+    def test_diagnostics_archive_result_of_other_assignment_or_sha_is_refused(self):
+        # Граница подмены — ВНУТРИ шага (archive callable), чтобы настоящая проверка
+        # `_archive_diagnostics` (assignment/submitted_sha/status) реально выполнялась.
+        good = {"status": lab_lifecycle.DIAGNOSTICS_ARCHIVED, "assignment_id": "larch-01",
+                "submitted_sha": SHA2, "generation": "d" * 32, "destination": "/x/archives/larch-01/d",
+                "collected_at": "2026-12-10T09:00:00+00:00", "stale": False,
+                "evidence_status": "partial", "evidence_partial": True, "source_statuses": {},
+                "total_files": 0, "total_bytes": 0, "manifest_sha256": "1" * 64, "reused": False}
+        lab_lifecycle._archive_diagnostics = self._archive_diagnostics   # настоящий шаг
+        for label, override in (("foreign assignment", {"assignment_id": "larch-02"}),
+                                ("other sha", {"submitted_sha": SHA1}),
+                                ("not archived", {"status": "failed"})):
+            with self.subTest(label=label):
+                deploy_assignment.write_lifecycle(self.config, {"assignment_id": "larch-01"})
+                with mock.patch.object(archive_diagnostics, "archive_generation",
+                                       return_value=dict(good, **override)), \
+                        mock.patch.object(archive_diagnostics, "load_credentials",
+                                          return_value=archive_diagnostics.Credentials(
+                                              "https://lab-ctl.example.test", None, "/unused")):
+                    with self.assertRaises(lab_lifecycle.LifecycleError) as raised:
+                        lab_lifecycle.finish(self.config, client=FakeGitea(), yc=self.yc())
+                self.assertEqual(raised.exception.step, "diagnostics")
+                self.assertEqual(self.yc_calls, [], "stop/revoke не выполняются")
+                document = self.document()
+                self.assertEqual(document["phase"], lab_lifecycle.PHASE_FINISHING)
+                self.assertEqual(document["steps"]["diagnostics"]["status"],
+                                 lab_lifecycle.DIAGNOSTICS_FAILED)
+
+    def test_partial_evidence_archive_does_not_block_finish(self):
+        # controller-delivery всегда unavailable: partial/stale — известный пробел, не блокер сдачи
+        def partial(config, sha, archive=None, credentials=None, frozen=None):
+            return dict(self.archive_ok(config, sha, frozen=frozen), evidence_status="partial",
+                        evidence_partial=True, stale=True)
+        lab_lifecycle._archive_diagnostics = partial
+        result = lab_lifecycle.finish(self.config, client=FakeGitea(), yc=self.yc())
+        self.assertEqual(result["phase"], lab_lifecycle.PHASE_FINISHED)
+        self.assertEqual(result["steps"]["diagnostics"]["status"], lab_lifecycle.DIAGNOSTICS_ARCHIVED)
+        self.assertTrue(result["steps"]["diagnostics"]["evidence_partial"])
+        self.assertTrue(lab_lifecycle.finish_confirmed(result))
+
+    def test_repeat_finish_reuses_diagnostics_archive_of_frozen_submission(self):
+        self.deploy_sha(SHA1)
+        first = lab_lifecycle.finish(self.config, client=FakeGitea(head_sha=SHA2), yc=self.yc())
+        again = lab_lifecycle.finish(self.config, client=FakeGitea(head_sha=SHA3), yc=self.yc())
+        self.assertEqual(again["submitted_sha"], SHA2)
+        self.assertEqual(self.archive_calls, [SHA2, SHA2], "повтор не архивирует чужой SHA")
+        self.assertEqual(again["steps"]["diagnostics"]["submitted_sha"], SHA2)
+        self.assertEqual(again["steps"]["diagnostics"]["destination"],
+                         first["steps"]["diagnostics"]["destination"])
+
+    def test_diagnostics_revalidation_failure_after_finished_preserves_confirmed_steps(self):
+        self.finished()
+        before = self.document()
+        self.assertTrue(lab_lifecycle.finish_confirmed(before))
+        lab_lifecycle._archive_diagnostics = self.archive_fail
+        self.yc_calls.clear()
+        with self.assertRaises(lab_lifecycle.LifecycleError) as raised:
+            lab_lifecycle.finish(self.config, client=FakeGitea(), yc=self.yc())
+        self.assertEqual(raised.exception.step, "diagnostics")
+        document = self.document()
+        self.assertEqual(document["phase"], lab_lifecycle.PHASE_FINISHED)
+        for step in ("snapshot", "diagnostics", "vm", "revoke", "entry"):
+            self.assertEqual(document["steps"][step], before["steps"][step] if step != "diagnostics"
+                             else dict(before["steps"][step],
+                                       revalidation_error=document["steps"][step]["revalidation_error"]))
+        self.assertEqual(document["steps"]["diagnostics"]["status"], lab_lifecycle.DIAGNOSTICS_ARCHIVED)
+        self.assertTrue(any("diagnostics revalidation" in problem for problem in document["problems"]))
+        self.assertTrue(lab_lifecycle.finish_confirmed(document), "подтверждённая сдача не откатывается")
+        self.assertEqual(self.yc_calls, [], "повторные stop/revoke не выполнялись")
+
+    def test_finish_confirmed_requires_archived_diagnostics(self):
+        self.finished()
+        document = self.document()
+        self.assertTrue(lab_lifecycle.finish_confirmed(document))
+        base = dict(document, steps=dict(document["steps"]))
+        variants = {}
+        steps = dict(base["steps"])
+        steps.pop("diagnostics")
+        variants["missing"] = steps
+        for label, override in (("failed", {"status": "failed"}),
+                                ("foreign", {"assignment_id": "larch-02"}),
+                                ("other sha", {"submitted_sha": SHA1}),
+                                ("bad generation", {"generation": "not-hex"}),
+                                ("bad digest", {"manifest_sha256": "xyz"}),
+                                ("no destination", {"destination": ""})):
+            steps = dict(base["steps"])
+            steps["diagnostics"] = dict(steps["diagnostics"], **override)
+            variants[label] = steps
+        for label, steps in variants.items():
+            with self.subTest(label=label):
+                candidate = dict(base, steps=steps)
+                self.assertFalse(lab_lifecycle.finish_confirmed(candidate))
+                deploy_assignment.write_lifecycle(self.config, candidate)
+                self.yc_calls.clear()
+                for transition in (lab_lifecycle.review_start, lab_lifecycle.destroy):
+                    with self.assertRaises(lab_lifecycle.LifecycleError):
+                        transition(self.config, yc=self.yc())
+                self.assertEqual(self.yc_calls, [])
+
+    def test_repeat_review_start_and_destroy_keep_confirmed_diagnostics(self):
+        self.finished()
+        step = self.document()["steps"]["diagnostics"]
+        for _ in range(2):
+            result = lab_lifecycle.review_start(self.config, yc=self.yc())
+            self.assertEqual(result["steps"]["diagnostics"], step)
+            self.assertTrue(lab_lifecycle.finish_confirmed(result))
+        destroyed = lab_lifecycle.destroy(self.config, yc=self.yc())
+        self.assertEqual(destroyed["steps"]["diagnostics"], step)
+        self.assertEqual(self.archive_calls, [SHA2], "review/destroy не перевыдумывают архив")
+
+    def test_deadline_runs_full_finish_with_diagnostics_archive(self):
+        self.yc_state(deadline=1000)
+        result = lab_lifecycle.deadline(self.config, now=1000, client=FakeGitea(), yc=self.yc(),
+                                        yc_state_dir=self.yc_dir)
+        self.assertEqual(result["status"], lab_lifecycle.PHASE_FINISHED)
+        self.assertEqual(self.archive_calls, [SHA2])
+        self.assertEqual(self.document()["steps"]["diagnostics"]["status"],
+                         lab_lifecycle.DIAGNOSTICS_ARCHIVED)
+        # сбой архива по сроку — код 2 и повтор таймером
+        self.archive_calls.clear()
+        deploy_assignment.write_lifecycle(self.config, {"assignment_id": "larch-01"})
+        lab_lifecycle._archive_diagnostics = self.archive_fail
+        with self.assertRaises(lab_lifecycle.LifecycleError) as raised:
+            lab_lifecycle.deadline(self.config, now=1001, client=FakeGitea(), yc=self.yc(),
+                                   yc_state_dir=self.yc_dir)
+        self.assertEqual(raised.exception.step, "deadline")
+        self.assertEqual(self.document()["phase"], lab_lifecycle.PHASE_FINISHING)
+
+    # --- production wiring шага архива: настоящий archive_diagnostics, подмена только сети
+    # --- helper production wiring: настоящий archiver + настоящий publisher, подмена только сети
+    def setup_real_archiver(self, healthy=None):
+        """Настоящие archive_diagnostics/collect_diagnostics и credentials-файл; `page` — корень ВМ
+        (publisher публикует поколения), Transport читает файлы publisher-а вместо HTTPS."""
+        import archive_diagnostics
+        import collect_diagnostics as collector
+        from pathlib import Path
+        root = Path(self.tmp.name)
+        page = root / "vm-page"
+        page.mkdir(mode=0o700)
+        if healthy is None:
+            healthy = {name: "line\n" for name in collector.SERVICES}
+            healthy.update({"airflow-task": [], "clickhouse-query": [], "bi-build": [], "deploy": []})
+        upstream = collector.publish(page, "larch-01", healthy, [])
+        directory = page / "diagnostics"
+        password = root / "page-password"
+        password.write_text("synthetic-page\n")
+        password.chmod(0o600)
+        ca = root / "ca.pem"
+        ca.write_text("synthetic\n")
+        credentials_file = root / "diagnostics-credentials.json"
+        credentials_file.write_text(json.dumps({
+            "origin": "https://lab-ctl.example.test:8443", "ca_file": str(ca),
+            "password_file": str(password)}))
+        credentials_file.chmod(0o600)
+        # конфиг задания указывает на этот credentials-файл
+        with open(self.config_path, encoding="utf-8") as handle:
+            document = json.load(handle)
+        document["diagnostics_credentials"] = str(credentials_file)
+        with open(self.config_path, "w", encoding="utf-8") as handle:
+            json.dump(document, handle)
+        self.config = deploy_assignment.load_config(self.config_path)
+        Path(self.config.diagnostics_archive_parent).mkdir(mode=0o700)
+        # state Gitea обязателен: из него берутся известные реквизиты кандидата
+        gitea_state = Path(self.config.gitea_state)
+        gitea_state.write_text(json.dumps({"assignment": "larch-01", "user": "cand-user",
+                                           "password": "cand-pass", "phase": "active"}))
+        gitea_state.chmod(0o600)
+        lab_lifecycle._archive_diagnostics = self._archive_diagnostics   # настоящий шаг
+        lab_lifecycle._snapshot_submission = self.snapshot_ok
+        return page, directory, upstream
+
+    @staticmethod
+    def patch_vm_transport(directory):
+        """Сетевая граница: Transport.get/json читают файлы настоящего publisher-а; счётчик
+        вызовов позволяет доказать, что retry по frozen-ссылке сеть не трогает."""
+        import archive_diagnostics
+        calls = []
+
+        def fake_get(inner, origin, name, pw, ca_file, limit):
+            calls.append(name)
+            return (directory / name).read_bytes()
+        return (mock.patch.object(archive_diagnostics.Transport, "get", fake_get),
+                mock.patch.object(archive_diagnostics.Transport, "json",
+                                  lambda inner, origin, name, pw, ca_file, limit:
+                                  json.loads((directory / name).read_bytes())),
+                calls)
+
+    def test_production_archive_step_uses_real_archiver_with_fake_transport(self):
+        import archive_diagnostics
+        from pathlib import Path
+        _, directory, upstream = self.setup_real_archiver()
+        patch_get, patch_json, _ = self.patch_vm_transport(directory)
+        # Прямая подмена сетевой границы: Transport.get/json читают файлы настоящего publisher-а.
+        with patch_get, patch_json:
+            result = lab_lifecycle.finish(self.config, client=FakeGitea(), yc=self.yc())
+            step = result["steps"]["diagnostics"]
+            self.assertEqual(step["status"], lab_lifecycle.DIAGNOSTICS_ARCHIVED)
+            self.assertEqual(step["generation"], upstream["generation"])
+            self.assertEqual(step["submitted_sha"], SHA2)
+            destination = Path(step["destination"])
+            self.assertEqual(destination, Path(self.config.diagnostics_archive_parent) / "larch-01"
+                             / upstream["generation"])
+            self.assertTrue((destination / archive_diagnostics.ARCHIVE_MANIFEST_NAME).is_file())
+            self.assertEqual(stat.S_IMODE(os.stat(destination).st_mode), 0o700)
+            # повтор: реальная сверка байтов, reuse=True
+            again = lab_lifecycle.finish(self.config, client=FakeGitea(), yc=self.yc())
+            self.assertTrue(again["steps"]["diagnostics"]["reused"])
+            # подмена страницы -> повторный finish отказывает в revalidation, не перезаписывая архив
+            page_file = next(p for p in destination.iterdir()
+                             if p.name != archive_diagnostics.ARCHIVE_MANIFEST_NAME)
+            page_file.write_bytes(b'{"text": "tampered"}')
+            with self.assertRaises(lab_lifecycle.LifecycleError) as raised:
+                lab_lifecycle.finish(self.config, client=FakeGitea(), yc=self.yc())
+            self.assertEqual(raised.exception.step, "diagnostics")
+            self.assertIn("revalidation_error", self.document()["steps"]["diagnostics"])
+            self.assertEqual(page_file.read_bytes(), b'{"text": "tampered"}')
+
+    def test_candidate_secrets_unreadable_is_diagnostics_step_failure(self):
+        # state Gitea отсутствует/испорчен: повторная очистка невозможна -> отказ шага, не молча
+        lab_lifecycle._archive_diagnostics = self._archive_diagnostics
+        with mock.patch.object(deploy_assignment.render_page, "read_gitea_fields",
+                               side_effect=deploy_assignment.render_page.Refused("нет поля")), \
+                mock.patch.object(archive_diagnostics, "archive_generation") as archive:
+            with self.assertRaises(lab_lifecycle.LifecycleError) as raised:
+                lab_lifecycle.finish(self.config, client=FakeGitea(), yc=self.yc())
+        self.assertEqual(raised.exception.step, "diagnostics")
+        archive.assert_not_called()
+        self.assertEqual(self.yc_calls, [])
+
+    def test_archive_step_reports_unsafe_credentials_as_diagnostics_failure(self):
+        lab_lifecycle._archive_diagnostics = self._archive_diagnostics
+        path = os.path.join(self.tmp.name, "creds.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"origin": "http://insecure", "ca_file": "/x", "password_file": "/y"}))
+        os.chmod(path, 0o600)
+        with open(self.config_path, encoding="utf-8") as handle:
+            document = json.load(handle)
+        document["diagnostics_credentials"] = path
+        with open(self.config_path, "w", encoding="utf-8") as handle:
+            json.dump(document, handle)
+        self.config = deploy_assignment.load_config(self.config_path)
+        with mock.patch.object(archive_diagnostics, "archive_generation") as archive:
+            with self.assertRaises(lab_lifecycle.LifecycleError) as raised:
+                lab_lifecycle.finish(self.config, client=FakeGitea(), yc=self.yc())
+        self.assertEqual(raised.exception.step, "diagnostics")
+        archive.assert_not_called()
+        self.assertEqual(self.yc_calls, [])
+
+    # --- сокращённый круг C1b: frozen local archive reference до stop и retry без сети
+    def test_archive_reference_is_durable_before_first_yc_stop(self):
+        # Crash boundary: ссылка на архив обязана лежать в lifecycle ДО первого внешнего stop.
+        # yc падает так, как упал бы процесс: исключение мимо штатной обработки шага.
+        from pathlib import Path
+        import archive_diagnostics
+        _, directory, upstream = self.setup_real_archiver()
+        patch_get, patch_json, _ = self.patch_vm_transport(directory)
+        seen = {}
+
+        def crashing_yc(arguments):
+            # в момент вызова yc durable state уже содержит frozen-ссылку на архив
+            seen["document"] = self.document()
+            raise KeyboardInterrupt("crash during stop")
+        with patch_get, patch_json:
+            with self.assertRaises(KeyboardInterrupt):
+                lab_lifecycle.finish(self.config, client=FakeGitea(), yc=crashing_yc)
+        step = seen["document"]["steps"]["diagnostics"]
+        self.assertEqual(seen["document"]["phase"], lab_lifecycle.PHASE_FINISHING)
+        self.assertEqual(step["assignment_id"], "larch-01")
+        self.assertEqual(step["submitted_sha"], SHA2)
+        self.assertEqual(step["generation"], upstream["generation"])
+        destination = Path(step["destination"])
+        self.assertEqual(destination, Path(self.config.diagnostics_archive_parent) / "larch-01"
+                         / upstream["generation"])
+        manifest_raw = (destination / archive_diagnostics.ARCHIVE_MANIFEST_NAME).read_bytes()
+        self.assertEqual(step["manifest_sha256"],
+                         hashlib.sha256(json.dumps(json.loads(manifest_raw), sort_keys=True,
+                                                   ensure_ascii=True).encode()).hexdigest())
+        self.assertTrue((destination / archive_diagnostics.ARCHIVE_MANIFEST_NAME).is_file())
+        # после crash повтор доводит шаги по сохранённой ссылке: тот же archive, stop/revoke/entry
+        patch_get2, patch_json2, calls = self.patch_vm_transport(directory)
+        with patch_get2, patch_json2:
+            result = lab_lifecycle.finish(self.config, client=FakeGitea(), yc=self.yc())
+        self.assertEqual(result["phase"], lab_lifecycle.PHASE_FINISHED)
+        self.assertEqual(result["steps"]["diagnostics"]["generation"], upstream["generation"])
+        self.assertEqual(calls, [], "retry по frozen-ссылке не ходит в HTTPS вход ВМ")
+        self.assertTrue(lab_lifecycle.finish_confirmed(result))
+
+    def test_retry_after_stop_failure_reuses_frozen_reference_despite_vm_refresh(self):
+        # archive -> сбой stop -> ВМ опубликовала новое поколение -> retry: та же frozen-ссылка,
+        # локальная сверка, сеть не используется, поколение не подменяется.
+        import collect_diagnostics as collector
+        from pathlib import Path
+        page, directory, upstream = self.setup_real_archiver()
+        patch_get, patch_json, calls = self.patch_vm_transport(directory)
+        with patch_get, patch_json:
+            with self.assertRaises(lab_lifecycle.LifecycleError) as raised:
+                lab_lifecycle.finish(self.config, client=FakeGitea(),
+                                     yc=self.yc(code=3, err="yc-vm: stop: состояние неизвестно"))
+            self.assertEqual(raised.exception.step, "finish")
+            frozen = self.document()["steps"]["diagnostics"]
+            self.assertEqual(frozen["generation"], upstream["generation"])
+            # на ВМ тем временем опубликовано новое поколение (refresh таймером)
+            newer = collector.publish(page, "larch-01",
+                                      {name: "newer line\n" for name in collector.SERVICES}, [])
+            self.assertNotEqual(newer["generation"], upstream["generation"])
+            calls.clear()
+            result = lab_lifecycle.finish(self.config, client=FakeGitea(), yc=self.yc())
+        self.assertEqual(result["phase"], lab_lifecycle.PHASE_FINISHED)
+        step = result["steps"]["diagnostics"]
+        self.assertEqual(step["generation"], upstream["generation"], "поколение не подменено")
+        self.assertEqual(step["manifest_sha256"], frozen["manifest_sha256"])
+        self.assertEqual(step["destination"], frozen["destination"])
+        self.assertTrue(step["reused"])
+        self.assertEqual(calls, [], "retry не скачивал ничего: сверка локальная")
+        # на диске остался ровно frozen архив, новое поколение ВМ не архивировалось
+        self.assertEqual(os.listdir(Path(self.config.diagnostics_archive_parent) / "larch-01"),
+                         [upstream["generation"]])
+        self.assertTrue(lab_lifecycle.finish_confirmed(result))
+
+    def test_finished_retry_needs_no_network(self):
+        # После подтверждённой сдачи повторный finish сверяет локальный архив без HTTPS: вход ВМ
+        # уже остановлен, «сеть недоступна» не должно превращаться в вечный блокер.
+        import collect_diagnostics as collector
+        from pathlib import Path
+        page, directory, upstream = self.setup_real_archiver()
+        patch_get, patch_json, calls = self.patch_vm_transport(directory)
+        with patch_get, patch_json:
+            first = lab_lifecycle.finish(self.config, client=FakeGitea(), yc=self.yc())
+            self.assertEqual(first["phase"], lab_lifecycle.PHASE_FINISHED)
+            # ВМ остановлена: её HTTPS-вход больше не отвечает
+            collector.publish(page, "larch-01",
+                              {name: "unreachable\n" for name in collector.SERVICES}, [])
+            calls.clear()
+            with mock.patch.object(archive_diagnostics.Transport, "get",
+                                   side_effect=archive_diagnostics.ArchiveError(
+                                       "network/TLS failure", "network-tls")):
+                again = lab_lifecycle.finish(self.config, client=FakeGitea(), yc=self.yc())
+        self.assertEqual(again["phase"], lab_lifecycle.PHASE_FINISHED)
+        self.assertEqual(again["steps"]["diagnostics"]["generation"], upstream["generation"])
+        self.assertEqual(again["steps"]["diagnostics"]["manifest_sha256"],
+                         first["steps"]["diagnostics"]["manifest_sha256"])
+        self.assertTrue(again["steps"]["diagnostics"]["reused"])
+        self.assertEqual(calls, [])
+
+    def test_retry_refuses_tampered_frozen_archive_without_network_or_replacement(self):
+        # Локальная целостность: подменённая страница/manifest по frozen-ссылке — отказ без сети,
+        # без перезаписи и без подмены поколения; подтверждённая сдача не откатывается.
+        import collect_diagnostics as collector
+        from pathlib import Path
+        page, directory, upstream = self.setup_real_archiver()
+        patch_get, patch_json, calls = self.patch_vm_transport(directory)
+        with patch_get, patch_json:
+            first = lab_lifecycle.finish(self.config, client=FakeGitea(), yc=self.yc())
+            step = first["steps"]["diagnostics"]
+            destination = Path(step["destination"])
+            page_file = next(p for p in destination.iterdir()
+                             if p.name != archive_diagnostics.ARCHIVE_MANIFEST_NAME)
+            # подмена страницы
+            page_file.write_bytes(b'{"text": "tampered"}')
+            collector.publish(page, "larch-01",
+                              {name: "replacement\n" for name in collector.SERVICES}, [])
+            calls.clear()
+            with self.assertRaises(lab_lifecycle.LifecycleError) as raised:
+                lab_lifecycle.finish(self.config, client=FakeGitea(), yc=self.yc())
+            self.assertEqual(raised.exception.step, "diagnostics")
+            self.assertIn("не прошёл сверку", str(raised.exception))
+            self.assertEqual(calls, [], "отказ локальный: HTTPS не использовался")
+            document = self.document()
+            self.assertEqual(document["phase"], lab_lifecycle.PHASE_FINISHED)
+            self.assertEqual(document["steps"]["diagnostics"]["generation"], upstream["generation"])
+            self.assertIn("revalidation_error", document["steps"]["diagnostics"])
+            self.assertTrue(lab_lifecycle.finish_confirmed(document))
+            self.assertEqual(page_file.read_bytes(), b'{"text": "tampered"}', "не перезаписан")
+            self.assertEqual(os.listdir(Path(self.config.diagnostics_archive_parent) / "larch-01"),
+                             [upstream["generation"]], "новое поколение не архивировалось")
+
+    def test_retry_refuses_frozen_reference_to_tampered_manifest_digest(self):
+        # Подмена самого archive manifest при том же поколении расходится с frozen digest.
+        from pathlib import Path
+        _, directory, upstream = self.setup_real_archiver()
+        patch_get, patch_json, calls = self.patch_vm_transport(directory)
+        with patch_get, patch_json:
+            first = lab_lifecycle.finish(self.config, client=FakeGitea(), yc=self.yc())
+            destination = Path(first["steps"]["diagnostics"]["destination"])
+            manifest_path = destination / archive_diagnostics.ARCHIVE_MANIFEST_NAME
+            document = json.loads(manifest_path.read_text())
+            document["evidence_status"] = "complete"
+            manifest_path.write_text(json.dumps(document, ensure_ascii=True, indent=2, sort_keys=True)
+                                     + "\n")
+            calls.clear()
+            with self.assertRaises(lab_lifecycle.LifecycleError) as raised:
+                lab_lifecycle.finish(self.config, client=FakeGitea(), yc=self.yc())
+        self.assertEqual(raised.exception.step, "diagnostics")
+        self.assertEqual(calls, [])
+        self.assertEqual(self.document()["phase"], lab_lifecycle.PHASE_FINISHED)
+        self.assertEqual(self.document()["steps"]["diagnostics"]["generation"], upstream["generation"])
 
     def test_frozen_assignment_refuses_new_deploy(self):
         self.finished()

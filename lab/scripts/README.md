@@ -431,6 +431,50 @@ python3 lab/scripts/lab_lifecycle.py deadline --deploy-config <private.json> [--
   `--entry-config` либо read-only проверка `install_entry.verify_absent`. Ошибка снимка — не сдача:
   stop/revoke/close не выполняются, фаза `finishing` с шагом snapshot failed; повтор доводит шаги и
   переиспользует уже сохранённый снимок того же SHA с реальной сверкой manifest/файлов.
+- **Архив очищенной диагностики** (#45 C1b, `archive_diagnostics.py`): сразу после снимка кода и
+  тоже ДО любых stop/revoke/close_entry `lab_ctl` читает одно доступное поколение очищенной
+  диагностики с существующего HTTPS basic-auth входа задания и сохраняет его immutable вне ВМ в
+  `diagnostics_archive_parent/<assignment>/<generation>/` (0700/0600). Последовательность: latest
+  `manifest.json` один раз → immutable `<generation>-manifest.json` того же поколения → только
+  имена страниц из этого manifest. Refresh на ВМ во время скачивания не меняет выбранное поколение;
+  если поколение истекло до фиксации ссылки — ограниченный повтор (3) на новое поколение, страницы
+  разных поколений не смешиваются. Источник недоверенный: фиксированные имена, лимиты manifest
+  4 MiB / страница 256 KiB / суммарно 64 MiB и 512 файлов, без redirect/proxy, TLS с явным CA, без
+  путей из payload. Уже известные `lab_ctl` значения повторно исключаются ДО записи — и в
+  значениях, и в ключах объектов (источник мог отразить их в metadata/manifest): пароль входа
+  всегда (его знает сам archiver), реквизиты кандидата из `gitea_state`; коллизия двух разных
+  ключей после очистки — отказ, а не молчаливая потеря данных. Произвольные неизвестные секреты
+  не гарантированы.
+  В `archive-manifest.json`: `assignment_id`/`submitted_sha` (привязка архива к сдаче), `generation`,
+  `collected_at`, `stale`, `evidence_status` (`complete`/`partial`/`source_failures`),
+  `evidence_partial`, статусы/причины/bounds источников, `gap`/`retention`/`redaction`/`limits`
+  и sha256 каждого файла. Attempted SHA есть только у записей активации (`sha_attribution`):
+  архив НЕ приписывает Docker stdout сданному SHA. Это НЕ дамп ClickHouse/таблиц/runtime-файлов
+  и НЕ гарантия полных логов.
+- Ошибка архива (auth/TLS/сеть/небезопасный/целостность/истёкшее поколение) — не сдача:
+  stop/revoke/close не выполняются, шаг `diagnostics failed`, повтор доводит шаги. Partial/stale
+  поколение (в т. ч. всегда недоступный `controller-delivery`) сохраняется с явным
+  `evidence_partial=true` и НЕ блокирует finish — известный пробел не превращается ни в «все логи
+  собраны», ни в вечный блокер. Повтор того же поколения reuse с реальной сверкой байтов каждого
+  файла; подмена/чужой/повреждённый архив — отказ без перезаписи. После уже подтверждённой сдачи
+  повторная неудачная сверка сохраняет прежние шаги и фиксирует `diagnostics revalidation`.
+  `review-start`/`destroy`, как и для снимка кода, требуют архивированный архив этого задания/SHA.
+- **Frozen-ссылка до stop.** Сразу после архивирования и ДО первого `yc finish`/revoke/`close_entry`
+  в `lifecycle.json` устойчиво записывается ссылка на архив: `status`/`assignment_id`/
+  `submitted_sha`/`generation`/`destination`/`manifest_sha256` (без содержимого и секретов). Сбой
+  или crash на stop/revoke/entry её не теряет. Повтор `finish` по этой ссылке сверяет ЛОКАЛЬНЫЙ
+  архив без сети: catalog/manifest — наш private 0700/0600, manifest совпадает с frozen digest,
+  состав файлов строго плоский по manifest, каждый файл — обычный 0600 нашего uid с проверкой
+  size ДО чтения и sha256 в существующих лимитах. После остановленной ВМ её HTTPS-вход не нужен,
+  поколение не подменяется (даже если ВМ успела опубликовать новое). Расхождение — отказ без
+  перезаписи архива и без скачивания нового поколения.
+- **Ограничение накопления:** автоматической уборки архивов диагностики на `lab_ctl` нет. Каталог
+  растёт с каждым новым поколением по сдачам (повтор того же поколения reuse, не дублирует);
+  общий disk bound не реализован — очистка `diagnostics_archive_parent` выполняется вручную
+  оператором. Это известный незакрытый технический пункт, а не выполненное требование.
+- Конфигурация источника — поле `diagnostics_credentials` конфига задания (см. `lab/deploy/README.md`):
+  private JSON 0600 `origin`/`ca_file`/`password_file`; значение пароля только из отдельного файла
+  0600. Forced refresh API/нового сервера нет: читается только то, что уже опубликовано.
 - Снимок сдачи включает каталоги решения (`airflow/dags`, `dbt`, `bi`) и инертные материалы
   репозитория (`README.md`, `AGENTS.md`, `docs/`, `sql/`, `.agents/skills/`) как отдельный
   ограниченный allowlist; deploy-allowlist (`airflow/dags`/`dbt`/`bi`) не ослабляется, submission-
@@ -476,12 +520,15 @@ python3 lab/scripts/lab_lifecycle.py deadline --deploy-config <private.json> [--
   sudoers-строки; Gitea, `yc_vm.py`, `systemctl`/`visudo` — инертные подмены. Не проверено: живые
   Gitea/облако/SSH/systemd, реальный `sudo -n` и настоящий timer (отдельная приёмка после ревью).
 
-Ограничения интеграции #42/C1a: runtime logs, таблицы/дампы БД, веб-сдача и scanner не входят
-в снимок и не реализованы этим операторским путём. State reference и manifest digest не заменяют
-повторную реальную integrity verify перед безопасной проверкой (#44). Диски retained оплачиваются
-до ручного удаления. Для существующих конфигов нужно явно добавить обязательный
-`submission_snapshot_parent` (абсолютный private путь 0700 вне Git и HTTP); silent legacy finish
-без архива не поддерживается.
+Ограничения интеграции #42/C1a/C1b: таблицы/дампы БД и все runtime-файлы, веб-сдача и scanner
+не входят в снимок/архив и не реализованы этим операторским путём. State reference и manifest digest
+не заменяют повторную реальную integrity verify перед безопасной проверкой (#44). Диски retained
+оплачиваются до ручного удаления. Для существующих конфигов нужно явно добавить обязательные
+`submission_snapshot_parent` и `diagnostics_archive_parent`/`diagnostics_credentials` (абсолютные
+private пути вне Git и HTTP); silent legacy finish без архива не поддерживается. Архив диагностики
+сохраняет только уже очищенное поколение в своих bounds; file-only scheduler/manager logs,
+`controller-delivery` и точный Docker event-period остаются пробелами collector-а. Живые TLS/auth/
+refresh/revoke входа и реальная длительность скачивания этим блоком не проверялись.
 
 ADR-041 сохраняется: кандидатская выдача требует отдельного DNS и публично доверенного HTTPS.
 Остановка tunnel/entry закрывает транспорт, но этот CLI не создаёт/удаляет DNS-записи и не управляет
@@ -507,7 +554,8 @@ python3 lab/scripts/deploy_assignment.py poll-once --config <private.json>
   цикл получает `busy`. Отказ кода/доставки/активации не становится `success`, а локальная запись
   успешного SHA при отказе не меняется.
 - Конфигурация — private JSON (0600) с фиксированным набором полей: `assignment_id`, `components`,
-  `snapshot_parent`, `submission_snapshot_parent`, `assignment_state`, `ssh_key`, `known_hosts`,
+  `snapshot_parent`, `submission_snapshot_parent`, `diagnostics_archive_parent`,
+  `diagnostics_credentials`, `assignment_state`, `ssh_key`, `known_hosts`,
   `gitea_state`, `task_file`, `state_dir`. Это не registry: одно задание — один файл в защищённом
   state `lab_ctl`; Gitea-доступы —
   env-файл сервиса (`GITEA_URL`, `GITEA_ADMIN_TOKEN`, `GITEA_DEPLOY_USER`,
@@ -711,7 +759,7 @@ python3 /opt/neral/lab/scripts/initialize_runtime.py --reload-raw  # тольк�
 
 ## Статическая страница задания: `render_page.py`
 
-Страница задания (FR-12, ADR-029; #37 блок 2a) — один файл `state/page/index.html`, который Caddy ВМ
+Страница задания (FR-12, ADR-029; #37 блок 2a) — файл `state/page/index.html`, который Caddy ВМ
 отдаёт по корню `:8080` под basic-auth (каталог монтируется read-only как `/srv/page`). Рендерер
 запускается после создания задания в Gitea:
 
@@ -739,6 +787,16 @@ lab/runtime/lab.sh render-page \
   встроенный интерфейс запросов `/clickhouse/play` (basic-auth страницы до ClickHouse не доходит; в
   Play вводятся `candidate` и пароль) и проверочный `SELECT count() FROM larch_valley.fact_sale`;
   из кода — HTTP POST с заголовками `X-ClickHouse-User`/`X-ClickHouse-Key`.
+- Рядом атомарно пишется `state/page/candidate-credentials.json` (0600): только
+  `CLICKHOUSE_CANDIDATE_PASSWORD`, `AIRFLOW_USERNAME`, `AIRFLOW_PASSWORD`, `GITEA_USERNAME`,
+  `GITEA_PASSWORD`, `GITEA_REPOSITORY_URL`. Пароля страницы там нет: человек вводит его через
+  `getpass`, клиент сохраняет его локально при bootstrap. Caddy отдаёт endpoint на том же
+  basic-auth входе, без новых портов; `Cache-Control: no-store` распространяется на страницу и
+  реквизиты. Скрытые временные файлы закрыты. Существующий read-only mount каталога страницы
+  доставляет оба файла, изменений compose/lab.sh и документа dispatcher не требуется. Отзыв
+  HTTPS-входа/туннеля закрывает этот endpoint вместе со страницей; один Gitea revoke НЕ отзывает
+  basic-auth страницы. Lifecycle/submit здесь не реализуется. Настоящие TLS/auth/revoke ещё
+  требуют отдельно разрешённой живой приёмки.
 - Без файла `--deploy-status` страница честно сообщает, что деплой ещё не выполнялся, а не выдаёт его за
   выполненный.
 - Второй вход — `render_candidate_page`: его вызывает entrypoint ВМ `lab_dispatch.py` после каждой
@@ -747,3 +805,309 @@ lab/runtime/lab.sh render-page \
   задания; админ-токены и state Gitea целиком не передаются.
 - Тесты — `python3 -m unittest discover -s lab/scripts -p 'test_*.py'` (синтетические фикстуры, без
   сети, Docker, БД и настоящих реквизитов).
+
+### B2a: task/query diagnostic snapshots (not full B2)
+
+`collect_diagnostics.py` and `setup_diagnostics.py` are delivered by `install_runtime.py`.
+The explicit operator procedure is in `lab/deploy/README.md`, section B2c. On an authorized
+assignment VM, after runtime init and candidate page rendering, install the binding/units,
+then separately start the timer. Nothing is started by installation or candidate Git.
+The fixed runtime state is `/opt/neral/lab/runtime/state`, page is its `page/` directory.
+Custom `LAB_STATE`/`LAB_PAGE_DIR` layouts are not supported by this installer.
+
+```sh
+python3 /opt/neral/lab/scripts/setup_diagnostics.py install --assignment <assignment-id>
+python3 /opt/neral/lab/scripts/setup_diagnostics.py start
+python3 /opt/neral/lab/scripts/setup_diagnostics.py status
+python3 /opt/neral/lab/scripts/setup_diagnostics.py stop
+```
+
+These are root operator commands on the assignment VM, NOT candidate commands or permission
+to execute on the owner's development machine. `install` checks the trusted installed Compose
+name against lab.sh's `neral-lab` default, and refuses ambiguous path/project keys in base.env.
+For runtime actually started with a different explicit `LAB_COMPOSE_PROJECT`, pass the SAME
+`--project <actual-project>` to install. The assignment id is never used as project by inference;
+base.env `COMPOSE_PROJECT_NAME` cannot override lab.sh's explicit `docker compose -p`.
+Only trusted operator configuration is accepted; no candidate config, Docker execution or
+resource adoption occurs during setup. Actual container labels/mounts are checked on collection.
+Binding is private0600, atomic and immutable on repeat except identical configuration. A
+binding change is refused; operators must not repurpose this VM for another assignment.
+
+Updating old VMs requires an explicitly authorized platform installation and Caddy configuration
+reload; neither happens through candidate Git. New candidate repositories include `logs.py`;
+existing repositories/digests are not migrated.
+
+The collector verifies the private binding, runtime secret files and candidate credential
+artifact, then finds exactly one container for each fixed Compose project/service pair
+and verifies its labels before reading Docker retained logs. Sources: scheduler stdout/stderr,
+webserver stdout/stderr, ClickHouse stdout/stderr and BI stdout/stderr (API/runtime combined).
+No global Docker logs, arbitrary selectors or request-controlled paths/commands are supported.
+A container label is a platform ownership convention, not protection against a compromised
+Docker administrator. The collector runs on the assignment VM, not the controller.
+
+Supported additional sources:
+- `airflow-task`: the exact `<project>_airflow-logs` local Docker volume, verified against
+  scheduler `/opt/airflow/logs` Mounts and volume project/name labels. No host bind mounts,
+  candidate-selected paths, container exec/tar or code execution. The host reader opens
+  every path component with dir_fd/O_NOFOLLOW, rejects hardlinks/symlinks/special files,
+  refuses changed files, and fails the whole source rather than publish an incomplete tree.
+  Only fixed `dag_id=*` task roots are traversed. Top-level `scheduler` and
+  `dag_processor_manager` are explicitly excluded in source metadata (including their
+  `latest` symlinks); file-only scheduler/parser/manager diagnostics remain an uncovered
+  B2 source, not claimed to be covered by container stdout. Unknown top-level layouts fail.
+  Structure confirmed from upstream `apache/airflow` `airflow/config_templates/config.yml`
+  at `2.9.3`: logging.log_filename_template and scheduler.child_process_log_directory /
+  logging.dag_processor_manager_log_location. Runtime does not override these defaults.
+  This requires the existing trusted VM operator's Docker/volume-read access, not new rights
+  for the candidate. A hostile Docker administrator/root is outside this boundary.
+- `clickhouse-query`: fixed candidate-only exception SELECT from `system.query_log`, with
+  query id, UTC microsecond timestamp, code and multiline exception (not loader SQL).
+  Config explicitly enables candidate query logging (probability 1), query_log flush 7500ms
+  and TTL `event_date + INTERVAL 7 DAY DELETE`. TTL deletion is asynchronous and date-based;
+  recent errors may not be flushed yet. No `SYSTEM FLUSH LOGS`/GRANT/admin user is used.
+  Query diagnostics use the verified ClickHouse container's existing candidate credential
+  through `CLICKHOUSE_PASSWORD` env, never a password argv. Fixed client sets `log_queries=0`
+  to avoid recursive collection. Env support is confirmed in upstream
+  `ClickHouse/ClickHouse`, `programs/client/Client.cpp` lines 305-307 at `v24.8.14.39-lts`;
+  no client/Docker/SQL was executed locally. Actual system.query_log permission/config/schema
+  and TLS integration still require authorized VM acceptance; query failure is `failed`, not empty.
+
+**B2b adds** per-SHA build/activation pipe capture below. B2c adds explicit binding/timer setup.
+Controller-only delivery errors and full B2 remain unavailable. A BI container log can span several
+deployed SHAs and never inherits the activation artifact SHA.
+
+Pages now carry `text` plus `records` with timestamp/source/file/query_id, record number and
+continuation flag. Candidate `logs.py --json` exposes this record metadata (plain text is
+still the default); JSON encoding escapes terminal controls. Docker ISO timestamps and Airflow's `[date, time UTC]` are recognized;
+unrecognized/undated initial text is included with null timestamp, never silently dropped.
+Non-timestamped traceback lines inherit their preceding record's time. `--since`/`--until`
+accept timezone-aware ISO times (normalized to UTC), inclusive endpoints; inverted/naive
+ranges refuse. Task/query event filtering preserves every continuation with its record time.
+Docker timestamps represent physical lines, not reliably bounded multiline events: for these
+four sources a requested period deliberately returns the ENTIRE retained snapshot, not an
+approximate/truncated event. Machine-readable `period.requested_period`, `applied=false`,
+`reason=physical-line timestamps cannot guarantee event boundaries` and a CLI warning make
+this explicit. Exact Docker event-period filtering remains unresolved; never claim it works.
+A task/query page may be empty after
+filtering but still have `next`: follow every cursor with the same period/service until null.
+The CLI does not auto-fetch or claim that one filtered empty page means no errors.
+Legacy text-only snapshots remain readable without a period; filtering them requires refresh.
+
+Snapshots are published at `/diagnostics/manifest.json` under existing basic-auth/no-store;
+individual JSON pages and per-generation manifests are `0600`. Only named artifacts are served,
+not hidden locks/temporary files. Publication is serialized and the latest pointer is replaced
+last after the immutable generation manifest/pages are complete; only redacted complete pages
+are public. Continuation cursors are bound to the immutable manifest of their generation, so a
+refresh does NOT break in-flight pagination: a superseded generation is retained for an explicit
+`read_window_seconds` (600s) starting at supersede time (persisted as `retained_until` in trusted
+latest metadata), with `max_retained_generations` (2) and a byte budget; if a new
+publication would violate that window/budget the refresh is postponed with an explicit status
+instead of silently deleting a still-readable snapshot. After the window a generation is expired
+and its cursor refuses explicitly. A failed publication leaves the old manifest readable; clients
+report its age. Freshness threshold is 120 seconds, not an unconditional promise of refresh (see
+B2c timeout/failure semantics). No full-history promise: history before the retained window,
+Docker json-file 10m x 3, deleted task files or query TTL may be lost; container recreation loses
+prior container logs. No live stream or complete historical coverage is promised.
+
+Query/metadata commands remain limited to 8 MiB and 30 seconds; task total reads to 8 MiB,
+4096 entries/16 directory levels; non-Docker records to 16384/source and pages to 1024/source.
+Docker log capture has a separate bounded window (see B2d below), not the query/capture limit.
+Oversized/timeouts/unsafe or rotated task entries are explicit whole-source failures,
+not truncated successes. Each HTTP response is bounded; pagination preserves multiline text.
+Known values from the assignment's private runtime/candidate/page credentials, auth/cookie
+headers and URL credentials are redacted; the manifest marks the policy and each source marks
+whether redaction happened. This does NOT guarantee removal of arbitrary application secrets,
+encoded values, or secrets unknown to this runtime. Raw subprocess output is spooled only to
+private unnamed temporary files, never exposed by Caddy or printed in exceptions.
+
+Exit codes: collector `0` only for complete supported manifest coverage (currently never, because
+controller delivery is explicitly unavailable), `2` for expected controller-only partial coverage, `3` for published source failures,
+`1` for refusal/publication failure. A postponed refresh returns the exit mapping of the current
+retained manifest (`0`/`2`/`3`), not a blanket success, and persists a machine-readable
+`status.json` (separate from the immutable manifest, never served by Caddy) so `setup_diagnostics.py status`
+reports `refresh=postponed` and snapshot staleness instead of hiding them. Client `0` for one fresh page (not proof of full B2), `2`
+for a stale page, `1` for source/auth/TLS/format/cursor/invalid-period failure. Source failure
+still allows reading another supported source. Caddy route assertions are static tests, not
+live TLS/auth/HTTP evidence. Lifecycle revocation remains the existing HTTPS tunnel/auth boundary.
+
+Docker snapshots above 8 MiB are supported by the separate B2d path below. Retention is
+still bounded, not unlimited history; overflow remains an explicit source failure.
+Known-value redaction is applied before pages and across record boundaries; raw source text
+never becomes an HTTP artifact. Unknown/encoded secrets remain outside its guarantee.
+
+### B2d: large Docker snapshots, explicit bounded window (not full B2)
+
+Only `docker logs --timestamps` has a **64 MiB combined stdout/stderr capture bound**.
+The verified project/service/container/json-file 10m x 3 ownership checks are unchanged.
+30 MiB of ordinary retained json-file text fits with headroom for timestamps; this is NOT
+a mathematical guarantee for every retained file: max-size rotation is not a hard cap on
+one huge record, timestamps expand physical lines, and invalid UTF-8 is replaced. Such
+expansion can exceed the explicit window and is `oversized`, never silently tailed/truncated.
+Container records do not acquire a deployment SHA. Docker periods still return the entire
+snapshot with `applied=false`: physical timestamps cannot prove traceback event boundaries.
+
+Implementation is **bounded whole-text redaction, not streaming raw redaction**. The
+subprocess uses a pipe drained in <=64 KiB reads into a private unnamed temporary file,
+with strict file size <=64 MiB (other commands <=8 MiB). It merges stderr, enforces the
+existing 30s command deadline, kills/waits on failure/timeout, and closes the spool on every
+exit. Raw spool is never in the HTTP tree. Docker sources are fetched and published one at
+a time, not four retained strings. Whole-text secret/header/URL redaction precedes record
+splitting, so page/chunk boundaries and arbitrarily long auth headers cannot leak known
+values. Each redaction pass is bounded to **64 MiB UTF-8 output**, including expansion;
+regex matches are iterated rather than collected into a list. Timestamp records and pages
+are generators, with no 16384-line limit or millions of retained dicts. Only current page
+entries, the current capture/redacted strings, and page filenames remain in memory.
+
+Numeric publication bounds:
+- Docker: <=256 MiB serialized JSON/source, <=8192 pages/source, <=256 KiB/page.
+  Page packing targets 64 KiB record metadata, with <=16 Ki-character fragments; `text`
+  remains duplicated for legacy readers and contributes to the actual serialized cap.
+- Generation page bytes: <=1408 MiB (4 x256 MiB Docker +4 x96 MiB reserve for unchanged
+  task/query/build/deploy paths), excluding the small bounded manifest/lock files.
+  Retention keeps the latest plus the previous generation for a 600s read window counted from
+  supersede time (`max_retained_generations=2`, byte budget <=2816 MiB); a refresh that would
+  exceed this is postponed, not a silent deletion. Raw subprocess spool adds <=64 MiB on the
+  temporary filesystem. SIGTERM cleans an unpublished generation; a SIGKILL/host crash leaves
+  orphan pages that recovery removes under the collection lock before the next collection,
+  only after verifying owned/private generation markers (ambiguous or foreign paths fail
+  closed, never unlink).
+- Client: <=8192 pages/source, <=4 MiB manifest, unchanged <=512 KiB individual HTTP page.
+  Cursors are bound to an immutable per-generation manifest and survive refresh until the
+  read window expires; `next=null` ends continuation. The larger manifest bound covers all
+  four 8192-name Docker lists plus unchanged non-Docker sources.
+
+Capture/redaction/output/page bound overflow removes this source's staged pages and publishes
+`oversized` with no partial `ok`; other sources remain independently readable. The generation
+budget is checked before each page write. Publication I/O/manifest failure keeps the previous
+manifest and removes unpublished cleaned pages on handled exceptions. Known ownership/private
+mode, atomic manifest-last publication, terminal escaping and no raw error-body output remain.
+`source.bounds`, `source.gap`, and the generation budget are machine readable; the CLI returns
+source bounds/gap metadata. Raw/decoded/working strings may coexist: for 64 MiB input, Python
+four-byte Unicode storage may use ~256 MiB per full string, with additional temporary copies.
+This is not a 64 MiB RAM promise, and no new systemd MemoryMax was guessed.
+
+Synthetic Linux `resource.getrusage(RUSAGE_SELF).ru_maxrss` measurements (separate Python3
+process per case, `publish()` with only one synthetic Docker source, no Docker/network):
+64 MiB ASCII long line => 1366 pages /128.6 MiB serialized /143.5 MiB peak RSS;
+30 MiB short timestamped lines =>2575 pages /193.7 MiB serialized /75.4 MiB peak;
+32 MiB repeated known-secret text =>1073 pages /101.0 MiB serialized /147.4 MiB peak;
+64 MiB almost-ASCII plus one non-BMP character =>1366 pages /128.6 MiB serialized /
+335.3 MiB peak. These are measured examples, NOT a worst-case upper bound or service-load
+acceptance. Other non-Docker sources and runtime services also consume memory.
+
+**Runtime risk:** the existing oneshot service still has a 45s TOTAL deadline; command I/O
+alone is allowed 30s per command. Large short-line snapshots require substantial CPU, JSON
+and filesystem work; multiple sources/slow storage can exceed 45s. No interval or refresh
+readiness is claimed without separately authorized live measurement. On SIGTERM the collector
+runs cleanup and exits non-zero (not a swallowed success); rollback checks the durable latest
+pointer so a signal after the atomic latest replace never deletes an already-published snapshot.
+On SIGKILL recovery runs before the
+next collection, so repeated 45s timeouts do not grow the orphan disk bound. The old atomic
+snapshot is retained and status reports failure/staleness; freshness remains 120s. A postponed
+refresh is explicit in `status.json` and exits with the retained manifest's summary code,
+never a false success. No unit
+timeout/memory setting was increased blindly. The bounded window is supported locally,
+not unconditional live capture of every retained record.
+
+Remaining B2 gaps are unchanged: task/query/activation 8 MiB limits and their own record/page
+limits, file-only scheduler/manager exclusions, controller-delivery unavailable, unknown or
+encoded secret policy limits, exact Docker event-period filtering, and live Docker/Caddy/
+TLS/systemd/load/revocation acceptance. B2 is not closed by this block.
+
+### B2b: private per-attempt activation/build diagnostics (not full B2)
+
+`activate_solution.py` now captures its actual platform subprocess pipes, not offsets in
+mixed `lab.log`. Artifacts are stored ONLY in `<runtime-state>/activation-diagnostics/`
+(owned 0700, regular 0600, atomic replace), outside the HTTP page tree. Installation includes
+`activation_diagnostics.py`; no new service, privileges or automatic collector refresh.
+The existing assignment activation lock serializes attempts. A new random attempt id is
+allocated even for a repeated SHA, with exact assignment/attempted SHA, UTC start/end,
+step, stream, exit code and timeout/start-failure/interruption outcome. Failed prechecks
+have attempt metadata/failure_step even with no subprocess output. Activation state,
+unknown-result, process-group cleanup and rollback semantics are unchanged.
+
+`deploy` publishes the available activation pipes and step metadata. `bi-build` is the
+`bi_deploy` pipe subset: it contains storage/build/snapshot/restart AND rollback messages,
+not a falsely isolated builder-only log. The existing lab.sh builder and rollback
+`2>&1 | mask | tee` pipelines already forward their complete available output to activation
+stdout. Original Docker stdout vs stderr identity and exact cross-stream interleaving are
+NOT recoverable. Other platform pipe stdout/stderr are distinguished; order is per stream.
+No code from logs or candidate files is executed by capture/collector/client.
+
+Records expose `sha`, `attempt`, `step`, `stream`; manifest source `attempts` also lists
+empty-output steps, outcomes and provenance. Container/task/query logs are NOT assigned
+this SHA. `logs.py --service bi-build --sha <full-40-hex-sha> --json` selects matching
+records; repeat service/SHA/period on every continuation until next=null. Attempt metadata
+remains visible even when selected records are empty. Activation timestamps are STEP START
+times, not timestamps of individual output events; period selection is by that attribution.
+`controller-delivery` remains explicitly unavailable: controller-only fetch/SSH/delivery
+errors are not transported to this VM; existing dispatch/controller attempted/deployed SHA
+and failure-step handling is reused unchanged.
+
+Capture retains at most 8 MiB total pipe bytes per attempt, at most 16 private attempts;
+all excess output is still drained to preserve subprocess behavior, but the whole capture
+is explicitly oversized (never a truncated success). Private serialized artifacts have a
+shared writer/reader bound of 49 MiB (8 MiB * 6 JSON escaping + 1 MiB metadata reserve).
+Serialized overflow saves a small explicit failure artifact without records/steps.
+Collector still refuses retained text over 8 MiB as a whole; large-history streaming is
+not implemented. Raw buffers/artifacts remain private and are never HTTP resources.
+Running, interrupted, oversized and failed attempts no longer disable healthy attempts:
+metadata remains visible, and selection containing incomplete captures returns partial=true
+and CLI exit 2 with any available text. A healthy SHA alone is unaffected by a bad different
+SHA; repeated attempts for one SHA are selected together. Unknown SHA is unavailable,
+not empty success. Process failure with complete pipe capture is not itself missing output.
+
+Under the existing assignment lock, retention is checked/pruned BEFORE a new running marker.
+Malformed/oversized owned private UUID artifacts are preserved, consume retention slots,
+and contribute a safe history issue (partial even for healthy selections because their SHA
+is unknown). Only validated matching completed attempts are pruned. If ambiguous/running
+artifacts occupy all 16 slots, initialization refuses before writing a marker; operator
+recovery is required. Foreign assignment, unsafe modes/links and unexpected filenames fail
+closed without deletion. Capture write failures do not change deploy semantics; failed
+initialization leaves no new marker. Absence of an attempt is not evidence of no deploy.
+Completed private history is not a guaranteed complete controller/deploy audit.
+
+Collector validates private ownership/modes/no symlink/hardlink, assignment and attempt/SHA
+consistency, redacts the complete records (including chunk-boundary secrets) BEFORE atomic
+HTTP publication. It never serves raw artifacts. Unknown/encoded secrets remain outside the
+known-value policy. No real build/Docker/rollback/TLS/HTTP or installation has been tested by
+this block; synthetic tests alone are not integration evidence. B2c binding/refresh is implemented
+locally only; large-source streaming, file-only scheduler/manager and live acceptance remain outstanding.
+
+
+## Доверенная веб-сдача (issue #45)
+
+`submission_http.py` — controller-only WSGI application на stdlib: `/submission` показывает
+срок UTC, подтверждение и кнопку «Я закончил»; `/submission/status` возвращает allowlisted JSON.
+POST вызывает существующий `lab_lifecycle.finish`, GET не меняет lifecycle. Индивидуальный Basic
+пароль проверяется локально контроллером из `diagnostics_credentials`; ВМ для авторизации и
+чтения статуса не нужна. Форма требует Origin и HMAC CSRF token со сроком, ответы no-store.
+Долгий POST синхронный; повтор после разрыва безопасен благодаря lifecycle lock/frozen references.
+Автоматическая проверка обозначена `blocked_by_44`, scanner не запускается.
+
+Контроллер запускается отдельным `lab/deploy/neral-lab-submission@.service`, от пользователя lab,
+с теми же Gitea/lifecycle env и scoped sudo rights, что у deadline unit. Private файл
+`/etc/neral-lab/submission/<assignment>.env` задаёт только пути/несекретную конфигурацию:
+`DEPLOY_CONFIG`, `ENTRY_CONFIG`, `SUBMISSION_ORIGIN`, `SUBMISSION_PORT`, `YC_VM_STATE_DIR`.
+Root-owned env-файлы не должны быть доступны на запись кандидату. Origin — отдельный постоянный
+HTTPS origin конкретного задания; один instance/порт на assignment, без multi-tenant registry.
+Код установлен в `/opt/neral`, как существующий lifecycle. CLI слушает только 127.0.0.1.
+
+Пример постоянного маршрута — `lab/deploy/submission.Caddyfile.example`: `SUBMISSION_HOST` и
+`SUBMISSION_PORT` задаются proxy-процессу. Это ОТДЕЛЬНЫЙ Caddy service, который не включается в
+entry/tunnel units, останавливаемые finish. DNS/публичный TLS настраиваются оператором заранее;
+не использовать тестовый VM tunnel как маршрут статуса. Кандидату передаётся полный постоянный
+URL `/submission` и его пароль страницы. При новой выдаче оператор передаёт
+`create-assignment --submission-url https://<persistent-host>/submission`: ссылка добавляется
+в README ДО фиксации template digests, повтор не меняет готовый репозиторий. Передавать параметр
+можно только после установки маршрута. Для существующего репозитория ссылка передаётся отдельно,
+без молчаливой перезаписи шаблона. В основной VM-карточке ссылка пока не показывается.
+
+Запуск и installation здесь НЕ выполнялись. Caddy binary отсутствует, пример Caddyfile не
+проверен живым Caddy. Systemd/TLS/auth/browser/cloud E2E требуют отдельно разрешённой приёмки.
+WSGI runner рассчитан на текущий одиночный R&D-сценарий: во время долгой сдачи один instance
+последовательно обслуживает запросы. Полноценный автоматический pipeline #44 отсутствует.
+
+Проверка без сети: `PYTHONPATH=lab/scripts python3 -m unittest test_submission_http -q`.
+Тесты покрывают inert GET/status, auth/Origin/CSRF/confirmation/body limits, санитизированный
+failure и связку HTTP -> настоящий finish -> frozen state с doubles внешних эффектов.

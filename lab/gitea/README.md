@@ -312,7 +312,7 @@ CLI (из корня репозитория; переменные уже зад�
 python3 -B lab/scripts/gitea_api.py head <assignment_id>                 # SHA main
 python3 -B lab/scripts/gitea_api.py status <assignment_id>               # доступность repo
 python3 -B lab/scripts/gitea_api.py set-status <assignment_id> <sha> <state> <text>
-python3 -B lab/scripts/gitea_api.py create-assignment <assignment_id> --template-dir <dir>
+python3 -B lab/scripts/gitea_api.py create-assignment <assignment_id> --template-dir <dir> --entry-url https://<assignment-host>:<port>
 python3 -B lab/scripts/gitea_api.py revoke <assignment_id>
 python3 -B lab/scripts/gitea_api.py assignment-status <assignment_id>
 ```
@@ -320,6 +320,15 @@ python3 -B lab/scripts/gitea_api.py assignment-status <assignment_id>
 `--template-dir` — доверенный локальный каталог (в будущем — распакованный на точном ref шаблон B3,
 в тестах — синтетический fixture). Каталог только читается в память: `.git` и symlink пропускаются,
 ничего не исполняется и не импортируется; лимиты — 1 МиБ на файл, 20 МиБ и 2000 файлов на шаблон.
+
+`--entry-url` — явный HTTPS origin существующего входа задания, без credentials, path, query и
+fragment. Он не выводится из IP/inventory. До записи template intention клиент формирует
+несекретный `assignment-context.json` с URL задания и `/candidate-credentials.json`; его digest
+фиксируется вместе с шаблоном. При повторе нужны тот же шаблон и URL. Изменение URL/шаблона
+отклоняется, готовые репозитории и сохранённые digests не мигрируют. Без параметра доставка
+остаётся прежней: контекст шаблона пуст, bootstrap требует явный `--entry-url`. Эта команда не
+создаёт HTTPS-вход и не разворачивает ВМ: runtime должен быть установлен и страница отдельно
+собрана штатным `lab.sh render-page` (или dispatcher после deploy).
 
 ### Защищённый state назначения и реквизиты кандидата
 

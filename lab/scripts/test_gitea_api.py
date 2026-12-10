@@ -726,6 +726,71 @@ class CreateAssignmentTest(StateDirCase):
         self.assertNotIn(TOKEN, json.dumps(out))
         self.assertNotEqual(user["password"], ADMIN_BASIC["GITEA_ADMIN_PASSWORD"])
 
+    def test_persistent_submission_link_is_delivered_and_frozen(self):
+        fake = FakeGitea()
+        client = make_client(fake)
+        template = make_template_dir(self)
+        url = "https://submit.example.test/submission"
+        client.create_assignment("hw-01", template, state_dir=self.state_dir, submission_url=url)
+        readme = base64.b64decode(fake.repos["assignments/hw-01"]["files"]["README.md"]["content"]).decode()
+        self.assertIn(url, readme)
+        first = len(fake.requests)
+        client.create_assignment("hw-01", template, state_dir=self.state_dir, submission_url=url)
+        self.assertEqual(writes(fake, first), [])
+        with self.assertRaises(gitea_api.GiteaError):
+            client.create_assignment("hw-01", template, state_dir=self.state_dir,
+                                     submission_url="https://other.test/submission")
+        self.assertEqual(writes(fake, first), [])
+
+    def test_explicit_entry_url_is_initial_template_intention(self):
+        fake = FakeGitea()
+        client = make_client(fake)
+        template = make_template_dir(self)
+        client.create_assignment("hw-01", template, state_dir=self.state_dir,
+                                 entry_url="https://lab.example.test:8443/")
+        repo = fake.repos["assignments/hw-01"]
+        context = json.loads(base64.b64decode(repo["files"]["assignment-context.json"]["content"]))
+        self.assertEqual(context, {"entry_url": "https://lab.example.test:8443",
+                                   "credentials_url": "https://lab.example.test:8443/candidate-credentials.json"})
+        first = len(fake.requests)
+        client.create_assignment("hw-01", template, state_dir=self.state_dir,
+                                 entry_url="https://lab.example.test:8443/")
+        self.assertEqual(writes(fake, first), [])
+        for url in (None, "https://other.test"):
+            with self.assertRaises(gitea_api.GiteaError):
+                client.create_assignment("hw-01", template, state_dir=self.state_dir, entry_url=url)
+        self.assertEqual(writes(fake, first), [])
+
+    def test_cli_create_passes_explicit_entry_url(self):
+        template = make_template_dir(self)
+        with mock.patch.object(gitea_api.GiteaClient, "create_assignment", return_value={}) as create:
+            code, out, err = run_cli(["create-assignment", "hw-01", "--template-dir", template,
+                                      "--entry-url", "https://lab.test"], FakeGitea())
+        self.assertEqual(code, 0, err)
+        create.assert_called_once_with("hw-01", template, entry_url="https://lab.test")
+
+    def test_entry_url_cannot_modify_legacy_ready_repository(self):
+        fake = FakeGitea()
+        client = make_client(fake)
+        template = make_template_dir(self)
+        client.create_assignment("hw-01", template, state_dir=self.state_dir)
+        first = len(fake.requests)
+        with self.assertRaises(gitea_api.GiteaError):
+            client.create_assignment("hw-01", template, state_dir=self.state_dir,
+                                     entry_url="https://lab.test")
+        self.assertEqual(writes(fake, first), [])
+
+    def test_invalid_entry_urls_refused_before_mutations(self):
+        fake = FakeGitea()
+        client = make_client(fake)
+        for url in ("http://lab.test", "https://u:p@lab.test", "https://lab.test/#f",
+                    "https://lab.test/path", "https://lab.test?x", "https://lab.test:bad",
+                    "https://@lab.test", "https://lab.test#", "https://lab.test?"):
+            with self.assertRaises(gitea_api.GiteaError):
+                client.create_assignment("hw-01", make_template_dir(self),
+                                         state_dir=self.state_dir, entry_url=url)
+        self.assertEqual(fake.requests, [])
+
     def test_repeat_after_ready_does_not_touch_template(self):
         # Повтор завершённого create не доставляет шаблон заново: ни одного запроса contents,
         # кандидатские изменения не затрагиваются.
@@ -1778,11 +1843,53 @@ class LarchValleyTemplateTest(NoSocketCase):
         files = gitea_api.load_template_files(self.TEMPLATE)
         names = sorted(rel for rel, _ in files)
         for required in ("README.md", "AGENTS.md", "docs/raw.md", "bi/api/main.py",
-                         "bi/frontend/index.html", "bi/frontend/src/main.tsx"):
+                         "bi/frontend/index.html", "bi/frontend/src/main.tsx", "logs.py"):
             self.assertIn(required, names, "в комплекте нет %s" % required)
         self.assertLess(sum(len(content) for _, content in files),
                         gitea_api.MAX_TEMPLATE_TOTAL_BYTES)
         self.assertTrue(all(len(content) <= gitea_api.MAX_TEMPLATE_FILE_BYTES for _, content in files))
+
+    def test_candidate_skills_are_delivered_not_platform_instructions(self):
+        files = dict(gitea_api.load_template_files(self.TEMPLATE))
+        skill_paths = {".agents/skills/%s/SKILL.md" % name for name in
+                       ("access", "sql", "bi", "etl", "diagnostics", "submission")}
+        self.assertEqual({name for name in files if name.startswith(".agents/")}, skill_paths)
+        index = files["AGENTS.md"].decode()
+        for path in skill_paths:
+            self.assertIn(path, index)
+            self.assertIn(b"name:", files[path])
+        self.assertNotIn(".agents/skills/dev-implement/SKILL.md", files)
+        # Every relative Markdown link in the candidate kit resolves to a delivered file.
+        for name, content in files.items():
+            if not name.endswith(".md"):
+                continue
+            for target in re.findall(r"\]\(([^)]+)\)", content.decode()):
+                if "://" not in target and not target.startswith("#"):
+                    resolved = os.path.normpath(os.path.join(os.path.dirname(name), target))
+                    self.assertIn(resolved, files, "%s: missing %s" % (name, target))
+
+    def test_candidate_env_example_empty_and_git_ignore_contract(self):
+        import subprocess
+        files = dict(gitea_api.load_template_files(self.TEMPLATE))
+        fields = files[".env.example"].decode().splitlines()
+        self.assertEqual(fields, ["PAGE_PASSWORD=", "CLICKHOUSE_URL=",
+                                  "CLICKHOUSE_CANDIDATE_PASSWORD=", "AIRFLOW_USERNAME=",
+                                  "AIRFLOW_PASSWORD=", "GITEA_USERNAME=", "GITEA_PASSWORD=",
+                                  "GITEA_REPOSITORY_URL="])
+        with tempfile.TemporaryDirectory(prefix="lab-candidate-ignore-") as temp:
+            with open(os.path.join(temp, ".gitignore"), "wb") as handle:
+                handle.write(files[".gitignore"])
+            subprocess.run(["git", "-C", temp, "init", "-q"], check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            for path in (".env", ".env.local", ".env.bootstrap-interrupted", "docs/.env", "docs/.env.dev",
+                         "bi/.env.example", "bi/api/.env", "bi/frontend/src/.env.example"):
+                result = subprocess.run(["git", "-C", temp, "check-ignore", path],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self.assertEqual(result.returncode, 0, path)
+            for path in (".env.example", "README.md", ".agents/skills/access/SKILL.md"):
+                result = subprocess.run(["git", "-C", temp, "check-ignore", path],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self.assertEqual(result.returncode, 1, path)
 
     def test_bi_starter_fits_deploy_allowlist(self):
         """bi/ starter проходит allowlist `lab.sh bi-deploy`: только api/*.py, index.html, src/** разрешённых

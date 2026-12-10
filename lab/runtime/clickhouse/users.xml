@@ -13,6 +13,8 @@
 <clickhouse>
     <profiles>
         <candidate_profile>
+            <log_queries>1</log_queries>
+            <log_queries_probability>1</log_queries_probability>
             <max_memory_usage>2000000000</max_memory_usage>
             <max_execution_time>60</max_execution_time>
             <max_threads>2</max_threads>

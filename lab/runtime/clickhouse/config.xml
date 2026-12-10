@@ -20,6 +20,13 @@
     <uncompressed_cache_size>268435456</uncompressed_cache_size>
     <max_server_memory_usage_to_ram_ratio>0.8</max_server_memory_usage_to_ram_ratio>
     <max_table_size_to_drop>0</max_table_size_to_drop>
+    <query_log>
+        <database>system</database>
+        <table>query_log</table>
+        <partition_by>toYYYYMM(event_date)</partition_by>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+        <flush_interval_milliseconds>7500</flush_interval_milliseconds>
+    </query_log>
     <query_masking_rules>
         <rule>
             <name>hide secrets</name>
