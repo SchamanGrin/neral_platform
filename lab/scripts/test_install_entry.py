@@ -135,6 +135,33 @@ class TunnelConfigTest(EntryFixture):
             self.assertNotIn(unsafe, text)
         self.assertNotIn("PermitLocalCommand yes", text)
 
+    def test_review_tunnel_reuses_pinned_policy_with_new_address_under_old_pin(self):
+        # Операторский туннель просмотра (#49): адрес ВМ после resume новый, а host key закреплён за
+        # прежним адресом — ssh сверяет ключ по HostKeyAlias; forward только loopback на порт просмотра.
+        config = install_entry.EntryConfig(self.config_document())
+        text = install_entry.render_ssh_config(
+            config, "198.51.100.9", listen_port=18080, host_alias="lab-review",
+            host_key_alias=ENDPOINT)
+        self.assertIn("Host lab-review", text)
+        self.assertNotIn("Host lab-tunnel", text)
+        self.assertIn("HostName 198.51.100.9", text)
+        self.assertIn("HostKeyAlias %s" % ENDPOINT, text)
+        self.assertIn("LocalForward 127.0.0.1:18080 127.0.0.1:8080", text)
+        self.assertNotIn("18443", text)
+        for required in ("IdentityFile %s" % KEY_LOGICAL, "StrictHostKeyChecking yes",
+                         "UserKnownHostsFile %s" % KNOWN_HOSTS_LOGICAL,
+                         "GlobalKnownHostsFile /dev/null", "UpdateHostKeys no", "BatchMode yes",
+                         "IdentitiesOnly yes", "ForwardAgent no", "ForwardX11 no",
+                         "PermitLocalCommand no", "ProxyCommand none", "ExitOnForwardFailure yes",
+                         "ControlMaster no", "ControlPath none"):
+            self.assertIn(required, text)
+        for unsafe in ("0.0.0.0", "*:", "GatewayPorts", "DynamicForward", "RemoteForward",
+                       "StrictHostKeyChecking no", "StrictHostKeyChecking accept-new",
+                       "synthetic-key-material", "UserKnownHostsFile /dev/null"):
+            self.assertNotIn(unsafe, text)
+        # По умолчанию — прежний туннель кандидатского входа, без HostKeyAlias (поведение не меняется).
+        self.assertNotIn("HostKeyAlias", install_entry.render_ssh_config(config, ENDPOINT))
+
     def test_config_is_rendered_only_in_private_state(self):
         result = self.install()
         for name in ("ssh_config", "Caddyfile"):
@@ -375,6 +402,60 @@ class StopUnitsTest(EntryFixture):
         with mock.patch.object(install_entry.subprocess, "run",
                                return_value=subprocess.CompletedProcess([], 0, b"loaded\n", b"")):
             self.assertIn("установлен", self.refusal(install_entry.verify_absent, ASSIGNMENT))
+
+    def test_verify_closed_accepts_absent_or_stopped_units_only(self):
+        # Просмотр экзаменатора (#49) открывается только при закрытом СЕЙЧАС candidate-входе.
+        answers = {"LoadState": b"not-found\n", "ActiveState": b"inactive\n"}
+
+        def fake_run(command, **kwargs):
+            property_name = command[command.index("-p") + 1]
+            return subprocess.CompletedProcess(command, 0, answers[property_name], b"")
+
+        with mock.patch.object(install_entry.subprocess, "run", side_effect=fake_run) as run:
+            self.assertEqual(install_entry.verify_closed(ASSIGNMENT),
+                             {"status": "closed", "assignment_id": ASSIGNMENT})
+            # Юнитов нет: ActiveState не спрашивается — состояние несуществующего юнита ничего не доказывает.
+            self.assertEqual([call.args[0][call.args[0].index("-p") + 1] for call in run.call_args_list],
+                             ["LoadState", "LoadState"])
+        answers["LoadState"] = b"loaded\n"
+        with mock.patch.object(install_entry.subprocess, "run", side_effect=fake_run) as run:
+            self.assertEqual(install_entry.verify_closed(ASSIGNMENT)["status"], "closed")
+            self.assertEqual([call.args[0][call.args[0].index("-p") + 1] for call in run.call_args_list],
+                             ["LoadState", "ActiveState", "LoadState", "ActiveState"])
+        # Остановлен только один из двух юнитов: второй активен — вход не закрыт.
+        states = [("not-found\n", None), ("loaded\n", "active\n")]
+
+        def second_active(command, **kwargs):
+            property_name = command[command.index("-p") + 1]
+            index = 0 if command[-1].endswith("entry@%s.service" % ASSIGNMENT) else 1
+            value = states[index][0 if property_name == "LoadState" else 1]
+            return subprocess.CompletedProcess(command, 0, value.encode(), b"")
+
+        with mock.patch.object(install_entry.subprocess, "run", second_active):
+            message = self.refusal(install_entry.verify_closed, ASSIGNMENT)
+        self.assertIn("не закрыт", message)
+        self.assertIn("ActiveState=active", message)
+
+    def test_verify_closed_failed_empty_or_activating_state_and_prefix_are_refused(self):
+        for load, active, expected in ((b"loaded\n", b"activating\n", "не закрыт"),
+                                       (b"loaded\n", b"failed\n", "не закрыт"),
+                                       (b"loaded\n", b"", "пусто"),
+                                       (b"", b"inactive\n", "пусто")):
+            # LoadState обязан быть строго not-found: пустой/неизвестный — не «юнита нет».
+            answers = {"LoadState": load, "ActiveState": active}
+
+            def fake_run(command, _answers=answers, **kwargs):
+                return subprocess.CompletedProcess(
+                    command, 0, _answers[command[command.index("-p") + 1]], b"")
+
+            with mock.patch.object(install_entry.subprocess, "run", fake_run):
+                self.assertIn(expected, self.refusal(install_entry.verify_closed, ASSIGNMENT),
+                              (load, active))
+        with mock.patch.object(install_entry.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 1, b"", b"secret")):
+            self.assertIn("кодом 1", self.refusal(install_entry.verify_closed, ASSIGNMENT))
+        self.assertIn("настоящего systemd", self.refusal(install_entry.verify_closed, ASSIGNMENT,
+                                                         prefix=self.prefix))
 
     def test_verify_absent_failed_query_is_not_absence(self):
         with mock.patch.object(install_entry.subprocess, "run",
