@@ -26,6 +26,8 @@
       "components": ["bi"],
       "snapshot_parent": "/var/lib/neral-lab/snapshots",
       "submission_snapshot_parent": "/var/lib/neral-lab/submission-snapshots",
+      "diagnostics_archive_parent": "/var/lib/neral-lab/diagnostics-archives",
+      "diagnostics_credentials": "/var/lib/neral-lab/diagnostics/larch-01.json",
       "assignment_state": "/var/lib/neral-lab/a3/larch-01.json",
       "ssh_key": "/var/lib/neral-lab/ssh/larch-01",
       "known_hosts": "/var/lib/neral-lab/ssh/known_hosts",
@@ -61,7 +63,8 @@ import gitea_api  # noqa: E402  — единственный клиент admin 
 import render_page  # noqa: E402  — поля кандидата и текст задания для страницы
 
 CONFIG_FIELDS = frozenset({"assignment_id", "components", "snapshot_parent",
-                           "submission_snapshot_parent", "assignment_state", "ssh_key",
+                           "submission_snapshot_parent", "diagnostics_archive_parent",
+                           "diagnostics_credentials", "assignment_state", "ssh_key",
                            "known_hosts", "gitea_state", "task_file", "state_dir"})
 MAX_CONFIG_BYTES = 64 * 1024
 PRIVATE_DIR_MODE = 0o700
@@ -89,6 +92,8 @@ class Config:
         self.components = list(document["components"])
         self.snapshot_parent = document["snapshot_parent"]
         self.submission_snapshot_parent = document["submission_snapshot_parent"]
+        self.diagnostics_archive_parent = document["diagnostics_archive_parent"]
+        self.diagnostics_credentials = document["diagnostics_credentials"]
         self.assignment_state = document["assignment_state"]
         self.ssh_key = document["ssh_key"]
         self.known_hosts = document["known_hosts"]
@@ -150,7 +155,8 @@ def load_config(path):
             raise DeployError("неизвестный компонент в конфигурации: %s" % component, step="config")
     if len(set(components)) != len(components):
         raise DeployError("компонент указан дважды в конфигурации", step="config")
-    for field in ("snapshot_parent", "submission_snapshot_parent", "assignment_state", "ssh_key",
+    for field in ("snapshot_parent", "submission_snapshot_parent", "diagnostics_archive_parent",
+                  "diagnostics_credentials", "assignment_state", "ssh_key",
                   "known_hosts", "gitea_state", "task_file", "state_dir"):
         value = document[field]
         if not isinstance(value, str) or not value.startswith("/") or "\x00" in value:

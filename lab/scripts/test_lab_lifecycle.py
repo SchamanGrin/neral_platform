@@ -62,6 +62,8 @@ class LifecycleTest(unittest.TestCase):
             "components": ["bi"],
             "snapshot_parent": os.path.join(root, "snapshots"),
             "submission_snapshot_parent": os.path.join(root, "submission-snapshots"),
+            "diagnostics_archive_parent": os.path.join(root, "diagnostics-archives"),
+            "diagnostics_credentials": os.path.join(root, "diagnostics-credentials.json"),
             "assignment_state": os.path.join(root, "a3.json"),
             "ssh_key": os.path.join(root, "key"),
             "known_hosts": os.path.join(root, "known_hosts"),
@@ -88,10 +90,32 @@ class LifecycleTest(unittest.TestCase):
         self._snapshot_submission = lab_lifecycle._snapshot_submission
         lab_lifecycle._snapshot_submission = self.snapshot_ok
         self.addCleanup(setattr, lab_lifecycle, "_snapshot_submission", self._snapshot_submission)
+        # По умолчанию архив диагностики успешен (граница сети подменена — сокеты в тестах запрещены);
+        # отдельные тесты подменяют на отказ или проверяют настоящий архивный модуль с fake transport.
+        self.archive_calls = []
+        self._archive_diagnostics = lab_lifecycle._archive_diagnostics
+        lab_lifecycle._archive_diagnostics = self.archive_ok
+        self.addCleanup(setattr, lab_lifecycle, "_archive_diagnostics", self._archive_diagnostics)
 
     # --- helpers
     def deploy_sha(self, sha=SHA1):
         deploy_assignment.write_last_deployed(self.config, sha)
+
+    def archive_ok(self, config, sha, archive=None, credentials=None):
+        self.archive_calls.append(sha)
+        return {"status": lab_lifecycle.DIAGNOSTICS_ARCHIVED,
+                "assignment_id": config.assignment_id, "submitted_sha": sha,
+                "generation": "d" * 32,
+                "destination": os.path.join(config.diagnostics_archive_parent,
+                                             config.assignment_id, "d" * 32),
+                "collected_at": "2026-12-10T09:00:00+00:00", "stale": False,
+                "evidence_status": "complete", "evidence_partial": False,
+                "source_statuses": {}, "total_files": 0, "total_bytes": 0,
+                "manifest_sha256": "1" * 64, "reused": False}
+
+    def archive_fail(self, config, sha, archive=None, credentials=None):
+        self.archive_calls.append(sha)
+        raise lab_lifecycle.LifecycleError("архив диагностики не сохранён", step="diagnostics")
 
     def snapshot_ok(self, config, sha, source=None, fetch=None):
         return {"status": lab_lifecycle.SNAPSHOT_ARCHIVED, "assignment_id": config.assignment_id,

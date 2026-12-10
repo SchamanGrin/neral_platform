@@ -5,11 +5,12 @@
 
   finish        зафиксировать `submitted_sha` (HEAD Gitea) и фактически развёрнутый `deployed_sha`
                 один раз (повтор не перезаписывает), сохранить immutable снимок кода/материалов сдачи
-                вне ВМ ДО закрытия, закрыть автодеплой задания, отозвать Gitea-доступ, остановить
-                вход/туннель задания (или доказать его отсутствие), перевести ВМ в `awaiting_review`
-                и STOPPED с дисками;
+                и immutable архив очищенной диагностики вне ВМ ДО закрытия, закрыть автодеплой
+                задания, отозвать Gitea-доступ, остановить вход/туннель задания (или доказать его
+                отсутствие), перевести ВМ в `awaiting_review` и STOPPED с дисками;
   review-start  вручную запустить среду проверки (`review_running`) — только после ПОДТВЕРЖДЁННОГО
-                finish (все шаги: ВМ STOPPED, revoke подтверждён, вход закрыт/доказано отсутствие);
+                finish (все шаги: снимок кода и архив диагностики сохранены, ВМ STOPPED, revoke
+                подтверждён, вход закрыт/доказано отсутствие);
   destroy       вручную удалить ВМ после сдачи; кандидатский доступ не восстанавливается;
   status        показать зафиксированные SHA и фазу без секретов и адресов;
   deadline      штатная проверка срока: до `candidate_deadline` ничего не делает, после (или при
@@ -26,6 +27,10 @@ read-only проверка `install_entry.verify_absent`. Клиент Gitea —
 (`GITEA_URL`, `GITEA_ADMIN_*`); путь к `yc_vm.py` — `NERAL_YC_VM` (по умолчанию
 `e2e/stand/yc/yc_vm.py` этого checkout-а). `deadline` читает срок из state доверенного контроллера
 `yc_vm` (`YC_VM_STATE_DIR`, запись 0600 текущего uid, вне git).
+
+Архив диагностики (#45 C1b) читает существующий HTTPS basic-auth вход задания по доверенной
+конфигурации контроллера — поле `diagnostics_credentials` конфига задания (private JSON 0600:
+origin, CA, файл пароля входа); это НЕ candidate .env, НЕ Gitea state и не пароль в argv.
 
 Коды выхода: 0 — все шаги подтверждены (у `deadline` — «не срок» тоже 0); 2 — отказ/неполная сдача
 (state и известные SHA сохранены, повтор безопасен; systemd-таймер повторит попытку). Отзыв web-cookie
@@ -46,6 +51,7 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+import archive_diagnostics  # noqa: E402  — immutable архив очищенной диагностики вне ВМ (C1b)
 import deploy_assignment  # noqa: E402  — конфигурация/lock/записи автодеплоя и guard сдачи
 import fetch_solution  # noqa: E402  — получение точного commit и immutable снимок сдачи
 import gitea_api  # noqa: E402  — единственный клиент admin API
@@ -65,6 +71,8 @@ DEFAULT_YC_VM_STATE_DIR = "~/.local/state/neral-yc-vm"
 MAX_STATE_BYTES = 64 * 1024
 SNAPSHOT_ARCHIVED = "archived"     # immutable снимок кода сдачи сохранён вне ВМ и сверен
 SNAPSHOT_FAILED = "failed"
+DIAGNOSTICS_ARCHIVED = "archived"  # архив очищенной диагностики сохранён вне ВМ и сверен
+DIAGNOSTICS_FAILED = "failed"
 
 
 class LifecycleError(Exception):
@@ -240,6 +248,8 @@ def finish_confirmed(document):
         return False
     if not _snapshot_confirmed(document):
         return False
+    if not _diagnostics_confirmed(document):
+        return False
     steps = document.get("steps") or {}
     vm = steps.get("vm") or {}
     revoke = steps.get("revoke") or {}
@@ -248,13 +258,85 @@ def finish_confirmed(document):
             entry.get("status") in ("stopped", "absent_verified"))
 
 
-def finish(config, client=None, yc=run_yc, entry_config=None, close=None, snapshot=None,
-           source=None, fetch=None):
-    """Сдача: immutable снимок кода → SHA → закрытие автодеплоя/доступа/входов → ВМ STOPPED.
+def _diagnostics_confirmed(document):
+    """Архив диагностики в записи — сохранён и относится к этому заданию/SHA с валидной ссылкой.
 
-    Снимок сдачи (код/материалы репозитория) сохраняется вне ВМ ДО любых stop/revoke/close_entry.
-    Ошибка снимка — не сдача: stop/revoke/close не выполняются, фаза `finishing` с шагом
-    snapshot failed; повтор доводит шаги и переиспользует сохранённый снимок того же SHA. Повтор из
+    Как и снимок кода: отсутствие/отказ/чужой/несовпадающий архив не подтверждает сдачу. Дополнительно
+    сверяются поколение (32-hex) и `submitted_sha` привязка: архив относится к сдаче в целом, а не к
+    SHA-attribution отдельных записей.
+    """
+    archive = ((document or {}).get("steps") or {}).get("diagnostics") or {}
+    if archive.get("status") != DIAGNOSTICS_ARCHIVED:
+        return False
+    submitted = document.get("submitted_sha")
+    if not isinstance(submitted, str) or not submitted:
+        return False
+    if archive.get("assignment_id") != document.get("assignment_id"):
+        return False
+    if archive.get("submitted_sha") != submitted:
+        return False
+    if not isinstance(archive.get("generation"), str) or \
+            not re.fullmatch(r"[0-9a-f]{32}", archive["generation"]):
+        return False
+    digest = archive.get("manifest_sha256")
+    if not isinstance(digest, str) or not re.match(r"^[0-9a-f]{64}$", digest):
+        return False
+    destination = archive.get("destination")
+    if not isinstance(destination, str) or not destination or "\x00" in destination:
+        return False
+    return True
+
+
+def _candidate_secrets(config):
+    """Известные контроллеру реквизиты кандидата (user/password Gitea) для повторного исключения
+    из сохраняемой диагностики. Только значения полей allowlist; admin-токен и state целиком — нет."""
+    try:
+        fields = deploy_assignment.render_page.read_gitea_fields(config.gitea_state)
+    except deploy_assignment.render_page.Refused:
+        # state Gitea обязателен для страницы задания и сдачи; без него архив не полный
+        raise LifecycleError("state Gitea не прочитан для повторной очистки диагностики",
+                             step="diagnostics") from None
+    return (fields["user"], fields["password"])
+
+
+def _archive_diagnostics(config, submitted_sha, archive=None, credentials=None):
+    """Immutable архив очищенного диагностического поколения вне ВМ ДО stop/revoke.
+
+    Читает существующий HTTPS basic-auth вход задания по доверенной конфигурации контроллера
+    (`diagnostics_credentials`: origin/CA/файл пароля). Partial/stale поколение сохраняется с явным
+    `evidence_partial`; ошибка — не сдача. В lifecycle попадают только ссылка/поколение/статусы.
+    """
+    if archive is None:
+        try:
+            credentials = credentials or archive_diagnostics.load_credentials(config.diagnostics_credentials)
+            archive_callable = archive_diagnostics.archive_generation
+            transport = archive_diagnostics.Transport()
+        except archive_diagnostics.ArchiveError as exc:
+            raise LifecycleError("конфигурация источника диагностики недействительна: %s" % exc,
+                                 step="diagnostics") from None
+        archive = lambda c, s: archive_callable(  # noqa: E731
+            transport, credentials, c.assignment_id, s, c.diagnostics_archive_parent,
+            known_secrets=_candidate_secrets(c))
+    try:
+        result = archive(config, submitted_sha)
+    except archive_diagnostics.ArchiveError as exc:
+        raise LifecycleError("архив диагностики не сохранён: %s" % exc,
+                             step="diagnostics") from None
+    if (result.get("assignment_id") != config.assignment_id
+            or result.get("submitted_sha") != submitted_sha
+            or result.get("status") != DIAGNOSTICS_ARCHIVED):
+        raise LifecycleError("архив диагностики не относится к этому заданию/SHA", step="diagnostics")
+    return result
+
+
+def finish(config, client=None, yc=run_yc, entry_config=None, close=None, snapshot=None,
+           source=None, fetch=None, archive=None, credentials=None):
+    """Сдача: immutable снимок кода → архив диагностики → SHA → закрытие → ВМ STOPPED.
+
+    Снимок сдачи (код/материалы репозитория) и архив очищенной диагностики сохраняются вне ВМ
+    ДО любых stop/revoke/close_entry. Ошибка любого из них — не сдача: stop/revoke/close не
+    выполняются, фаза `finishing` с шагом failed; повтор доводит шаги и переиспользует уже
+    сохранённые архивы того же SHA/поколения с реальной сверкой. Повтор из
     `review_running`/`destroyed` терминальную фазу назад не переписывает (отказ без облачных вызовов).
     """
     fd = _lock(config)
@@ -295,6 +377,30 @@ def finish(config, client=None, yc=run_yc, entry_config=None, close=None, snapsh
             document = dict(document, steps=steps, problems=problems, phase=target)
             deploy_assignment.write_lifecycle(config, document)
             raise LifecycleError("; ".join(problems), step="snapshot")
+        # 0b. immutable архив очищенной диагностики вне ВМ — тоже ДО любого stop/revoke/close_entry.
+        try:
+            steps["diagnostics"] = _archive_diagnostics(config, document["submitted_sha"],
+                                                          archive=archive, credentials=credentials)
+        except LifecycleError as exc:
+            previous = document.get("steps") or {}
+            if previous.get("diagnostics", {}).get("status") == DIAGNOSTICS_ARCHIVED:
+                # Архив уже был подтверждён; повторная сверка не удалась — прежние подтверждённые шаги
+                # сохраняются, фиксируется явная ошибка revalidation.
+                steps["diagnostics"] = dict(previous["diagnostics"], revalidation_error=str(exc))
+                problems.append("diagnostics revalidation: %s" % exc)
+            else:
+                steps["diagnostics"] = {"status": DIAGNOSTICS_FAILED, "step": exc.step}
+                problems.append("diagnostics: %s" % exc)
+            target = PHASE_FINISHING
+            if document.get("phase") == PHASE_FINISHED:
+                # уже подтверждённая сдача повторной проверкой не откатывается
+                target = PHASE_FINISHED
+            document = dict(document, steps=steps, problems=problems, phase=target)
+            try:
+                deploy_assignment.write_lifecycle(config, document)
+            except deploy_assignment.DeployError as error:
+                raise LifecycleError(str(error), step="state")
+            raise LifecycleError("; ".join(problems), step="diagnostics")
         # 1. среда кандидата: метка awaiting_review в облаке, затем STOPPED (диски сохраняются)
         code, _, err = yc(["finish", config.assignment_id])
         steps["vm"] = {"status": "stopped" if code == 0 else "failed", "exit": code}
@@ -438,7 +544,7 @@ def candidate_deadline(assignment_id, state_dir=None):
 
 
 def deadline(config, now=None, yc=run_yc, client=None, entry_config=None, close=None,
-             yc_state_dir=None, snapshot=None, source=None, fetch=None):
+             yc_state_dir=None, snapshot=None, source=None, fetch=None, archive=None, credentials=None):
     """Штатная сдача по сроку: до `candidate_deadline` — ничего, после — полный `finish`.
 
     Уже начатая (`finishing`) сдача доводится каждой попыткой независимо от времени; терминальные
@@ -455,7 +561,8 @@ def deadline(config, now=None, yc=run_yc, client=None, entry_config=None, close=
         return {"status": "not_due", "action": "none", "deadline": due, "left_s": due - now}
     try:
         result = finish(config, client=client, yc=yc, entry_config=entry_config, close=close,
-                        snapshot=snapshot, source=source, fetch=fetch)
+                        snapshot=snapshot, source=source, fetch=fetch, archive=archive,
+                        credentials=credentials)
     except LifecycleError as exc:
         raise LifecycleError("сдача по candidate_deadline не завершена: %s" % exc,
                              step="deadline")

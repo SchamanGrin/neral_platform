@@ -171,6 +171,8 @@ class Fixture(unittest.TestCase):
         _mkdir(self.snapshots, 0o700)
         self.submission_snapshots = self.lab_root / "submission-snapshots"
         _mkdir(self.submission_snapshots, 0o700)
+        self.diagnostics_archives = self.lab_root / "diagnostics-archives"
+        _mkdir(self.diagnostics_archives, 0o700)
         self.release_root = self.tmp / "solutions"
         _mkdir(self.release_root, 0o700)
         self.runtime = self.tmp / "runtime"
@@ -254,6 +256,8 @@ class Fixture(unittest.TestCase):
             "components": ["bi"],
             "snapshot_parent": str(self.snapshots),
             "submission_snapshot_parent": str(self.submission_snapshots),
+            "diagnostics_archive_parent": str(self.diagnostics_archives),
+            "diagnostics_credentials": str(self.lab_root / "diagnostics-credentials.json"),
             "assignment_state": str(self.assignment_state),
             "ssh_key": str(self.key),
             "known_hosts": str(self.known_hosts),
