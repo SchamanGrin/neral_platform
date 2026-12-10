@@ -49,6 +49,7 @@ GitHub — хостинг исходного кода самой платфор�
 - [Требования](docs/requirements.md)
 - [Кейс B1: открытый кейс ROMI — бизнес-запрос, данные, заменяемый raw](docs/case.md)
 - [Набор данных retail_small: платформенная инструкция](docs/dataset.md)
+- [Комплект кандидата B3 и порядок выдачи](docs/handout-b3.md) — allowlist, инструкции оператору, внутренний прогон
 - [Raw-набор Larch Valley (demo) для Lab: подготовка и загрузка](docs/larch-dataset.md)
 - [Кандидатский комплект задания Larch Valley](template/larch_valley/README.md) — задание, правила для агентов, словарь raw, BI starter
 - [Платформенный runtime ВМ задания (B2): compose, версии, команды](runtime/README.md) — в том числе статическая страница задания (`lab.sh render-page`, Caddy на `:8080`) и локальный рецепт [local-run.md](runtime/local-run.md)
@@ -58,6 +59,7 @@ GitHub — хостинг исходного кода самой платфор�
 - [План и статус](docs/roadmap.md)
 - [Первый бизнес-кейс](docs/retail-case.md)
 - [Правила для AI-агентов](AGENTS.md)
+- Выдаваемый комплект кандидата — `lab/template/` (выдача только по [handout-b3](docs/handout-b3.md), allowlist; файлы набора данных выдаёт оператор при выдаче, в git шаблона не входят)
 
 ## Принцип реализации
 
