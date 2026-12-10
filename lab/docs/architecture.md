@@ -90,6 +90,8 @@ CLI: `lab create --candidate ID --template retail --role fullstack --level middl
 `docs/raw.md` (словарь raw-слоя), `bi/` (минимальный starter: `api/main.py`, `frontend/index.html`, `frontend/src/**`).
 `airflow/dags/` и `dbt/` кандидат добавляет сам, если они нужны: обязательного конвейера нет. Без `docker-compose.yml`: кандидат работает со своей ВМ через страницу задания, локальный стек не нужен. Конфигурация платформы, секреты и приватные памятки интервьюера в шаблон не попадают; готовых витрин, формул ROMI, DAG и дашборда решения в среде нет (B2, [neral_platform#9](https://github.com/SchamanGrin/neral_platform/issues/9)).
 
+Отдельный минимальный комплект B3 для retail_small (`lab/template/README.md`, `AGENTS.md`, `assignment/`, `dataset/`) описан в [handout-b3.md](handout-b3.md). Это не замена шаблона Larch Valley; CSV выдаются отдельно оператором, приватные материалы и генератор кандидату не передаются.
+
 ## Открытые вопросы
 
 Выбор BI, вынос браузерных проверок на отдельную ВМ, длительность задания и рубрика, политика хранения. Проверяются в задачах эпика, не считаются решёнными.
