@@ -14,6 +14,7 @@
 | `lab_dispatch.py` | entrypoint ВМ задания (узкий sudo): активация release и обновление страницы задания (#37 блок 2b) |
 | `install_entry.py` | внешний HTTPS-вход задания на `lab_ctl`: рендер ssh/Caddy конфигурации и установка/остановка юнитов ([`lab/deploy/entry.md`](../deploy/entry.md); #37 блок 2c) |
 | `lab_lifecycle.py` | операторская сдача/проверка/удаление Lab (#42): фиксация submitted/deployed SHA, отзыв доступа, закрытие входа, STOPPED с дисками, ручные `review-start`/`destroy`, сдача по `candidate_deadline` |
+| `examiner_review.py` | операторский просмотр сданного решения после `review-start` (#49): SSH-туннель с loopback на `lab_ctl`, проверки сдачи/SHA/входа/host key, закрытие туннеля |
 
 ## Снимок решения: `solution_snapshot.py`
 
@@ -417,6 +418,8 @@ python3 lab/scripts/lab_lifecycle.py review-start --deploy-config <private.json>
 python3 lab/scripts/lab_lifecycle.py destroy --deploy-config <private.json>
 python3 lab/scripts/lab_lifecycle.py status --deploy-config <private.json>
 python3 lab/scripts/lab_lifecycle.py deadline --deploy-config <private.json> [--entry-config <entry.json>]
+python3 lab/scripts/examiner_review.py open --deploy-config <private.json> [--yc-state-dir <dir>] [--port 18080]
+python3 lab/scripts/examiner_review.py close --deploy-config <private.json>
 ~~~
 
 - Все смены фазы (`finish`/`review-start`/`destroy`) идут под одним lock-ом задания — тем же, что у
@@ -491,8 +494,15 @@ python3 lab/scripts/lab_lifecycle.py deadline --deploy-config <private.json> [--
   Старая terminal-запись без снимка (созданная до C1a) подтверждённой НЕ считается: `review-start`
   отказывает, а не молча обходит обязательный архив — такой записи нужен повторный `finish`, чтобы
   заархивировать снимок и перепроверить шаги.
-  Candidate-доступ (Gitea, вход/туннель, автодеплой) не возвращается; отдельного входа проверяющего в
-  MVP нет — проверка идёт операторским доступом в sandbox, это ограничение, а не выданный доступ.
+  Candidate-доступ (Gitea, вход/туннель, автодеплой) не возвращается. Доступ экзаменатора к работающей
+  среде — операторский туннель `examiner_review.py` (следующий раздел), не candidate-вход.
+- **Сданный код ≠ работающая версия.** `status` (и результат `examiner_review.py open`) отдаёт `sha`:
+  `match` (на ВМ работает сданная версия), `mismatch` (развёрнут другой commit — соответствие НЕ
+  подтверждено) или `not_deployed` (успешного деплоя до сдачи не было). `RUNNING` среды ничего не
+  доказывает. Для просмотра решения нужен успешный деплой точного SHA **до** сдачи; автоматического
+  redeploy после сдачи нет, материалы сдачи не меняются. Кнопочный путь (`submission_http.py`)
+  покажет оба SHA в статусе: при расхождении сдайте задание только после успешного статуса деплоя
+  нужного commit.
 - Повторный `finish` из `review_running`/`destroyed` терминальную фазу назад не переписывает: это
   отказ без облачных вызовов. Повтор из `finished` только подтверждает шаги и фазу не откатывает;
   если при таком повторе повторная сверка снимка не удалась, подтверждённые прежние шаги
@@ -534,6 +544,73 @@ ADR-041 сохраняется: кандидатская выдача требу
 Остановка tunnel/entry закрывает транспорт, но этот CLI не создаёт/удаляет DNS-записи и не управляет
 ACME. Адресная уборка DNS и маршрута — отдельный операторский шаг по `lab/docs/decisions.md`;
 DNS не заменяет revoke. Исторический тестовый TLS в примерах не является кандидатской выдачей.
+
+## Просмотр сданного решения экзаменатором: `examiner_review.py` (#49)
+
+Операторский доступ к среде в `review_running` без candidate-входа и без новых публичных портов.
+Не сервис и не API: одна команда на `lab_ctl` запускает доверенный `ssh -N` до Caddy ВМ задания
+(тот же ключ задания, pinned host key и политика ssh, что у туннеля входа: `BatchMode`,
+`StrictHostKeyChecking=yes`, без agent forward, `LocalForward` **только на `127.0.0.1`**).
+Экзаменатор получает loopback-порт единственным путём — своей операторской SSH-авторизацией на
+`lab_ctl` (`ssh -N -L`). Экзаменаторский браузер открывает недоверенные ответы решения: смотреть в
+изолированном профиле/машине без административных секретов и не вводить там реквизиты `lab_ctl`.
+
+~~~bash
+# на lab_ctl, от lab (тот же владелец private state); env Gitea не нужен
+sudo -u lab python3 -I /opt/neral/lab/scripts/examiner_review.py open --deploy-config /var/lib/neral-lab/assignments/<id>.json
+python3 -I /opt/neral/lab/scripts/examiner_review.py open --deploy-config <private.json> --port 18080   # из checkout
+python3 -I /opt/neral/lab/scripts/examiner_review.py close --deploy-config <private.json>
+~~~
+
+`open` под общим lock-ом задания (тем же, что lifecycle/деплой) проверяет, иначе отказ без туннеля
+(код 2, `шаг:` в stderr):
+
+- **сдача** (`review`): `finish` выполнен и подтверждён, фаза `review_running` (`review-start`);
+- **SHA** (`sha`): `deployed_sha == submitted_sha`. `mismatch` — явный отказ: запущенная среда не
+  объявляется сданной версией; `not_deployed` — развёрнутого решения нет. Исходники всегда доступны
+  из immutable снимка сдачи (`submission_snapshot` в результате, просмотр без исполнения);
+- **candidate-вход** (`entry`): юниты `neral-lab-tunnel@<id>`/`neral-lab-entry@<id>` отсутствуют или
+  остановлены (`ActiveState=inactive`) СЕЙЧАС — `stop` не делает `disable`;
+- **адрес** (`address`): актуальный адрес ВМ после resume — из state контроллера `yc_vm`
+  (`YC_VM_STATE_DIR` / `--yc-state-dir`, `review_running`/`ready`); A3-кэш адресом не служит;
+- **host key** (`host_key`): pin этой ВМ из `assignment_state`; после смены адреса ssh сверяет ключ
+  сервера с прежним pin (`HostKeyAlias`) — TOFU/`ssh-keyscan` нет;
+- **порт** (`port`): loopback-порт на `lab_ctl` свободен.
+
+Готовность подтверждается по факту: порт слушается и Caddy ВМ через туннель отвечает 401 без basic-auth
+(`tunnel`). Запись туннеля (`pid`, `port`, `endpoint`) пишется сразу после запуска ssh, **до** готовности;
+любой отказ после запуска (выход ssh, неподтверждённая готовность, неудача записи) — откат: процесс
+остановлен и дождан, запись убрана, поэтому `close`/`destroy` не сталкиваются с потерянным процессом.
+Если процесс пережил SIGKILL — запись сохраняется (явный отказ `tunnel`), чтобы `close`/`destroy`
+нашли его по pid. В stdout — JSON без адреса ВМ и секретов: `port`, `urls` (страница задания,
+`/airflow/`, `/bi/`, `/clickhouse/`), `sha`, `candidate_entry`, `basic_auth_user`, **путь** private файла
+пароля страницы (`password_file`, из `diagnostics_credentials`) и `submission_snapshot`. Пароль
+экзаменатор читает на `lab_ctl` штатно (`sudo -u lab cat <password_file>`), не через issue/лог.
+
+На машине экзаменатора: `ssh -N -L 18080:127.0.0.1:18080 <оператор>@lab-ctl`, затем
+`http://127.0.0.1:18080/` (basic-auth: пользователь `candidate`, пароль из private файла). HTTP на
+loopback: между браузером и `lab_ctl` канал — SSH экзаменатора.
+
+Повторный `open` отвечает `already_open` (без второго процесса) только когда существующий туннель
+подтверждён **сейчас**: процесс жив, Caddy ВМ отвечает 401 через него и записанный при запуске адрес
+равен актуальному адресу ВМ из state контроллера. Живой ssh сам по себе доступом не считается: после
+обрыва/остановки ВМ порт не отвечает, а после resume со сменой адреса туннель идёт на прежний адрес.
+Такой туннель контролируемо закрывается (`close`-логика, `SIGTERM`→`SIGKILL`) и открывается заново;
+если он не остановился — отказ `tunnel`, второй процесс не запускается. Если state контроллера не
+подтверждён (`address`), отказ возвращается без остановки существующего туннеля и записи: их найдёт
+`close`.
+
+Завершение: `close` останавливает процесс туннеля (сверяет argv с конфигурацией этого задания: чужой
+pid с тем же номером не трогается), повтор безопасен, устаревшая запись после перезагрузки `lab_ctl`
+убирается. `lab_lifecycle.py destroy` закрывает туннель **до** облачного destroy и пишет
+`review_tunnel` в lifecycle; если туннель не остановился — `destroy` отказывает (`review_tunnel`).
+Отдельной команды «pause» нет: после просмотра выполните `close`.
+
+Проверено локально (`test_examiner_review.py`, 28 тестов): настоящие lock, запись lifecycle, рендер
+ssh-конфигурации, pin/адрес, закрытие туннеля и destroy, откат после неудачи записи, повторный `open`
+при живом, но не отвечающем туннеле и после смены адреса; подменены ssh-процесс, loopback-порт/ответ
+Caddy, `systemctl show` и `yc_vm.py`. Не проверено: живые SSH/systemd/ВМ, браузерный вход
+экзаменатора, смена адреса после resume и реальный отзыв (пункт 3 плана #49 — отдельный допуск).
 
 ## Автодеплой: `deploy_assignment.py` и `lab_dispatch.py`
 

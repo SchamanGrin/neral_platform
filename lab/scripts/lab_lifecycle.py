@@ -73,6 +73,10 @@ SNAPSHOT_ARCHIVED = "archived"     # immutable снимок кода сдачи 
 SNAPSHOT_FAILED = "failed"
 DIAGNOSTICS_ARCHIVED = "archived"  # архив очищенной диагностики сохранён вне ВМ и сверен
 DIAGNOSTICS_FAILED = "failed"
+# Соответствие запущенной версии сданному коду (#49): running ≠ сданная версия.
+SHA_MATCH = "match"             # deployed_sha == submitted_sha: на ВМ работает сданная версия
+SHA_MISMATCH = "mismatch"       # на ВМ работает ДРУГАЯ версия; соответствие не подтверждено
+SHA_NOT_DEPLOYED = "not_deployed"  # успешного деплоя не было: deployed_sha отсутствует
 
 
 class LifecycleError(Exception):
@@ -534,31 +538,62 @@ def destroy(config, yc=run_yc):
         if not finish_confirmed(document):
             raise LifecycleError("удаление только после подтверждённой сдачи (phase=%s)"
                                  % (phase or "—"), step="destroy")
+        # Операторский туннель просмотра (#49) закрывается ДО облачного destroy: иначе он остался бы
+        # живым процессом с записью на удалённую ВМ. Кандидатский вход уже закрыт подтверждённой сдачей.
+        import examiner_review  # noqa: E402  — локальный импорт: модуль импортирует lab_lifecycle
+        try:
+            tunnel = examiner_review.stop_tunnel(config)
+        except examiner_review.ReviewError as exc:
+            raise LifecycleError("туннель просмотра не остановлен: %s" % exc,
+                                 step="review_tunnel")
         code, _, err = yc(["destroy", config.assignment_id])
         if code != 0:
             raise LifecycleError("destroy не выполнен: %s"
                                  % (err.strip().splitlines()[-1] if err.strip() else "код %d" % code),
                                  step="destroy")
-        document = dict(document, phase=PHASE_DESTROYED)
+        document = dict(document, phase=PHASE_DESTROYED,
+                        review_tunnel={"status": tunnel["status"]})
         deploy_assignment.write_lifecycle(config, document)
         return document
     finally:
         _unlock(fd)
 
 
+def sha_status(document):
+    """Честное различение сданного кода и реально работающей версии (#49).
+
+    `submitted_sha` (HEAD Gitea на сдаче) и `deployed_sha` (последний успешный деплой ДО сдачи)
+    зафиксированы `finish` и не меняются. RUNNING среды не доказывает просмотр сданного решения:
+    соответствие подтверждается только их равенством; иначе — явный `mismatch` (на ВМ другая
+    версия) или `not_deployed` (успешного деплоя не было). Автоматического redeploy после сдачи
+    нет: материалы сдачи (снимок/архив/SHA) остаются неизменными, просмотр при mismatch не
+    открывается.
+    """
+    submitted = (document or {}).get("submitted_sha")
+    deployed = (document or {}).get("deployed_sha")
+    if not deployed:
+        state = SHA_NOT_DEPLOYED
+    elif deployed == submitted:
+        state = SHA_MATCH
+    else:
+        state = SHA_MISMATCH
+    return {"status": state, "submitted_sha": submitted, "deployed_sha": deployed}
+
+
 def status(config):
-    """Состояние сдачи без секретов: SHA, фаза, шаги и проблемы."""
+    """Состояние сдачи без секретов: SHA (с явным статусом соответствия), фаза, шаги и проблемы."""
     document = deploy_assignment.read_lifecycle(config)
     if document is None:
         return {"assignment_id": config.assignment_id, "frozen": False, "phase": None}
-    return dict(document)
+    return dict(document, sha=sha_status(document))
 
 
-def candidate_deadline(assignment_id, state_dir=None):
-    """Срок работы кандидата из state доверенного контроллера `yc_vm` (0600 текущего uid, вне git).
+def read_yc_state(assignment_id, state_dir=None):
+    """Прочитать state доверенного контроллера `yc_vm` (0600 текущего uid, вне git).
 
-    Это та же запись, по которой reaper решает судьбу managed ВМ. Чужой/небезопасный файл,
-    отсутствие срока или другой lifecycle — fail closed: сдачу по неизвестному сроку не запускаем.
+    Это та же запись, по которой reaper решает судьбу managed ВМ: срок сдачи (`deadline`)
+    и актуальный адрес/фаза ВМ после `review-start` (`examiner_review.py`). Чужой/небезопасный
+    файл или другой lifecycle — fail closed: запись с адресом ВМ не считается доверенной.
     """
     directory = state_dir or os.environ.get("YC_VM_STATE_DIR") \
         or os.path.expanduser(DEFAULT_YC_VM_STATE_DIR)
@@ -581,6 +616,13 @@ def candidate_deadline(assignment_id, state_dir=None):
         raise LifecycleError("state доверенного контроллера не разобран", step="deadline")
     if not isinstance(document, dict) or document.get("lifecycle") != MODE_REVIEW_RETAINED:
         raise LifecycleError("ВМ не в режиме review-retained: срок сдачи неизвестен", step="deadline")
+    return document
+
+
+def candidate_deadline(assignment_id, state_dir=None):
+    """Срок работы кандидата из state доверенного контроллера `yc_vm`; отсутствие или
+    неразборчивый срок — fail closed: сдачу по неизвестному сроку не запускаем."""
+    document = read_yc_state(assignment_id, state_dir)
     deadline = document.get("candidate_deadline")
     if isinstance(deadline, bool) or not isinstance(deadline, int) or deadline <= 0:
         raise LifecycleError("candidate_deadline в state неразборчив", step="deadline")

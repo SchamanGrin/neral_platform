@@ -79,6 +79,9 @@ SYSTEMD_ROOT = "/etc/systemd/system"
 TUNNEL_UNIT = "neral-lab-tunnel@.service"
 ENTRY_UNIT = "neral-lab-entry@.service"
 UNIT_NAMES = (TUNNEL_UNIT, ENTRY_UNIT)
+# LoadState установленного юнита, который systemd в принципе может держать остановленным;
+# masked не запускается вовсе. Остальные значения — неопределённый статус входа.
+CLOSED_LOAD_STATES = ("loaded", "masked")
 SERVICE_USER = "lab"
 TLS_DIR = "tls"
 TLS_CERT = "cert.pem"
@@ -277,19 +280,30 @@ def _write_atomic(path, raw, mode, uid, gid):
     return True
 
 
-def render_ssh_config(config, endpoint):
+def render_ssh_config(config, endpoint, listen_port=None, host_alias=SSH_HOST_ALIAS,
+                      host_key_alias=None):
     """Доверенная конфигурация туннеля: pinned host key, ключ ВМ, forward только на 127.0.0.1.
 
     Процесс запускается как `ssh -F <этот файл> -N lab-tunnel`: remote-команды и пользовательского
     ssh config нет, `LocalForward` слушает только loopback `lab_ctl` (наружу открыт порт входа).
     `ExitOnForwardFailure` превращает недоступный forward в выход процесса, а не в «живой» туннель
     без проброса; systemd перезапускает процесс.
+
+    `listen_port`/`host_alias`/`host_key_alias` задаёт только операторский туннель просмотра
+    (`examiner_review.py`); по умолчанию — туннель кандидатского входа без `HostKeyAlias`.
+    `host_key_alias` — имя, за которым host key закреплён в known_hosts: после resume ВМ её
+    адрес меняется, а ключ на сохранённом диске — нет, поэтому ssh сверяет ключ сервера с
+    существующим pin, а не с новым адресом (TOFU и ssh-keyscan нет).
     """
     lines = [
         "# Сгенерировано lab/scripts/install_entry.py (#37 блок 2c). Не редактировать вручную.",
         "# Задание %s: SSH-туннель до Caddy ВМ задания." % config.assignment_id,
-        "Host %s" % SSH_HOST_ALIAS,
+        "Host %s" % host_alias,
         "  HostName %s" % endpoint,
+    ]
+    if host_key_alias is not None:
+        lines.append("  HostKeyAlias %s" % host_key_alias)
+    lines += [
         "  Port 22",
         "  User %s" % deliver_solution.PLATFORM_LOGIN,
         "  IdentityFile %s" % config.ssh_key,
@@ -311,7 +325,8 @@ def render_ssh_config(config, endpoint):
         "  ConnectTimeout 15",
         "  LogLevel ERROR",
         "  LocalForward 127.0.0.1:%d %s:%d"
-        % (config.tunnel_port, GUEST_CADDY_HOST, GUEST_CADDY_PORT),
+        % (config.tunnel_port if listen_port is None else listen_port,
+           GUEST_CADDY_HOST, GUEST_CADDY_PORT),
         "",
     ]
     return "\n".join(lines)
@@ -518,6 +533,34 @@ def verify_absent(assignment_id, prefix="/"):
                              "--entry-config или уберите юниты" % (unit, state or "пусто"),
                              step="stop")
     return {"status": "absent_verified", "assignment_id": assignment_id}
+
+
+def verify_closed(assignment_id, prefix="/"):
+    """Доказать read-only, что candidate-вход задания закрыт СЕЙЧАС (просмотр экзаменатора
+    открывается только при закрытом входе кандидата). Юнитов нет (`LoadState=not-found`)
+    либо каждый остановлен (`ActiveState=inactive`): `stop` не делает `disable`, поэтому
+    установленный вход мог снова подняться. Активный, неизвестный или нечитаемый статус,
+    ошибка запроса и другой prefix — отказ, а не «вход закрыт».
+    """
+    if prefix != "/":
+        raise EntryError("проверка закрытия входа допустима только для настоящего systemd",
+                         step="stop")
+    for unit in unit_instance_names(assignment_id):
+        load = _systemctl(["show", "-p", "LoadState", "--value", unit], step="stop")
+        loaded = load.stdout.decode("utf-8", "replace").strip()
+        if loaded == "not-found":
+            continue
+        if loaded not in CLOSED_LOAD_STATES:      # masked не запускается; иное — нечитаемый статус
+            raise EntryError(
+                "статус candidate-входа задания не определён (%s, LoadState=%s): просмотр "
+                "экзаменатора не открывается" % (unit, loaded or "пусто"), step="stop")
+        active = _systemctl(["show", "-p", "ActiveState", "--value", unit], step="stop")
+        state = active.stdout.decode("utf-8", "replace").strip()
+        if state != "inactive":
+            raise EntryError(
+                "candidate-вход задания не закрыт (%s, ActiveState=%s): просмотр "
+                "экзаменатора не открывается" % (unit, state or "пусто"), step="stop")
+    return {"status": "closed", "assignment_id": assignment_id}
 
 
 def stop_sudoers_line(assignment_id):
