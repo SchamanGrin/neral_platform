@@ -435,12 +435,145 @@ class ReviewTest(unittest.TestCase):
         with open(self.tunnel_state_path(), encoding="utf-8") as handle:
             state = json.load(handle)
         self.assertEqual(state["pid"], self.process.pid)
+        self.assertEqual(state["port"], PORT)
         self.assertEqual(stat.S_IMODE(os.stat(self.tunnel_state_path()).st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(os.stat(self.tunnel_config_path()).st_mode), 0o600)
-        # Повтор при живом туннеле — уже открыт, без второго процесса.
+        # Повтор при живом подтверждённом сейчас туннеле — уже открыт, без второго процесса.
         result = self.open()
         self.assertEqual(result["status"], "already_open")
         self.assertEqual(len(self.launches), 1)
+        self.assertEqual(result["port"], PORT)
+
+    # --- повторный open: живой ssh — ещё не готовый доступ
+    def reopen(self, old):
+        """Повторный `open`: SIGTERM старого туннеля доходит до его fake-процесса."""
+        with mock.patch.object(examiner_review.os, "kill", side_effect=lambda pid, sig: old.kill()):
+            return self.open()
+
+    def test_reopen_does_not_trust_live_process_without_caddy_401(self):
+        self.reviewed(deployed=SHA2, submitted=SHA2)
+        self.open()
+        old = self.process
+        for attempt, (status, listening) in enumerate(((None, False), (502, True), (None, True)), 1):
+            # Живой ssh после обрыва/остановки ВМ: порт не отвечает или Caddy отвечает не 401.
+            self.caddy.status, self.caddy.listening = status, listening
+            result = self.reopen(old)
+            self.assertEqual(result["status"], "open")        # не already_open
+            self.assertEqual(len(self.launches), attempt + 1)
+            self.assertTrue(old.killed)
+            old = self.process
+            self.assertEqual(self.tunnel_pids(), [old.pid])
+        with open(self.tunnel_state_path(), encoding="utf-8") as handle:
+            state = json.load(handle)
+        self.assertEqual(state["endpoint"], NEW_ENDPOINT)
+        self.assertTrue(self.caddy.listening)
+
+    def tunnel_pids(self):
+        """Pid из записи туннеля ([] — записи нет)."""
+        state = examiner_review.read_tunnel_state(self.config)
+        return [] if state is None else [state["pid"]]
+
+    def test_reopen_after_resume_with_new_address_recreates_tunnel(self):
+        self.reviewed(deployed=SHA2, submitted=SHA2)
+        self.open()
+        old = self.process
+        self.caddy.status = examiner_review.GUEST_UNAUTHORIZED      # прежний туннель ещё отвечает
+        # resume со сменой адреса: state контроллера — новый адрес, живой туннель идёт на прежний.
+        self.write_yc_state(ip="203.0.113.77")
+        result = self.reopen(old)
+        self.assertEqual(result["status"], "open")
+        self.assertTrue(old.killed)
+        self.assertEqual(len(self.launches), 2)
+        with open(self.tunnel_config_path(), encoding="utf-8") as handle:
+            rendered = handle.read()
+        self.assertIn("HostName 203.0.113.77", rendered)
+        self.assertIn("HostKeyAlias %s" % OLD_ENDPOINT, rendered)
+        self.assertNotIn("HostName %s" % NEW_ENDPOINT, rendered)
+        with open(self.tunnel_state_path(), encoding="utf-8") as handle:
+            state = json.load(handle)
+        self.assertEqual(state["pid"], self.process.pid)
+        self.assertEqual(state["endpoint"], "203.0.113.77")
+
+    def test_reopen_keeps_tunnel_when_controller_state_is_unconfirmed(self):
+        self.reviewed(deployed=SHA2, submitted=SHA2)
+        self.open()
+        old = self.process
+        self.caddy.status = None                                  # готовность не подтверждена
+        self.write_yc_state(status="stopped", ip=None)
+        with mock.patch.object(examiner_review.os, "kill") as kill:
+            with self.assertRaises(examiner_review.ReviewError) as raised:
+                self.open()
+        self.assertEqual(raised.exception.step, "address")
+        self.assertIn("review_running/ready", str(raised.exception))
+        kill.assert_not_called()
+        self.assertFalse(old.killed)
+        self.assertTrue(os.path.exists(self.tunnel_state_path()))
+        self.assertEqual(self.tunnel_pids(), [old.pid])
+        self.assertEqual(len(self.launches), 1)
+        # State подтверждён снова: старый туннель закрывается, открывается новый.
+        self.write_yc_state()
+        self.assertEqual(self.reopen(old)["status"], "open")
+        self.assertTrue(old.killed)
+        self.assertEqual(len(self.launches), 2)
+
+    def test_reopen_refuses_if_old_tunnel_survives_stop(self):
+        self.reviewed(deployed=SHA2, submitted=SHA2)
+        self.open()
+        self.caddy.status = None                                  # готовность не подтверждена
+        # Сигналы не действуют (D-процесс): старый туннель не остановился — явный отказ, второй
+        # процесс не запускается, запись сохранена (её найдут close/destroy).
+        with mock.patch.object(examiner_review, "STOP_TIMEOUT", 0.2), \
+                mock.patch.object(examiner_review.os, "kill") as kill:
+            self.refuse(step="tunnel")
+        self.assertEqual([call.args[1] for call in kill.call_args_list],
+                         [signal.SIGTERM, signal.SIGKILL])
+        self.assertEqual(len(self.launches), 1)
+        self.assertTrue(os.path.exists(self.tunnel_state_path()))
+
+    # --- отказ записи review-tunnel.json после запуска ssh
+    def test_state_write_failure_after_launch_rolls_back_and_leaves_no_process(self):
+        self.reviewed(deployed=SHA2, submitted=SHA2)
+        # После успешного старта ssh запись state не сохраняется: процесс остановлен и дождан,
+        # записи нет, повтор close/destroy не находят туннель и не отказывают.
+        write = mock.patch.object(
+            deploy_assignment, "_write_private_json",
+            side_effect=deploy_assignment.DeployError("review-tunnel.json не сохраняется", step="state"))
+        with write, mock.patch.object(examiner_review.os, "kill") as kill:
+            with self.assertRaises(examiner_review.ReviewError) as raised:
+                self.open()
+        self.assertEqual(raised.exception.step, "state")
+        self.assertIn("не сохраняется", str(raised.exception))
+        self.assertTrue(self.process.killed)
+        self.assertFalse(self.caddy.listening)
+        self.assertEqual(len(self.launches), 1)
+        self.assertFalse(os.path.exists(self.tunnel_state_path()))
+        kill.assert_not_called()
+        with mock.patch.object(examiner_review.os, "kill") as kill:
+            self.assertEqual(examiner_review.close_review(self.config),
+                             {"status": "closed", "was_open": False})
+            self.yc_calls.clear()
+            destroyed = lab_lifecycle.destroy(self.config, yc=self.yc())
+        kill.assert_not_called()
+        self.assertEqual(destroyed["phase"], lab_lifecycle.PHASE_DESTROYED)
+        self.assertEqual(destroyed["review_tunnel"], {"status": "closed"})
+        self.assertEqual(self.yc_calls, [["destroy", "larch-01"]])
+        self.assertFalse(os.path.exists(self.tunnel_state_path()))
+
+    def test_ssh_exit_after_launch_removes_early_state(self):
+        self.reviewed(deployed=SHA2, submitted=SHA2)
+        exited = ExitedProcess(255)
+
+        def launch(command, env, stderr):
+            stderr.write(b"Permission denied (publickey).\n")
+            self.process = exited
+            return exited
+        with self.assertRaises(examiner_review.ReviewError) as raised:
+            self.open(launch=launch)
+        self.assertEqual(raised.exception.step, "tunnel")
+        self.assertIn("авторизация", str(raised.exception))
+        # Запись, написанная сразу после запуска, убрана откатом; порта нет, kill не потребовался.
+        self.assertEqual(self.tunnel_pids(), [])
+        self.assertFalse(self.caddy.listening)
 
     def test_ssh_exit_reports_category_without_raw_stderr(self):
         self.reviewed(deployed=SHA2, submitted=SHA2)

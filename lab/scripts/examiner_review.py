@@ -22,9 +22,14 @@ loopback-порта единственным путём — своей опер�
                 на диске — нет): `StrictHostKeyChecking=yes`, TOFU и ssh-keyscan нет.
 
 После запуска готовность проверяется по факту: loopback-порт открыт и гостевой Caddy через
-туннель отвечает 401 без basic-auth. `close` (и `destroy` в `lab_lifecycle.py`) останавливает процесс
-туннеля, сверяя его cmdline с путём конфигурации этого задания (чужой pid с тем же номером не
-трогается); повтор безопасен, устаревшая запись после перезагрузки убирается.
+туннель отвечает 401 без basic-auth. Запись туннеля (pid) пишется сразу после запуска, ДО готовности:
+любой отказ после запуска — откат (процесс остановлен и дождан, запись убрана), иначе `close`/
+`destroy` не найдут живой процесс. Повторный `open` при живом процессе отвечает `already_open`
+только если этот туннель подтверждён сейчас (401 и актуальный адрес ВМ); живой, но не отвечающий
+или идущий на прежний адрес (resume со сменой адреса) туннель закрывается и открывается заново.
+`close` (и `destroy` в `lab_lifecycle.py`) останавливает процесс туннеля, сверяя его cmdline с путём
+конфигурации этого задания (чужой pid с тем же номером не трогается); повтор безопасен, устаревшая
+запись после перезагрузки убирается.
 
 В stdout — только безопасный итог: порт, SHA, пути private файлов и команда подключения. Адрес ВМ,
 ключи и пароль не печатаются.
@@ -163,6 +168,25 @@ def _remove_tunnel_state(config):
         _refuse("запись туннеля просмотра не удаляется", step="state")
 
 
+def _refuse_after_launch(process, config, message, step):
+    """Отказ ПОСЛЕ запуска ssh — откат: процесс остановлен и дождан (`process=None` — ssh уже
+    завершился), запись туннеля убрана. Без отката `close`/`destroy` не найдут живой процесс.
+    Неудача удаления записи добавляется к причине отказа, а не заменяет и не скрывается."""
+    if process is not None:
+        process.kill()
+        try:
+            process.wait(timeout=STOP_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            # Процесс пережил SIGKILL: запись не убираем — `close`/`destroy` найдут его по pid.
+            _refuse("%s; процесс туннеля не остановился после kill — запись сохранена, выполните "
+                    "close" % message, step="tunnel")
+    try:
+        _remove_tunnel_state(config)
+    except ReviewError as cleanup:
+        message = "%s; %s" % (message, cleanup)
+    _refuse(message, step=step)
+
+
 def _process_arguments(pid):
     """argv процесса по `/proc` (Linux); пусто — процесса нет или это zombie."""
     try:
@@ -205,6 +229,19 @@ def stop_tunnel(config):
         _refuse("операторский туннель просмотра не остановился", step="tunnel")
     _remove_tunnel_state(config)
     return {"status": "closed", "was_open": True}
+
+
+def _tunnel_confirmed(state, endpoint, port_in_use, probe):
+    """Живой ssh — ещё не готовый доступ: после обрыва/остановки ВМ процесс остаётся живым, а порт
+    не отвечает; после resume со сменой адреса туннель идёт на прежний адрес. Подтверждение — Caddy
+    ВМ отвечает 401 через ЭТОТ туннель сейчас и записанный при запуске адрес (`endpoint`) равен
+    актуальному адресу ВМ (`endpoint` из state контроллера). Иначе — False: туннель закрывается и
+    открывается заново, а не выдаётся за готовый."""
+    port = state.get("port")
+    if isinstance(port, bool) or not isinstance(port, int) or not 1024 <= port <= 65535 or \
+            not port_in_use(port) or probe(port) != GUEST_UNAUTHORIZED:
+        return False
+    return state.get("endpoint") == endpoint
 
 
 # --- проверки до запуска ssh
@@ -292,8 +329,10 @@ def open_review(config, yc_state_dir=None, port=DEFAULT_PORT, launch=None, probe
                 port_in_use=None):
     """Открыть операторский туннель просмотра и подтвердить готовность; вернуть безопасный итог.
 
-    Повтор при живом туннеле — `already_open` без второго процесса. Все проверки идут под lock-ом
-    задания (тем же, что lifecycle/деплой), поэтому `destroy` не переплетается с открытием.
+    Повтор при живом туннеле — `already_open` без второго процесса, только если этот туннель
+    подтверждён сейчас (`_tunnel_confirmed`); иначе он закрывается и открывается заново. Все
+    проверки идут под lock-ом задания (тем же, что lifecycle/деплой), поэтому `destroy` не
+    переплетается с открытием.
     """
     if isinstance(port, bool) or not isinstance(port, int) or not 1024 <= port <= 65535:
         _refuse("порт туннеля должен быть целым из 1024–65535", step="port")
@@ -317,11 +356,17 @@ def open_review(config, yc_state_dir=None, port=DEFAULT_PORT, launch=None, probe
         except install_entry.EntryError as exc:
             _refuse(str(exc), step="entry")
         existing = read_tunnel_state(config)
-        if existing is not None and _tunnel_alive(existing, config):
-            return _result(config, document, sha, existing["port"], entry,
-                           status="already_open")
         if existing is not None:
-            _remove_tunnel_state(config)      # процесс закончился (перезагрузка lab_ctl)
+            # Отказ проверки адреса здесь оставляет существующий туннель и запись на месте: их найдёт
+            # `close`. already_open — только для подтверждённого сейчас туннеля.
+            if _tunnel_alive(existing, config) and _tunnel_confirmed(
+                    existing, current_endpoint(config, yc_state_dir), port_in_use, probe):
+                return _result(config, document, sha, existing["port"], entry,
+                               status="already_open")
+            # Живой процесс — ещё не готовый доступ (обрыв/остановка ВМ, resume со сменой адреса):
+            # закрывается контролируемо и ниже открывается заново. Процесс закончился (перезагрузка
+            # lab_ctl) — запись устарела и убирается той же `stop_tunnel`.
+            stop_tunnel(config)
         if port_in_use(port):
             _refuse("loopback-порт %d на lab_ctl уже слушается: укажите другой --port" % port,
                     step="port")
@@ -342,12 +387,21 @@ def open_review(config, yc_state_dir=None, port=DEFAULT_PORT, launch=None, probe
             process = launch([ssh_binary, "-F", config_path, "-N", REVIEW_HOST_ALIAS],
                              {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"},
                              stderr)
+            # PID — сразу после запуска, ДО готовности: отказ/обрыв между запуском и записью оставил
+            # бы живой ssh, который close/destroy не найдут. Каждый отказ после запуска — откат.
+            try:
+                deploy_assignment._write_private_json(config, TUNNEL_STATE_NAME, {
+                    "assignment_id": config.assignment_id, "pid": process.pid, "port": port,
+                    "endpoint": endpoint,
+                    "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+            except deploy_assignment.DeployError as exc:
+                _refuse_after_launch(process, config, str(exc), exc.step or "state")
             deadline = time.monotonic() + START_TIMEOUT
             ready = False
             while not ready and time.monotonic() < deadline:
                 code = process.poll()
                 if code is not None:
-                    _refuse(_failure(stderr, code), step="tunnel")
+                    _refuse_after_launch(None, config, _failure(stderr, code), "tunnel")
                 if not port_in_use(port):
                     time.sleep(0.25)
                     continue
@@ -356,13 +410,8 @@ def open_review(config, yc_state_dir=None, port=DEFAULT_PORT, launch=None, probe
                 else:
                     time.sleep(0.25)
             if not ready:
-                process.kill()
-                process.wait(timeout=STOP_TIMEOUT)
-                _refuse("туннель не подтвердил готовность за %d с (порт или ответ Caddy ВМ)"
-                        % START_TIMEOUT, step="tunnel")
-        deploy_assignment._write_private_json(config, TUNNEL_STATE_NAME, {
-            "assignment_id": config.assignment_id, "pid": process.pid, "port": port,
-            "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+                _refuse_after_launch(process, config, "туннель не подтвердил готовность за %d с "
+                                       "(порт или ответ Caddy ВМ)" % START_TIMEOUT, "tunnel")
         return _result(config, document, sha, port, entry, status="open")
     except deploy_assignment.DeployError as exc:
         raise ReviewError(str(exc), step=exc.step or "state") from None
