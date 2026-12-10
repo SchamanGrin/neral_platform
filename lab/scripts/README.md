@@ -1073,3 +1073,38 @@ HTTP publication. It never serves raw artifacts. Unknown/encoded secrets remain 
 known-value policy. No real build/Docker/rollback/TLS/HTTP or installation has been tested by
 this block; synthetic tests alone are not integration evidence. B2c binding/refresh is implemented
 locally only; large-source streaming, file-only scheduler/manager and live acceptance remain outstanding.
+
+
+## Доверенная веб-сдача (issue #45)
+
+`submission_http.py` — controller-only WSGI application на stdlib: `/submission` показывает
+срок UTC, подтверждение и кнопку «Я закончил»; `/submission/status` возвращает allowlisted JSON.
+POST вызывает существующий `lab_lifecycle.finish`, GET не меняет lifecycle. Индивидуальный Basic
+пароль проверяется локально контроллером из `diagnostics_credentials`; ВМ для авторизации и
+чтения статуса не нужна. Форма требует Origin и HMAC CSRF token со сроком, ответы no-store.
+Долгий POST синхронный; повтор после разрыва безопасен благодаря lifecycle lock/frozen references.
+Автоматическая проверка обозначена `blocked_by_44`, scanner не запускается.
+
+Контроллер запускается отдельным `lab/deploy/neral-lab-submission@.service`, от пользователя lab,
+с теми же Gitea/lifecycle env и scoped sudo rights, что у deadline unit. Private файл
+`/etc/neral-lab/submission/<assignment>.env` задаёт только пути/несекретную конфигурацию:
+`DEPLOY_CONFIG`, `ENTRY_CONFIG`, `SUBMISSION_ORIGIN`, `SUBMISSION_PORT`, `YC_VM_STATE_DIR`.
+Root-owned env-файлы не должны быть доступны на запись кандидату. Origin — отдельный постоянный
+HTTPS origin конкретного задания; один instance/порт на assignment, без multi-tenant registry.
+Код установлен в `/opt/neral`, как существующий lifecycle. CLI слушает только 127.0.0.1.
+
+Пример постоянного маршрута — `lab/deploy/submission.Caddyfile.example`: `SUBMISSION_HOST` и
+`SUBMISSION_PORT` задаются proxy-процессу. Это ОТДЕЛЬНЫЙ Caddy service, который не включается в
+entry/tunnel units, останавливаемые finish. DNS/публичный TLS настраиваются оператором заранее;
+не использовать тестовый VM tunnel как маршрут статуса. Кандидату передаётся полный постоянный
+URL `/submission` и его пароль страницы. Пока этот маршрут не установлен, кнопку в основной
+карточке задания не добавляем: автоматическая доставка ссылки в карточку ещё не реализована.
+
+Запуск и installation здесь НЕ выполнялись. Caddy binary отсутствует, пример Caddyfile не
+проверен живым Caddy. Systemd/TLS/auth/browser/cloud E2E требуют отдельно разрешённой приёмки.
+WSGI runner рассчитан на текущий одиночный R&D-сценарий: во время долгой сдачи один instance
+последовательно обслуживает запросы. Полноценный автоматический pipeline #44 отсутствует.
+
+Проверка без сети: `PYTHONPATH=lab/scripts python3 -m unittest test_submission_http -q`.
+Тесты покрывают inert GET/status, auth/Origin/CSRF/confirmation/body limits, санитизированный
+failure и связку HTTP -> настоящий finish -> frozen state с doubles внешних эффектов.

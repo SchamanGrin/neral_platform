@@ -1,0 +1,21 @@
+[Unit]
+Description=Neral assignment submission controller (%i)
+After=network.target
+
+[Service]
+Type=simple
+User=lab
+Group=lab
+EnvironmentFile=/etc/neral-lab/gitea.env
+EnvironmentFile=-/etc/neral-lab/lifecycle.env
+EnvironmentFile=/etc/neral-lab/submission/%i.env
+WorkingDirectory=/opt/neral
+ExecStart=/usr/bin/python3 -I /opt/neral/lab/scripts/submission_http.py --deploy-config ${DEPLOY_CONFIG} --entry-config ${ENTRY_CONFIG} --origin ${SUBMISSION_ORIGIN} --port ${SUBMISSION_PORT} --yc-state-dir ${YC_VM_STATE_DIR}
+Restart=on-failure
+RestartSec=5
+UMask=0077
+# Lifecycle uses its existing scoped sudo rights; do not set NoNewPrivileges here.
+# This service is independent of the entry/tunnel units stopped by finish.
+
+[Install]
+WantedBy=multi-user.target
