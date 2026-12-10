@@ -145,7 +145,9 @@ HTTPS-вход (TLS/`curl`, 401/200). Значительная часть это
      сдачи до stop/revoke (`lab_lifecycle.py finish`, блок C1a);
    - `diagnostics_archive_parent` (0700) — защищённый каталог вне ВМ/HTTP для immutable архива
      очищенной диагностики сдачи до stop/revoke (`lab_lifecycle.py finish` + `archive_diagnostics.py`,
-     блок C1b). Структура `<parent>/<assignment>/<generation>/` (0700/0600);
+     блок C1b). Структура `<parent>/<assignment>/<generation>/` (0700/0600). Ссылка на архив
+     фиксируется в lifecycle до stop; повтор `finish` сверяет архив локально, без входа уже
+     остановленной ВМ. Автоматической уборки нет: накопление убирается вручную оператором;
    - `diagnostics_credentials` — private JSON 0600 `lab:lab` источника диагностики этого задания,
      ровно три ключа: `origin` (`https://<entry-host>[:port]` входа задания — без path/credentials),
      `ca_file` (сертификат CA тестового TLS входа, ADR-032) и `password_file` (обычный файл 0600

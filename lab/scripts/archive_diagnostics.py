@@ -17,14 +17,22 @@ Refresh на ВМ во время скачивания не меняет выб�
 
 Источник недоверенный: строго фиксированные имена, лимиты manifest/страниц/суммарного объёма и
 числа файлов, отсутствие redirects/proxy, HTTPS с явным CA, никаких путей из payload. Текст
-страниц не рендерится и не исполняется. Уже известные контроллеру значения (пароль входа и
-реквизиты кандидата из state Gitea) повторно исключаются из сохраняемых данных; произвольные
-неизвестные секреты не гарантированы.
+страниц не рендерится и не исполняется. Уже известные контроллеру значения (пароль входа — всегда,
+реквизиты кандидата из state Gitea) повторно исключаются из сохраняемых данных — и в значениях,
+и в ключах объектов, которые источник мог отразить; произвольные неизвестные секреты не
+гарантированы.
 
 Архив: `<parent>/<assignment_id>/<generation>/` (0700), файлы 0600, публикация атомарным
 `renameat2(RENAME_NOREPLACE)`. Существующий архив того же поколения принимается только после
 реальной сверки manifest и каждого файла с полученными байтами; чужой/повреждённый — отказ без
 перезаписи. В lifecycle возвращается только ссылка и сводные данные, без содержимого.
+
+Повтор сдачи по уже зафиксированной в lifecycle ссылке идёт без сети: `verify_local_reference`
+сверяет локальный archive manifest с frozen digest, а файлы — со списком/size/sha256 из него в
+тех же лимитах. Поколение при этом не подменяется.
+
+Архивы автоматически не удаляются: накопление в `output_parent` ограничивается только ручной
+уборкой оператора, общий disk bound не реализован.
 """
 
 import argparse
@@ -282,7 +290,15 @@ def redact_data(value, secrets):
     if isinstance(value, list):
         return [redact_data(item, secrets) for item in value]
     if isinstance(value, dict):
-        return {key: redact_data(item, secrets) for key, item in value.items()}
+        cleaned = {}
+        for key, item in value.items():
+            # Источник может отразить известное значение и в ключе объекта.
+            key = redact_text(key, secrets)
+            if key in cleaned:
+                # Слияние двух разных ключей молча теряло бы данные.
+                raise ArchiveError("повторная очистка ключей приводит к коллизии", "format")
+            cleaned[key] = redact_data(item, secrets)
+        return cleaned
     return value
 
 
@@ -527,6 +543,29 @@ def build_manifest(assignment, submitted_sha, upstream, files, stale, status, re
     }
 
 
+def _recorded_files(document):
+    """Файлы archive manifest: имя по allowlist, size и sha256, без дубликатов; записи согласованы
+    с итоговыми total_files/total_bytes и укладываются в существующие лимиты архива."""
+    if not isinstance(document, dict) or not isinstance(document.get("files"), list):
+        raise ArchiveError("archive manifest повреждён", "integrity")
+    recorded = {}
+    for entry in document["files"]:
+        if (not isinstance(entry, dict) or not isinstance(entry.get("name"), str)
+                or entry["name"] in recorded or PAGE_NAME_RE.fullmatch(entry["name"]) is None
+                or not isinstance(entry.get("size"), int) or isinstance(entry.get("size"), bool)
+                or entry["size"] < 0
+                or not isinstance(entry.get("sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])):
+            raise ArchiveError("archive manifest повреждён", "integrity")
+        recorded[entry["name"]] = (entry["size"], entry["sha256"])
+    total = sum(size for size, _ in recorded.values())
+    if len(recorded) > MAX_FILES or total > MAX_TOTAL_BYTES:
+        raise ArchiveError("архив превышает суммарный лимит", "oversized")
+    if document.get("total_files") != len(recorded) or document.get("total_bytes") != total:
+        raise ArchiveError("archive manifest несогласован", "integrity")
+    return recorded
+
+
 def verify_existing(destination, archive_manifest):
     """Reuse: существующий архив принимается только при совпадении задания/SHA/поколения и
     РЕАЛЬНОМ совпадении байтов каждого файла с только что скачанными. Самосогласованную подмену
@@ -537,30 +576,81 @@ def verify_existing(destination, archive_manifest):
     except ArchiveError:
         raise ArchiveError("существующий архив не содержит читаемого manifest", "integrity") from None
     document = _load_json(raw.decode("utf-8"))
-    if not isinstance(document, dict) or not isinstance(document.get("files"), list):
+    if not isinstance(document, dict):
         raise ArchiveError("существующий archive manifest повреждён", "integrity")
     for key in ("kind", "assignment_id", "submitted_sha", "generation"):
         if document.get(key) != archive_manifest[key]:
             raise ArchiveError("существующий архив относится к другому заданию/SHA/поколению", "integrity")
     expected = {entry["name"]: (entry["size"], entry["sha256"]) for entry in archive_manifest["files"]}
-    recorded = {}
-    for entry in document["files"]:
-        if (not isinstance(entry, dict) or not isinstance(entry.get("name"), str)
-                or entry["name"] in recorded or PAGE_NAME_RE.fullmatch(entry["name"]) is None
-                or not isinstance(entry.get("size"), int) or isinstance(entry.get("size"), bool)
-                or not isinstance(entry.get("sha256"), str)
-                or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])):
-            raise ArchiveError("существующий archive manifest повреждён", "integrity")
-        recorded[entry["name"]] = (entry["size"], entry["sha256"])
-    if recorded != expected:
+    if _recorded_files(document) != expected:
         raise ArchiveError("существующий архив не совпадает со свежими данными источника", "integrity")
-    if document.get("total_files") != len(expected) or \
-            document.get("total_bytes") != sum(size for size, _ in expected.values()):
-        raise ArchiveError("существующий archive manifest несогласован", "integrity")
     actual = _scan_archive(destination)
     actual.pop(ARCHIVE_MANIFEST_NAME, None)
     if actual != expected:
         raise ArchiveError("существующий архив повреждён или подменён", "integrity")
+    return document
+
+
+def verify_local_reference(destination, reference):
+    """Повтор сдачи по зафиксированной в lifecycle ссылке — без обращения к ВМ и без смены поколения.
+
+    Каталог — наш private 0700; archive manifest — обычный файл 0600 нашего uid, канонически
+    совпадающий с frozen `manifest_sha256` и относящийся к тому же заданию/SHA/поколению. Состав
+    архива — строго плоский набор имён из manifest; каждый файл проверяется на обычный 0600 нашего
+    uid, size ДО чтения и sha256, всё в существующих лимитах. Расхождение — отказ: повреждённый
+    архив не перезаписывается и не заменяется новым поколением.
+    """
+    if not isinstance(reference, dict):
+        raise ArchiveError("зафиксированная ссылка на архив повреждена", "integrity")
+    for key, pattern in (("assignment_id", None), ("submitted_sha", r"[0-9a-f]{40}"),
+                         ("generation", r"[0-9a-f]{32}"), ("manifest_sha256", r"[0-9a-f]{64}")):
+        value = reference.get(key)
+        if (not isinstance(value, str) or not value
+                or (pattern is not None and re.fullmatch(pattern, value) is None)):
+            raise ArchiveError("зафиксированная ссылка на архив повреждена", "integrity")
+    try:
+        info = os.lstat(destination)
+    except OSError:
+        raise ArchiveError("архив по зафиксированной ссылке не найден", "integrity") from None
+    if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != PRIVATE_MODE):
+        raise ArchiveError("архив по зафиксированной ссылке не является нашим private каталогом 0700",
+                           "integrity")
+    try:
+        raw = _private_bytes(os.path.join(destination, ARCHIVE_MANIFEST_NAME),
+                             MAX_ARCHIVE_MANIFEST_BYTES, "archive manifest")
+        document = _load_json(raw.decode("utf-8"))
+    except (ArchiveError, UnicodeDecodeError):
+        raise ArchiveError("архив по зафиксированной ссылке не содержит читаемого manifest",
+                           "integrity") from None
+    if not isinstance(document, dict) or document.get("kind") != "diagnostics-archive":
+        raise ArchiveError("архив по зафиксированной ссылке повреждён", "integrity")
+    for key in ("assignment_id", "submitted_sha", "generation"):
+        if document.get(key) != reference[key]:
+            raise ArchiveError("архив не относится к зафиксированной ссылке", "integrity")
+    if hashlib.sha256(_canonical(document)).hexdigest() != reference["manifest_sha256"]:
+        raise ArchiveError("архив не совпадает с зафиксированным manifest digest", "integrity")
+    expected = _recorded_files(document)
+    try:
+        names = os.listdir(destination)
+    except OSError:
+        raise ArchiveError("архив по зафиксированной ссылке не читается", "integrity") from None
+    if set(names) != set(expected) | {ARCHIVE_MANIFEST_NAME}:
+        raise ArchiveError("состав файлов архива не совпадает с manifest", "integrity")
+    for name, (size, digest) in sorted(expected.items()):
+        try:
+            fd = os.open(os.path.join(destination, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            raise ArchiveError("файл архива не читается", "integrity") from None
+        with os.fdopen(fd, "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if (not stat.S_ISREG(opened.st_mode) or stat.S_IMODE(opened.st_mode) != FILE_MODE
+                    or opened.st_uid != os.geteuid() or opened.st_size != size):
+                # размер сверяется ДО чтения: неожиданно большой файл не читается целиком
+                raise ArchiveError("файл архива не совпадает с manifest", "integrity")
+            data = handle.read(size + 1)
+        if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+            raise ArchiveError("файл архива повреждён или подменён", "integrity")
     return document
 
 
@@ -570,12 +660,22 @@ def archive_generation(transport, credentials, assignment, submitted_sha, output
 
     Partial/stale поколение сохраняется с явным `evidence_partial` — это не «все логи собраны».
     Существующий архив того же поколения переиспользуется только с реальной сверкой байтов.
+    Повтор по уже зафиксированной lifecycle-ссылке сюда не попадает: он идёт без сети через
+    `verify_local_reference`.
     """
     if not ASSIGNMENT_RE.fullmatch(assignment or "") or not SHA_RE.fullmatch(submitted_sha or ""):
         raise ArchiveError("неверный assignment id или submitted SHA", "config")
     now = now or _now()
+    # Пароль входа известен доверенному archiver-у всегда: он идёт в повторную очистку вместе
+    # со значениями вызывающего (реквизиты кандидата), независимо от набора known_secrets.
+    try:
+        entry_password = credentials.password()
+    except ArchiveError as exc:
+        raise ArchiveError("конфигурация источника диагностики недействительна: %s" % exc,
+                           "config") from None
     upstream, files = download_with_retry(transport, credentials, assignment)
-    secrets = sorted(set(value for value in known_secrets if isinstance(value, str) and value),
+    secrets = sorted({entry_password, *(value for value in known_secrets
+                                         if isinstance(value, str) and value)},
                      key=len, reverse=True)
     # Повторное исключение известных значений ДО записи: источник уже чистил свои секреты,
     # но контроллер знает пароль входа и реквизиты кандидата, которых collector мог не знать.
@@ -590,8 +690,9 @@ def archive_generation(transport, credentials, assignment, submitted_sha, output
     collected = _parse_stamp(cleaned_manifest["collected_at"])
     stale = (now - collected).total_seconds() > cleaned_manifest["stale_after_seconds"]
     status = evidence_status(cleaned_manifest)
-    redaction_note = ("known controller values (entry password, candidate credentials) re-redacted; "
-                      "upstream redaction policy: %s" % (cleaned_manifest.get("redaction") or "n/a"))
+    redaction_note = ("known controller values (entry password, candidate credentials) re-redacted "
+                      "in values and object keys; upstream redaction policy: %s"
+                      % (cleaned_manifest.get("redaction") or "n/a"))
     archive_manifest = build_manifest(assignment, submitted_sha, cleaned_manifest, cleaned, stale,
                                       status, redaction_note, now)
     assignment_dir = os.path.join(output_parent, assignment)

@@ -477,6 +477,90 @@ class ArchiveTests(unittest.TestCase):
         # запись о повторной очистке — в manifest
         self.assertIn("re-redacted", document["redaction_note"])
 
+    # --- сокращённый круг C1b: пароль входа всегда участвует в повторной очистке
+    def test_entry_password_from_real_credentials_is_redacted_in_values_and_keys(self):
+        # Недоверенный источник отразил пароль входа (которым мы только что авторизовались) в тексте,
+        # в metadata записи и в КЛЮЧАХ объектов страницы/manifest. Настоящий Credentials читает
+        # пароль из private файла 0600; known_secrets вызывающего здесь пуст, как в standalone CLI.
+        password = "Entry-Pass-7f3a"
+        self.publish({
+            "bi": "login ok for %s\n" % password,
+            "airflow-task": [{"timestamp": "2026-12-10T09:00:00Z", "file": "dag/a/task.log",
+                              "query_id": None, "source": "airflow-task", "record": 0,
+                              "continuation": False, "text": "task line\n",
+                              password: "reflected key", "meta": password}],
+        }, secrets=())
+        transport = FakeTransport(self.page / "diagnostics")
+        result = self.run_archive(transport, password=password, secrets=())
+        self.assertFalse(result["reused"])
+        # пароль был запрошен именно из Credentials, а не передан через known_secrets
+        destination = Path(result["destination"])
+        self.assertTrue(result["total_files"] > 0)
+        # пароль отсутствует в bytes ВСЕХ файлов архива и в archive manifest
+        files = sorted(destination.iterdir())
+        self.assertIn(destination / archiver.ARCHIVE_MANIFEST_NAME, files)
+        for path in files:
+            self.assertNotIn(password.encode(), path.read_bytes(), path.name)
+            # JSON-экранирование не помогает спрятать значение: проверяем и в разобранном виде
+            self.assertNotIn(password, json.dumps(json.loads(path.read_bytes()), ensure_ascii=False))
+        # отраженный ключ объекта заменён, а не потерян вместе с данными
+        task_page = next(path for path in files if "-airflow-task-" in path.name)
+        records = json.loads(task_page.read_bytes())["records"]
+        self.assertTrue(any(record.get("[REDACTED]") == "reflected key" for record in records))
+        self.assertTrue(all(record.get("meta") == "[REDACTED]" for record in records))
+        bi_page = next(path for path in files if "-bi-" in path.name)
+        self.assertEqual(json.loads(bi_page.read_bytes())["text"], "login ok for [REDACTED]\n")
+        # сам факт повторной очистки пароля входа обозначен в manifest
+        document = self.read_manifest(destination)
+        self.assertIn("entry password", document["redaction_note"])
+        # digest в manifest соответствует реально очищенным байтам
+        for entry in document["files"]:
+            stored = (destination / entry["name"]).read_bytes()
+            self.assertEqual(entry["sha256"], hashlib.sha256(stored).hexdigest())
+
+    def test_entry_password_in_upstream_manifest_is_redacted_without_changing_identity(self):
+        # Пароль входа может быть отражён и в manifest поколения (например, в reason источника):
+        # он убирается, а generation/имена страниц — идентификаторы, по которым строится архив — нет.
+        password = "Manifest-Pass-91c"
+        self.publish({"airflow-task": {"failure": "failed"}}, secrets=())
+        # подменяем reason уже опубликованного поколения: это данные, которые источник мог прислать
+        directory = self.page / "diagnostics"
+        generation_manifest = next(p for p in os.listdir(directory) if p.endswith("-manifest.json"))
+        for name in (generation_manifest, "manifest.json"):
+            document = json.loads((directory / name).read_bytes())
+            document["sources"]["airflow-task"]["reason"] = "auth as %s rejected" % password
+            (directory / name).write_bytes(canonical(document))
+        result = self.run_archive(FakeTransport(directory), password=password)
+        document = self.read_manifest(result["destination"])
+        self.assertEqual(document["source_reasons"]["airflow-task"], "auth as [REDACTED] rejected")
+        self.assertEqual(document["generation"], generation_manifest[:-len("-manifest.json")])
+        for path in Path(result["destination"]).iterdir():
+            self.assertNotIn(password.encode(), path.read_bytes(), path.name)
+
+    def test_redaction_key_collision_is_refused_instead_of_losing_data(self):
+        # Два разных ключа, сводящиеся к одному после очистки, молча слились бы с потерей данных.
+        self.publish({"airflow-task": {"failure": "failed"}}, secrets=())
+        directory = self.page / "diagnostics"
+        generation_manifest = next(p for p in os.listdir(directory) if p.endswith("-manifest.json"))
+        for name in (generation_manifest, "manifest.json"):
+            document = json.loads((directory / name).read_bytes())
+            document["sources"]["airflow-task"]["reason"] = "x"
+            # "x-sec-sec" -> "x-[REDACTED]-sec", а "x-[REDACTED]-sec" уже есть: очистка ключей
+            # столкнула бы два разных поля
+            document["sources"]["airflow-task"]["extra"] = {"x-sec-sec": 1, "x-[REDACTED]-sec": 2}
+            (directory / name).write_bytes(canonical(document))
+        transport = FakeTransport(directory)
+        with self.assertRaises(archiver.ArchiveError) as raised:
+            self.run_archive(transport, secrets=("sec",))
+        self.assertEqual(raised.exception.category, "format")
+        self.assert_nothing_archived()
+
+    def test_redact_data_handles_nested_values_and_keys(self):
+        cleaned = archiver.redact_data({"k-sec": "v-sec", "plain": ["v-sec", 7, None, True]},
+                                      ["sec"])
+        self.assertEqual(cleaned, {"k-[REDACTED]": "v-[REDACTED]",
+                                   "plain": ["v-[REDACTED]", 7, None, True]})
+
     def test_secret_equal_to_generation_or_page_name_refuses_instead_of_corrupting_paths(self):
         # Известное значение, совпавшее с идентификатором поколения/страницы, сделало бы архив
         # внутренне противоречив (имена файлов строятся из них): явный отказ, а не «очищенный» путь.

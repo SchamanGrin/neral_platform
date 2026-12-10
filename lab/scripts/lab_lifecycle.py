@@ -299,29 +299,58 @@ def _candidate_secrets(config):
     return (fields["user"], fields["password"])
 
 
-def _archive_diagnostics(config, submitted_sha, archive=None, credentials=None):
-    """Immutable архив очищенного диагностического поколения вне ВМ ДО stop/revoke.
+def _diagnostics_reference(step, document):
+    """Зафиксированная lifecycle-ссылка на архив диагностики: шаг archived, относится к этому
+    заданию/SHA, с валидными поколением, digest и путём. По ней повтор сдачи сверяет локальный архив
+    без сети и без смены поколения. Отсутствующая/повреждённая ссылка — None."""
+    if not _diagnostics_confirmed(dict(document, steps={"diagnostics": step})):
+        return None
+    return {key: step[key] for key in ("status", "assignment_id", "submitted_sha", "generation",
+                                       "destination", "manifest_sha256")}
 
-    Читает существующий HTTPS basic-auth вход задания по доверенной конфигурации контроллера
-    (`diagnostics_credentials`: origin/CA/файл пароля). Partial/stale поколение сохраняется с явным
-    `evidence_partial`; ошибка — не сдача. В lifecycle попадают только ссылка/поколение/статусы.
+
+def _archive_diagnostics(config, submitted_sha, archive=None, credentials=None, frozen=None):
+    """Immutable архив очищенной диагностики вне ВМ ДО stop/revoke.
+
+    Уже зафиксированная lifecycle-ссылка (`frozen`) имеет приоритет над сетью: после stop/revoke
+    HTTPS-вход ВМ недоступен, и это не должно ни превращать подтверждённую сдачу в вечный блокер,
+    ни давать выбрать другое поколение. По ссылке локальный архив сверяется с frozen manifest
+    digest и файлами (size/sha256) без обращения к ВМ. Без ссылки читается существующий HTTPS
+    basic-auth вход по доверенной конфигурации контроллера (`diagnostics_credentials`:
+    origin/CA/файл пароля). Partial/stale поколение сохраняется с явным `evidence_partial`;
+    ошибка — не сдача. В lifecycle попадают только ссылка/поколение/статусы.
     """
-    if archive is None:
+    if frozen is not None:
         try:
-            credentials = credentials or archive_diagnostics.load_credentials(config.diagnostics_credentials)
-            archive_callable = archive_diagnostics.archive_generation
-            transport = archive_diagnostics.Transport()
+            document = archive_diagnostics.verify_local_reference(frozen["destination"], frozen)
         except archive_diagnostics.ArchiveError as exc:
-            raise LifecycleError("конфигурация источника диагностики недействительна: %s" % exc,
+            raise LifecycleError("локальный архив диагностики не прошёл сверку: %s" % exc,
                                  step="diagnostics") from None
-        archive = lambda c, s: archive_callable(  # noqa: E731
-            transport, credentials, c.assignment_id, s, c.diagnostics_archive_parent,
-            known_secrets=_candidate_secrets(c))
-    try:
-        result = archive(config, submitted_sha)
-    except archive_diagnostics.ArchiveError as exc:
-        raise LifecycleError("архив диагностики не сохранён: %s" % exc,
-                             step="diagnostics") from None
+        result = dict(frozen, status=DIAGNOSTICS_ARCHIVED,
+                      collected_at=document.get("collected_at"), stale=document.get("stale"),
+                      evidence_status=document.get("evidence_status"),
+                      evidence_partial=document.get("evidence_partial"),
+                      source_statuses=document.get("source_statuses"),
+                      total_files=document.get("total_files"), total_bytes=document.get("total_bytes"),
+                      reused=True)
+    else:
+        if archive is None:
+            try:
+                credentials = credentials or archive_diagnostics.load_credentials(
+                    config.diagnostics_credentials)
+                archive_callable = archive_diagnostics.archive_generation
+                transport = archive_diagnostics.Transport()
+            except archive_diagnostics.ArchiveError as exc:
+                raise LifecycleError("конфигурация источника диагностики недействительна: %s" % exc,
+                                     step="diagnostics") from None
+            archive = lambda c, s: archive_callable(  # noqa: E731
+                transport, credentials, c.assignment_id, s, c.diagnostics_archive_parent,
+                known_secrets=_candidate_secrets(c))
+        try:
+            result = archive(config, submitted_sha)
+        except archive_diagnostics.ArchiveError as exc:
+            raise LifecycleError("архив диагностики не сохранён: %s" % exc,
+                                 step="diagnostics") from None
     if (result.get("assignment_id") != config.assignment_id
             or result.get("submitted_sha") != submitted_sha
             or result.get("status") != DIAGNOSTICS_ARCHIVED):
@@ -378,14 +407,18 @@ def finish(config, client=None, yc=run_yc, entry_config=None, close=None, snapsh
             deploy_assignment.write_lifecycle(config, document)
             raise LifecycleError("; ".join(problems), step="snapshot")
         # 0b. immutable архив очищенной диагностики вне ВМ — тоже ДО любого stop/revoke/close_entry.
+        #     Уже зафиксированная lifecycle-ссылка сверяется локально без сети и без смены поколения.
+        frozen = _diagnostics_reference((document.get("steps") or {}).get("diagnostics"), document)
         try:
             steps["diagnostics"] = _archive_diagnostics(config, document["submitted_sha"],
-                                                          archive=archive, credentials=credentials)
+                                                          archive=archive, credentials=credentials,
+                                                          frozen=frozen)
         except LifecycleError as exc:
             previous = document.get("steps") or {}
-            if previous.get("diagnostics", {}).get("status") == DIAGNOSTICS_ARCHIVED:
-                # Архив уже был подтверждён; повторная сверка не удалась — прежние подтверждённые шаги
-                # (снимок/ВМ/revoke/вход) сохраняются целиком, фиксируется явная ошибка revalidation.
+            if frozen is not None:
+                # Архив уже был зафиксирован ссылкой; локальная сверка не удалась — прежние шаги
+                # (снимок/ВМ/revoke/вход и сама ссылка) сохраняются, фиксируется явная ошибка
+                # revalidation: подтверждённая сдача не откатывается, а поколение не подменяется.
                 steps = dict(previous)
                 steps["diagnostics"] = dict(previous["diagnostics"], revalidation_error=str(exc))
                 problems.append("diagnostics revalidation: %s" % exc)
@@ -402,6 +435,16 @@ def finish(config, client=None, yc=run_yc, entry_config=None, close=None, snapsh
             except deploy_assignment.DeployError as error:
                 raise LifecycleError(str(error), step="state")
             raise LifecycleError("; ".join(problems), step="diagnostics")
+        # Ссылка на архив (assignment/SHA/поколение/destination/digest) устойчиво записывается ДО
+        # первого внешнего stop: сбой или crash на yc/revoke/entry не теряет frozen evidence, а retry
+        # сверяет локальный архив без зависимости от уже остановленной ВМ и без смены поколения.
+        reference = _diagnostics_reference(steps["diagnostics"], document)
+        document = dict(document, steps=dict(steps, diagnostics=reference), problems=[],
+                        phase=PHASE_FINISHING)
+        try:
+            deploy_assignment.write_lifecycle(config, document)
+        except deploy_assignment.DeployError as exc:
+            raise LifecycleError(str(exc), step="state")
         # 1. среда кандидата: метка awaiting_review в облаке, затем STOPPED (диски сохраняются)
         code, _, err = yc(["finish", config.assignment_id])
         steps["vm"] = {"status": "stopped" if code == 0 else "failed", "exit": code}
