@@ -543,6 +543,63 @@ class LifecycleTest(unittest.TestCase):
                 lab_lifecycle.finish_confirmed(dict(base, steps=steps)),
                 "не должен подтверждаться снимок: %r" % override)
 
+    def test_review_start_and_destroy_require_snapshot_in_each_live_terminal_phase(self):
+        self.finished()
+        base = self.document()
+        for phase in (lab_lifecycle.PHASE_FINISHED, lab_lifecycle.PHASE_REVIEW):
+            for defect in ("missing", "foreign_assignment", "mismatched_commit"):
+                for transition in (lab_lifecycle.review_start, lab_lifecycle.destroy):
+                    with self.subTest(phase=phase, defect=defect, command=transition.__name__):
+                        steps = dict(base["steps"])
+                        if defect == "missing":
+                            steps.pop("snapshot")
+                        else:
+                            snapshot = dict(steps["snapshot"])
+                            if defect == "foreign_assignment":
+                                snapshot["assignment_id"] = "larch-02"
+                            else:
+                                snapshot["commit"] = SHA1
+                            steps["snapshot"] = snapshot
+                        document = dict(base, phase=phase, steps=steps)
+                        deploy_assignment.write_lifecycle(self.config, document)
+                        self.yc_calls.clear()
+                        with self.assertRaises(lab_lifecycle.LifecycleError) as raised:
+                            transition(self.config, yc=self.yc())
+                        expected_step = "review" if transition == lab_lifecycle.review_start \
+                            else "destroy"
+                        self.assertEqual(raised.exception.step, expected_step)
+                        self.assertEqual(self.yc_calls, [])
+                        self.assertEqual(self.document(), document)
+
+    def test_review_start_repeat_and_destroy_keep_confirmed_snapshot(self):
+        self.finished()
+        snapshot = self.document()["steps"]["snapshot"]
+        self.yc_calls.clear()
+        for _ in range(2):
+            result = lab_lifecycle.review_start(self.config, yc=self.yc())
+            self.assertEqual(result["phase"], lab_lifecycle.PHASE_REVIEW)
+            self.assertTrue(lab_lifecycle.finish_confirmed(result))
+            self.assertEqual(result["steps"]["snapshot"], snapshot)
+        destroyed = lab_lifecycle.destroy(self.config, yc=self.yc())
+        self.assertEqual(destroyed["phase"], lab_lifecycle.PHASE_DESTROYED)
+        self.assertEqual(destroyed["steps"]["snapshot"], snapshot)
+        self.assertEqual(lab_lifecycle.destroy(self.config, yc=self.yc()), destroyed)
+        self.assertEqual(self.yc_calls, [["review-start", "larch-01"],
+                                         ["review-start", "larch-01"],
+                                         ["destroy", "larch-01"]])
+
+    def test_destroyed_without_snapshot_remains_idempotent(self):
+        self.finished()
+        base = self.document()
+        steps = dict(base["steps"])
+        steps.pop("snapshot")
+        document = dict(base, phase=lab_lifecycle.PHASE_DESTROYED, steps=steps)
+        deploy_assignment.write_lifecycle(self.config, document)
+        self.yc_calls.clear()
+        self.assertEqual(lab_lifecycle.destroy(self.config, yc=self.yc()), document)
+        self.assertEqual(self.document(), document)
+        self.assertEqual(self.yc_calls, [])
+
     def test_repeat_finish_from_review_does_not_regress_phase(self):
         self.finished()
         lab_lifecycle.review_start(self.config, yc=self.yc())
