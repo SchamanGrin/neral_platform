@@ -258,6 +258,36 @@ class SnapshotTestCase(unittest.TestCase):
                                               str(self.parent))
         self.assertIn("другого типа", str(caught.exception))
 
+    def test_submission_reuse_refuses_kind_and_foreign_paths(self):
+        self.repo.write("README.md", "readme\n")
+        self.repo.write("docs/method.md", "method\n")
+        sha = self.repo.commit()
+        result = solution_snapshot.create_submission_snapshot(
+            str(self.repo.path), ASSIGNMENT, sha, str(self.parent))
+        manifest_path = Path(result["destination"]) / solution_snapshot.MANIFEST_NAME
+        original = manifest_path.read_bytes()
+        for kind in (solution_snapshot.KIND_DEPLOYMENT, "unknown"):
+            with self.subTest(kind=kind):
+                document = json.loads(original)
+                document["kind"] = kind
+                manifest_path.write_text(json.dumps(document))
+                with self.assertRaises(solution_snapshot.SnapshotError):
+                    solution_snapshot.create_submission_snapshot(
+                        str(self.repo.path), ASSIGNMENT, sha, str(self.parent))
+        for path in ("Dockerfile", "../README.md", ".git/config", "private/key.txt"):
+            with self.subTest(path=path):
+                document = json.loads(original)
+                document["files"][0]["path"] = path
+                manifest_path.write_text(json.dumps(document))
+                with self.assertRaises(solution_snapshot.SnapshotError):
+                    solution_snapshot.create_submission_snapshot(
+                        str(self.repo.path), ASSIGNMENT, sha, str(self.parent))
+        manifest_path.write_bytes(original)
+        with self.assertRaises(solution_snapshot.SnapshotError):
+            solution_snapshot._verify_existing(result["destination"], ASSIGNMENT, sha,
+                                               result["manifest"]["files"],
+                                               result["manifest"]["total_bytes"], kind="unknown")
+
     def test_bare_mirror_is_supported(self):
         self.repo.write("bi/api/main.py", "app = None\n")
         sha = self.repo.commit()

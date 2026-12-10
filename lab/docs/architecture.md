@@ -49,7 +49,7 @@ Runtime: отдельная ВМ Intel Ice Lake 2 vCPU / 8 ГБ на задан�
 | Трансформации | dbt Core + dbt-clickhouse | принят |
 | Runtime | Docker Compose платформы, ВМ на задание в Яндекс Облаке (каталог `neral-sanbox`), preemptible 2/8 | принят 2026-12-01, размер уточнён 2026-12-02 (ADR-039); сеть — авто-`default` каталога + группа `task-vm` ([sandbox.md](sandbox.md)) |
 | Deploy | опрос Gitea раз в 30 с с `lab-ctl`, выгрузка каталогов решения по ssh | принят |
-| Вход кандидата | Caddy на ВМ задания, страница задания под паролем | принят; на тесте — самоподписанный сертификат |
+| Вход кандидата | Отдельное имя `<assignment-id>.lab.neral.tech` → `lab-ctl` → Caddy ВМ задания, страница под паролем | ADR-041: A-запись на задание и публично доверенный HTTPS с автопродлением; в #40 проверено одно общее имя, уникальные имена/lifecycle ещё не реализованы |
 | CLI | Python, `lab` поверх `a2.py` и скриптов `lab/scripts` | предложение |
 | State | SQLite на `lab-ctl` | предложение |
 | BI | FastAPI + React + TypeScript, платформенный образ `lab/runtime/bi` (ADR-014); публикуется Caddy по префиксу `/bi/`, отдельный внешний origin — контракт C1 | принято в B2 (код), живая проверка на A2 — следующий блок |
@@ -64,11 +64,11 @@ Runtime: отдельная ВМ Intel Ice Lake 2 vCPU / 8 ГБ на задан�
 
 Gitea: org assignments, локальные аккаунты кандидатов, регистрация отключена, кандидат — write только своего репозитория. Admin-токен — только на `lab-ctl`. Репозиторий кандидата создаётся из версии шаблона.
 
-Сроки: `submit_deadline` — окончание сдачи (таймер на `lab-ctl` вызывает `finish`); `vm_deadline = submit_deadline + запас` (по умолчанию 24 ч) — удаление ВМ reaper'ом.
+Сроки managed `review-retained`: `candidate_deadline` — окончание работы кандидата (таймер на `lab-ctl` вызывает `finish`); автоматического удаления нет, сохранённые диски оплачиваются до ручного `destroy`. Только legacy A3/A4 используют `vm_deadline` для удаления reaper'ом.
 
-Состояния: provisioning → ready → deploying → ready/deploy_failed → finishing → archived → destroyed; provision_failed и cleanup_failed сохраняют идентификаторы ресурсов. Идентификатор задания связывает кандидата (псевдоним), репозиторий, ВМ, сроки, версию шаблона, seed, deployed SHA и отчёты.
+Состояния: provisioning → ready → deploying → ready/deploy_failed → finishing → finished (ВМ awaiting_review/STOPPED) → review_running → destroyed; provision_failed и cleanup_failed сохраняют идентификаторы ресурсов. Идентификатор задания связывает кандидата (псевдоним), репозиторий, ВМ, сроки, версию шаблона, seed, deployed SHA и отчёты.
 
-CLI: `lab create --candidate ID --template retail --role fullstack --level middle --duration 72h`; `lab list/status/deploy/report/finish/review-start/destroy`. `finish` (#42): фиксация сдачи (сданный SHA и отдельно deployed SHA, повтор не перезаписывает) → закрытие автодеплоя задания → отзыв доступа Gitea и остановка входа/туннеля → `awaiting_review` и STOPPED с сохранением дисков; удаление ВМ — отдельная ручная `destroy`, доступ кандидата не возвращается; повтор безопасен. `review-start` запускает среду только по подтверждённой сдаче (ВМ STOPPED, revoke и закрытие входа подтверждены), а сдачу по `candidate_deadline` доводит per-assignment systemd timer `neral-lab-lifecycle@` на `lab_ctl` (тот же `lab_lifecycle.py finish`, без удаления); отдельного входа проверяющего в MVP нет — проверка идёт операторским доступом в sandbox. Ручной разбор и защита у интервьюера — вне lifecycle: отсутствие интервьюера не задерживает удаление ВМ и архивирование (C4, [neral_platform#14](https://github.com/SchamanGrin/neral_platform/issues/14)). Предметного evaluator и автоматических предметных баллов нет (ADR-040). Пароль страницы задания записывается в файл 600 на `lab-ctl`, владелец передаёт его кандидату сам.
+CLI: `lab create --candidate ID --template retail --role fullstack --level middle --duration 72h`; `lab list/status/deploy/report/finish/review-start/destroy`. `finish` (#42): фиксация сдачи (сданный SHA и отдельно deployed SHA, повтор не перезаписывает) → закрытие автодеплоя задания → immutable архив кода и репозиторных материалов вне ВМ с integrity verify → отзыв доступа Gitea и остановка входа/туннеля → `awaiting_review` и STOPPED с сохранением дисков; удаление ВМ — отдельная ручная `destroy`, доступ кандидата не возвращается; повтор безопасен. `review-start` запускает среду только по подтверждённой сдаче (ВМ STOPPED, revoke и закрытие входа подтверждены), а сдачу по `candidate_deadline` доводит per-assignment systemd timer `neral-lab-lifecycle@` на `lab_ctl` (тот же `lab_lifecycle.py finish`, без удаления); отдельного входа проверяющего в MVP нет — проверка идёт операторским доступом в sandbox. Ручной разбор и защита у интервьюера — вне lifecycle: архивирование не ждёт интервьюера, но удаление retained ВМ выполняется вручную (C4, [neral_platform#14](https://github.com/SchamanGrin/neral_platform/issues/14)). Предметного evaluator и автоматических предметных баллов нет (ADR-040). Пароль страницы задания записывается в файл 600 на `lab-ctl`, владелец передаёт его кандидату сам.
 
 ## Деплой
 
@@ -89,6 +89,8 @@ CLI: `lab create --candidate ID --template retail --role fullstack --level middl
 Шаблон кандидата (`lab/template/larch_valley/`, #37): `README.md` (задание), `AGENTS.md` (правила и AI-агенты),
 `docs/raw.md` (словарь raw-слоя), `bi/` (минимальный starter: `api/main.py`, `frontend/index.html`, `frontend/src/**`).
 `airflow/dags/` и `dbt/` кандидат добавляет сам, если они нужны: обязательного конвейера нет. Без `docker-compose.yml`: кандидат работает со своей ВМ через страницу задания, локальный стек не нужен. Конфигурация платформы, секреты и приватные памятки интервьюера в шаблон не попадают; готовых витрин, формул ROMI, DAG и дашборда решения в среде нет (B2, [neral_platform#9](https://github.com/SchamanGrin/neral_platform/issues/9)).
+
+Отдельный минимальный комплект B3 для retail_small (`lab/template/README.md`, `AGENTS.md`, `assignment/`, `dataset/`) описан в [handout-b3.md](handout-b3.md). Это не замена шаблона Larch Valley; CSV выдаются отдельно оператором, приватные материалы и генератор кандидату не передаются.
 
 ## Открытые вопросы
 

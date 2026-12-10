@@ -245,6 +245,74 @@ class LifecycleTest(unittest.TestCase):
                                       self.config.assignment_id, SHA2))
         self.assertIn("manifest_sha256", result)
 
+    def test_finish_real_local_fetch_archive_reuse_and_tamper(self):
+        # Only transport/cloud/access boundaries are doubles; freeze/fetch/snapshot are real.
+        from pathlib import Path
+        from test_fetch_solution import Repo
+
+        root = Path(self.tmp.name)
+        Path(self.config.submission_snapshot_parent).mkdir(mode=0o700)
+        repo = Repo(root / "origin")
+        repo.write("README.md", "Original submission\n")
+        repo.write("docs/method.md", "Inert methodology\n")
+        repo.write("sql/answer.sql", "select 1\n")
+        repo.write(".agents/skills/custom/SKILL.md", "Inert instructions\n")
+        submitted = repo.commit()
+        repo.write("README.md", "Later push\n")
+        later = repo.commit()
+        token = root / "fetch-token"
+        token.write_text("synthetic-local-fetch\n")
+        token.chmod(0o600)
+        source = fetch_solution.GiteaSource("https://gitea.example.test", "reader", str(token))
+        transport = fetch_solution.Transport("file://" + str(repo.path), "file")
+        real_fetch = fetch_solution.fetch_snapshot
+        events = []
+
+        def local_fetch(*args, **kwargs):
+            self.assertTrue(kwargs["submission"])
+            result = real_fetch(*args, transport=transport, **kwargs)
+            events.append("archive")
+            return result
+
+        class OrderedGitea(FakeGitea):
+            def revoke(inner, assignment_id):
+                events.append("revoke")
+                return super().revoke(assignment_id)
+
+        def yc(arguments):
+            events.append("stop")
+            return 0, "", ""
+
+        def close():
+            events.append("entry")
+            return self.absent(self.config.assignment_id)
+
+        self.deploy_sha(SHA1)
+        with mock.patch.object(lab_lifecycle, "_snapshot_submission", self._snapshot_submission), \
+                mock.patch.object(fetch_solution, "fetch_snapshot", side_effect=local_fetch):
+            first = lab_lifecycle.finish(self.config, client=OrderedGitea(submitted), yc=yc,
+                                         close=close, source=source)
+            self.assertEqual(events, ["archive", "stop", "revoke", "entry"])
+            destination = Path(first["steps"]["snapshot"]["destination"])
+            manifest = (destination / "manifest.json").read_bytes()
+            self.assertEqual((destination / "README.md").read_text(), "Original submission\n")
+            self.assertTrue((destination / ".agents/skills/custom/SKILL.md").is_file())
+            events.clear()
+            again = lab_lifecycle.finish(self.config, client=OrderedGitea(later), yc=yc,
+                                         close=close, source=source)
+            self.assertEqual(again["submitted_sha"], submitted)
+            self.assertEqual(again["deployed_sha"], SHA1)
+            self.assertTrue(again["steps"]["snapshot"]["reused"])
+            self.assertEqual((destination / "manifest.json").read_bytes(), manifest)
+            (destination / "docs/method.md").write_text("Tampered\n")
+            events.clear()
+            with self.assertRaises(lab_lifecycle.LifecycleError) as raised:
+                lab_lifecycle.finish(self.config, client=OrderedGitea(later), yc=yc,
+                                     close=close, source=source)
+            self.assertEqual(raised.exception.step, "snapshot")
+            self.assertEqual(events, [])  # No stop/revoke/close after failed real integrity check.
+            self.assertIn("revalidation_error", self.document()["steps"]["snapshot"])
+
     def test_snapshot_source_config_error_is_snapshot_step(self):
         # C1a круг1 defect 1: ошибка конфигурации источника тоже внутри snapshot-step.
         with mock.patch.object(lab_lifecycle.fetch_solution.GiteaSource, "from_env",
@@ -474,6 +542,63 @@ class LifecycleTest(unittest.TestCase):
             self.assertFalse(
                 lab_lifecycle.finish_confirmed(dict(base, steps=steps)),
                 "не должен подтверждаться снимок: %r" % override)
+
+    def test_review_start_and_destroy_require_snapshot_in_each_live_terminal_phase(self):
+        self.finished()
+        base = self.document()
+        for phase in (lab_lifecycle.PHASE_FINISHED, lab_lifecycle.PHASE_REVIEW):
+            for defect in ("missing", "foreign_assignment", "mismatched_commit"):
+                for transition in (lab_lifecycle.review_start, lab_lifecycle.destroy):
+                    with self.subTest(phase=phase, defect=defect, command=transition.__name__):
+                        steps = dict(base["steps"])
+                        if defect == "missing":
+                            steps.pop("snapshot")
+                        else:
+                            snapshot = dict(steps["snapshot"])
+                            if defect == "foreign_assignment":
+                                snapshot["assignment_id"] = "larch-02"
+                            else:
+                                snapshot["commit"] = SHA1
+                            steps["snapshot"] = snapshot
+                        document = dict(base, phase=phase, steps=steps)
+                        deploy_assignment.write_lifecycle(self.config, document)
+                        self.yc_calls.clear()
+                        with self.assertRaises(lab_lifecycle.LifecycleError) as raised:
+                            transition(self.config, yc=self.yc())
+                        expected_step = "review" if transition == lab_lifecycle.review_start \
+                            else "destroy"
+                        self.assertEqual(raised.exception.step, expected_step)
+                        self.assertEqual(self.yc_calls, [])
+                        self.assertEqual(self.document(), document)
+
+    def test_review_start_repeat_and_destroy_keep_confirmed_snapshot(self):
+        self.finished()
+        snapshot = self.document()["steps"]["snapshot"]
+        self.yc_calls.clear()
+        for _ in range(2):
+            result = lab_lifecycle.review_start(self.config, yc=self.yc())
+            self.assertEqual(result["phase"], lab_lifecycle.PHASE_REVIEW)
+            self.assertTrue(lab_lifecycle.finish_confirmed(result))
+            self.assertEqual(result["steps"]["snapshot"], snapshot)
+        destroyed = lab_lifecycle.destroy(self.config, yc=self.yc())
+        self.assertEqual(destroyed["phase"], lab_lifecycle.PHASE_DESTROYED)
+        self.assertEqual(destroyed["steps"]["snapshot"], snapshot)
+        self.assertEqual(lab_lifecycle.destroy(self.config, yc=self.yc()), destroyed)
+        self.assertEqual(self.yc_calls, [["review-start", "larch-01"],
+                                         ["review-start", "larch-01"],
+                                         ["destroy", "larch-01"]])
+
+    def test_destroyed_without_snapshot_remains_idempotent(self):
+        self.finished()
+        base = self.document()
+        steps = dict(base["steps"])
+        steps.pop("snapshot")
+        document = dict(base, phase=lab_lifecycle.PHASE_DESTROYED, steps=steps)
+        deploy_assignment.write_lifecycle(self.config, document)
+        self.yc_calls.clear()
+        self.assertEqual(lab_lifecycle.destroy(self.config, yc=self.yc()), document)
+        self.assertEqual(self.document(), document)
+        self.assertEqual(self.yc_calls, [])
 
     def test_repeat_finish_from_review_does_not_regress_phase(self):
         self.finished()

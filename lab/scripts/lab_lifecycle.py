@@ -232,8 +232,8 @@ def _snapshot_confirmed(document):
 def finish_confirmed(document):
     """Подтверждённая сдача: зафиксирована, снимок заархивирован, ВМ STOPPED, revoke и вход доказаны.
 
-    Только по такой записи разрешён `review-start`: иначе запуск среды мог бы вернуть кандидату
-    доступ вместе с неостановленным туннелем, либо обойти обязательный immutable-архив сдачи.
+    Только по такой записи разрешены `review-start` и удаление ещё существующей ВМ: иначе запуск
+    мог бы вернуть кандидату доступ, а запуск/удаление — обойти обязательный immutable-архив сдачи.
     """
     if document is None or document.get("frozen") is not True or \
             document.get("phase") not in TERMINAL_PHASES:
@@ -356,7 +356,7 @@ def review_start(config, yc=run_yc):
         phase = document.get("phase")
         if phase == PHASE_DESTROYED:
             raise LifecycleError("ВМ задания уже удалена", step="review")
-        if phase != PHASE_REVIEW and not finish_confirmed(document):
+        if not finish_confirmed(document):
             raise LifecycleError(
                 "сдача не подтверждена полностью (phase=%s): сначала доведите finish"
                 % (phase or "—"), step="review")
@@ -381,7 +381,7 @@ def destroy(config, yc=run_yc):
         phase = document.get("phase")
         if phase == PHASE_DESTROYED:
             return document
-        if phase not in (PHASE_FINISHED, PHASE_REVIEW):
+        if not finish_confirmed(document):
             raise LifecycleError("удаление только после подтверждённой сдачи (phase=%s)"
                                  % (phase or "—"), step="destroy")
         code, _, err = yc(["destroy", config.assignment_id])

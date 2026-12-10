@@ -557,6 +557,12 @@ def _verify_existing(snapshot, assignment_id, sha, files, total, kind=KIND_DEPLO
     manifest: иначе согласованная подмена файла вместе с его записью в manifest выдала бы чужой
     код за снимок старого SHA.
     """
+    if kind == KIND_SUBMISSION:
+        allowed_dirs, allowed_files = SUBMISSION_DIRS, SUBMISSION_FILES
+    elif kind == KIND_DEPLOYMENT:
+        allowed_dirs, allowed_files = SOLUTION_PATHS, ()
+    else:
+        raise SnapshotError("неизвестный тип снимка")
     try:
         info = os.lstat(snapshot)
     except OSError:
@@ -572,7 +578,7 @@ def _verify_existing(snapshot, assignment_id, sha, files, total, kind=KIND_DEPLO
     for item in doc["files"]:
         if not isinstance(item, dict):
             raise SnapshotError("manifest.json существующего снимка повреждён")
-        path = _check_relative_path(item.get("path"))
+        path = _check_relative_path(item.get("path"), allowed_dirs, allowed_files)
         size = item.get("size")
         digest = item.get("sha256")
         if not isinstance(size, int) or isinstance(size, bool) or not isinstance(digest, str) or \
